@@ -13,7 +13,7 @@
 # every archive). SABLE names the sable to run (default: the one on the path).
 #
 # Four things `sable bindgen` does not do yet are done here, each
-# SableLang/Platform#<webgpu-issue> (Rikarin/Sable#491, #<sable-issue>):
+# SableLang/Platform#42 (Rikarin/Sable#491, #502):
 #
 # - It binds what the header it is given declares, not what it includes, so
 #   wgpu.h is written after webgpu.h into one header, without its include.
