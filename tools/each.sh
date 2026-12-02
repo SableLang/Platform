@@ -17,6 +17,14 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 sable=${SABLE:-sable}
 failed=""
 
+# Homebrew's Vulkan validation layer loads only under a manifest of our own
+# (tools/vulkan-layer-path.sh); graphics-vulkan's tests fail without it.
+layers=$("$root/tools/vulkan-layer-path.sh")
+if [ -n "$layers" ]; then
+    VK_LAYER_PATH=$layers
+    export VK_LAYER_PATH
+fi
+
 for manifest in "$root"/packages/*/package.sb; do
     member=$(dirname "$manifest")
     name=${member#"$root"/}
