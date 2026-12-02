@@ -1,0 +1,219 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// The displays, as SDL 3 lists them.
+///
+/// SDL 3 names a display by an id that lasts while it is connected; the
+/// platform's `DisplayInfo.index` is its place in SDL's list now, which
+/// moves when a display is plugged in or out (a `DisplaysChanged` says so).
+/// Bounds are in the desktop's logical points, and `dpiScale` is the pixel
+/// density of the display's current mode, as a window's is: 2 on a Retina
+/// display. Not SDL's content scale, which is the user's scale on top of
+/// that (on macOS it reads 1 at 2 pixels to the point, which is how SDL 2's
+/// display DPI got a Retina display wrong).
+///
+/// ```sable
+/// fn primaryRefreshRate(_ displays: any Displays) -> F32 {
+///     if let primary = displays.primary {
+///         return primary.currentMode.refreshRate
+///     }
+///     return 60
+/// }
+/// ```
+public final class DesktopDisplays: Displays {
+    let sdl: Sdl
+
+    init(sdl: Sdl) {
+        self.sdl = sdl
+    }
+
+    /// Every display connected now, the primary among them.
+    public var displays: DisplayInfo[] {
+        get {
+            let ids = DesktopDisplays.ids(sdl)
+            var found: DisplayInfo[>..] = []
+            for index in 0..<ids.count {
+                if let display = describe(ids[index], index: index) {
+                    found.append(display)
+                }
+            }
+
+            return found as DisplayInfo[]
+        }
+    }
+
+    /// The display the system calls primary.
+    public var primary: DisplayInfo? {
+        get {
+            unsafe {
+                let id = sdl.api.SDL_GetPrimaryDisplay()
+                if let index = DesktopDisplays.index(of: id, in: sdl) {
+                    return describe(id, index: index)
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The display a window is mostly on; none for a window of another
+    /// platform or one disposed.
+    public fn display(for window: any Window) -> DisplayInfo? {
+        if let desktop = window as? DesktopWindow {
+            if desktop.isClosed {
+                return none
+            }
+
+            unsafe {
+                let id = sdl.api.SDL_GetDisplayForWindow(desktop.handle)
+                if let index = DesktopDisplays.index(of: id, in: sdl) {
+                    return describe(id, index: index)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The display a desktop point is on, if any.
+    public fn display(at point: Int2) -> DisplayInfo? {
+        var spot = SDL_Point()
+        spot.x = point.x as CInt
+        spot.y = point.y as CInt
+        let id = Memory.withPointer(to: &spot) { (place: RawPtr<SDL_Point>) -> CUnsignedInt in
+            unsafe {
+                return sdl.api.SDL_GetDisplayForPoint(place)
+            }
+        }
+
+        if let index = DesktopDisplays.index(of: id, in: sdl) {
+            let found = describe(id, index: index)
+            if let display = found {
+                // SDL gives the nearest display for a point on none.
+                let bounds = display.bounds
+                let x = point.x as F32
+                let y = point.y as F32
+                if x >= bounds.x && y >= bounds.y && x < bounds.x + bounds.width && y < bounds.y + bounds.height {
+                    return display
+                }
+            }
+        }
+
+        return none
+    }
+
+    // SDL's display ids, in its order.
+    static fn ids(_ sdl: Sdl) -> CUnsignedInt[>..] {
+        var count: CInt = 0
+        var ids: CUnsignedInt[>..] = []
+        Memory.withPointer(to: &count) { (place: RawPtr<CInt>) in
+            unsafe {
+                let list = sdl.api.SDL_GetDisplays(place)
+                if list.isNull {
+                    return
+                }
+
+                for index in 0..<place.load() as Int {
+                    ids.append(list.advanced(by: index).load())
+                }
+
+                sdl.api.SDL_free(RawPtr<Opaque>(address: list.address))
+            }
+        }
+
+        return ids
+    }
+
+    // Where a display id is in SDL's list now.
+    static fn index(of id: CUnsignedInt, in sdl: Sdl) -> Int? {
+        if id == 0 {
+            return none
+        }
+
+        let ids = DesktopDisplays.ids(sdl)
+        for index in 0..<ids.count {
+            if ids[index] == id {
+                return index
+            }
+        }
+
+        return none
+    }
+
+    fn describe(_ id: CUnsignedInt, index: Int) -> DisplayInfo? {
+        unsafe {
+            var bounds = SDL_Rect()
+            let measured = Memory.withPointer(to: &bounds) { (place: RawPtr<SDL_Rect>) -> Bool in
+                unsafe {
+                    return sdl.api.SDL_GetDisplayBounds(id, place)
+                }
+            }
+
+            if !measured {
+                return none
+            }
+
+            var usable = SDL_Rect()
+            let worked = Memory.withPointer(to: &usable) { (place: RawPtr<SDL_Rect>) -> Bool in
+                unsafe {
+                    return sdl.api.SDL_GetDisplayUsableBounds(id, place)
+                }
+            }
+
+            if !worked {
+                usable = bounds
+            }
+
+            let current = sdl.api.SDL_GetCurrentDisplayMode(id)
+            if current.isNull {
+                return none
+            }
+
+            let hdr = SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN.withCString { (key: CStr) -> Bool in
+                unsafe {
+                    return sdl.api.SDL_GetBooleanProperty(sdl.api.SDL_GetDisplayProperties(id), key.pointer, false)
+                }
+            }
+
+            let mode = DesktopDisplays.mode(current.load(), hdr: hdr)
+
+            var modes: DisplayMode[>..] = []
+            var count: CInt = 0
+            Memory.withPointer(to: &count) { (place: RawPtr<CInt>) in
+                unsafe {
+                    let list = sdl.api.SDL_GetFullscreenDisplayModes(id, place)
+                    if list.isNull {
+                        return
+                    }
+
+                    for at in 0..<place.load() as Int {
+                        let described = list.advanced(by: at).load()
+                        if !described.isNull {
+                            modes.append(DesktopDisplays.mode(described.load(), hdr: hdr))
+                        }
+                    }
+
+                    sdl.api.SDL_free(RawPtr<Opaque>(address: list.address))
+                }
+            }
+
+            let scale = current.load().pixel_density as F32
+            let name = Sdl.string(sdl.api.SDL_GetDisplayName(id))
+            return DisplayInfo(index: index, name: name.isEmpty ? "Display \(index)" : name, bounds: DesktopDisplays.rect(bounds), workArea: DesktopDisplays.rect(usable), dpiScale: scale > 0 ? scale : 1, currentMode: mode, modes: modes as DisplayMode[], isPrimary: id == sdl.api.SDL_GetPrimaryDisplay())
+        }
+    }
+
+    static fn rect(_ rect: SDL_Rect) -> RectF {
+        return RectF(x: rect.x as F32, y: rect.y as F32, width: rect.w as F32, height: rect.h as F32)
+    }
+
+    // A mode's size is in pixels, as a swapchain wants it.
+    static fn mode(_ mode: SDL_DisplayMode, hdr: Bool) -> DisplayMode {
+        let density = mode.pixel_density > 0 ? mode.pixel_density as F32 : 1
+        return DisplayMode(size: Int2((mode.w as F32 * density) as I32, (mode.h as F32 * density) as I32), refreshRate: mode.refresh_rate as F32, isHdr: hdr)
+    }
+}
