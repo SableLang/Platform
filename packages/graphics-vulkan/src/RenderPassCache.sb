@@ -1,0 +1,156 @@
+module Platform.Graphics.Vulkan
+
+import Sable.Concurrency
+import Sable.Interop
+import Vulkan
+
+/// The VkRenderPasses and VkFramebuffers of the render-pass-object path,
+/// made the first time they are asked for and kept.
+///
+/// Every attachment stays in the layout it is drawn in, before the pass
+/// and after it: a barrier is what changes layouts here, as it is on the
+/// dynamic-rendering path, so the two paths need the same barriers. A
+/// framebuffer is forgotten when a view in it is destroyed.
+///
+/// ```sable
+/// if let device = try? VulkanDevice.create() {
+///     assert(device.renderPasses.passCount == 0)
+///     device.dispose()
+/// }
+/// ```
+public final class RenderPassCache {
+    let api: VkDeviceDispatch
+    let device: VkDevice
+    let state: Mutex<RenderPassCacheState> = Mutex<RenderPassCacheState>(RenderPassCacheState())
+
+    init(api: VkDeviceDispatch, device: VkDevice) {
+        self.api = api
+        self.device = device
+    }
+
+    /// How many render passes have been made.
+    public var passCount: Int => state.withLock { $0.passes.count }
+
+    /// How many framebuffers are kept.
+    public var framebufferCount: Int => state.withLock { $0.framebuffers.count }
+
+    /// The render pass of a key, made the first time.
+    public fn pass(_ key: RenderPassKey) -> VkRenderPass {
+        return state.withLock { (s: inout RenderPassCacheState) -> VkRenderPass in
+            if let found = s.passes[key] {
+                return found
+            }
+
+            let made = make(key)
+            s.passes[key] = made
+            return made
+        }
+    }
+
+    /// The framebuffer of a pass and views, made the first time.
+    public fn framebuffer(_ pass: VkRenderPass, _ views: VkImageView[:], width: U32, height: U32) -> VkFramebuffer {
+        var addresses: Int[>..] = []
+        for view in views {
+            addresses.append(view.raw.address)
+        }
+
+        let key = FramebufferKey(pass: pass.raw.address, views: addresses, width: width, height: height)
+        return state.withLock { (s: inout RenderPassCacheState) -> VkFramebuffer in
+            if let found = s.framebuffers[key] {
+                return found
+            }
+
+            let arena = CArena()
+            let written = arena.put(VkFramebuffer.null)
+            unsafe {
+                require(api.vkCreateFramebuffer(device, arena.put(VkFramebufferCreateInfo(renderPass: pass, attachmentCount: U32(views.count), pAttachments: arena.array(views), width: width, height: height, layers: 1)), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateFramebuffer")
+                s.framebuffers[key] = written.load()
+                return written.load()
+            }
+        }
+    }
+
+    /// Destroys every framebuffer a view is in, as the view is destroyed.
+    public fn invalidate(_ view: VkImageView) {
+        state.withLock { (s: inout RenderPassCacheState) in
+            if s.disposed {
+                return
+            }
+
+            var kept: [FramebufferKey: VkFramebuffer] = [:]
+            for (key, framebuffer) in s.framebuffers {
+                if key.views.contains(view.raw.address) {
+                    unsafe {
+                        api.vkDestroyFramebuffer(device, framebuffer, RawPtr<VkAllocationCallbacks>.null)
+                    }
+                } else {
+                    kept[key] = framebuffer
+                }
+            }
+
+            s.framebuffers = kept
+        }
+    }
+
+    // Destroys everything made. Called once, as the device is disposed.
+    fn dispose() {
+        state.withLock { (s: inout RenderPassCacheState) in
+            if s.disposed {
+                return
+            }
+
+            s.disposed = true
+            unsafe {
+                for (_, framebuffer) in s.framebuffers {
+                    api.vkDestroyFramebuffer(device, framebuffer, RawPtr<VkAllocationCallbacks>.null)
+                }
+
+                for (_, pass) in s.passes {
+                    api.vkDestroyRenderPass(device, pass, RawPtr<VkAllocationCallbacks>.null)
+                }
+            }
+
+            s.framebuffers = [:]
+            s.passes = [:]
+        }
+    }
+
+    fn make(_ key: RenderPassKey) -> VkRenderPass {
+        let arena = CArena()
+        var descriptions: VkAttachmentDescription[>..] = []
+        var references: VkAttachmentReference[>..] = []
+        for index in 0..<key.colour.count {
+            descriptions.append(key.colour[index].description(layout: .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+            references.append(VkAttachmentReference(attachment: U32(index), layout: .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+        }
+
+        var depthReference = RawPtr<VkAttachmentReference>.null
+        if let depth = key.depth {
+            descriptions.append(depth.description(layout: .VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
+            depthReference = arena.put(VkAttachmentReference(attachment: U32(key.colour.count), layout: .VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL))
+        }
+
+        let subpass = VkSubpassDescription(pipelineBindPoint: .VK_PIPELINE_BIND_POINT_GRAPHICS, colorAttachmentCount: U32(references.count), pColorAttachments: arena.array(references), pDepthStencilAttachment: depthReference)
+        let written = arena.put(VkRenderPass.null)
+        unsafe {
+            require(api.vkCreateRenderPass(device, arena.put(VkRenderPassCreateInfo(attachmentCount: U32(descriptions.count), pAttachments: arena.array(descriptions), subpassCount: 1, pSubpasses: arena.put(subpass))), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateRenderPass")
+            return written.load()
+        }
+    }
+}
+
+// A framebuffer's pass, views and size, by address.
+@derive(Equatable, Hashable)
+struct FramebufferKey {
+    let pass: Int
+    let views: Int[>..]
+    let width: U32
+    let height: U32
+}
+
+// The passes and framebuffers, behind the lock.
+struct RenderPassCacheState {
+    var passes: [RenderPassKey: VkRenderPass] = [:]
+    var framebuffers: [FramebufferKey: VkFramebuffer] = [:]
+    var disposed: Bool = false
+}
