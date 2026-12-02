@@ -20,9 +20,11 @@ through Silk.NET. Tracked upstream as Sable
 
 ## Status
 
-Bootstrapped: the workspace, the interface package with a seed type in two of
-its modules, and the headless and Null backends as empty packages. Nothing is
-ported yet. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
+The `Platform` module and the headless backend are ported, with their
+tests: windows, events, input, displays, the clipboard, dialogs, appearance
+and the lifecycle, and the platform every test runs on. The rest of the
+interface package is seeded, and the other backends are empty packages or
+planned. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
 work package by package, in the order it has to happen, and lists what is
 waiting on Sable.
 
@@ -30,12 +32,12 @@ waiting on Sable.
 
 | Package | Modules | What it is | Ported from | |
 |---|---|---|---|---|
-| `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | seeded |
+| `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
 | | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | seeded |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | index |
 | | `Platform.Audio` | an audio device and its streams | the seam under `Vixen.Audio` | index |
 | | `Platform.Xr` | an XR session, its views and swapchains | the engine-free part of `Vixen.Xr` | index |
-| `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | index |
+| `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | ported |
 | `graphics-null` | `Platform.Graphics.Null` | no GPU: every command recorded | `Vixen.Graphics.Null` (2.1k) | index |
 | `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | planned |
 | `platform-web` | `Platform.Web` | the browser | `Vixen.Platform.Web` (4.8k) | planned |
