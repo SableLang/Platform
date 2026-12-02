@@ -29,6 +29,10 @@ The workspace, and the graphics interface (`Platform.Graphics`), are in;
 The workspace, the graphics interface (`Platform.Graphics`) and its Null backend are in;
 The workspace, the graphics interface (`Platform.Graphics`), its render graph and its Null backend are in;
 the rest of the interface package and the backends are being ported. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
+The `Platform` module and the headless backend, the graphics interface
+(`Platform.Graphics`), its render graph and its Null backend are ported, with
+their tests. The rest of the interface package is seeded, and the other
+backends are empty packages or planned. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
 work package by package, in the order it has to happen, and lists what is
 waiting on Sable.
 
@@ -37,14 +41,13 @@ waiting on Sable.
 | Package | Modules | What it is | Ported from | |
 |---|---|---|---|---|
 | `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
-| | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported, but for the swapchain's description (#4's `SurfaceHandle`) |
+| | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | ported |
 | | `Platform.Audio` | an audio device and its streams | the seam under `Vixen.Audio` | index |
 | | `Platform.Xr` | an XR session, its views and swapchains | the engine-free part of `Vixen.Xr` | index |
 | | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |
 | `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | ported |
-| `graphics-null` | `Platform.Graphics.Null` | no GPU: every command recorded | `Vixen.Graphics.Null` (2.1k) | index |
-| `graphics-null` | `Platform.Graphics.Null`, `.Testing` | no GPU: every command recorded, and assertions over the record | `Vixen.Graphics.Null` (2.1k), `Vixen.Testing`'s `RecordingBackend` | ported, but for the swapchain |
+| `graphics-null` | `Platform.Graphics.Null`, `.Testing` | no GPU: every command recorded, and assertions over the record | `Vixen.Graphics.Null` (2.1k), `Vixen.Testing`'s `RecordingBackend` | ported |
 | `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | planned |
 | `platform-web` | `Platform.Web` | the browser | `Vixen.Platform.Web` (4.8k) | planned |
 | `platform-android`, `platform-ios` | `Platform.Android`, `Platform.iOS` | phones | `Vixen.Platform.Android`, `.iOS` (3.1k) | planned |
