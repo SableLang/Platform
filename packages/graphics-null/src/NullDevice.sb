@@ -1,0 +1,515 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+import Sable.Concurrency
+
+/// A graphics device with no GPU behind it.
+///
+/// It makes every object the interface asks for, in tables as a real
+/// backend's are, and checks every call against what the interface
+/// promises: a stale handle, a write of the wrong kind of descriptor, a
+/// draw outside a render pass, a list submitted twice. Made with
+/// `NullDeviceOptions.record`, it writes every call its queues are given to
+/// `recorder`, which is what makes "did my render feature make the right
+/// calls" a unit test rather than a screenshot. It is what the graphics
+/// interface's own tests, and the render graph's, run on, on every runner.
+///
+/// A destroyed object is freed at once, since there is no GPU still reading
+/// it. A buffer has no memory: a write is checked and dropped, and a read
+/// gives zeros. A timestamp query reads as `1000 × (index + 1)` ticks of a
+/// nanosecond.
+///
+/// ```sable
+/// let device = NullDevice(NullDeviceOptions(record: true))
+/// let target = try! device.createTextureView(try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .ColourTarget)))
+/// let commands = device.beginCommandList()
+/// commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: target)], name: "Opaque"))
+/// commands.draw(3)
+/// commands.endRenderPass()
+/// commands.finish()
+/// device.graphicsQueue.submit([commands])
+/// assert(device.recorder!.countOf(.Draw) == 1)
+/// assert(device.liveResourceCount == 2)
+/// ```
+public final class NullDevice: GraphicsDevice {
+    let resources: Mutex<NullResources>
+    let timelines: QueueTimelines
+    var disposed: Bool = false
+
+    /// The calls the device's queues were given, when it was made to record
+    /// them; none otherwise.
+    public let recorder: CommandRecorder?
+
+    /// What the device reports it can do.
+    public let features: GraphicsDeviceFeatures
+
+    /// How many frames the GPU may be behind.
+    public let framesInFlight: Int
+
+    /// The adapter: software, with no memory of its own.
+    public let adapter: any GraphicsAdapter
+
+    /// The graphics queue.
+    public let graphicsQueue: any CommandSubmitter
+
+    /// The compute queue: a queue of its own, with its own timeline.
+    public let computeQueue: any CommandSubmitter
+
+    /// The transfer queue: a queue of its own, with its own timeline.
+    public let transferQueue: any CommandSubmitter
+
+    /// How many frames have begun.
+    public private(set) var frameCount: Int = 0
+
+    /// Whether a frame has begun and not ended.
+    public private(set) var isFrameOpen: Bool = false
+
+    /// A device as the options say.
+    public init(_ options: NullDeviceOptions = NullDeviceOptions()) {
+        features = options.features ?? NullDevice.everything
+        framesInFlight = options.framesInFlight.max(other: 1)
+        recorder = options.record ? CommandRecorder() : none
+        resources = Mutex<NullResources>(NullResources(recordsWrites: options.record))
+        adapter = NullAdapter(reported: features)
+        timelines = QueueTimelines()
+        graphicsQueue = NullSubmitter(.Graphics, recorder: recorder, timelines: timelines)
+        computeQueue = NullSubmitter(.Compute, recorder: recorder, timelines: timelines)
+        transferQueue = NullSubmitter(.Transfer, recorder: recorder, timelines: timelines)
+    }
+
+    /// Everything a device could report, at a desktop driver's scale: what a
+    /// device reports when its options give no features.
+    ///
+    /// One tick of a timestamp is one nanosecond, so a test can write a
+    /// duration and read the same number back. The bindless ceiling is a
+    /// desktop driver's order of magnitude rather than a round number, and
+    /// eight descriptor sets may be bound, since a table is a fifth.
+    public static var everything: GraphicsDeviceFeatures {
+        get {
+            var all = GraphicsDeviceFeatures.minimum
+            all.hasCompute = true
+            all.hasGeometryShaders = true
+            all.hasTessellation = true
+            all.hasMeshShaders = true
+            all.hasBindless = true
+            all.hasMultiDrawIndirect = true
+            all.hasDrawIndirectFirstInstance = true
+            all.hasDrawIndirectCount = true
+            all.hasTimelineSemaphores = true
+            all.hasAsyncCompute = true
+            all.hasAsyncTransfer = true
+            all.hasSparseResources = true
+            all.hasRayTracing = true
+            all.hasFloat64 = true
+            all.hasInt64Atomics = true
+            all.hasSubgroupOperations = true
+            all.hasDynamicRendering = true
+            all.hasDepthClamp = true
+            all.hasWireframe = true
+            all.hasAnisotropicFiltering = true
+            all.hasIndependentBlend = true
+            all.hasPipelineStatistics = true
+            all.hasTimestampQueries = true
+            all.timestampPeriod = 1
+            all.maxTextureSize = 16384
+            all.maxColourAttachments = 8
+            all.maxVertexBuffers = 16
+            all.maxAnisotropy = 16
+            all.maxBindlessDescriptors = 500_000
+            all.maxDescriptorSets = 8
+            all.supportedSampleCounts = 0b11111
+            return all
+        }
+    }
+
+    /// `CommandList.dispatchBase` works here.
+    public var supportsDispatchBase: Bool => true
+
+    /// How many objects are alive, of every kind: what a test of a leak
+    /// counts.
+    public var liveResourceCount: Int => resources.withLock { $0.liveCount }
+
+    /// How many descriptors have been written, over the device's life.
+    public var descriptorWrites: Int => resources.withLock { $0.descriptorWrites }
+
+    /// Every descriptor written, in order, when the device records; none
+    /// otherwise.
+    public var recordedWrites: DescriptorWrite[>..]? => resources.withLock { $0.recordedWrites }
+
+    public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
+        try description.validate()
+        return resources.withLock { BufferHandle($0.buffers.insert(description)) }
+    }
+
+    public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
+        try description.validate()
+        if description.width > features.maxTextureSize || description.height > features.maxTextureSize {
+            throw .Invalid("Texture '\(description.name)' is \(description.width)×\(description.height), larger than this device's \(features.maxTextureSize) limit.")
+        }
+
+        return resources.withLock { TextureHandle($0.textures.insert(description)) }
+    }
+
+    public fn createTextureView(_ texture: TextureHandle, format: PixelFormat, baseMipLevel: Int, mipLevelCount: Int, baseArrayLayer: Int, arrayLayerCount: Int) throws(GraphicsError) -> TextureViewHandle {
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) -> TextureViewHandle in
+            let slot = texture.slot(of: TextureDescription.self)
+            if !r.textures.contains(slot) {
+                throw .Invalid("The texture does not exist, or has been destroyed.")
+            }
+
+            let description = r.textures[slot]
+            if baseMipLevel < 0 || baseMipLevel >= description.effectiveMipLevels {
+                throw .Invalid("Texture '\(description.name)' has \(description.effectiveMipLevels) mip levels, so a view cannot start at level \(baseMipLevel).")
+            }
+
+            return TextureViewHandle(r.views.insert(ViewRecord(texture: texture, format: format == .Undefined ? description.format : format)))
+        }
+    }
+
+    public fn createSampler(_ description: SamplerDescription) throws(GraphicsError) -> SamplerHandle {
+        return resources.withLock { SamplerHandle($0.samplers.insert(description)) }
+    }
+
+    public fn createShader(_ stage: ShaderStage, _ bytecode: U8[:], name: String) throws(GraphicsError) -> ShaderHandle {
+        if bytecode.isEmpty {
+            throw .Invalid("Shader '\(name)' has no bytecode.")
+        }
+
+        // The bytecode is not kept: nothing here will compile it.
+        return resources.withLock { ShaderHandle($0.shaders.insert(ShaderRecord(stage: stage, length: bytecode.count, name: name))) }
+    }
+
+    public fn createDescriptorSetLayout(_ description: DescriptorSetLayoutDescription) throws(GraphicsError) -> DescriptorSetLayoutHandle {
+        try description.validate()
+        for binding in description.bindings {
+            // The refusal every real backend makes: a host that hands an
+            // unbounded binding to a device without bindless skipped its
+            // capability check.
+            if binding.isUnbounded && !features.hasBindless {
+                throw .Invalid("Binding \(binding.binding) of '\(description.name)' is unbounded, which needs GraphicsDeviceFeatures.hasBindless. This device reports it absent.")
+            }
+        }
+
+        let capacity = description.capacity(for: features)
+        return resources.withLock { DescriptorSetLayoutHandle($0.setLayouts.insert(SetLayoutRecord(bindings: description.bindings, bindlessCapacity: capacity))) }
+    }
+
+    public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
+        return resources.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(description)) }
+    }
+
+    public fn createDescriptorSet(_ layout: DescriptorSetLayoutHandle, name: String) throws(GraphicsError) -> DescriptorSetHandle {
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) -> DescriptorSetHandle in
+            if !r.setLayouts.contains(layout.slot(of: SetLayoutRecord.self)) {
+                throw .Invalid("The layout does not exist, or has been destroyed.")
+            }
+
+            return DescriptorSetHandle(r.sets.insert(layout))
+        }
+    }
+
+    public fn updateDescriptorSet(_ descriptors: DescriptorSetHandle, _ writes: DescriptorWrite[:]) throws(GraphicsError) {
+        try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
+            let slot = descriptors.slot(of: DescriptorSetLayoutHandle.self)
+            if !r.sets.contains(slot) {
+                throw .Invalid("The set does not exist, or has been destroyed.")
+            }
+
+            let layoutSlot = r.sets[slot].slot(of: SetLayoutRecord.self)
+            if !r.setLayouts.contains(layoutSlot) {
+                throw .Invalid("The set's layout has been destroyed.")
+            }
+
+            let layout = r.setLayouts[layoutSlot]
+            for write in writes {
+                try NullDevice.check(write, against: layout)
+                r.descriptorWrites += 1
+                // Not `r.recordedWrites?.append(write)`, which drops the
+                // write (#24, Rikarin/Sable#487).
+                if var recorded = r.recordedWrites {
+                    recorded.append(write)
+                    r.recordedWrites = recorded
+                }
+            }
+        }
+    }
+
+    public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(isCompute: false, name: description.name))) }
+    }
+
+    public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        if !features.hasCompute {
+            throw .Unsupported("Compute pipeline '\(description.name)' was asked for on a device that reports no compute support. Ask features.hasCompute and take the fallback path.")
+        }
+
+        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(isCompute: true, name: description.name))) }
+    }
+
+    public fn createQueryPool(_ description: QueryPoolDescription) throws(GraphicsError) -> QueryPoolHandle {
+        if !features.hasTimestampQueries {
+            throw .Unsupported("Query pool '\(description.name)' was asked for on a device reporting no timestamp queries. Ask features.hasTimestampQueries and leave the timeline empty.")
+        }
+
+        if description.count <= 0 {
+            throw .Invalid("Query pool '\(description.name)' asked for \(description.count) queries.")
+        }
+
+        return resources.withLock { QueryPoolHandle($0.queryPools.insert(description)) }
+    }
+
+    public fn resolveQueries(_ pool: QueryPoolHandle, first: Int, into results: inout U64[:]) throws(GraphicsError) -> Bool {
+        if first < 0 {
+            throw .Invalid("Queries cannot be read from \(first).")
+        }
+
+        let wanted = results.count
+        let description = try resources.withLock { (r: inout NullResources) throws(GraphicsError) -> QueryPoolDescription in
+            let slot = pool.slot(of: QueryPoolDescription.self)
+            if !r.queryPools.contains(slot) {
+                throw .Invalid("The query pool does not exist, or has been destroyed.")
+            }
+
+            return r.queryPools[slot]
+        }
+
+        if first + wanted > description.count {
+            throw .Invalid("Reading \(wanted) queries from \(first) runs off the end of '\(description.name)', which holds \(description.count).")
+        }
+
+        for index in 0..<wanted {
+            results[index] = U64(first + index + 1) * NullDevice.syntheticTick
+        }
+
+        return true
+    }
+
+    public fn accelerationStructureSizes(_ input: AccelerationStructureBuildInput) throws(GraphicsError) -> AccelerationStructureSizes {
+        if !features.hasRayTracing {
+            throw .Unsupported("Acceleration-structure sizes were asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        let primitives = input.kind == .TopLevel ? input.instances.count : input.triangles.indexCount / 3
+        if primitives < 0 {
+            throw .Invalid("A build of \(primitives) primitives.")
+        }
+
+        return AccelerationStructureSizes(structure: 256 + 64 * primitives, scratch: 128 + 16 * primitives)
+    }
+
+    public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
+        if !features.hasRayTracing {
+            throw .Unsupported("Acceleration structure '\(description.name)' was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        // The size a device answers is never zero, so a zero is a number the
+        // caller invented: corruption on a real backend.
+        if description.size <= 0 {
+            throw .Invalid("Acceleration structure '\(description.name)' asked for \(description.size) bytes; ask the device with accelerationStructureSizes.")
+        }
+
+        return resources.withLock { AccelerationStructureHandle($0.structures.insert(description)) }
+    }
+
+    public fn accelerationStructureAddress(_ structure: AccelerationStructureHandle) throws(GraphicsError) -> U64 {
+        if !features.hasRayTracing {
+            throw .Unsupported("An acceleration-structure address was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        let alive = resources.withLock { $0.structures.contains(structure.slot(of: AccelerationStructureDescription.self)) }
+        if !alive {
+            throw .Invalid("The acceleration structure does not exist, or has been destroyed.")
+        }
+
+        return NullDevice.syntheticAddressBase | U64(structure.packed)
+    }
+
+    public fn destroy(_ handle: BufferHandle) {
+        resources.withLock { _ = $0.buffers.remove(handle.slot(of: BufferDescription.self)) }
+    }
+
+    public fn destroy(_ handle: TextureHandle) {
+        resources.withLock { _ = $0.textures.remove(handle.slot(of: TextureDescription.self)) }
+    }
+
+    public fn destroy(_ handle: TextureViewHandle) {
+        resources.withLock { _ = $0.views.remove(handle.slot(of: ViewRecord.self)) }
+    }
+
+    public fn destroy(_ handle: SamplerHandle) {
+        resources.withLock { _ = $0.samplers.remove(handle.slot(of: SamplerDescription.self)) }
+    }
+
+    public fn destroy(_ handle: ShaderHandle) {
+        resources.withLock { _ = $0.shaders.remove(handle.slot(of: ShaderRecord.self)) }
+    }
+
+    public fn destroy(_ handle: PipelineHandle) {
+        resources.withLock { _ = $0.pipelines.remove(handle.slot(of: PipelineRecord.self)) }
+    }
+
+    public fn destroy(_ handle: PipelineLayoutHandle) {
+        resources.withLock { _ = $0.pipelineLayouts.remove(handle.slot(of: PipelineLayoutDescription.self)) }
+    }
+
+    public fn destroy(_ handle: DescriptorSetLayoutHandle) {
+        resources.withLock { _ = $0.setLayouts.remove(handle.slot(of: SetLayoutRecord.self)) }
+    }
+
+    public fn destroy(_ handle: DescriptorSetHandle) {
+        resources.withLock { _ = $0.sets.remove(handle.slot(of: DescriptorSetLayoutHandle.self)) }
+    }
+
+    public fn destroy(_ handle: QueryPoolHandle) {
+        resources.withLock { _ = $0.queryPools.remove(handle.slot(of: QueryPoolDescription.self)) }
+    }
+
+    public fn destroy(_ handle: AccelerationStructureHandle) {
+        resources.withLock { _ = $0.structures.remove(handle.slot(of: AccelerationStructureDescription.self)) }
+    }
+
+    public fn write(_ buffer: BufferHandle, offset: Int, _ data: U8[:]) throws(GraphicsError) {
+        let description = try bufferDescription(buffer)
+        if description.access == .DeviceLocal {
+            throw .Invalid("Buffer '\(description.name)' is device-local and cannot be written by the host. Stage it through an upload buffer and copy.")
+        }
+
+        if offset < 0 || offset + data.count > description.size {
+            throw .Invalid("Writing \(data.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
+        }
+        // And then nothing: there is no memory behind it. The bounds are
+        // still checked, so an overrun is caught without a driver.
+    }
+
+    public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
+        let description = try bufferDescription(buffer)
+        if description.access != .HostReadback {
+            throw .Invalid("Buffer '\(description.name)' is not a readback buffer.")
+        }
+
+        // Zeroed rather than left alone, so that a test reads a defined
+        // value rather than whatever the caller's array held.
+        for index in 0..<destination.count {
+            destination[index] = 0
+        }
+    }
+
+    public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
+        precondition(!disposed, "The null device was used after it was disposed.")
+        return NullCommandList(kind, name: name, hasDrawIndirectCount: features.hasDrawIndirectCount, hasRayTracing: features.hasRayTracing)
+    }
+
+    public fn beginFrame() {
+        precondition(!disposed, "The null device was used after it was disposed.")
+        isFrameOpen = true
+        frameCount += 1
+    }
+
+    public fn endFrame() {
+        precondition(!disposed, "The null device was used after it was disposed.")
+        isFrameOpen = false
+    }
+
+    public fn waitIdle() { }
+
+    /// Destroys everything made on the device. Called once; a second call
+    /// does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        resources.withLock { (r: inout NullResources) in
+            let records = r.recordedWrites != none
+            r = NullResources(recordsWrites: records)
+        }
+    }
+
+    static let syntheticTick: U64 = 1000
+
+    static let syntheticAddressBase: U64 = 0xACCE_0000_0000_0000
+
+    fn bufferDescription(_ buffer: BufferHandle) throws(GraphicsError) -> BufferDescription {
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) -> BufferDescription in
+            let slot = buffer.slot(of: BufferDescription.self)
+            if !r.buffers.contains(slot) {
+                throw .Invalid("The buffer does not exist, or has been destroyed.")
+            }
+
+            return r.buffers[slot]
+        }
+    }
+
+    // A write checked against its layout: the binding is declared, of the
+    // same kind, and the element is inside it. No driver checks the kind,
+    // and the shader reads whichever it was compiled for.
+    static fn check(_ write: DescriptorWrite, against layout: SetLayoutRecord) throws(GraphicsError) {
+        for declared in layout.bindings where declared.binding == write.binding {
+            if declared.kind != write.kind {
+                throw .Invalid("Binding \(write.binding) was declared as \(declared.kind) and is being written as \(write.kind). No driver checks this and the shader reads whichever it was compiled for, so the result would be silently wrong.")
+            }
+
+            // A table's zero is its capacity; a storage buffer's zero is one
+            // descriptor holding a runtime-sized array.
+            let length = declared.isUnbounded ? layout.bindlessCapacity : declared.count.max(other: 1)
+            if write.arrayIndex < 0 || write.arrayIndex >= length {
+                throw .Invalid("Binding \(write.binding) holds \(length) descriptor(s), so element \(write.arrayIndex) is outside it.")
+            }
+
+            return
+        }
+
+        throw .Invalid("Binding \(write.binding) is not declared by this descriptor-set layout, so writing it would do nothing the shader could read.")
+    }
+}
+
+// A view: the texture it is of, and the format it reads it as.
+struct ViewRecord: Sendable {
+    let texture: TextureHandle
+    let format: PixelFormat
+}
+
+// A shader module: its stage, how long its bytecode was, its name.
+struct ShaderRecord: Sendable {
+    let stage: ShaderStage
+    let length: Int
+    let name: String
+}
+
+// A pipeline: compute or graphics, and its name.
+struct PipelineRecord: Sendable {
+    let isCompute: Bool
+    let name: String
+}
+
+// A descriptor-set layout: its bindings, and how long an unbounded one is.
+struct SetLayoutRecord: Sendable {
+    let bindings: DescriptorBinding[]
+    let bindlessCapacity: Int
+}
+
+// The device's tables, behind its lock.
+struct NullResources: Sendable {
+    var buffers = SlabPool<BufferDescription>()
+    var textures = SlabPool<TextureDescription>()
+    var views = SlabPool<ViewRecord>()
+    var samplers = SlabPool<SamplerDescription>()
+    var shaders = SlabPool<ShaderRecord>()
+    var pipelines = SlabPool<PipelineRecord>()
+    var pipelineLayouts = SlabPool<PipelineLayoutDescription>()
+    var setLayouts = SlabPool<SetLayoutRecord>()
+    var sets = SlabPool<DescriptorSetLayoutHandle>()
+    var queryPools = SlabPool<QueryPoolDescription>()
+    var structures = SlabPool<AccelerationStructureDescription>()
+    var descriptorWrites: Int = 0
+    var recordedWrites: DescriptorWrite[>..]?
+
+    init(recordsWrites: Bool) {
+        recordedWrites = recordsWrites ? [] : none
+    }
+
+    var liveCount: Int => buffers.count + textures.count + views.count + samplers.count + shaders.count + pipelines.count + pipelineLayouts.count + setLayouts.count + sets.count + queryPools.count + structures.count
+}

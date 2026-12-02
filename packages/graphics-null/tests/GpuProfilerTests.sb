@@ -1,0 +1,216 @@
+module GpuProfilerTests
+
+// GpuProfiler (Platform.Graphics), from Vixen.Graphics.Tests'
+// GpuProfilerTests: the cases that need a device. Its GpuFrame and GpuScope
+// cases are in the platform package's GpuFrameTests and GpuScopeTests.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+
+fn recordingDevice() -> NullDevice => NullDevice(NullDeviceOptions(record: true))
+
+fn record(_ device: NullDevice, _ profiler: GpuProfiler, _ frame: Int, _ names: String...) {
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: frame)
+    for name in names {
+        profiler.close(list, profiler.open(list, name))
+    }
+
+    list.finish()
+    device.graphicsQueue.submit([list])
+}
+
+fn drain(_ device: NullDevice, _ profiler: GpuProfiler) throws(GraphicsError) -> Bool {
+    for _ in 0..<8 {
+        if try profiler.resolve() {
+            return true
+        }
+
+        record(device, profiler, -1)
+    }
+
+    return false
+}
+
+@test
+fn aDeviceWithoutTimestampsIsRefusedRatherThanTimingNothing() {
+    let limited = NullDevice(NullDeviceOptions(features: GraphicsDeviceFeatures.minimum))
+    let refused = expectThrows(GraphicsError.self) { _ = try GpuProfiler(limited) }
+    expect((refused?.message ?? "").contains("canTimeFrames"))
+}
+
+@test
+fn aDeviceWithTimestampsAndNoPeriodIsRefusedRatherThanReportingZeros() {
+    var features = GraphicsDeviceFeatures.minimum
+    features.hasTimestampQueries = true
+    features.timestampPeriod = 0
+    let mute = NullDevice(NullDeviceOptions(features: features))
+    require(mute.features.hasTimestampQueries, "the fixture is not the configuration this is about")
+    expect(!mute.features.canTimeFrames)
+    let refused = expectThrows(GraphicsError.self) { _ = try GpuProfiler(mute) }
+    expect((refused?.message ?? "").contains("period"))
+    expect((refused?.message ?? "").contains("canTimeFrames"))
+}
+
+@test
+fn aDeviceWithBothIsAccepted() throws {
+    let device = recordingDevice()
+    expect(device.features.canTimeFrames)
+    let profiler = try GpuProfiler(device)
+    expect(profiler.period > 0)
+    expect(profiler.scopeCapacity == GpuProfiler.defaultScopeCapacity)
+}
+
+@test
+fn aProfilerNeedsRoomForAScope() {
+    _ = expectThrows(GraphicsError.self) { _ = try GpuProfiler(recordingDevice(), scopeCapacity: 0) }
+}
+
+@test
+fn eachRegionWritesAPairOfTimestamps() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 12)
+    let shadows = profiler.open(list, "shadows")
+    profiler.close(list, shadows)
+    let ui = profiler.open(list, "ui")
+    profiler.close(list, ui)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    expect(device.recorder!.countOf(.WriteTimestamp) == 4)
+    expect(device.recorder!.countOf(.ResetQueries) == 1)
+}
+
+@test
+fn aResolvedFrameCarriesItsIndexAndItsScopeNames() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    record(device, profiler, 12, "shadows", "ui")
+    require(try drain(device, profiler))
+    expect(profiler.latest.frameIndex == 12)
+    require(profiler.latest.scopes.count == 2)
+    expect(profiler.latest.scopes[0].name == "shadows")
+    expect(profiler.latest.scopes[1].name == "ui")
+}
+
+@test
+fn scopeDurationsAreConvertedThroughTheDevicesPeriod() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    record(device, profiler, 1, "ui")
+    require(try drain(device, profiler))
+    require(profiler.latest.scopes.count == 1)
+    expect(profiler.latest.milliseconds(of: profiler.latest.scopes[0]) > 0)
+    expect(profiler.latest.period == device.features.timestampPeriod)
+}
+
+@test
+fn nestedRegionsCarryTheirLevel() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 3)
+    let outer = profiler.open(list, "frame")
+    let inner = profiler.open(list, "shadows")
+    profiler.close(list, inner)
+    profiler.close(list, outer)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    require(try drain(device, profiler))
+    expect(profiler.latest.scopes[0].level == 0)
+    expect(profiler.latest.scopes[1].level == 1)
+}
+
+@test
+fn runningOutOfCapacityDropsTheRegionRatherThanThrowing() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device, scopeCapacity: 2)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 1)
+    expect(profiler.open(list, "one") != none)
+    expect(profiler.open(list, "two") != none)
+    expect(profiler.open(list, "three") == none)
+    expect(profiler.dropped == 1)
+}
+
+@test
+fn closingARegionThatWasDroppedIsHarmless() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device, scopeCapacity: 1)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 1)
+    _ = profiler.open(list, "one")
+    let dropped = profiler.open(list, "two")
+    profiler.close(list, dropped)
+    expect(dropped == none)
+}
+
+@test
+fn aFrameWithNoRegionsResolvesToNothing() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 1)
+    expect(!(try profiler.resolve()))
+    expect(profiler.latest.scopes.isEmpty)
+}
+
+@test
+fn aResolvedFrameIsNotReportedASecondTime() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    record(device, profiler, 5, "ui")
+    require(try drain(device, profiler))
+    for _ in 0..<8 {
+        expect(!(try profiler.resolve()))
+    }
+}
+
+@test
+fn aRegionThatWasNeverClosedComesBackUnmeasured() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 7)
+    profiler.close(list, profiler.open(list, "closed"))
+    _ = profiler.open(list, "abandoned")
+    list.finish()
+    device.graphicsQueue.submit([list])
+    require(try drain(device, profiler))
+    require(profiler.latest.scopes.count == 2)
+    expect(profiler.latest.scopes[0].measured)
+    expect(!profiler.latest.scopes[1].measured)
+    expect(profiler.latest.scopes[1].beginTicks > 0)
+}
+
+@test
+fn aFrameBegunAgainBeforeItResolvedIsAbandoned() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    for frame in 0..<4 {
+        record(device, profiler, frame, "ui")
+    }
+
+    expect(profiler.abandoned == 1)
+}
+
+@test
+fn poolsAreReturnedWhenItIsDisposed() throws {
+    let device = recordingDevice()
+    let before = device.liveResourceCount
+    let profiler = try GpuProfiler(device)
+    expect(device.liveResourceCount > before)
+    profiler.dispose()
+    profiler.dispose()
+    expect(device.liveResourceCount == before)
+}
+
+@test(traps: "a GPU profiler was used after it was disposed")
+fn usingADisposedProfilerTraps() {
+    let device = recordingDevice()
+    let profiler = try! GpuProfiler(device)
+    profiler.dispose()
+    _ = try! profiler.resolve()
+}
