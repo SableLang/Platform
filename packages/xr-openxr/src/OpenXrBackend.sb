@@ -1,0 +1,277 @@
+module Platform.Xr.OpenXR
+
+import OpenXR as C
+import Platform.Xr
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// The OpenXR runtime, where this machine has one.
+///
+/// Making it is safe on a machine with no runtime, no headset and no loader,
+/// which is the ordinary case on a CI runner and a laptop: `isAvailable`
+/// says whether a session could be opened, and `unavailableReason` says why
+/// not in a sentence, because "VR did not start" has several causes and the
+/// person reading the log needs to know which.
+///
+/// The order is the runtime's. The instance exists before the graphics
+/// device does, because the runtime names the Vulkan extensions the device
+/// must be made with and the physical device it must be made on: make this,
+/// ask `vulkanRequirements` and `vulkanPhysicalDevice`, make the device,
+/// then `createSession` with an importer of the device's.
+///
+/// `XR_KHR_vulkan_enable`, not `_enable2`: the second has the runtime make
+/// the Vulkan instance and device itself, which would hand this backend the
+/// graphics backend's job.
+///
+/// ```sable
+/// let backend = OpenXrBackend()
+/// assert(backend.name == "OpenXR")
+/// assert(backend.isAvailable || !backend.unavailableReason.isEmpty)
+/// backend.dispose()
+/// ```
+public final class OpenXrBackend: XrBackend {
+    let log: ((String) -> Void)?
+    var runtime: OpenXrRuntime? = none
+    var disposed: Bool = false
+
+    /// Why there is no session to be had, when there is none; empty when
+    /// there is.
+    public private(set) var unavailableReason: String = ""
+
+    /// Connects to the runtime, or says why it could not, through the
+    /// options' log as well.
+    public init(options: OpenXrOptions = OpenXrOptions()) {
+        log = options.log
+        do {
+            runtime = try OpenXrBackend.open(options)
+        } catch {
+            unavailableReason = error.message
+            say("No OpenXR: \(error.message)")
+        }
+    }
+
+    /// `OpenXR`.
+    public var name: String => "OpenXR"
+
+    /// Whether a runtime and a device answered.
+    public var isAvailable: Bool => runtime != none && !disposed
+
+    /// What the runtime says the device is; none without one.
+    public var system: XrSystemInfo? => isAvailable ? runtime!.system : none
+
+    /// The extensions the Vulkan instance and device must be made with, and
+    /// the Vulkan versions the runtime works with.
+    public fn vulkanRequirements() throws(XrError) -> XrVulkanRequirements {
+        let opened = try available()
+        if opened.headless {
+            throw .Invalid("A headless OpenXR backend renders with nothing, and has no Vulkan to ask about.")
+        }
+
+        let arena = CArena()
+        let requirements = arena.put(C.XrGraphicsRequirementsVulkanKHR(type: C.XrStructureType.XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR))
+        unsafe {
+            try opened.api.xrGetVulkanGraphicsRequirementsKHR(opened.instance, opened.systemId, requirements).check("xrGetVulkanGraphicsRequirementsKHR")
+            let found = requirements.load()
+            return XrVulkanRequirements(instanceExtensions: try extensionList(opened, instance: true), deviceExtensions: try extensionList(opened, instance: false), minimumApiVersion: OpenXrBackend.unpackVersion(found.minApiVersionSupported), maximumApiVersion: OpenXrBackend.unpackVersion(found.maxApiVersionSupported))
+        }
+    }
+
+    /// The physical device of the Vulkan instance the runtime insists on.
+    public fn vulkanPhysicalDevice(instance: Int) throws(XrError) -> Int {
+        let opened = try available()
+        if opened.headless {
+            throw .Invalid("A headless OpenXR backend renders with nothing, and has no Vulkan to ask about.")
+        }
+
+        let arena = CArena()
+        let device = arena.put(C.VkPhysicalDevice.null)
+        unsafe {
+            try opened.api.xrGetVulkanGraphicsDeviceKHR(opened.instance, opened.systemId, C.VkInstance(raw: RawPtr<Opaque>(address: instance)), device).check("xrGetVulkanGraphicsDeviceKHR")
+            return device.load().raw.address
+        }
+    }
+
+    /// An `OpenXrSession` on the Vulkan objects, whose swapchains' images
+    /// the importer adopts. A headless backend's ignores both.
+    public fn createSession(_ binding: XrVulkanBinding, options: XrSessionOptions, importer: (any XrImageImporter)?) throws(XrError) -> any XrSession {
+        let opened = try available()
+        return try OpenXrSession(backend: self, runtime: opened, binding: binding, options: options, importer: importer)
+    }
+
+    /// Destroys the instance. A second call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        if let opened = runtime {
+            unsafe {
+                _ = opened.api.xrDestroyInstance(opened.instance)
+            }
+        }
+    }
+
+    /// A version as OpenXR packs one: the major in the top 16 bits, the
+    /// minor in the next 16, the patch in the low 32. Not Vulkan's packing,
+    /// and mixing the two is a refused instance with no explanation.
+    ///
+    /// ```sable
+    /// assert(OpenXrBackend.packVersion(1, 0, 34) == 0x0001_0000_0000_0022)
+    /// assert(OpenXrBackend.unpackVersion(0x0001_0001_0000_0000) == Version(1, 1, 0))
+    /// ```
+    public static fn packVersion(_ major: Int, _ minor: Int, _ patch: Int) -> U64 {
+        return (U64.truncating(major) & 0xFFFF) << 48 | (U64.truncating(minor) & 0xFFFF) << 32 | (U64.truncating(patch) & 0xFFFF_FFFF)
+    }
+
+    /// The version OpenXR packed.
+    public static fn unpackVersion(_ version: U64) -> Version {
+        return Version(Int.truncating(version >> 48), Int.truncating((version >> 32) & 0xFFFF), Int.truncating(version & 0xFFFF_FFFF))
+    }
+
+    fn say(_ line: String) {
+        if let log = log {
+            log(line)
+        }
+    }
+
+    fn available() throws(XrError) -> OpenXrRuntime {
+        precondition(!disposed, "The OpenXR backend was used after it was disposed.")
+        if let opened = runtime {
+            return opened
+        }
+
+        throw .Unavailable(unavailableReason)
+    }
+
+    // Finds the loader, makes an instance with XR_KHR_vulkan_enable, and
+    // asks for a system of the form factor.
+    static fn open(_ options: OpenXrOptions) throws(XrError) -> OpenXrRuntime {
+        let entry = try OpenXrLoader.entry()
+        let global = entry.table(C.XrInstance.null)
+        let wanted = options.headless ? "XR_MND_headless" : "XR_KHR_vulkan_enable"
+        if !(try extensions(global).contains(wanted)) {
+            throw .Unavailable(options.headless ? "The OpenXR runtime does not offer XR_MND_headless, so it has no session without graphics." : "The OpenXR runtime does not offer XR_KHR_vulkan_enable, and this backend renders with Vulkan.")
+        }
+
+        let instance = try createInstance(global, applicationName: options.applicationName, enabling: wanted)
+        let api = entry.table(instance)
+        do {
+            let systemId = try systemOf(api, instance, handheld: options.handheld)
+            return OpenXrRuntime(api: api, instance: instance, systemId: systemId, system: try describe(api, instance, systemId), headless: options.headless)
+        } catch {
+            unsafe {
+                _ = api.xrDestroyInstance(instance)
+            }
+
+            throw error
+        }
+    }
+
+    // The names of the instance extensions the runtime offers. No runtime
+    // is a loader that answers XR_ERROR_RUNTIME_UNAVAILABLE (or
+    // XR_ERROR_RUNTIME_FAILURE, from an older loader), which is said so.
+    static fn extensions(_ global: C.XrInstanceDispatch) throws(XrError) -> String[>..] {
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            let first = global.xrEnumerateInstanceExtensionProperties(RawPtr<CChar>.null, 0, count, RawPtr<C.XrExtensionProperties>.null)
+            if first == .XR_ERROR_RUNTIME_UNAVAILABLE || first == .XR_ERROR_RUNTIME_FAILURE {
+                throw .Unavailable("An OpenXR loader is installed and no runtime is active (\(first.name)): start the runtime that owns the headset, or point XR_RUNTIME_JSON at one.")
+            }
+
+            try first.check("xrEnumerateInstanceExtensionProperties")
+            let found = arena.room(Int(count.load()), C.XrExtensionProperties(type: C.XrStructureType.XR_TYPE_EXTENSION_PROPERTIES))
+            try global.xrEnumerateInstanceExtensionProperties(RawPtr<CChar>.null, count.load(), count, found).check("xrEnumerateInstanceExtensionProperties")
+            var names: String[>..] = []
+            for index in 0..<Int(count.load()) {
+                names.append(fixedText(found.load(at: index).extensionName))
+            }
+
+            return names
+        }
+    }
+
+    static fn createInstance(_ global: C.XrInstanceDispatch, applicationName: String, enabling wanted: String) throws(XrError) -> C.XrInstance {
+        let arena = CArena()
+        var application = C.XrApplicationInfo()
+        for (index, char) in fixedBytes(applicationName, capacity: 128).enumerated() {
+            application.applicationName[index] = char
+        }
+
+        for (index, char) in fixedBytes("Platform", capacity: 128).enumerated() {
+            application.engineName[index] = char
+        }
+
+        application.applicationVersion = 1
+        application.engineVersion = 1
+
+        // 1.0: every runtime in the field has it, and asking for a version
+        // the runtime lacks is a refused instance rather than a lesser one.
+        application.apiVersion = packVersion(1, 0, 34)
+        let info = arena.put(C.XrInstanceCreateInfo(type: C.XrStructureType.XR_TYPE_INSTANCE_CREATE_INFO, applicationInfo: application, enabledExtensionCount: 1, enabledExtensionNames: arena.texts([wanted])))
+        let made = arena.put(C.XrInstance.null)
+        unsafe {
+            try global.xrCreateInstance(info, made).check("xrCreateInstance")
+            return made.load()
+        }
+    }
+
+    // The system of the form factor. A runtime with no device plugged in,
+    // or asleep, is ordinary, and a different thing from no runtime.
+    static fn systemOf(_ api: C.XrInstanceDispatch, _ instance: C.XrInstance, handheld: Bool) throws(XrError) -> U64 {
+        let arena = CArena()
+        let info = arena.put(C.XrSystemGetInfo(type: C.XrStructureType.XR_TYPE_SYSTEM_GET_INFO, formFactor: handheld ? C.XrFormFactor.XR_FORM_FACTOR_HANDHELD_DISPLAY : C.XrFormFactor.XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY))
+        let id = arena.put(U64(0))
+        unsafe {
+            let result = api.xrGetSystem(instance, info, id)
+            if result == .XR_ERROR_FORM_FACTOR_UNAVAILABLE {
+                throw .Unavailable("An OpenXR runtime is installed and no device is connected to it.")
+            }
+
+            if result == .XR_ERROR_FORM_FACTOR_UNSUPPORTED {
+                throw .Unavailable("The OpenXR runtime does not support this kind of device.")
+            }
+
+            try result.check("xrGetSystem")
+            return id.load()
+        }
+    }
+
+    // The system's name and tracking, and its first view's sizes.
+    static fn describe(_ api: C.XrInstanceDispatch, _ instance: C.XrInstance, _ systemId: U64) throws(XrError) -> XrSystemInfo {
+        let arena = CArena()
+        let properties = arena.put(C.XrSystemProperties(type: C.XrStructureType.XR_TYPE_SYSTEM_PROPERTIES))
+        let count = arena.put(U32(0))
+        unsafe {
+            try api.xrGetSystemProperties(instance, systemId, properties).check("xrGetSystemProperties")
+            let stereo = C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO
+            try api.xrEnumerateViewConfigurationViews(instance, systemId, stereo, 0, count, RawPtr<C.XrViewConfigurationView>.null).check("xrEnumerateViewConfigurationViews")
+            let views = arena.room(Int(count.load()), C.XrViewConfigurationView(type: C.XrStructureType.XR_TYPE_VIEW_CONFIGURATION_VIEW))
+            try api.xrEnumerateViewConfigurationViews(instance, systemId, stereo, count.load(), count, views).check("xrEnumerateViewConfigurationViews")
+            let described = properties.load()
+            let view = views.load()
+            return XrSystemInfo(name: fixedText(described.systemName), viewCount: Int(count.load()), recommendedImageSize: Int2(I32.truncating(view.recommendedImageRectWidth), I32.truncating(view.recommendedImageRectHeight)), maximumImageSize: Int2(I32.truncating(view.maxImageRectWidth), I32.truncating(view.maxImageRectHeight)), recommendedSampleCount: Int(view.recommendedSwapchainSampleCount), hasPositionTracking: described.trackingProperties.positionTracking != 0)
+        }
+    }
+
+    // The space-separated list of Vulkan extensions the runtime wants on
+    // the instance or the device.
+    fn extensionList(_ opened: OpenXrRuntime, instance: Bool) throws(XrError) -> String[>..] {
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        let call = instance ? "xrGetVulkanInstanceExtensionsKHR" : "xrGetVulkanDeviceExtensionsKHR"
+        unsafe {
+            let first = instance ? opened.api.xrGetVulkanInstanceExtensionsKHR(opened.instance, opened.systemId, 0, count, RawPtr<CChar>.null) : opened.api.xrGetVulkanDeviceExtensionsKHR(opened.instance, opened.systemId, 0, count, RawPtr<CChar>.null)
+            try first.check(call)
+            if count.load() == 0 {
+                return []
+            }
+
+            let buffer = arena.room(Int(count.load()), CChar(0))
+            let second = instance ? opened.api.xrGetVulkanInstanceExtensionsKHR(opened.instance, opened.systemId, count.load(), count, buffer) : opened.api.xrGetVulkanDeviceExtensionsKHR(opened.instance, opened.systemId, count.load(), count, buffer)
+            try second.check(call)
+            return CStr.viewing(buffer).string.split(" ", omittingEmpty: true).map { String($0) }
+        }
+    }
+}

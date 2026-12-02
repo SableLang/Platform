@@ -5,7 +5,7 @@
 # that the binding changes only when the pin does.
 #
 # Three things `sable bindgen` does not do yet are done here, and all are
-# SableLang/Platform#33 (Rikarin/Sable#491):
+# SableLang/Platform#36 (Rikarin/Sable#491, #499):
 #
 # - It binds what the header it is given declares, not what that header
 #   includes, so openxr.h and openxr_platform.h are written one after the
