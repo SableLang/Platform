@@ -35,6 +35,7 @@ waiting on Sable.
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | index |
 | | `Platform.Audio` | an audio device and its streams | the seam under `Vixen.Audio` | index |
 | | `Platform.Xr` | an XR session, its views and swapchains | the engine-free part of `Vixen.Xr` | index |
+| | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |
 | `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | index |
 | `graphics-null` | `Platform.Graphics.Null` | no GPU: every command recorded | `Vixen.Graphics.Null` (2.1k) | index |
 | `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | planned |
