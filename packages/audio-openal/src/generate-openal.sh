@@ -11,8 +11,8 @@
 # SHA-256 is). Without it, they are fetched from kcat/openal-soft at the
 # pinned tag. SABLE names the sable to run (default: the one on the path).
 #
-# Two things bindgen does not do yet are done here, as platform-desktop does
-# them for SDL (SableLang/Platform#29, Rikarin/Sable#491):
+# Three things bindgen does not do yet are done here, as platform-desktop
+# does them for SDL: SableLang/Platform#33 (Rikarin/Sable#491).
 #
 # - It binds what the header it is given declares, not what that header
 #   includes. So al.h, alc.h and alext.h are written one after another into
@@ -29,8 +29,8 @@
 # AL_ALEXT_PROTOTYPES is defined, so that the extensions' functions
 # (ALC_SOFT_loopback's among them) are declared and in the table.
 #
-# Its declarations are made the module's own rather than public, so that
-# OpenAL stays inside Platform.Audio.OpenAL.
+# - Its declarations cannot be made the module's own rather than public, so
+#   `sed` does it, so that OpenAL stays inside Platform.Audio.OpenAL.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
@@ -60,6 +60,7 @@ check al.h c239b51b32ec10214c3e0a3678876795133150909001ee6cc338d89993ea3c14
 check alc.h 41c0ab1cbab67aa95e791d875ff3c744210ce441b6d7658dbcd1090c69c8bf10
 check alext.h aaefb57565e53e550d3f827b54bbe0960649daf79805cbb9de86a65081dfa4b5
 
+# The headers one after another (SableLang/Platform#33).
 {
     echo "/* OpenAL Soft $version's al.h, alc.h and alext.h, one after another. */"
     for header in al.h alc.h alext.h; do
@@ -67,6 +68,7 @@ check alext.h aaefb57565e53e550d3f827b54bbe0960649daf79805cbb9de86a65081dfa4b5
         cat "$include/AL/$header"
         echo
     done
+    # The loader bindgen makes a table for (SableLang/Platform#33).
     cat <<'C'
 /* What AL_LibraryDispatch is filled by: each function, by name, from libopenal. */
 #define AL_DEFINE_HANDLE(object) typedef struct object##_T *object;
@@ -77,6 +79,7 @@ C
 } > "$work/openal.h"
 
 "$sable" bindgen "$work/openal.h" --module Platform.Audio.OpenAL -o "$work/OpenALBinding.sb" -- -I "$include" -I "$include/AL" -DAL_ALEXT_PROTOTYPES
-# The package's own, not public; and named for this script rather than the scratch header.
+# The package's own, not public (SableLang/Platform#33); and named for this
+# script rather than the scratch header.
 sed -e 's/^public //' -e "s|from openal\\.h:|from OpenAL Soft $version (src/generate-openal.sh):|" "$work/OpenALBinding.sb" > "$here/OpenALBinding.sb"
 exec "$sable" fmt "$here/OpenALBinding.sb"
