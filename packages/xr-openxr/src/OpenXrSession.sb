@@ -1,0 +1,621 @@
+module Platform.Xr.OpenXR
+
+import OpenXR as C
+import Platform.Xr
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A running OpenXR session: the frame loop, the poses and the input. What
+/// `OpenXrBackend.createSession` makes.
+///
+/// The runtime paces the frame, and that is the most important thing about
+/// it: `beginFrame` calls `xrWaitFrame`, which blocks until the compositor
+/// wants the next frame. Every frame begun is ended, the ones that draw
+/// nothing too: a runtime waiting for a frame that never comes stalls the
+/// compositor for the whole system.
+///
+/// `pollEvents` drives the states: on `Ready` it begins the session, on
+/// `Stopping` it ends it, and a loss of the instance or the session is
+/// `Lost`.
+public final class OpenXrSession: XrSession {
+    let backend: OpenXrBackend
+    let runtime: OpenXrRuntime
+    let importer: (any XrImageImporter)?
+    var handle: C.XrSession = C.XrSession.null
+    var space: C.XrSpace = C.XrSpace.null
+    var blendMode: C.XrEnvironmentBlendMode = C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_OPAQUE
+    var sessionRunning: Bool = false
+    var frameOpen: Bool = false
+    var disposed: Bool = false
+    var lastDisplayTime: I64 = 0
+    var swapchains: OpenXrSwapchain[>..] = []
+    var attached: XrActionSet[>..] = []
+    var nativeSets: C.XrActionSet[>..] = []
+    var actionSpaces: (action: XrAction, hand: XrHand, space: C.XrSpace)[>..] = []
+    var located: XrView[>..]
+    var handPaths: U64[>..] = []
+
+    /// Where the session is: moved on by `pollEvents` alone.
+    public private(set) var state: XrSessionState = .Idle
+
+    /// What the runtime said about the device.
+    public let system: XrSystemInfo
+
+    /// What poses are relative to: the options' space, or local where the
+    /// runtime has no stage (a seated runtime, or one whose play area is not
+    /// set up), which is what every player does and better than refusing
+    /// to start.
+    public private(set) var referenceSpace: XrReferenceSpace = .Local
+
+    init(backend: OpenXrBackend, runtime: OpenXrRuntime, binding: XrVulkanBinding, options: XrSessionOptions, importer: (any XrImageImporter)?) throws(XrError) {
+        self.backend = backend
+        self.runtime = runtime
+        self.importer = importer
+        system = runtime.system
+        located = XrView[>..](repeating: XrView(pose: XrPose.identity, fov: XrFieldOfView.symmetric(horizontal: 0, vertical: 0)), count: runtime.system.viewCount.max(other: 1))
+        let arena = CArena()
+        let graphics = arena.put(C.XrGraphicsBindingVulkanKHR(type: C.XrStructureType.XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR, instance: C.VkInstance(raw: RawPtr<Opaque>(address: binding.instance)), physicalDevice: C.VkPhysicalDevice(raw: RawPtr<Opaque>(address: binding.physicalDevice)), device: C.VkDevice(raw: RawPtr<Opaque>(address: binding.device)), queueFamilyIndex: binding.queueFamilyIndex, queueIndex: binding.queueIndex))
+        let info = arena.put(C.XrSessionCreateInfo(type: C.XrStructureType.XR_TYPE_SESSION_CREATE_INFO, next: runtime.headless ? RawPtr<Opaque>.null : graphics.cast(to: Opaque.self), systemId: runtime.systemId))
+        let made = arena.put(C.XrSession.null)
+        unsafe {
+            try runtime.api.xrCreateSession(runtime.instance, info, made).check("xrCreateSession")
+            handle = made.load()
+        }
+
+        do {
+            let (created, granted) = try OpenXrSession.referenceSpace(runtime.api, handle, options.referenceSpace)
+            space = created
+            referenceSpace = granted
+            blendMode = try OpenXrSession.blendMode(runtime, preferPassthrough: options.preferPassthrough)
+            handPaths = [try path(XrPaths.leftHand), try path(XrPaths.rightHand)]
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// How many views a frame has.
+    public var viewCount: Int => located.count
+
+    /// The views located last.
+    public var views: XrView[>..] => located
+
+    /// Whether the compositor blends the scene with the room.
+    public var isPassthrough: Bool => blendMode != C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_OPAQUE
+
+    /// A swapchain of images the runtime allocates; a headless session
+    /// throws `XrError.Invalid`.
+    public fn createSwapchain(_ description: XrSwapchainDescription) throws(XrError) -> any XrSwapchain {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        if runtime.headless {
+            throw .Invalid("A headless OpenXR session has no graphics, and so no swapchain.")
+        }
+
+        let swapchain = try OpenXrSwapchain(session: self, importer: importer, description: description)
+        swapchains.append(swapchain)
+        return swapchain
+    }
+
+    /// Drains the runtime's events, moving `state` on, and gives whether the
+    /// session is still usable.
+    public fn pollEvents() throws(XrError) -> Bool {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        let arena = CArena()
+        let buffer = arena.put(C.XrEventDataBuffer(type: C.XrStructureType.XR_TYPE_EVENT_DATA_BUFFER))
+        while true {
+            unsafe {
+                buffer.store(C.XrEventDataBuffer(type: C.XrStructureType.XR_TYPE_EVENT_DATA_BUFFER))
+                let result = runtime.api.xrPollEvent(runtime.instance, buffer)
+                if result == .XR_EVENT_UNAVAILABLE {
+                    return state != .Exiting && state != .Lost
+                }
+
+                try result.check("xrPollEvent")
+                let kind = buffer.load().type
+                if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
+                    try changed(to: buffer.cast(to: C.XrEventDataSessionStateChanged.self).load().state)
+                } else if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING {
+                    backend.say("The OpenXR runtime reports the device is being lost. Everything must be made again.")
+                    state = .Lost
+                    sessionRunning = false
+                    return false
+                } else if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_EVENTS_LOST {
+                    backend.say("The OpenXR runtime dropped \(buffer.cast(to: C.XrEventDataEventsLost.self).load().lostEventCount) event(s): its queue overflowed between polls.")
+                } else if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED {
+                    backend.say("The active interaction profile changed; the runtime has resolved the bindings again.")
+                }
+            }
+        }
+    }
+
+    /// Waits for the runtime to want the next frame (`xrWaitFrame`), and
+    /// begins it. None while the session is not running, and always for a
+    /// headless session, which has no compositor to pace frames (Monado
+    /// refuses `xrBeginFrame` in one). Traps where a frame is open.
+    public fn beginFrame() throws(XrError) -> XrFrameState? {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        if !sessionRunning || runtime.headless {
+            return none
+        }
+
+        precondition(!frameOpen, "A frame was begun while one was still open. Every beginFrame must be closed by an endFrame, including the ones that draw nothing.")
+        let arena = CArena()
+        let frame = arena.put(C.XrFrameState(type: C.XrStructureType.XR_TYPE_FRAME_STATE))
+        unsafe {
+            try runtime.api.xrWaitFrame(handle, arena.put(C.XrFrameWaitInfo(type: C.XrStructureType.XR_TYPE_FRAME_WAIT_INFO)), frame).check("xrWaitFrame")
+            try runtime.api.xrBeginFrame(handle, arena.put(C.XrFrameBeginInfo(type: C.XrStructureType.XR_TYPE_FRAME_BEGIN_INFO))).check("xrBeginFrame")
+            frameOpen = true
+            let waited = frame.load()
+
+            // Kept, because a pose action is located at a time, and the only
+            // one that means anything is this frame's display time.
+            lastDisplayTime = waited.predictedDisplayTime
+            return XrFrameState(predictedDisplayTime: Int(waited.predictedDisplayTime), predictedDisplayPeriod: Duration.nanoseconds(Int(waited.predictedDisplayPeriod)), shouldRender: waited.shouldRender != 0)
+        }
+    }
+
+    /// Where each eye will be at the frame's display time. Where the runtime
+    /// has lost either the position or the orientation, the last views are
+    /// kept: a pose with one and not the other would turn the world about
+    /// the wrong point.
+    public fn locateViews(_ frame: XrFrameState) throws(XrError) -> XrView[>..] {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        let arena = CArena()
+        let info = arena.put(C.XrViewLocateInfo(type: C.XrStructureType.XR_TYPE_VIEW_LOCATE_INFO, viewConfigurationType: C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, displayTime: I64(frame.predictedDisplayTime), space: space))
+        let viewState = arena.put(C.XrViewState(type: C.XrStructureType.XR_TYPE_VIEW_STATE))
+        let count = arena.put(U32(located.count))
+        let found = arena.room(located.count, C.XrView(type: C.XrStructureType.XR_TYPE_VIEW))
+        unsafe {
+            try runtime.api.xrLocateViews(handle, info, viewState, U32(located.count), count, found).check("xrLocateViews")
+            if !OpenXrSession.valid(viewState.load().viewStateFlags, position: C.XR_VIEW_STATE_POSITION_VALID_BIT, orientation: C.XR_VIEW_STATE_ORIENTATION_VALID_BIT) {
+                return located
+            }
+
+            for index in 0..<located.count.min(other: Int(count.load())) {
+                let view = found.load(at: index)
+                located[index] = XrView(pose: OpenXrSession.pose(view.pose), fov: XrFieldOfView(angleLeft: view.fov.angleLeft, angleRight: view.fov.angleRight, angleUp: view.fov.angleUp, angleDown: view.fov.angleDown))
+            }
+        }
+
+        return located
+    }
+
+    /// Where a reference space is in the session's, at the frame's display
+    /// time; none where it is not tracked. The session's own space is the
+    /// identity.
+    public fn locateSpace(_ other: XrReferenceSpace, _ frame: XrFrameState) throws(XrError) -> XrPose? {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        if other == referenceSpace {
+            return XrPose.identity
+        }
+
+        let (made, _) = try OpenXrSession.referenceSpace(runtime.api, handle, other)
+        defer {
+            unsafe {
+                _ = runtime.api.xrDestroySpace(made)
+            }
+        }
+
+        return try locate(made, at: I64(frame.predictedDisplayTime))
+    }
+
+    /// Submits the frame: one projection layer of the views, or no layer
+    /// for none, which is not a mistake but what a running session that is
+    /// not visible submits. Traps where no frame was begun.
+    public fn endFrame(_ frame: XrFrameState, _ views: XrCompositionView[:]) throws(XrError) {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        precondition(frameOpen, "A frame was ended that had not been begun.")
+        frameOpen = false
+        let arena = CArena()
+        var projected: C.XrCompositionLayerProjectionView[>..] = []
+        for view in views {
+            let swapchain = view.swapchain as! OpenXrSwapchain
+            projected.append(C.XrCompositionLayerProjectionView(type: C.XrStructureType.XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, pose: OpenXrSession.posef(view.pose), fov: C.XrFovf(angleLeft: view.fov.angleLeft, angleRight: view.fov.angleRight, angleUp: view.fov.angleUp, angleDown: view.fov.angleDown), subImage: C.XrSwapchainSubImage(swapchain: swapchain.handle, imageRect: C.XrRect2Di(offset: C.XrOffset2Di(x: I32.truncating(view.viewport.x), y: I32.truncating(view.viewport.y)), extent: C.XrExtent2Di(width: I32.truncating(view.viewport.width), height: I32.truncating(view.viewport.height))), imageArrayIndex: U32(view.imageArrayIndex))))
+        }
+
+        let layer = arena.put(C.XrCompositionLayerProjection(type: C.XrStructureType.XR_TYPE_COMPOSITION_LAYER_PROJECTION, space: space, viewCount: U32(projected.count), views: arena.array(projected)))
+        let layers = arena.put(layer.cast(to: C.XrCompositionLayerBaseHeader.self))
+        let info = arena.put(C.XrFrameEndInfo(type: C.XrStructureType.XR_TYPE_FRAME_END_INFO, displayTime: I64(frame.predictedDisplayTime), environmentBlendMode: blendMode, layerCount: views.isEmpty ? 0 : 1, layers: views.isEmpty ? RawPtr<RawPtr<C.XrCompositionLayerBaseHeader>>.null : layers))
+        unsafe {
+            try runtime.api.xrEndFrame(handle, info).check("xrEndFrame")
+        }
+    }
+
+    /// Makes each set and its actions in the runtime, suggests their
+    /// bindings, attaches them, and makes a space for each hand of each
+    /// pose action. Traps where sets were attached before.
+    ///
+    /// Every action is declared for both hands, which is what makes "either
+    /// hand can pick things up" one action; a profile that binds one hand
+    /// reports the other inactive. A profile the runtime does not know is
+    /// refused and not fatal: a game suggesting bindings for five
+    /// controllers on a runtime that knows three keeps the three.
+    public fn attachActionSets(_ sets: XrActionSet[:]) throws(XrError) {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        precondition(attached.isEmpty, "Action sets have already been attached to this session.")
+        for group in sets {
+            try group.validate()
+            try create(group)
+        }
+
+        try suggest(sets)
+        let arena = CArena()
+        let info = arena.put(C.XrSessionActionSetsAttachInfo(type: C.XrStructureType.XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, countActionSets: U32(nativeSets.count), actionSets: arena.array(nativeSets)))
+        unsafe {
+            try runtime.api.xrAttachSessionActionSets(handle, info).check("xrAttachSessionActionSets")
+        }
+
+        for group in sets {
+            group.markAttached()
+            attached.append(group)
+        }
+
+        for group in attached {
+            for action in group.actions where action.type == .Pose {
+                for hand in [XrHand.Left, XrHand.Right] {
+                    let made = arena.put(C.XrSpace.null)
+                    let spaceInfo = arena.put(C.XrActionSpaceCreateInfo(type: C.XrStructureType.XR_TYPE_ACTION_SPACE_CREATE_INFO, action: C.XrAction(raw: handlePointer(action.backendHandle)), subactionPath: handPaths[hand.index], poseInActionSpace: OpenXrSession.posef(XrPose.identity)))
+                    unsafe {
+                        try runtime.api.xrCreateActionSpace(handle, spaceInfo, made).check("xrCreateActionSpace")
+                        actionSpaces.append((action: action, hand: hand, space: made.load()))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Syncs the active sets and publishes each action's state for each
+    /// hand. An unfocused session calls nothing: the runtime would report
+    /// every action inactive, and not calling makes the rule seen.
+    public fn syncActions() throws(XrError) {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        if !state.hasFocus {
+            for group in attached {
+                for action in group.actions {
+                    action.deactivate()
+                }
+            }
+
+            return
+        }
+
+        let arena = CArena()
+        var active: C.XrActiveActionSet[>..] = []
+        for index in 0..<attached.count where attached[index].isActive {
+            active.append(C.XrActiveActionSet(actionSet: nativeSets[index], subactionPath: 0))
+        }
+
+        let info = arena.put(C.XrActionsSyncInfo(type: C.XrStructureType.XR_TYPE_ACTIONS_SYNC_INFO, countActiveActionSets: U32(active.count), activeActionSets: arena.array(active)))
+        unsafe {
+            try runtime.api.xrSyncActions(handle, info).check("xrSyncActions")
+        }
+
+        for group in attached {
+            for action in group.actions {
+                if !group.isActive || action.type.isOutput {
+                    action.deactivate()
+                    continue
+                }
+
+                action.publish(.Left, try read(action, .Left))
+                action.publish(.Right, try read(action, .Right))
+            }
+        }
+    }
+
+    /// Plays a pulse on a hand's binding of a haptic action. A duration of
+    /// zero asks for the runtime's shortest, which OpenXR spells -1: zero
+    /// would be no pulse at all.
+    public fn applyHaptics(_ action: XrAction, _ hand: XrHand, _ pulse: XrHapticPulse) throws(XrError) {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        if action.backendHandle == 0 {
+            return
+        }
+
+        let arena = CArena()
+        let nanoseconds = pulse.duration.totalNanoseconds
+        let vibration = arena.put(C.XrHapticVibration(type: C.XrStructureType.XR_TYPE_HAPTIC_VIBRATION, duration: nanoseconds <= 0 ? -1 : I64(nanoseconds), frequency: pulse.frequency, amplitude: pulse.amplitude < 0 ? 0 : (pulse.amplitude > 1 ? 1 : pulse.amplitude)))
+        let info = arena.put(C.XrHapticActionInfo(type: C.XrStructureType.XR_TYPE_HAPTIC_ACTION_INFO, action: C.XrAction(raw: handlePointer(action.backendHandle)), subactionPath: handPaths[hand.index]))
+        unsafe {
+            try runtime.api.xrApplyHapticFeedback(handle, info, vibration.cast(to: C.XrHapticBaseHeader.self)).check("xrApplyHapticFeedback")
+        }
+    }
+
+    /// Asks the runtime to end the session, which it answers with the
+    /// states that walk it down.
+    public fn requestExit() throws(XrError) {
+        precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        if sessionRunning {
+            unsafe {
+                try runtime.api.xrRequestExitSession(handle).check("xrRequestExitSession")
+            }
+        }
+    }
+
+    /// Destroys the swapchains, the spaces, the action sets and the
+    /// session. A second call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        for swapchain in swapchains {
+            swapchain.dispose()
+        }
+
+        swapchains.removeAll()
+        unsafe {
+            for entry in actionSpaces {
+                _ = runtime.api.xrDestroySpace(entry.space)
+            }
+
+            for native in nativeSets {
+                _ = runtime.api.xrDestroyActionSet(native)
+            }
+
+            if !space.raw.isNull {
+                _ = runtime.api.xrDestroySpace(space)
+            }
+
+            if !handle.raw.isNull {
+                _ = runtime.api.xrDestroySession(handle)
+            }
+        }
+
+        actionSpaces.removeAll()
+        nativeSets.removeAll()
+        space = C.XrSpace.null
+        handle = C.XrSession.null
+    }
+
+    // The runtime's state, as Platform.Xr's: beginning the session when it
+    // is ready, ending it when it is stopping.
+    fn changed(to next: C.XrSessionState) throws(XrError) {
+        let arena = CArena()
+        unsafe {
+            if next == C.XrSessionState.XR_SESSION_STATE_READY {
+                try runtime.api.xrBeginSession(handle, arena.put(C.XrSessionBeginInfo(type: C.XrStructureType.XR_TYPE_SESSION_BEGIN_INFO, primaryViewConfigurationType: C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO))).check("xrBeginSession")
+                sessionRunning = true
+                state = .Ready
+            } else if next == C.XrSessionState.XR_SESSION_STATE_SYNCHRONIZED {
+                state = .Synchronised
+            } else if next == C.XrSessionState.XR_SESSION_STATE_VISIBLE {
+                state = .Visible
+            } else if next == C.XrSessionState.XR_SESSION_STATE_FOCUSED {
+                state = .Focused
+            } else if next == C.XrSessionState.XR_SESSION_STATE_STOPPING {
+                try runtime.api.xrEndSession(handle).check("xrEndSession")
+                sessionRunning = false
+                state = .Stopping
+            } else if next == C.XrSessionState.XR_SESSION_STATE_LOSS_PENDING {
+                sessionRunning = false
+                state = .Lost
+            } else if next == C.XrSessionState.XR_SESSION_STATE_EXITING {
+                sessionRunning = false
+                state = .Exiting
+            } else {
+                return
+            }
+        }
+
+        backend.say("The OpenXR session moved to \(state).")
+    }
+
+    // A reference space of the session, and the space it is: the stage
+    // falls back to local where the runtime has none.
+    static fn referenceSpace(_ api: C.XrInstanceDispatch, _ session: C.XrSession, _ wanted: XrReferenceSpace) throws(XrError) -> (space: C.XrSpace, granted: XrReferenceSpace) {
+        let arena = CArena()
+        let made = arena.put(C.XrSpace.null)
+        let kind = match wanted {
+            case .Stage => C.XrReferenceSpaceType.XR_REFERENCE_SPACE_TYPE_STAGE
+            case .View  => C.XrReferenceSpaceType.XR_REFERENCE_SPACE_TYPE_VIEW
+            case _      => C.XrReferenceSpaceType.XR_REFERENCE_SPACE_TYPE_LOCAL
+        }
+
+        unsafe {
+            let result = api.xrCreateReferenceSpace(session, arena.put(C.XrReferenceSpaceCreateInfo(type: C.XrStructureType.XR_TYPE_REFERENCE_SPACE_CREATE_INFO, referenceSpaceType: kind, poseInReferenceSpace: posef(XrPose.identity))), made)
+            if result == .XR_ERROR_REFERENCE_SPACE_UNSUPPORTED && wanted == .Stage {
+                return try referenceSpace(api, session, .Local)
+            }
+
+            try result.check("xrCreateReferenceSpace")
+            return (space: made.load(), granted: wanted)
+        }
+    }
+
+    // The blend mode: a passthrough one where asked for and offered, else
+    // the runtime's first, which for a headset is opaque and for a device
+    // that sees the room may not be. Asking for opaque on a device that has
+    // none is a refused frame.
+    static fn blendMode(_ runtime: OpenXrRuntime, preferPassthrough: Bool) throws(XrError) -> C.XrEnvironmentBlendMode {
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        let stereo = C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO
+        unsafe {
+            try runtime.api.xrEnumerateEnvironmentBlendModes(runtime.instance, runtime.systemId, stereo, 0, count, RawPtr<C.XrEnvironmentBlendMode>.null).check("xrEnumerateEnvironmentBlendModes")
+            if count.load() == 0 {
+                return C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_OPAQUE
+            }
+
+            let modes = arena.room(Int(count.load()), C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
+            try runtime.api.xrEnumerateEnvironmentBlendModes(runtime.instance, runtime.systemId, stereo, count.load(), count, modes).check("xrEnumerateEnvironmentBlendModes")
+            if preferPassthrough {
+                for index in 0..<Int(count.load()) {
+                    let mode = modes.load(at: index)
+                    if mode == C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND || mode == C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_ADDITIVE {
+                        return mode
+                    }
+                }
+            }
+
+            return modes.load()
+        }
+    }
+
+    // The path of a string.
+    fn path(_ text: String) throws(XrError) -> U64 {
+        let arena = CArena()
+        let found = arena.put(U64(0))
+        unsafe {
+            try runtime.api.xrStringToPath(runtime.instance, arena.text(text), found).check("xrStringToPath(\(text))")
+            return found.load()
+        }
+    }
+
+    // Makes a set and its actions in the runtime, keeping their handles.
+    fn create(_ group: XrActionSet) throws(XrError) {
+        let arena = CArena()
+        var info = C.XrActionSetCreateInfo(type: C.XrStructureType.XR_TYPE_ACTION_SET_CREATE_INFO, priority: U32.truncating(group.priority.max(other: 0)))
+        for (index, char) in fixedBytes(group.name, capacity: 64).enumerated() {
+            info.actionSetName[index] = char
+        }
+
+        for (index, char) in fixedBytes(group.localisedName, capacity: 128).enumerated() {
+            info.localizedActionSetName[index] = char
+        }
+
+        let made = arena.put(C.XrActionSet.null)
+        unsafe {
+            try runtime.api.xrCreateActionSet(runtime.instance, arena.put(info), made).check("xrCreateActionSet(\(group.name))")
+            let native = made.load()
+            group.backendHandle = handleBits(native.raw)
+            nativeSets.append(native)
+            let hands = arena.array(handPaths)
+            for action in group.actions {
+                var creating = C.XrActionCreateInfo(type: C.XrStructureType.XR_TYPE_ACTION_CREATE_INFO, actionType: OpenXrSession.actionType(action.type), countSubactionPaths: 2, subactionPaths: hands)
+                for (at, byte) in fixedBytes(action.name, capacity: 64).enumerated() {
+                    creating.actionName[at] = byte
+                }
+
+                for (at, byte) in fixedBytes(action.localisedName, capacity: 128).enumerated() {
+                    creating.localizedActionName[at] = byte
+                }
+
+                let madeAction = arena.put(C.XrAction.null)
+                try runtime.api.xrCreateAction(native, arena.put(creating), madeAction).check("xrCreateAction(\(action.name))")
+                action.backendHandle = handleBits(madeAction.load().raw)
+            }
+        }
+    }
+
+    // Suggests every set's bindings, one call per interaction profile.
+    fn suggest(_ sets: XrActionSet[:]) throws(XrError) {
+        var profiles: String[>..] = []
+        for group in sets {
+            for binding in group.bindings where !profiles.contains(binding.interactionProfile) {
+                profiles.append(binding.interactionProfile)
+            }
+        }
+
+        for profile in profiles {
+            let arena = CArena()
+            var suggested: C.XrActionSuggestedBinding[>..] = []
+            for group in sets {
+                for binding in group.bindings where binding.interactionProfile == profile && binding.action.backendHandle != 0 {
+                    suggested.append(C.XrActionSuggestedBinding(action: C.XrAction(raw: handlePointer(binding.action.backendHandle)), binding: try path(binding.bindingPath)))
+                }
+            }
+
+            let info = arena.put(C.XrInteractionProfileSuggestedBinding(type: C.XrStructureType.XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, interactionProfile: try path(profile), countSuggestedBindings: U32(suggested.count), suggestedBindings: arena.array(suggested)))
+            unsafe {
+                let result = runtime.api.xrSuggestInteractionProfileBindings(runtime.instance, info)
+                if result != .XR_ERROR_PATH_UNSUPPORTED && result != .XR_ERROR_VALIDATION_FAILURE {
+                    try result.check("xrSuggestInteractionProfileBindings(\(profile))")
+                }
+            }
+        }
+    }
+
+    // An action's state on a hand this frame.
+    fn read(_ action: XrAction, _ hand: XrHand) throws(XrError) -> XrActionState {
+        if action.backendHandle == 0 {
+            return XrActionState.inactive
+        }
+
+        let arena = CArena()
+        let info = arena.put(C.XrActionStateGetInfo(type: C.XrStructureType.XR_TYPE_ACTION_STATE_GET_INFO, action: C.XrAction(raw: handlePointer(action.backendHandle)), subactionPath: handPaths[hand.index]))
+        unsafe {
+            match action.type {
+                case .Boolean => {
+                    let state = arena.put(C.XrActionStateBoolean(type: C.XrStructureType.XR_TYPE_ACTION_STATE_BOOLEAN))
+                    try runtime.api.xrGetActionStateBoolean(handle, info, state).check("xrGetActionStateBoolean")
+                    let value = state.load()
+                    return XrActionState(isActive: value.isActive != 0, changed: value.changedSinceLastSync != 0, boolean: value.currentState != 0)
+                }
+                case .Float => {
+                    let state = arena.put(C.XrActionStateFloat(type: C.XrStructureType.XR_TYPE_ACTION_STATE_FLOAT))
+                    try runtime.api.xrGetActionStateFloat(handle, info, state).check("xrGetActionStateFloat")
+                    let value = state.load()
+                    return XrActionState(isActive: value.isActive != 0, changed: value.changedSinceLastSync != 0, float: value.currentState)
+                }
+                case .Vector2 => {
+                    let state = arena.put(C.XrActionStateVector2f(type: C.XrStructureType.XR_TYPE_ACTION_STATE_VECTOR2F))
+                    try runtime.api.xrGetActionStateVector2f(handle, info, state).check("xrGetActionStateVector2f")
+                    let value = state.load()
+                    return XrActionState(isActive: value.isActive != 0, changed: value.changedSinceLastSync != 0, vector: Vector2(value.currentState.x, value.currentState.y))
+                }
+                case .Pose => {
+                    // A pose action's value is not in its state, which says
+                    // only whether it is active: where it is is located in
+                    // its action space, at the frame's display time.
+                    let state = arena.put(C.XrActionStatePose(type: C.XrStructureType.XR_TYPE_ACTION_STATE_POSE))
+                    try runtime.api.xrGetActionStatePose(handle, info, state).check("xrGetActionStatePose")
+                    if state.load().isActive == 0 {
+                        return XrActionState.inactive
+                    }
+
+                    for entry in actionSpaces where entry.action === action && entry.hand == hand {
+                        if let pose = try locate(entry.space, at: lastDisplayTime) {
+                            return XrActionState(isActive: true, pose: pose, isTracked: true)
+                        }
+
+                        return XrActionState(isActive: true)
+                    }
+
+                    return XrActionState.inactive
+                }
+                case _ => {
+                    return XrActionState.inactive
+                }
+            }
+        }
+    }
+
+    // Where a space is in the session's at a time; none where its position
+    // or its orientation is not valid.
+    fn locate(_ located: C.XrSpace, at time: I64) throws(XrError) -> XrPose? {
+        let arena = CArena()
+        let location = arena.put(C.XrSpaceLocation(type: C.XrStructureType.XR_TYPE_SPACE_LOCATION))
+        unsafe {
+            try runtime.api.xrLocateSpace(located, space, time, location).check("xrLocateSpace")
+            let found = location.load()
+            if !OpenXrSession.valid(found.locationFlags, position: C.XR_SPACE_LOCATION_POSITION_VALID_BIT, orientation: C.XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) {
+                return none
+            }
+
+            return OpenXrSession.pose(found.pose)
+        }
+    }
+
+    // Both flags, not either: a pose whose orientation is valid and whose
+    // position is not would render the world turning about the wrong point.
+    static fn valid(_ flags: U64, position: U64, orientation: U64) -> Bool => (flags & position) != 0 && (flags & orientation) != 0
+
+    static fn pose(_ pose: C.XrPosef) -> XrPose {
+        return XrPose(position: Vector3(pose.position.x, pose.position.y, pose.position.z), orientation: Quaternion(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w))
+    }
+
+    static fn posef(_ pose: XrPose) -> C.XrPosef {
+        return C.XrPosef(orientation: C.XrQuaternionf(x: pose.orientation.x, y: pose.orientation.y, z: pose.orientation.z, w: pose.orientation.w), position: C.XrVector3f(x: pose.position.x, y: pose.position.y, z: pose.position.z))
+    }
+
+    static fn actionType(_ type: XrActionType) -> C.XrActionType => match type {
+        case .Boolean => C.XrActionType.XR_ACTION_TYPE_BOOLEAN_INPUT
+        case .Float   => C.XrActionType.XR_ACTION_TYPE_FLOAT_INPUT
+        case .Vector2 => C.XrActionType.XR_ACTION_TYPE_VECTOR2F_INPUT
+        case .Pose    => C.XrActionType.XR_ACTION_TYPE_POSE_INPUT
+        case _        => C.XrActionType.XR_ACTION_TYPE_VIBRATION_OUTPUT
+    }
+}

@@ -1,0 +1,203 @@
+module Platform.Xr.Null
+
+import Platform.Graphics
+import Platform.Xr
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A session against a headset that is not there: what `NullXrBackend`
+/// makes.
+///
+/// Each `pollEvents` walks one step of the sequence a runtime gives (idle,
+/// ready, synchronised, visible, focused), so a game that waits for focus
+/// waits, and one that assumes focus on the first frame is caught here
+/// rather than on a headset. After `requestExit`, it walks down through
+/// stopping to exiting.
+///
+/// ```sable
+/// let session = try! NullXrBackend().createSession(XrVulkanBinding(), options: XrSessionOptions(), importer: none) as! NullXrSession
+/// while session.state != .Focused {
+///     _ = try! session.pollEvents()
+/// }
+///
+/// let frame = try! session.beginFrame()!
+/// let views = try! session.locateViews(frame)
+/// assert(views[1].pose.position.x - views[0].pose.position.x == session.interpupillaryDistance)
+/// try! session.endFrame(frame, [])
+/// ```
+public final class NullXrSession: XrSession {
+    let device: (any GraphicsDevice)?
+    var swapchains: NullXrSwapchain[>..] = []
+    var located: XrView[>..]
+    var exitRequested: Bool = false
+    var frameOpen: Bool = false
+
+    /// Where the session is: moved on by `pollEvents` alone.
+    public private(set) var state: XrSessionState = .Idle
+
+    /// What the backend claimed.
+    public let system: XrSystemInfo
+
+    /// What poses are relative to: the options'.
+    public let referenceSpace: XrReferenceSpace
+
+    /// How far apart the eyes are, in metres: 63 mm, the adult median and
+    /// every headset's default. Settable, because what is most worth testing
+    /// about a stereo path is that the two eyes differ: two identical views
+    /// are invisible on a monitor and obvious in a headset.
+    public var interpupillaryDistance: F32 = 0.063
+
+    /// Where the simulated head is: move it to simulate a player moving.
+    public var headPose: XrPose = XrPose.identity
+
+    /// Both eyes' frustum: 100° across and 96° high.
+    public var fieldOfView: XrFieldOfView = XrFieldOfView.symmetric(horizontal: 100 * F32.pi / 180, vertical: 96 * F32.pi / 180)
+
+    /// How long a simulated frame lasts: a 90 Hz display's.
+    public var framePeriod: Duration = Duration.nanoseconds(11_111_111)
+
+    /// How many frames have been begun.
+    public private(set) var frameCount: Int = 0
+
+    /// How many frames were submitted with at least one view.
+    public private(set) var renderedFrames: Int = 0
+
+    /// The sets attached, in order.
+    public private(set) var attachedActionSets: XrActionSet[>..] = []
+
+    /// Every haptic pulse asked for, in order, so a test can say one was.
+    public private(set) var haptics: (action: XrAction, hand: XrHand, pulse: XrHapticPulse)[>..] = []
+
+    init(device: (any GraphicsDevice)?, system: XrSystemInfo, options: XrSessionOptions) {
+        self.device = device
+        self.system = system
+        referenceSpace = options.referenceSpace
+        located = XrView[>..](repeating: XrView(pose: XrPose.identity, fov: XrFieldOfView.symmetric(horizontal: 0, vertical: 0)), count: system.viewCount.max(other: 1))
+    }
+
+    /// How many views a frame has: the system's, at least one.
+    public var viewCount: Int => located.count
+
+    /// The views located last.
+    public var views: XrView[>..] => located
+
+    /// A `NullXrSwapchain` of three images.
+    public fn createSwapchain(_ description: XrSwapchainDescription) throws(XrError) -> any XrSwapchain {
+        let swapchain = try NullXrSwapchain(device: device, description: description)
+        swapchains.append(swapchain)
+        return swapchain
+    }
+
+    /// Walks one step of the states, and gives whether the session is still
+    /// usable: false once it is exiting.
+    public fn pollEvents() throws(XrError) -> Bool {
+        if exitRequested {
+            state = state == .Stopping || state == .Exiting ? .Exiting : .Stopping
+            return state != .Exiting
+        }
+
+        state = match state {
+            case .Idle         => .Ready
+            case .Ready        => .Synchronised
+            case .Synchronised => .Visible
+            case .Visible      => .Focused
+            case _             => state
+        }
+
+        return true
+    }
+
+    /// Begins a frame, paced by the count rather than a clock: frame n is
+    /// displayed at n periods. None while the session is not running.
+    /// Traps where a frame is open.
+    public fn beginFrame() throws(XrError) -> XrFrameState? {
+        if !state.isRunning {
+            return none
+        }
+
+        precondition(!frameOpen, "A frame was begun while one was still open. Every beginFrame must be closed by an endFrame, including the ones that draw nothing.")
+        frameOpen = true
+        let frame = XrFrameState(predictedDisplayTime: frameCount * framePeriod.totalNanoseconds, predictedDisplayPeriod: framePeriod, shouldRender: state.isVisible)
+        frameCount += 1
+        return frame
+    }
+
+    /// Each eye at half the interpupillary distance from the head, along
+    /// the head's own right: turned with it.
+    public fn locateViews(_ frame: XrFrameState) throws(XrError) -> XrView[>..] {
+        let offset = interpupillaryDistance * 0.5
+        for index in 0..<located.count {
+            let side: F32 = index == XrEye.Left.index ? -1 : 1
+            let eye = headPose.position + headPose.orientation.transform(Vector3(side * offset, 0, 0))
+            located[index] = XrView(pose: XrPose(position: eye, orientation: headPose.orientation), fov: fieldOfView)
+        }
+
+        return located
+    }
+
+    /// The head for the view space, the origin for any other: always
+    /// tracked.
+    public fn locateSpace(_ space: XrReferenceSpace, _ frame: XrFrameState) throws(XrError) -> XrPose? {
+        return space == .View ? headPose : XrPose.identity
+    }
+
+    /// Ends the frame, counting it rendered where it has a view. Traps
+    /// where no frame was begun.
+    public fn endFrame(_ frame: XrFrameState, _ views: XrCompositionView[:]) throws(XrError) {
+        precondition(frameOpen, "A frame was ended that had not been begun.")
+        frameOpen = false
+        if !views.isEmpty {
+            renderedFrames += 1
+        }
+    }
+
+    /// Freezes the sets and keeps them. Traps where sets were attached
+    /// before.
+    public fn attachActionSets(_ sets: XrActionSet[:]) throws(XrError) {
+        precondition(attachedActionSets.isEmpty, "Action sets have already been attached to this session.")
+        for group in sets {
+            group.markAttached()
+            attachedActionSets.append(group)
+        }
+    }
+
+    /// Publishes nothing but activity, there being no hardware to read, and
+    /// keeps the rule that matters: an unfocused session's actions, an
+    /// inactive set's and a haptic action are inactive. A pose action is
+    /// where the head is.
+    public fn syncActions() throws(XrError) {
+        for group in attachedActionSets {
+            for action in group.actions {
+                if !state.hasFocus || !group.isActive || action.type.isOutput {
+                    action.deactivate()
+                    continue
+                }
+
+                let value = action.type == .Pose ? XrActionState(isActive: true, pose: headPose, isTracked: true) : XrActionState(isActive: true)
+                action.publish(.Left, value)
+                action.publish(.Right, value)
+            }
+        }
+    }
+
+    /// Records the pulse in `haptics`.
+    public fn applyHaptics(_ action: XrAction, _ hand: XrHand, _ pulse: XrHapticPulse) throws(XrError) {
+        haptics.append((action: action, hand: hand, pulse: pulse))
+    }
+
+    /// Asks the session down: the next polls walk it to stopping, then
+    /// exiting.
+    public fn requestExit() throws(XrError) {
+        exitRequested = true
+    }
+
+    /// Lets go of the swapchains; the session is exiting.
+    public fn dispose() {
+        for swapchain in swapchains {
+            swapchain.dispose()
+        }
+
+        swapchains.removeAll()
+        state = .Exiting
+    }
+}
