@@ -50,7 +50,7 @@ what is waiting on Sable.
 | `graphics-webgpu` | `Platform.Graphics.WebGPU` | WebGPU, native and in the browser | `Vixen.Graphics.WebGPU`, `.Browser` (9.7k) | planned |
 | `audio-openal`, `audio-webaudio` | `Platform.Audio.OpenAL`, `.WebAudio` | audio devices | `Vixen.Audio.Backend.*` (1.4k) | planned |
 | `xr-openxr` | `Platform.Xr.OpenXR` | OpenXR | `Vixen.Xr.OpenXR` (2.0k) | planned |
-| `platform-ui` | `Platform.Ui` | the window host for [Anbu](https://github.com/SableLang/Anbu) | `Vixen.Platform.Ui`, `Vixen.Ui.Desktop` without its renderer (4.1k) | planned |
+| `platform-ui` | `Platform.Ui` | the window host for [Anbu](https://github.com/SableLang/Anbu): the platform's events into Anbu's input, and a frame loop drawing a document with Anbu's software back end | `Vixen.Platform.Ui`, `Vixen.Ui.Desktop` without its renderer (4.1k) | ported for one window (macOS run; Linux and Windows not run) |
 
 What is in Vixen's `Platform/` and is **not** ported here: the golden-image
 tests (`Vixen.Graphics.Golden.Tests`, 47k lines) and the GPU tests of Raven
