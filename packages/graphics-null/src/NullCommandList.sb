@@ -1,0 +1,286 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+// A command list that checks each call against what the interface promises
+// and keeps it, to be written to the device's recorder when it is submitted.
+// A call out of order traps with the reason, as every real backend would
+// refuse it, here without a GPU.
+final class NullCommandList: CommandList {
+    let queue: QueueKind
+    let name: String
+    let hasDrawIndirectCount: Bool
+    let hasRayTracing: Bool
+    var calls: RecordedCommand[>..] = []
+    var passDepth: Int = 0
+    var groupDepth: Int = 0
+    var finished: Bool = false
+    var disposed: Bool = false
+    var submitted: Bool = false
+
+    init(_ queue: QueueKind, name: String, hasDrawIndirectCount: Bool, hasRayTracing: Bool) {
+        self.queue = queue
+        self.name = name
+        self.hasDrawIndirectCount = hasDrawIndirectCount
+        self.hasRayTracing = hasRayTracing
+    }
+
+    var kind: QueueKind => queue
+
+    var isRecorded: Bool => finished
+
+    fn finish() {
+        checkNotDisposed()
+        if finished {
+            return
+        }
+
+        precondition(passDepth == 0, "Command list '\(name)' was finished inside a render pass. Every pass has to be ended before the list is, or the backend has nothing to close it with.")
+        precondition(groupDepth == 0, "Command list '\(name)' was finished with \(groupDepth) debug group(s) still open, which makes a capture unreadable from that point on.")
+        finished = true
+    }
+
+    fn beginRenderPass(_ description: RenderPassDescription) {
+        checkRecording()
+        precondition(passDepth == 0, "Render passes do not nest. End the current one first — no API allows this, and a tiled GPU could not express it at all.")
+        precondition(!description.colourAttachments.isEmpty || description.depthStencil != none, "Render pass '\(description.name)' has no attachments, so it renders to nothing.")
+        passDepth += 1
+        // The render area is recorded, and is not decoration: it is what a
+        // clear is confined by, so a pass that owns one tile of an atlas and
+        // forgets to say so wipes every other tile, with no error and no
+        // missing draw. Without it in the stream there is nothing for a test
+        // to hold that against.
+        var x = 0
+        var y = 0
+        var area = 0
+        if let rectangle = description.renderArea {
+            x = rectangle.x
+            y = rectangle.y
+            area = rectangle.width << 32 | (rectangle.height & 0xFFFFFFFF)
+        }
+
+        add(RecordedCommand(kind: .BeginRenderPass, sequence: 0, a: description.colourAttachments.count, b: description.depthStencil == none ? 0 : 1, c: x, d: y, e: area, text: description.name))
+    }
+
+    fn endRenderPass() {
+        checkRecording()
+        precondition(passDepth > 0, "endRenderPass without a matching beginRenderPass.")
+        passDepth -= 1
+        add(RecordedCommand(kind: .EndRenderPass, sequence: 0))
+    }
+
+    fn setViewport(_ viewport: Viewport) {
+        checkRecording()
+        add(RecordedCommand(kind: .SetViewport, sequence: 0, a: Int(viewport.width), b: Int(viewport.height), c: Int(viewport.x), d: Int(viewport.y)))
+    }
+
+    fn setScissor(_ scissor: ScissorRect) {
+        checkRecording()
+        add(RecordedCommand(kind: .SetScissor, sequence: 0, a: scissor.width, b: scissor.height, c: scissor.x, d: scissor.y))
+    }
+
+    fn setBlendConstant(_ colour: Vector4) {
+        checkRecording()
+        add(RecordedCommand(kind: .SetBlendConstant, sequence: 0))
+    }
+
+    fn setStencilReference(_ reference: U32) {
+        checkRecording()
+        add(RecordedCommand(kind: .SetStencilReference, sequence: 0, a: reference as Int))
+    }
+
+    fn bindPipeline(_ pipeline: PipelineHandle) {
+        checkRecording()
+        precondition(pipeline.isValid, "A null pipeline was bound.")
+        add(RecordedCommand(kind: .BindPipeline, sequence: 0, a: pipeline.packed))
+    }
+
+    fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets: U32[:]) {
+        checkRecording()
+        add(RecordedCommand(kind: .BindDescriptorSet, sequence: 0, a: slot as Int, b: descriptors.packed, c: dynamicOffsets.count))
+    }
+
+    fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
+        checkRecording()
+        // The first four bytes as well as the shape: a push is the one call
+        // whose payload is the point, and four bytes is every scalar pushed.
+        var head = 0
+        if data.count >= 4 {
+            head = (data[0] as Int) | (data[1] as Int) << 8 | (data[2] as Int) << 16 | (data[3] as Int) << 24
+        }
+
+        add(RecordedCommand(kind: .PushConstants, sequence: 0, a: stages as Int, b: offset, c: data.count, d: head))
+    }
+
+    fn bindVertexBuffer(_ slot: Int, _ buffer: BufferHandle, offset: Int) {
+        checkRecording()
+        add(RecordedCommand(kind: .BindVertexBuffer, sequence: 0, a: slot, b: buffer.packed, c: offset))
+    }
+
+    fn bindIndexBuffer(_ buffer: BufferHandle, format: IndexFormat, offset: Int) {
+        checkRecording()
+        add(RecordedCommand(kind: .BindIndexBuffer, sequence: 0, a: buffer.packed, b: format as Int, c: offset))
+    }
+
+    fn draw(vertexCount: Int, instanceCount: Int, firstVertex: Int, firstInstance: Int) {
+        checkDrawing("draw")
+        add(RecordedCommand(kind: .Draw, sequence: 0, a: vertexCount, b: instanceCount, c: firstVertex, d: firstInstance))
+    }
+
+    fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
+        checkDrawing("drawIndexed")
+        add(RecordedCommand(kind: .DrawIndexed, sequence: 0, a: indexCount, b: instanceCount, c: firstIndex, d: vertexOffset, e: firstInstance))
+    }
+
+    fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
+        checkDrawing("drawIndexedIndirect")
+        add(RecordedCommand(kind: .DrawIndexedIndirect, sequence: 0, a: arguments.packed, b: offset, c: drawCount, d: stride))
+    }
+
+    fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
+        checkDrawing("drawIndexedIndirectCount")
+        precondition(hasDrawIndirectCount, "drawIndexedIndirectCount needs GraphicsDeviceFeatures.hasDrawIndirectCount. This device reports it absent, and the fallback is drawIndexedIndirect at the run's maximum length with the culled arguments zeroed.")
+        add(RecordedCommand(kind: .DrawIndexedIndirectCount, sequence: 0, a: arguments.packed, b: count.packed, c: offset, d: maxDrawCount, e: stride))
+    }
+
+    fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
+        checkRecording()
+        precondition(passDepth == 0, "A dispatch inside a render pass. Compute work belongs between passes — no API allows it inside one, and a tiled GPU would have to resolve the tile to run it.")
+        add(RecordedCommand(kind: .Dispatch, sequence: 0, a: groupsX, b: groupsY, c: groupsZ))
+    }
+
+    fn dispatchBase(baseX: Int, baseY: Int, groupsX: Int, groupsY: Int) {
+        dispatch(groupsX, groupsY, 1)
+    }
+
+    fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
+        checkRecording()
+        add(RecordedCommand(kind: .DispatchIndirect, sequence: 0, a: arguments.packed, b: offset))
+    }
+
+    fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
+        checkRecording()
+        precondition(hasRayTracing, "buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing. This device reports it absent — ask the capability and take another tracer.")
+        precondition(passDepth == 0, "An acceleration-structure build inside a render pass. A build sits with the dispatches, between passes — no API allows it inside one.")
+        let primitives = input.kind == .TopLevel ? input.instances.count : input.triangles.indexCount / 3
+        add(RecordedCommand(kind: .BuildAccelerationStructure, sequence: 0, a: target.packed, b: input.kind as Int, c: primitives, d: scratch.packed, e: scratchOffset))
+    }
+
+    fn barrier(_ barriers: BarrierGroup) {
+        checkRecording()
+        precondition(passDepth == 0, "A barrier inside a render pass. The transitions a pass needs are declared by its attachments' load and store actions; a barrier here would split the pass.")
+        if barriers.isEmpty {
+            return
+        }
+
+        for barrier in barriers.buffers {
+            checkOwnership(barrier.sourceQueue, barrier.destinationQueue)
+        }
+
+        for barrier in barriers.textures {
+            checkOwnership(barrier.sourceQueue, barrier.destinationQueue)
+        }
+
+        add(RecordedCommand(kind: .Barrier, sequence: 0, a: barriers.buffers.count, b: barriers.textures.count))
+    }
+
+    fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
+        checkCopying()
+        precondition(source != destination, "A buffer was copied onto itself. Overlapping copies are undefined on every API.")
+        add(RecordedCommand(kind: .CopyBuffer, sequence: 0, a: source.packed, b: sourceOffset, c: destination.packed, d: destinationOffset, e: size))
+    }
+
+    fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
+        checkCopying()
+        add(RecordedCommand(kind: .CopyBufferToTexture, sequence: 0, a: source.packed, b: sourceOffset, c: destination.texture.packed, d: destination.mipLevel, e: size.x as Int))
+    }
+
+    fn copyTextureToBuffer(_ source: TextureRegion, size: Int3, to destination: BufferHandle, destinationOffset: Int) {
+        checkCopying()
+        add(RecordedCommand(kind: .CopyTextureToBuffer, sequence: 0, a: source.texture.packed, b: source.mipLevel, c: destination.packed, d: destinationOffset, e: size.x as Int))
+    }
+
+    fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
+        checkCopying()
+        add(RecordedCommand(kind: .CopyTexture, sequence: 0, a: source.texture.packed, b: source.mipLevel, c: destination.texture.packed, d: destination.mipLevel, e: size.x as Int))
+    }
+
+    fn resetQueries(_ pool: QueryPoolHandle, first: Int, count: Int) {
+        checkCopying()
+        if count <= 0 {
+            return
+        }
+
+        add(RecordedCommand(kind: .ResetQueries, sequence: 0, a: pool.packed, b: first, c: count))
+    }
+
+    fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
+        // Allowed inside a render pass: a pass's cost is a pair of these
+        // around its draws.
+        checkRecording()
+        add(RecordedCommand(kind: .WriteTimestamp, sequence: 0, a: pool.packed, b: index))
+    }
+
+    fn pushDebugGroup(_ name: String) {
+        checkRecording()
+        groupDepth += 1
+        add(RecordedCommand(kind: .PushDebugGroup, sequence: 0, text: name))
+    }
+
+    fn popDebugGroup() {
+        checkRecording()
+        precondition(groupDepth > 0, "popDebugGroup without a matching pushDebugGroup.")
+        groupDepth -= 1
+        add(RecordedCommand(kind: .PopDebugGroup, sequence: 0))
+    }
+
+    fn insertDebugMarker(_ name: String) {
+        checkRecording()
+        add(RecordedCommand(kind: .InsertDebugMarker, sequence: 0, text: name))
+    }
+
+    fn dispose() {
+        disposed = true
+    }
+
+    // Writes the calls to a recorder, in order, as the list is submitted.
+    fn flush(to recorder: CommandRecorder?) {
+        guard let recorder else {
+            return
+        }
+
+        for call in calls {
+            recorder.record(call)
+        }
+    }
+
+    fn add(_ command: RecordedCommand) {
+        var numbered = command
+        numbered.sequence = calls.count
+        calls.append(numbered)
+    }
+
+    fn checkOwnership(_ source: QueueKind, _ destination: QueueKind) {
+        precondition(source == destination || queue == source || queue == destination, "A \(queue) list recorded an ownership transfer from \(source) to \(destination). A transfer is two barriers — the release on the source queue's list and the acquire on the destination's — and a list at neither end records neither half.")
+    }
+
+    fn checkNotDisposed() {
+        precondition(!disposed, "Command list '\(name)' was used after it was disposed.")
+    }
+
+    fn checkRecording() {
+        checkNotDisposed()
+        precondition(!finished, "Command list '\(name)' was recorded into after finish(). A finished list does not change.")
+    }
+
+    fn checkDrawing(_ operation: String) {
+        checkRecording()
+        precondition(passDepth > 0, "\(operation) outside a render pass. There is no target to draw into, and no API allows it.")
+    }
+
+    fn checkCopying() {
+        checkRecording()
+        precondition(passDepth == 0, "A copy inside a render pass, which no API allows — a tiled GPU would have to resolve the tile to perform it.")
+    }
+}
