@@ -1,0 +1,66 @@
+# Contributing to Platform
+
+## The layout
+
+| Where | What |
+|---|---|
+| `workspace.sb` | the workspace: every directory under `packages/` is a member |
+| `sable-toolchain` | the toolchain version this repository is built with |
+| `packages/<package>/package.sb` | a package's manifest: its modules and their tiers |
+| `packages/<package>/src/lib.sb` | the package's root module index: its comment, and no declarations |
+| `packages/<package>/src/<Module>/<Module>.sb` | another module's index |
+| `packages/<package>/src/<Module>/<Type>.sb` | one file per type, named after it |
+| `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
+| `tools/each.sh` | runs a `sable` command in every member |
+
+A module's directory is the part of its name after the package's root
+module, dots and all: in `platform`, `Platform.Graphics.RenderGraph` is
+`src/Graphics.RenderGraph/`, whose index file is `RenderGraph.sb`.
+
+**One public type per file, named after it** — see [AGENTS.md](AGENTS.md).
+
+## The commands
+
+```bash
+sable fmt --check
+```
+
+```bash
+sable check
+```
+
+```bash
+tools/each.sh test
+```
+
+```bash
+tools/each.sh test --doc
+```
+
+The three modes every package is run in:
+
+```bash
+tools/each.sh test && SABLE_GENERICS=unspecialised tools/each.sh test && SABLE_CHECK_SHARED=1 tools/each.sh test
+```
+
+`SABLE` names the `sable` that `tools/each.sh` runs, for a toolchain built
+from source.
+
+## Adding a backend
+
+1. Make `packages/<name>/` with a `package.sb` that depends on
+   `.path("platform", "../platform")` and on nothing else here.
+2. Give it a root module `Platform.<Area>.<Backend>` with an index file
+   `src/lib.sb` holding the module's comment and no declarations.
+3. Generate its C binding with `sable bindgen`, and keep the script that
+   generated it beside it.
+4. Its tests `skip(if:)` with the reason where the runner has no driver or
+   display.
+5. Add a row to the table in [README.md](README.md).
+
+## Before opening a pull request
+
+- `sable fmt --check`, `sable check`, `tools/each.sh test` and
+  `tools/each.sh test --doc` all pass.
+- The suite was run unfiltered, and in the three modes.
+- Anything not run or not verified is said plainly in the description.

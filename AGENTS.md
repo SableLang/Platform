@@ -1,0 +1,95 @@
+# Working on Platform: notes for coding agents
+
+Platform is the platform layer of the Vixen port to Sable: windows, input
+devices, the graphics interface and its backends, audio devices and XR,
+ported from Vixen (`~/Projects/Vixen`: `Platform/` and `Core/Vixen.Platform`,
+`Core/Vixen.Graphics`, `Core/Vixen.Graphics.RenderGraph`). [README.md](README.md)
+has the packages; [CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the
+commands; this file is what to hold to while changing things.
+
+## Ground rules
+
+- **One interface package, one package per backend.** `platform` holds the
+  interfaces and depends on nothing but the toolchain. A backend depends on
+  `platform` and on nothing else here — never on another backend. A consumer
+  builds only the backends it names.
+- **Each API is called through C** (`sable bindgen`, Rikarin/Sable#314), not
+  through a managed wrapper. A binding is generated, not written by hand;
+  what bindgen cannot do yet is a gap in Sable, not a reason to write C.
+- **No engine.** Nothing here names an ECS, a renderer, an asset or a
+  shader compiler. Those are vixen-engine and Raven, and a dependency may
+  point from them at this repository, never the other way. Where Vixen's
+  project mixed the two (`Vixen.Audio`, `Vixen.Xr`), only the engine-free
+  seam is ported here.
+- **A gap in Sable is fixed in Sable.** Where the fix is too big for the
+  change at hand, a workaround may stay only with an issue here that shows
+  the gap, links the Sable issue, and names every place the workaround is
+  used (file, line, what to undo), so it can be taken out when the gap
+  closes. Label it `blocked: sable`.
+- **Breaking changes are fine:** there are no users. No deprecation shims.
+- **One spelling for each thing.** Before adding API, look for what exists
+  (here, in Anbu, and in Sable's library); extend it rather than add a rival.
+- **One public type per file, named after it.** A private type that exists
+  only to serve the public one in the same file may stay with it; the moment
+  it is used elsewhere it gets its own file.
+- **Each module has an index file,** `src/<Module>/<Module>.sb` (`src/lib.sb`
+  for a package's root module), holding the module's own comment — what
+  belongs in it, what it was ported from, what it is waiting on — and
+  declaring nothing at all.
+- **Every module is listed in its package's `package.sb`** with its tier.
+
+## Building and testing
+
+```bash
+sable fmt --check
+sable check
+tools/each.sh test
+tools/each.sh test --doc
+```
+
+- `sable check` and `sable fmt` cover every member from the root; `sable
+  test` at the root does not reach a member's `tests/`, so tests run through
+  `tools/each.sh`, or from the member's own directory.
+- Every package is run in three modes, as CI does: the default,
+  `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
+- The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
+  own, with the reason in the commit message.
+- Before calling a change done, run the whole suite, not a filter.
+
+## Tests
+
+- `expect`, `require`, `expectThrows`, cases with `@test(arguments:)`,
+  fixtures, `forAll`. One test file per type, named `<Type>Tests.sb` in the
+  package's `tests/`, its module `<Type>Tests`.
+- **No test may depend on the clock, the network or scheduling.** A platform
+  test runs on `platform-headless`; a graphics test on `graphics-null`.
+- **What a runner may lack is a `skip(if:)` with the reason**, not a silent
+  pass: a GPU backend's tests skip without its driver, and are required on
+  the CI job that has it. A window test skips without a display.
+- Each type has tests, doc comments with ```sable examples, and coverage of
+  at least 85% of lines and 70% of branches.
+
+## Porting from Vixen
+
+- Read the C# before writing the Sable, and its tests: they say what the
+  behaviour is meant to be.
+- Keep the names where they still fit, so a file can be read beside its
+  original. Drop the `Vixen.` prefix for `Platform.`: `Vixen.Graphics.Vulkan`
+  is `Platform.Graphics.Vulkan`, `Vixen.Platform.Headless` is
+  `Platform.Headless`. An interface loses its `I`: `IWindow` is `Window`.
+- Vixen's workarounds for Silk.NET and SDL 2 are not to be ported.
+- Port bottom-up: the interfaces, then the headless and Null backends with
+  the interfaces' tests, then the desktop and the GPU backends.
+
+## Language habits
+
+- `_ = expr` discards a value; `let _ = expr` is a lint warning.
+- An `if let`/`while let` binding ends with the statement or the loop turn.
+- A computed property is `var x: T => expr`, or `var x: T { get { ... } }`.
+
+## Commits and issues
+
+- No `Co-Authored-By` lines in commit messages.
+- `Fixes #N` only when every "Done when" item of the issue is truly met;
+  otherwise `Part of #N`.
+- A report or issue says what was not run or not verified, plainly.
