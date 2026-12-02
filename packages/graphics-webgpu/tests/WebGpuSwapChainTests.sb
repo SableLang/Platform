@@ -1,0 +1,218 @@
+module WebGpuSwapChainTests
+
+// WebGpuSwapChain (Platform.Graphics.WebGPU), from the swapchain half of
+// Vixen.Graphics.WebGPU.Tests' WebGpuDeviceTests. Not ported:
+// TheNativeBindingDoesNotClaimASurfaceItCannotAsk, which read Silk.NET's
+// SurfaceCapabilities by reflection; v29's WGPUSurfaceCapabilities has
+// `usages`, so the native binding (part 3 of #13) can ask, and its own tests
+// say what it reports.
+
+import Sable.Testing
+import Sable.Math.Geometry
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+fn chain(_ binding: FakeWebGpuBinding, _ size: Int2 = Int2(64, 64), format: PixelFormat = .Bgra8UNormSrgb) -> (device: WebGpuDevice, chain: WebGpuSwapChain) {
+    let device = WebGpuDevice(binding)
+    let made = try! device.createSwapChain(SwapChainDescription(surface: .windowless, size: size, format: format))
+    return (device: device, chain: require(made as? WebGpuSwapChain))
+}
+
+@test
+fn aSwapChainNeedsASurface() {
+    let device = WebGpuDevice(FakeWebGpuBinding(hasSurface: false))
+    let thrown = expectThrows(GraphicsError.self) { _ = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(800, 600))) }
+    if let error = thrown {
+        expect(error == GraphicsError.Unsupported(error.message))
+        expect(error.message.contains("no surface"))
+    }
+}
+
+@test
+fn aSwapChainConfiguresItsSurface() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    let (_, swapChain) = chain(binding, Int2(1280, 720))
+    let calls = binding.ofName("ConfigureSurface")
+    require(calls.count == 1)
+    expect(calls[0].values[2] == 1280)
+    expect(calls[0].values[3] == 720)
+    expect(calls[0].values[5] == Int(WgpuCompositeAlphaMode.Opaque as U32))
+    expect(swapChain.size == Int2(1280, 720))
+    expect(swapChain.presentMode == .Fifo && calls[0].values[4] == Int(WgpuPresentMode.Fifo as U32))
+    expect(swapChain.imageCount == 3 && swapChain.gamut == .Srgb)
+    expect(swapChain.format == .Bgra8UNormSrgb && swapChain.surfaceFormat == .Bgra8UnormSrgb)
+}
+
+// #1462 in Vixen: the window is sampled exactly when the surface lists
+// TextureBinding, in what is configured and in what `usage` reports, which
+// is what a host declares the window's image with.
+@test(arguments: [false, true])
+fn aSwapChainIsSampledExactlyWhenTheSurfaceListsTextureBinding(_ listed: Bool) {
+    let offered: WgpuTextureUsage = listed ? [.RenderAttachment, .CopySrc, .TextureBinding] : [.RenderAttachment, .CopySrc]
+    let binding = FakeWebGpuBinding(hasSurface: true, surfaceUsages: offered)
+    let (_, swapChain) = chain(binding)
+    let configured = binding.ofName("ConfigureSurface")[0].values[1]
+    let binds = Int(WgpuTextureUsage.TextureBinding as U64)
+    expect(((configured & binds) != 0) == listed)
+    expect(swapChain.usage.contains(.Sampled) == listed)
+    // What it always configured, it still does: a surface reporting less
+    // changes nothing.
+    let always: WgpuTextureUsage = [.RenderAttachment, .CopySrc]
+    expect((configured & ~binds) == Int(always as U64))
+    let reported: TextureUsage = [.ColourTarget, .CopySource]
+    expect((swapChain.usage & ~TextureUsage.Sampled) == reported)
+    // And a resize configures with the same answer rather than another.
+    swapChain.resize(Int2(32, 32))
+    expect(binding.ofName("ConfigureSurface")[1].values[1] == configured)
+}
+
+// The decision on its own, over every usage a surface could list.
+@test
+fn onlyTextureBindingDecidesWhetherTheWindowIsSampled() {
+    for bits in 0..<32 {
+        let allowed = U64(bits) as WgpuTextureUsage
+        let (configured, reported) = WebGpuSwapChain.negotiate(allowed)
+        let sampled = allowed.contains(.TextureBinding)
+        expect(configured.contains(.TextureBinding) == sampled)
+        expect(reported.contains(.Sampled) == sampled)
+        expect((configured & [.StorageBinding, .CopyDst]) == .None)
+    }
+}
+
+// A surface texture is the surface's, so each acquire wraps a fresh pair of
+// handles and the present after it retires them.
+@test
+fn acquiringAndPresentingLeavesNoHandlesBehind() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    let (device, swapChain) = chain(binding)
+    let before = device.liveResourceCount
+    for _ in 0..<4 {
+        let (status, view) = swapChain.acquireNextImage()
+        expect(status == .Ready)
+        expect(view.isValid)
+        expect(swapChain.currentTexture.isValid)
+        expect(swapChain.present() == .Ready)
+        expect(!swapChain.currentTexture.isValid)
+    }
+
+    expect(device.liveResourceCount == before)
+    expect(binding.ofName("PresentSurface").count == 4)
+    // The view is the device's to release, and the texture is not.
+    for _ in 0..<3 {
+        device.beginFrame()
+        device.endFrame()
+    }
+
+    let released = binding.ofName("Release")
+    expect(released.count == 4)
+    for call in released {
+        expect(call.values[0] == Int(WebGpuObjectKind.TextureView as U8))
+    }
+}
+
+@test
+fn anImageNeverPresentedIsLetGoOfAtTheNextAcquire() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    let (device, swapChain) = chain(binding)
+    let before = device.liveResourceCount
+    _ = swapChain.acquireNextImage()
+    _ = swapChain.acquireNextImage()
+    expect(device.liveResourceCount == before + 2)
+    swapChain.dispose()
+    swapChain.dispose()
+    expect(device.liveResourceCount == before)
+}
+
+@test
+fn anOutOfDateSurfaceIsReportedAndNotThrown() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    binding.nextSurfaceStatus = .Outdated
+    let (_, swapChain) = chain(binding)
+    let (status, view) = swapChain.acquireNextImage()
+    expect(status == .OutOfDate)
+    expect(!view.isValid)
+}
+
+@test(arguments: [(WgpuSurfaceStatus.Timeout, SwapChainStatus.OutOfDate), (WgpuSurfaceStatus.Lost, SwapChainStatus.DeviceLost), (WgpuSurfaceStatus.Error, SwapChainStatus.DeviceLost)])
+fn aSurfaceThatGivesNoTextureSaysWhy(_ surface: WgpuSurfaceStatus, _ expected: SwapChainStatus) {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    binding.nextSurfaceStatus = surface
+    let (_, swapChain) = chain(binding)
+    let (status, view) = swapChain.acquireNextImage()
+    expect(status == expected && !view.isValid)
+}
+
+// A suboptimal surface still hands out a texture, and says so.
+@test
+fn aSuboptimalSurfaceStillGivesAnImage() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    binding.nextSurfaceStatus = .SuccessSuboptimal
+    let (_, swapChain) = chain(binding)
+    let (status, view) = swapChain.acquireNextImage()
+    expect(status == .Suboptimal && view.isValid)
+    expect(swapChain.present() == .Ready)
+}
+
+@test(traps: "without a successful acquireNextImage")
+fn presentingWithoutAcquiringIsRefused() {
+    let (_, swapChain) = chain(FakeWebGpuBinding(hasSurface: true))
+    _ = swapChain.present()
+}
+
+@test(traps: "used after it was disposed")
+fn aDisposedChainTraps() {
+    let (_, swapChain) = chain(FakeWebGpuBinding(hasSurface: true))
+    swapChain.dispose()
+    _ = swapChain.acquireNextImage()
+}
+
+@test
+fn resizingReconfiguresTheSurface() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    let (_, swapChain) = chain(binding)
+    swapChain.resize(Int2(320, 240))
+    expect(binding.ofName("ConfigureSurface").count == 2)
+    expect(swapChain.size == Int2(320, 240))
+    // A minimised window is one pixel, not none.
+    swapChain.resize(Int2(0, 0))
+    expect(swapChain.size == Int2(1, 1))
+    expect(binding.ofName("ConfigureSurface")[2].values[2] == 1)
+}
+
+// What was asked for cannot always be had, so the swapchain reads the
+// surface's preference back, which is what SwapChain.format documents.
+@test
+fn aFormatWebGpuLacksFallsBackToTheSurfacePreference() {
+    let (_, swapChain) = chain(FakeWebGpuBinding(hasSurface: true), format: .Rgba16UNorm)
+    expect(swapChain.format == .Bgra8UNorm)
+    expect(swapChain.surfaceFormat == .Bgra8Unorm)
+}
+
+// And where the preference is nothing the interface names either, there is
+// no format to report, and the chain is refused.
+@test
+fn aSurfaceWithNoFormatToReportIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding(hasSurface: true, surfaceFormat: .Undefined))
+    let thrown = expectThrows(GraphicsError.self) { _ = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(8, 8), format: .Rgba16UNorm)) }
+    if let error = thrown {
+        expect(error == GraphicsError.Unsupported(error.message))
+    }
+}
+
+@test
+fn anAcquiredImageIsAColourTargetOfTheChainsFormat() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    let (device, swapChain) = chain(binding, Int2(16, 8))
+    let (_, view) = swapChain.acquireNextImage()
+    let made = binding.ofName("CreateTextureView")
+    require(made.count == 1)
+    expect(made[0].values[1] == Int(WgpuTextureFormat.Bgra8UnormSrgb as U32) && made[0].text == "SwapChain")
+    // It can be drawn into, as a pass's attachment.
+    let commands = device.beginCommandList(.Graphics, name: "Frame")
+    commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "Present"))
+    commands.endRenderPass()
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    expect(binding.ofName("BeginRenderPass").count == 1)
+}

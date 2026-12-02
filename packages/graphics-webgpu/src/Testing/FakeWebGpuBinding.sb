@@ -1,0 +1,431 @@
+module Platform.Graphics.WebGPU.Testing
+
+import Platform.Graphics.WebGPU
+import Sable.Collections
+
+/// A WebGPU binding that writes down what it was asked to do, and does
+/// nothing else.
+///
+/// It is what makes the WebGPU backend testable without WebGPU. Everything
+/// above `WebGpuBinding` (translation, validation, handle lifetime, deferred
+/// destruction, the push-constant emulation, command replay) is the same
+/// code on a desktop and in a browser, and all of it runs against this, on
+/// a runner with no GPU, no wgpu-native and no browser.
+///
+/// Objects are numbered from one rather than pointers, and the calls are
+/// kept in order (`calls`, `names()`), so a test asserts on the sequence a
+/// real implementation would have seen. An object is live from the call
+/// that made it to its `release`; an encoder, a pass and a command buffer
+/// until the call that ends them.
+///
+/// ```sable
+/// let binding = FakeWebGpuBinding()
+/// let device = WebGpuDevice(binding)
+/// device.beginFrame()
+/// device.endFrame()
+/// device.dispose()
+/// assert(binding.names() == ["Tick", "WaitIdle", "Dispose"])
+/// assert(binding.liveObjects == 0)
+/// ```
+public final class FakeWebGpuBinding: WebGpuBinding {
+    var recorded: WebGpuCall[>..] = []
+    var live: Set<U64> = Set<U64>()
+    var next: U64 = 1
+    let offeredFeatures: WgpuFeatureName[]
+    let offeredSurfaceUsages: WgpuTextureUsage
+    let offeredSurfaceFormat: WgpuTextureFormat
+
+    /// What it says of the adapter: "Fake", a discrete GPU, driver "test",
+    /// unless told otherwise.
+    public var adapterInfo: WebGpuAdapterInfo = WebGpuAdapterInfo(name: "Fake", kind: .DiscreteGpu, driverDescription: "test")
+
+    /// The limits it reports.
+    public let limits: WebGpuLimits
+
+    /// Whether there is a surface to present to.
+    public let hasSurface: Bool
+
+    /// The bytes of the last `writeBuffer`.
+    public private(set) var lastWrite: U8[>..] = []
+
+    /// Whether the last shader module was WGSL or SPIR-V.
+    public private(set) var lastShaderSource: WgpuShaderSource = .Wgsl
+
+    /// What the next `acquireSurfaceTexture` reports: `SuccessOptimal`, with
+    /// a texture, unless set.
+    public var nextSurfaceStatus: WgpuSurfaceStatus = .SuccessOptimal
+
+    /// Whether `waitIdle` and `readBuffer` say they waited: true unless set,
+    /// and false for a binding that cannot block, as a browser's cannot.
+    public var canWait: Bool = true
+
+    /// A binding reporting the limits, the features and, where it has a
+    /// surface, the surface's format (`Bgra8Unorm`, as most desktops prefer)
+    /// and usages: by default what the native binding configures, a render
+    /// attachment and a copy source.
+    public init(limits: WebGpuLimits = WebGpuLimits.guaranteed, features: WgpuFeatureName[] = [], hasSurface: Bool = false, surfaceFormat: WgpuTextureFormat = .Bgra8Unorm, surfaceUsages: WgpuTextureUsage = [.RenderAttachment, .CopySrc]) {
+        self.limits = limits
+        offeredFeatures = features
+        self.hasSurface = hasSurface
+        offeredSurfaceFormat = surfaceFormat
+        offeredSurfaceUsages = surfaceUsages
+    }
+
+    /// The format it was made with where there is a surface, and
+    /// `Undefined` where there is none.
+    public var preferredSurfaceFormat: WgpuTextureFormat => hasSurface ? offeredSurfaceFormat : .Undefined
+
+    /// The usages it was made with where there is a surface, and none where
+    /// there is not.
+    public var surfaceUsages: WgpuTextureUsage => hasSurface ? offeredSurfaceUsages : .None
+
+    /// Whether it was made with the feature.
+    public fn hasFeature(_ feature: WgpuFeatureName) -> Bool => offeredFeatures.contains(feature)
+
+    /// Every call the backend made, in order.
+    public var calls: WebGpuCall[:] => recorded
+
+    /// How many objects were made and not yet released or ended.
+    public var liveObjects: Int => live.count
+
+    /// Every call of one name, in order.
+    public fn ofName(_ name: String) -> WebGpuCall[>..] {
+        var found: WebGpuCall[>..] = []
+        for call in recorded where call.name == name {
+            found.append(call)
+        }
+
+        return found
+    }
+
+    /// The names of every call, in order: what an assertion on a sequence
+    /// reads.
+    public fn names() -> String[>..] {
+        var all: String[>..] = []
+        for call in recorded {
+            all.append(call.name)
+        }
+
+        return all
+    }
+
+    /// Forgets the calls recorded so far, and keeps the objects.
+    public fn clear() {
+        recorded = []
+    }
+
+    /// The calls, one a line: for a failing assertion to print.
+    public fn dump() -> String {
+        var lines: String[>..] = []
+        for call in recorded {
+            lines.append(call.description())
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    // Resources
+
+    public fn createBuffer(_ descriptor: WgpuBufferDescriptor) -> WebGpuObject {
+        return make("CreateBuffer", [descriptor.size, Int(descriptor.usage as U64)], descriptor.label)
+    }
+
+    public fn createTexture(_ descriptor: WgpuTextureDescriptor) -> WebGpuObject {
+        return make("CreateTexture", [Int(descriptor.format as U32), descriptor.width, descriptor.height, descriptor.depthOrArrayLayers, descriptor.mipLevelCount, descriptor.sampleCount,
+            Int(descriptor.dimension as U32), Int(descriptor.usage as U64)], descriptor.label)
+    }
+
+    public fn createTextureView(_ texture: WebGpuObject, _ descriptor: WgpuTextureViewDescriptor) -> WebGpuObject {
+        return make("CreateTextureView", [Int(texture.value), Int(descriptor.format as U32), Int(descriptor.dimension as U32), descriptor.baseMipLevel, descriptor.mipLevelCount, descriptor.baseArrayLayer,
+            descriptor.arrayLayerCount, Int(descriptor.aspect as U32)], descriptor.label)
+    }
+
+    public fn createSampler(_ descriptor: WgpuSamplerDescriptor) -> WebGpuObject {
+        return make("CreateSampler", [Int(descriptor.addressU as U32), Int(descriptor.addressV as U32), Int(descriptor.addressW as U32), Int(descriptor.magFilter as U32), Int(descriptor.minFilter as U32),
+            Int(descriptor.mipmapFilter as U32), Int(descriptor.compare as U32), Int(descriptor.maxAnisotropy)], descriptor.label)
+    }
+
+    public fn createShaderModule(_ descriptor: WgpuShaderModuleDescriptor) -> WebGpuObject {
+        lastShaderSource = descriptor.source
+        return make("CreateShaderModule", [Int(descriptor.source as U8), descriptor.code.count], descriptor.label)
+    }
+
+    public fn createBindGroupLayout(_ descriptor: WgpuBindGroupLayoutDescriptor) -> WebGpuObject {
+        var values: Int[>..] = [descriptor.entries.count]
+        for entry in descriptor.entries {
+            values.append(Int(entry.binding))
+            values.append(Int(entry.visibility as U64))
+            values.append(Int(entry.bufferType as U32))
+            values.append(entry.hasDynamicOffset ? 1 : 0)
+            values.append(Int(entry.samplerType as U32))
+            values.append(Int(entry.textureSampleType as U32))
+        }
+
+        return make("CreateBindGroupLayout", values, descriptor.label)
+    }
+
+    public fn createPipelineLayout(_ descriptor: WgpuPipelineLayoutDescriptor) -> WebGpuObject {
+        var values: Int[>..] = [descriptor.bindGroupLayouts.count]
+        for group in descriptor.bindGroupLayouts {
+            values.append(Int(group.value))
+        }
+
+        return make("CreatePipelineLayout", values, descriptor.label)
+    }
+
+    public fn createBindGroup(_ descriptor: WgpuBindGroupDescriptor) -> WebGpuObject {
+        return make("CreateBindGroup", [Int(descriptor.layout.value), descriptor.entries.count], descriptor.label)
+    }
+
+    public fn createRenderPipeline(_ descriptor: WgpuRenderPipelineDescriptor) -> WebGpuObject {
+        return make("CreateRenderPipeline", [Int(descriptor.layout.value), Int(descriptor.vertexModule.value), Int(descriptor.fragmentModule.value), Int(descriptor.topology as U32),
+            Int(descriptor.stripIndexFormat as U32), Int(descriptor.frontFace as U32), Int(descriptor.cullMode as U32), descriptor.unclippedDepth ? 1 : 0, descriptor.sampleCount,
+            descriptor.vertexBuffers.count, descriptor.colourTargets.count, descriptor.depthStencil == none ? 0 : 1], descriptor.label)
+    }
+
+    public fn createComputePipeline(_ descriptor: WgpuComputePipelineDescriptor) -> WebGpuObject {
+        return make("CreateComputePipeline", [Int(descriptor.layout.value), Int(descriptor.computeModule.value)], descriptor.label)
+    }
+
+    public fn release(_ kind: WebGpuObjectKind, _ handle: WebGpuObject) {
+        _ = live.remove(handle.value)
+        record("Release", [Int(kind as U8), Int(handle.value)])
+    }
+
+    // The queue
+
+    public fn writeBuffer(_ buffer: WebGpuObject, offset: Int, _ data: U8[:]) {
+        lastWrite = data.toArray()
+        record("WriteBuffer", [Int(buffer.value), offset, data.count])
+    }
+
+    /// Records the read and fills `destination` with zeros; true unless
+    /// `canWait` is false.
+    public fn readBuffer(_ buffer: WebGpuObject, offset: Int, into destination: inout U8[:]) -> Bool {
+        record("ReadBuffer", [Int(buffer.value), offset, destination.count])
+        for index in 0..<destination.count {
+            destination[index] = 0
+        }
+
+        return canWait
+    }
+
+    public fn submit(_ commands: WebGpuObject[:]) {
+        record("Submit", [commands.count])
+    }
+
+    public fn waitIdle() -> Bool {
+        record("WaitIdle", [])
+        return canWait
+    }
+
+    public fn tick() {
+        record("Tick", [])
+    }
+
+    // Encoding
+
+    public fn createCommandEncoder(label: String) -> WebGpuObject {
+        return make("CreateCommandEncoder", [], label)
+    }
+
+    public fn finishCommandEncoder(_ encoder: WebGpuObject, label: String) -> WebGpuObject {
+        _ = live.remove(encoder.value)
+        return make("FinishCommandEncoder", [Int(encoder.value)], label)
+    }
+
+    public fn copyBufferToBuffer(_ encoder: WebGpuObject, source: WebGpuObject, sourceOffset: Int, destination: WebGpuObject, destinationOffset: Int, size: Int) {
+        record("CopyBufferToBuffer", [Int(source.value), sourceOffset, Int(destination.value), destinationOffset, size])
+    }
+
+    public fn copyBufferToTexture(_ encoder: WebGpuObject, source: WgpuTexelCopyBufferInfo, destination: WgpuTexelCopyTextureInfo, width: Int, height: Int, depthOrLayers: Int) {
+        record("CopyBufferToTexture", [Int(source.buffer.value), source.offset, source.bytesPerRow, source.rowsPerImage, Int(destination.texture.value), destination.mipLevel, destination.originZ, width, height, depthOrLayers])
+    }
+
+    public fn copyTextureToBuffer(_ encoder: WebGpuObject, source: WgpuTexelCopyTextureInfo, destination: WgpuTexelCopyBufferInfo, width: Int, height: Int, depthOrLayers: Int) {
+        record("CopyTextureToBuffer", [Int(source.texture.value), source.mipLevel, Int(destination.buffer.value), destination.offset, destination.bytesPerRow, width, height, depthOrLayers])
+    }
+
+    public fn copyTextureToTexture(_ encoder: WebGpuObject, source: WgpuTexelCopyTextureInfo, destination: WgpuTexelCopyTextureInfo, width: Int, height: Int, depthOrLayers: Int) {
+        record("CopyTextureToTexture", [Int(source.texture.value), source.mipLevel, Int(destination.texture.value), destination.mipLevel, width, height, depthOrLayers])
+    }
+
+    public fn encoderPushDebugGroup(_ encoder: WebGpuObject, _ name: String) {
+        record("EncoderPushDebugGroup", [], name)
+    }
+
+    public fn encoderPopDebugGroup(_ encoder: WebGpuObject) {
+        record("EncoderPopDebugGroup", [])
+    }
+
+    public fn encoderInsertDebugMarker(_ encoder: WebGpuObject, _ name: String) {
+        record("EncoderInsertDebugMarker", [], name)
+    }
+
+    // Render passes
+
+    /// Records the pass: its colour attachment count, whether it has depth,
+    /// and each attachment's view, load, store and resolve target.
+    public fn beginRenderPass(_ encoder: WebGpuObject, _ descriptor: WgpuRenderPassDescriptor) -> WebGpuObject {
+        var values: Int[>..] = [descriptor.colourAttachmentCount, descriptor.depthStencil == none ? 0 : 1]
+        for index in 0..<descriptor.colourAttachmentCount {
+            let attachment = descriptor.colourAttachments[index]
+            values.append(Int(attachment.view.value))
+            values.append(Int(attachment.loadOp as U32))
+            values.append(Int(attachment.storeOp as U32))
+            values.append(Int(attachment.resolveTarget.value))
+        }
+
+        return make("BeginRenderPass", values, descriptor.label)
+    }
+
+    public fn endRenderPass(_ pass: WebGpuObject) {
+        _ = live.remove(pass.value)
+        record("EndRenderPass", [Int(pass.value)])
+    }
+
+    public fn renderPassSetPipeline(_ pass: WebGpuObject, _ pipeline: WebGpuObject) {
+        record("RenderPassSetPipeline", [Int(pipeline.value)])
+    }
+
+    public fn renderPassSetBindGroup(_ pass: WebGpuObject, group: U32, _ bindGroup: WebGpuObject, dynamicOffsets: U32[:]) {
+        record("RenderPassSetBindGroup", FakeWebGpuBinding.bindValues(group, bindGroup, dynamicOffsets))
+    }
+
+    public fn renderPassSetVertexBuffer(_ pass: WebGpuObject, slot: U32, _ buffer: WebGpuObject, offset: Int, size: Int) {
+        record("RenderPassSetVertexBuffer", [Int(slot), Int(buffer.value), offset, size])
+    }
+
+    public fn renderPassSetIndexBuffer(_ pass: WebGpuObject, _ buffer: WebGpuObject, format: WgpuIndexFormat, offset: Int, size: Int) {
+        record("RenderPassSetIndexBuffer", [Int(buffer.value), Int(format as U32), offset, size])
+    }
+
+    /// Records the viewport's rectangle, truncated to whole pixels.
+    public fn renderPassSetViewport(_ pass: WebGpuObject, x: F32, y: F32, width: F32, height: F32, minDepth: F32, maxDepth: F32) {
+        record("RenderPassSetViewport", [Int(x), Int(y), Int(width), Int(height)])
+    }
+
+    public fn renderPassSetScissorRect(_ pass: WebGpuObject, x: U32, y: U32, width: U32, height: U32) {
+        record("RenderPassSetScissorRect", [Int(x), Int(y), Int(width), Int(height)])
+    }
+
+    /// Records that it was called, and not the colour.
+    public fn renderPassSetBlendConstant(_ pass: WebGpuObject, r: F64, g: F64, b: F64, a: F64) {
+        record("RenderPassSetBlendConstant", [])
+    }
+
+    public fn renderPassSetStencilReference(_ pass: WebGpuObject, _ reference: U32) {
+        record("RenderPassSetStencilReference", [Int(reference)])
+    }
+
+    public fn renderPassDraw(_ pass: WebGpuObject, vertexCount: U32, instanceCount: U32, firstVertex: U32, firstInstance: U32) {
+        record("RenderPassDraw", [Int(vertexCount), Int(instanceCount), Int(firstVertex), Int(firstInstance)])
+    }
+
+    public fn renderPassDrawIndexed(_ pass: WebGpuObject, indexCount: U32, instanceCount: U32, firstIndex: U32, baseVertex: I32, firstInstance: U32) {
+        record("RenderPassDrawIndexed", [Int(indexCount), Int(instanceCount), Int(firstIndex), Int(baseVertex), Int(firstInstance)])
+    }
+
+    public fn renderPassDrawIndexedIndirect(_ pass: WebGpuObject, _ arguments: WebGpuObject, offset: Int) {
+        record("RenderPassDrawIndexedIndirect", [Int(arguments.value), offset])
+    }
+
+    public fn renderPassPushDebugGroup(_ pass: WebGpuObject, _ name: String) {
+        record("RenderPassPushDebugGroup", [], name)
+    }
+
+    public fn renderPassPopDebugGroup(_ pass: WebGpuObject) {
+        record("RenderPassPopDebugGroup", [])
+    }
+
+    public fn renderPassInsertDebugMarker(_ pass: WebGpuObject, _ name: String) {
+        record("RenderPassInsertDebugMarker", [], name)
+    }
+
+    // Compute passes
+
+    public fn beginComputePass(_ encoder: WebGpuObject, label: String) -> WebGpuObject {
+        return make("BeginComputePass", [], label)
+    }
+
+    public fn endComputePass(_ pass: WebGpuObject) {
+        _ = live.remove(pass.value)
+        record("EndComputePass", [Int(pass.value)])
+    }
+
+    public fn computePassSetPipeline(_ pass: WebGpuObject, _ pipeline: WebGpuObject) {
+        record("ComputePassSetPipeline", [Int(pipeline.value)])
+    }
+
+    public fn computePassSetBindGroup(_ pass: WebGpuObject, group: U32, _ bindGroup: WebGpuObject, dynamicOffsets: U32[:]) {
+        record("ComputePassSetBindGroup", FakeWebGpuBinding.bindValues(group, bindGroup, dynamicOffsets))
+    }
+
+    public fn computePassDispatch(_ pass: WebGpuObject, groupsX: U32, groupsY: U32, groupsZ: U32) {
+        record("ComputePassDispatch", [Int(groupsX), Int(groupsY), Int(groupsZ)])
+    }
+
+    public fn computePassDispatchIndirect(_ pass: WebGpuObject, _ arguments: WebGpuObject, offset: Int) {
+        record("ComputePassDispatchIndirect", [Int(arguments.value), offset])
+    }
+
+    public fn computePassPushDebugGroup(_ pass: WebGpuObject, _ name: String) {
+        record("ComputePassPushDebugGroup", [], name)
+    }
+
+    public fn computePassPopDebugGroup(_ pass: WebGpuObject) {
+        record("ComputePassPopDebugGroup", [])
+    }
+
+    public fn computePassInsertDebugMarker(_ pass: WebGpuObject, _ name: String) {
+        record("ComputePassInsertDebugMarker", [], name)
+    }
+
+    // The surface
+
+    public fn configureSurface(_ configuration: WgpuSurfaceConfiguration) {
+        record("ConfigureSurface", [Int(configuration.format as U32), Int(configuration.usage as U64), configuration.width, configuration.height, Int(configuration.presentMode as U32), Int(configuration.alphaMode as U32)])
+    }
+
+    /// A new texture, as `SuccessOptimal` or `SuccessSuboptimal` when
+    /// `nextSurfaceStatus` is one of them; otherwise the status, recorded,
+    /// and no texture.
+    public fn acquireSurfaceTexture() -> (status: WgpuSurfaceStatus, texture: WebGpuObject) {
+        let status = nextSurfaceStatus
+        if status != .SuccessOptimal && status != .SuccessSuboptimal {
+            record("AcquireSurfaceTexture", [Int(status as U32)])
+            return (status: status, texture: WebGpuObject.null)
+        }
+
+        return (status: status, texture: make("AcquireSurfaceTexture", [], ""))
+    }
+
+    public fn presentSurface() {
+        record("PresentSurface", [])
+    }
+
+    public fn dispose() {
+        record("Dispose", [])
+    }
+
+    fn make(_ name: String, _ values: Int[:], _ label: String) -> WebGpuObject {
+        let handle = next
+        next += 1
+        _ = live.insert(handle)
+        recorded.append(WebGpuCall(name: name, values: values.toArray() as Int[], text: label))
+        return WebGpuObject(value: handle)
+    }
+
+    fn record(_ name: String, _ values: Int[:], _ text: String = "") {
+        recorded.append(WebGpuCall(name: name, values: values.toArray() as Int[], text: text))
+    }
+
+    static fn bindValues(_ group: U32, _ bindGroup: WebGpuObject, _ offsets: U32[:]) -> Int[>..] {
+        var values: Int[>..] = [Int(group), Int(bindGroup.value)]
+        for offset in offsets {
+            values.append(Int(offset))
+        }
+
+        return values
+    }
+}

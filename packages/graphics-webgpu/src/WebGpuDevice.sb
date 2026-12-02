@@ -1,0 +1,302 @@
+module Platform.Graphics.WebGPU
+
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Diagnostics
+
+/// `GraphicsDevice` on WebGPU, over a `WebGpuBinding`.
+///
+/// It makes no WebGPU call of its own: every one goes through the binding,
+/// which is wgpu-native on a desktop and, one day, `navigator.gpu` in a
+/// browser. So translation, validation, handle lifetime and command replay
+/// are written once and are the same on both, and all of it is tested
+/// against `FakeWebGpuBinding` on a machine with neither.
+///
+/// Every object is named by a handle into the device's tables. Destruction
+/// is deferred by `framesInFlight` frames, and WebGPU makes that easy rather
+/// than hard: releasing an object drops a reference, and the implementation
+/// keeps it alive until the work that names it is done, which is exactly the
+/// guarantee Vulkan does not give. The deferral stays anyway, because the
+/// interface's promise is stated in frames, and a backend that leaned on
+/// someone else's reference counting would be one binding from being wrong.
+/// Unlike Vulkan's there is no fence to wait on: beginning frame N says frame
+/// N − `framesInFlight` is done, and that is arithmetic on `frameCount`.
+///
+/// WebGPU has one queue, so `graphicsQueue`, `computeQueue` and
+/// `transferQueue` are one `WebGpuQueue`, and the features say no async
+/// compute or transfer. A command list records into a flat stream
+/// (`WebGpuCommand`), which the queue replays through one command encoder
+/// per submission. What WebGPU lacks is refused by name, and the features
+/// report it absent: query pools (timestamp queries are not plumbed yet),
+/// ray tracing, binding arrays, wireframe, multi-draw and count-buffer
+/// indirect draws, depth resolve.
+///
+/// ```sable
+/// // A frame that clears a texture, on whatever binding it is given.
+/// fn clear(through binding: any WebGpuBinding) throws(GraphicsError) {
+///     let device = WebGpuDevice(binding)
+///     let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColourTarget, name: "Target"))
+///     let view = try device.createTextureView(target)
+///     device.beginFrame()
+///     let commands = device.beginCommandList(.Graphics, name: "Clear")
+///     commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "Clear"))
+///     commands.endRenderPass()
+///     commands.finish()
+///     device.graphicsQueue.submit([commands])
+///     device.endFrame()
+///     device.dispose()
+/// }
+/// ```
+public final class WebGpuDevice: GraphicsDevice {
+    let binding: any WebGpuBinding
+    let logger: Logger?
+    let pushConstantSlotsPerFrame: Int
+    let state: Mutex<WebGpuDeviceState> = Mutex<WebGpuDeviceState>(WebGpuDeviceState())
+    let queue: WebGpuQueue
+
+    /// The entry point every module is compiled with: `main`.
+    ///
+    /// WGSL and SPIR-V entry points are named and WebGPU asks for the name,
+    /// where `createShader` takes bytecode and a stage and none. Raven emits
+    /// one entry point per stage per module and calls it `main`, as the
+    /// Vulkan backend assumes, so it is said once here.
+    public static let entryPoint: String = "main"
+
+    /// The GPU the device was made on, as far as the binding says.
+    public let adapter: any GraphicsAdapter
+
+    /// What the device can do: the binding's limits and features, in the
+    /// interface's terms (`WebGpuCapabilities.describe`).
+    public let features: GraphicsDeviceFeatures
+
+    /// The binding's limits, with the specification's floor where it
+    /// reported none (`WebGpuLimits.orGuaranteed`).
+    public let limits: WebGpuLimits
+
+    /// How many frames may be recorded before the first has finished.
+    public let framesInFlight: Int
+
+    /// A device over a binding, which it owns from now on: `dispose`
+    /// disposes it.
+    public init(_ binding: any WebGpuBinding, _ options: WebGpuDeviceOptions = WebGpuDeviceOptions()) {
+        self.binding = binding
+        logger = options.logger
+        pushConstantSlotsPerFrame = options.pushConstantSlotsPerFrame.max(other: 1)
+        framesInFlight = options.framesInFlight.max(other: 1)
+        limits = binding.limits.orGuaranteed()
+        let info = binding.adapterInfo
+        let described = WebGpuCapabilities.describe(binding.limits, adapter: info.kind) { binding.hasFeature($0) }
+        features = described
+        adapter = WebGpuAdapter(info, features: described)
+        queue = WebGpuQueue(.Graphics)
+        let frames = framesInFlight
+        state.withLock { (s: inout WebGpuDeviceState) in
+            for _ in 0..<frames {
+                s.retiring.append([])
+            }
+        }
+
+        queue.owner = self
+        if let log = options.logger {
+            let mode = binding.hasSurface ? "presenting" : "offscreen"
+            log.info("WebGPU device created on '\(info.name)' (\(info.kind), \(info.driverDescription)), \(mode).")
+        }
+    }
+
+    /// The queue: WebGPU's one.
+    public var graphicsQueue: any CommandSubmitter => queue
+
+    /// The graphics queue, which is the only one: WebGPU has no other, and
+    /// `features.hasAsyncCompute` says so.
+    public var computeQueue: any CommandSubmitter => queue
+
+    /// The graphics queue, which is the only one.
+    public var transferQueue: any CommandSubmitter => queue
+
+    /// How many frames have ended: within a frame, the frame before it.
+    public var frameCount: Int => state.withLock { $0.frame }
+
+    /// Whether a frame has begun and not ended.
+    public var isFrameOpen: Bool => state.withLock { $0.recording }
+
+    /// How many objects are alive, of every kind: what a test of a leak
+    /// counts, after stepping `framesInFlight` frames.
+    public var liveResourceCount: Int => state.withLock { $0.liveCount }
+
+    /// Begins a command list for a queue: any kind, since all three are one
+    /// queue, but only a graphics list may draw.
+    public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
+        precondition(!state.withLock { $0.disposed }, "The WebGPU device was used after it was disposed.")
+        return WebGpuCommandList(self, kind, name: name)
+    }
+
+    /// Begins a frame: releases what was destroyed `framesInFlight` frames
+    /// ago, points the push-constant ring at this frame's slice, and lets the
+    /// implementation run its callbacks.
+    public fn beginFrame() {
+        let frames = framesInFlight
+        let freed = state.withLock { (s: inout WebGpuDeviceState) -> PendingRelease[>..] in
+            precondition(!s.disposed, "The WebGPU device was used after it was disposed.")
+            let slot = s.frame % frames
+            var freed: PendingRelease[>..] = []
+            // Only once the slot has been round once. Beginning frame N means
+            // frame N - framesInFlight is done, but for the first
+            // framesInFlight frames there is no such frame, and draining the
+            // slot would free what was destroyed moments ago in this one.
+            if s.frame >= frames {
+                freed = s.retiring[slot]
+                s.retiring[slot] = []
+            }
+
+            if let ring = s.pushConstants {
+                ring.beginFrame(slot)
+            }
+
+            s.recording = true
+            return freed
+        }
+
+        release(freed)
+        binding.tick()
+    }
+
+    /// Ends the frame.
+    public fn endFrame() {
+        state.withLock { (s: inout WebGpuDeviceState) in
+            precondition(!s.disposed, "The WebGPU device was used after it was disposed.")
+            s.recording = false
+            s.frame += 1
+        }
+    }
+
+    /// Waits until the GPU has finished everything, where the binding can: a
+    /// browser cannot block its own event loop, and that is logged rather
+    /// than thrown, since what calls this (shutdown, a swapchain's resize) is
+    /// correct without the wait on WebGPU.
+    public fn waitIdle() {
+        if state.withLock({ $0.disposed }) {
+            return
+        }
+
+        if !binding.waitIdle() {
+            if let log = logger {
+                log.debug("waitIdle did nothing: this WebGPU binding cannot block on the queue.")
+            }
+        }
+    }
+
+    /// Waits for the GPU, releases everything made on the device, in
+    /// dependency order, and disposes the binding. A second call does
+    /// nothing.
+    public fn dispose() {
+        let already = state.withLock { (s: inout WebGpuDeviceState) -> Bool in
+            let was = s.disposed
+            s.disposed = true
+            return was
+        }
+
+        if already {
+            return
+        }
+
+        _ = binding.waitIdle()
+        var ring: PushConstantRing? = none
+        let everything = state.withLock { (s: inout WebGpuDeviceState) -> PendingRelease[>..] in
+            var all: PendingRelease[>..] = []
+            for frame in s.retiring {
+                all.append(contentsOf: frame)
+            }
+
+            s.retiring = []
+            all.append(contentsOf: WebGpuDevice.everythingIn(&s))
+            ring = s.pushConstants
+            s.pushConstants = none
+            return all
+        }
+
+        release(everything)
+        if let pushConstants = ring {
+            pushConstants.dispose()
+        }
+
+        binding.dispose()
+    }
+
+    // Every object in the tables, taken out of them: pipelines before
+    // layouts before what layouts name. WebGPU would take any order; this is
+    // the one a reader expects, and keeps a leak report readable.
+    static fn everythingIn(_ s: inout WebGpuDeviceState) -> PendingRelease[>..] {
+        var all: PendingRelease[>..] = []
+        for (_, pipeline) in s.pipelines {
+            all.append(PendingRelease(kind: pipeline.kind, handle: pipeline.handle))
+        }
+
+        for (_, descriptorSet) in s.sets {
+            all.append(PendingRelease(kind: .BindGroup, handle: descriptorSet.handle))
+        }
+
+        for (_, layout) in s.pipelineLayouts {
+            all.append(PendingRelease(kind: .PipelineLayout, handle: layout.handle))
+        }
+
+        for (_, layout) in s.setLayouts {
+            all.append(PendingRelease(kind: .BindGroupLayout, handle: layout.handle))
+        }
+
+        for (_, shader) in s.shaders {
+            all.append(PendingRelease(kind: .ShaderModule, handle: shader.handle))
+        }
+
+        for (_, sampler) in s.samplers {
+            all.append(PendingRelease(kind: .Sampler, handle: sampler.handle))
+        }
+
+        for (_, view) in s.views where view.owned {
+            all.append(PendingRelease(kind: .TextureView, handle: view.handle))
+        }
+
+        for (_, texture) in s.textures where texture.owned {
+            all.append(PendingRelease(kind: .Texture, handle: texture.handle))
+        }
+
+        for (_, buffer) in s.buffers {
+            all.append(PendingRelease(kind: .Buffer, handle: buffer.handle))
+        }
+
+        s.pipelines.removeAll()
+        s.sets.removeAll()
+        s.pipelineLayouts.removeAll()
+        s.setLayouts.removeAll()
+        s.shaders.removeAll()
+        s.samplers.removeAll()
+        s.views.removeAll()
+        s.textures.removeAll()
+        s.buffers.removeAll()
+        return all
+    }
+
+    // Keeps an object until the frame being recorded can no longer be on the
+    // GPU: called under the lock, with the object already out of its table.
+    fn retire(_ object: PendingRelease, _ s: inout WebGpuDeviceState) {
+        s.retiring[s.frame % framesInFlight].append(object)
+    }
+
+    // Releases objects whose frames are done; a null one (a bind group never
+    // made) is skipped.
+    fn release(_ objects: PendingRelease[:]) {
+        for object in objects where object.handle.isValid {
+            binding.release(object.kind, object.handle)
+        }
+    }
+
+    // The push-constant ring, made the first time it is wanted.
+    fn pushConstantRing(_ s: inout WebGpuDeviceState) -> PushConstantRing {
+        if let ring = s.pushConstants {
+            return ring
+        }
+
+        let made = PushConstantRing(binding, slotsPerFrame: pushConstantSlotsPerFrame, framesInFlight: framesInFlight)
+        s.pushConstants = made
+        return made
+    }
+}
