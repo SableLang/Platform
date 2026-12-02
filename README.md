@@ -25,6 +25,8 @@ tests: windows, events, input, displays, the clipboard, dialogs, appearance
 and the lifecycle, and the platform every test runs on. The rest of the
 interface package is seeded, and the other backends are empty packages or
 planned. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
+The workspace, and the graphics interface (`Platform.Graphics`), are in;
+the rest of the interface package and the backends are being ported. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
 work package by package, in the order it has to happen, and lists what is
 waiting on Sable.
 
@@ -33,7 +35,7 @@ waiting on Sable.
 | Package | Modules | What it is | Ported from | |
 |---|---|---|---|---|
 | `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
-| | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | seeded |
+| | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported, but for the swapchain's description (#4's `SurfaceHandle`) |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | index |
 | | `Platform.Audio` | an audio device and its streams | the seam under `Vixen.Audio` | index |
 | | `Platform.Xr` | an XR session, its views and swapchains | the engine-free part of `Vixen.Xr` | index |

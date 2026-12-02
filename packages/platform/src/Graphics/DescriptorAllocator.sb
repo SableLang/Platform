@@ -1,0 +1,215 @@
+module Platform.Graphics
+
+import Sable.Concurrency
+
+/// Descriptor sets that last one frame, written once each and shared by
+/// every pass that asks for the same thing.
+///
+/// A pass that reads a render graph's resource cannot own a set: the
+/// resource's handle does not exist until the graph is compiled, and next
+/// frame the same name may be other memory. So the set is written after the
+/// graph is resolved, and given up when the frame ends. Three things, in the
+/// order they matter:
+///
+/// - **Sets are recycled, not destroyed.** A retired set goes back to a free
+///   list kept by layout: resetting is cheap and allocating is not.
+/// - **The ring is `framesInFlight` deep, which is no tuning knob.** A set
+///   written for frame *f* is still read while the host records *f + 1*,
+///   and rewriting it earlier points a descriptor the GPU is reading at
+///   something else. `GraphicsDevice.beginFrame` waits for frame
+///   *f − framesInFlight*, so a ring of exactly that depth is enough.
+/// - **Identical writes within a frame give the same set.** The cache is
+///   kept by the layout and the exact writes, so every pass reading the same
+///   atlas and lights shares one set. So the set handed out may be shared:
+///   never write it yourself. The cache does not outlive the frame, on
+///   purpose, since its handles name transient memory the next frame's graph
+///   may give to something else.
+///
+/// It is safe to use from several threads. A call made out of order (after
+/// `dispose`, or in a frame `beginFrame` was not called for) traps.
+///
+/// ```sable
+/// // One frame's set for a pass that reads a uniform block.
+/// fn frameSet(_ device: any GraphicsDevice, _ sets: DescriptorAllocator, _ layout: DescriptorSetLayoutHandle, _ constants: BufferHandle) throws(GraphicsError) -> DescriptorSetHandle {
+///     device.beginFrame()
+///     sets.beginFrame()
+///     let first = try sets.allocate(layout, [DescriptorWrite.uniform(0, constants)])
+///     // The same writes in the same frame are the same set.
+///     let again = try sets.allocate(layout, [DescriptorWrite.uniform(0, constants)])
+///     assert(first == again)
+///     return first
+/// }
+/// ```
+public final class DescriptorAllocator {
+    let device: any GraphicsDevice
+    let name: String
+    let state: Mutex<AllocatorState>
+
+    /// How deep the ring is: the device's frames in flight, at least one.
+    public let framesInFlight: Int
+
+    /// An allocator for a device, named for the debugger: its sets are
+    /// `name.Set0`, `name.Set1`, …
+    public init(_ device: any GraphicsDevice, name: String = "Frame") {
+        self.device = device
+        self.name = name
+        framesInFlight = device.framesInFlight.max(other: 1)
+        var retiring: RetiredSet[>..][>..] = []
+        for _ in 0..<framesInFlight {
+            retiring.append([])
+        }
+
+        state = Mutex<AllocatorState>(AllocatorState(retiring: retiring, begun: device.frameCount))
+    }
+
+    /// How many sets it has made, over its life: the high-water mark of
+    /// distinct combinations per frame, times the ring.
+    public var setCount: Int => state.withLock { $0.created.count }
+
+    /// How many sets were written this frame.
+    public var writeCount: Int => state.withLock { $0.writeCount }
+
+    /// How many requests this frame were answered from the cache.
+    public var reuseCount: Int => state.withLock { $0.reuseCount }
+
+    /// Moves the ring on a frame: the sets of the frame `framesInFlight`
+    /// ago are free again, and the cache is emptied. Called once a frame,
+    /// after `GraphicsDevice.beginFrame` and before the frame's first
+    /// allocation.
+    public fn beginFrame() {
+        let frame = device.frameCount
+        state.withLock { (s: inout AllocatorState) in
+            precondition(!s.disposed, "the descriptor allocator '\(name)' was used after it was disposed")
+            s.begun = frame
+            s.slot = (s.slot + 1) % framesInFlight
+            s.recycle(s.slot)
+            s.cache = [:]
+            s.writeCount = 0
+            s.reuseCount = 0
+        }
+    }
+
+    /// A set of a layout with the writes in it: one made earlier this frame
+    /// with the same writes, or one written now. Throws
+    /// `GraphicsError.Invalid` for a null layout, and what the device throws.
+    /// Traps in a frame `beginFrame` was not called for: the cache would
+    /// then be handing out sets that name memory reused since.
+    public fn allocate(_ layout: DescriptorSetLayoutHandle, _ writes: DescriptorWrite[:]) throws(GraphicsError) -> DescriptorSetHandle {
+        if !layout.isValid {
+            throw .Invalid("A descriptor set cannot be allocated without a layout.")
+        }
+
+        let frame = device.frameCount
+        return try state.withLock { (s: inout AllocatorState) throws(GraphicsError) -> DescriptorSetHandle in
+            precondition(!s.disposed, "the descriptor allocator '\(name)' was used after it was disposed")
+            precondition(frame == s.begun, "The descriptor allocator '\(name)' was last told a frame began at device frame \(s.begun) and the device is now on \(frame), so nothing is calling beginFrame. Its cache names transient memory the frames since have been free to reuse. Call beginFrame once per frame, after GraphicsDevice.beginFrame and before the frame's first allocation.")
+            var copied: DescriptorWrite[>..] = []
+            for write in writes {
+                copied.append(write)
+            }
+
+            let key = SetKey(layout: layout, writes: copied)
+            if let cached = s.cache[key] {
+                s.reuseCount += 1
+                return cached
+            }
+
+            let made = try take(layout, &s)
+            try device.updateDescriptorSet(made, writes)
+            s.cache[key] = made
+            s.retiring[s.slot].append(RetiredSet(layout: layout, handle: made))
+            s.writeCount += 1
+            return made
+        }
+    }
+
+    /// Takes every set back at once: a resize, or a level torn down. A frame
+    /// boundary too, so the frame guard starts again from here.
+    public fn reset() {
+        let frame = device.frameCount
+        state.withLock { (s: inout AllocatorState) in
+            precondition(!s.disposed, "the descriptor allocator '\(name)' was used after it was disposed")
+            s.begun = frame
+            for index in 0..<s.retiring.count {
+                s.recycle(index)
+            }
+
+            s.cache = [:]
+            s.writeCount = 0
+            s.reuseCount = 0
+        }
+    }
+
+    /// Destroys every set it made. Called once; a second call does nothing.
+    public fn dispose() {
+        let sets = state.withLock { (s: inout AllocatorState) -> RetiredSet[>..] in
+            if s.disposed {
+                return []
+            }
+
+            s.disposed = true
+            let created = s.created
+            s.created = []
+            s.free = [:]
+            s.cache = [:]
+            for index in 0..<s.retiring.count {
+                s.retiring[index] = []
+            }
+
+            return created
+        }
+
+        for entry in sets {
+            device.destroy(entry.handle)
+        }
+    }
+
+    fn take(_ layout: DescriptorSetLayoutHandle, _ s: inout AllocatorState) throws(GraphicsError) -> DescriptorSetHandle {
+        if var pool = s.free[layout], !pool.isEmpty {
+            let reused = pool.removeLast()
+            s.free[layout] = pool
+            return reused
+        }
+
+        let made = try device.createDescriptorSet(layout, name: "\(name).Set\(s.created.count)")
+        s.created.append(RetiredSet(layout: layout, handle: made))
+        return made
+    }
+}
+
+// A set and the layout it was made of.
+struct RetiredSet: Sendable {
+    let layout: DescriptorSetLayoutHandle
+    let handle: DescriptorSetHandle
+}
+
+// What the cache is kept by: a layout and the exact writes.
+@derive(Equatable, Hashable)
+struct SetKey: Sendable {
+    let layout: DescriptorSetLayoutHandle
+    let writes: DescriptorWrite[>..]
+}
+
+// What the lock guards.
+struct AllocatorState: Sendable {
+    var free: [DescriptorSetLayoutHandle: DescriptorSetHandle[>..]] = [:]
+    var retiring: RetiredSet[>..][>..]
+    var created: RetiredSet[>..] = []
+    var cache: [SetKey: DescriptorSetHandle] = [:]
+    var slot: Int = 0
+    var disposed: Bool = false
+    var begun: Int
+    var writeCount: Int = 0
+    var reuseCount: Int = 0
+
+    // Puts a ring slot's sets back on their layouts' free lists.
+    mutating fn recycle(_ index: Int) {
+        for entry in retiring[index] {
+            var pool = free[entry.layout] ?? []
+            pool.append(entry.handle)
+            free[entry.layout] = pool
+        }
+
+        retiring[index] = []
+    }
+}

@@ -1,0 +1,257 @@
+module Platform.Graphics
+
+import Sable.Concurrency
+
+/// The set a shader indexes rather than a draw binds: one unbounded array
+/// of texture views, in a set of its own (`DescriptorSetSlot.Bindless`),
+/// bound once for the frame.
+///
+/// A draw stops carrying a descriptor set and carries a number, so two draws
+/// that differ only in their textures stop differing at all, and may share a
+/// pipeline, sort together and merge into one indirect command.
+///
+/// - **An index does not move.** It is written into data the host has given
+///   away (a material's record, a per-object block, a buffer the device
+///   filled), none of which can be found again to renumber. So the table is
+///   an allocator with a free list, never a compactor; the same view twice
+///   is the same index with a count behind it, and `capacity` is a real
+///   ceiling.
+/// - **A released index is retired, not reused.** A record written for frame
+///   *f* holds an index the GPU reads while the host records *f + 1*, so it
+///   goes into a ring `framesInFlight` deep. That makes `beginFrame`
+///   mandatory: forgetting it is not corruption but a high-water mark that
+///   walks up to `capacity` and then refuses.
+/// - **There is no emulated path.** A table faked as a bounded array is a
+///   different shader with a different limit; `isSupported(by:)` is the fork,
+///   and it belongs to the host.
+///
+/// It is safe to use from several threads. A call after `dispose` traps.
+///
+/// ```sable
+/// // A material's albedo, as the index its record carries.
+/// fn albedoIndex(_ device: any GraphicsDevice, _ albedo: TextureViewHandle) throws(GraphicsError) -> U32? {
+///     if !BindlessTable.isSupported(by: device) {
+///         return none
+///     }
+///     let table = try BindlessTable(device, capacity: BindlessTable.conventionalCapacity)
+///     let index = try table.add(albedo)
+///     assert(try table.add(albedo) == index)
+///     return index
+/// }
+/// ```
+public final class BindlessTable {
+    /// The capacity a host asks for when it has no better idea: a few
+    /// thousand textures, which every device with bindless offers.
+    public static let conventionalCapacity: Int = 4096
+
+    let device: any GraphicsDevice
+    let binding: U32
+    let kind: DescriptorKind
+    let fallback: TextureViewHandle
+    let state: Mutex<TableState>
+
+    /// The layout of the table's set.
+    public let layout: DescriptorSetLayoutHandle
+
+    /// The table's set, to bind at `DescriptorSetSlot.Bindless` (or the slot
+    /// it was given).
+    public let descriptorSet: DescriptorSetHandle
+
+    /// How many views it can hold at once.
+    public let capacity: Int
+
+    /// How deep the retirement ring is: the device's frames in flight, at
+    /// least one.
+    public let framesInFlight: Int
+
+    /// A table on a device, for the stages that index it.
+    ///
+    /// `capacity` 0 is the device's `maxBindlessDescriptors`. `kind` is
+    /// `SampledTexture` or `StorageTexture`. A released slot is rewritten to
+    /// `fallback` when one is given, so that a stale index reads something
+    /// harmless. Throws `GraphicsError.Unsupported` on a device without
+    /// bindless, and `GraphicsError.Invalid` for another kind or a capacity
+    /// beyond the device's.
+    public init(_ device: any GraphicsDevice, stages: ShaderStage = .Fragment, capacity: Int = 0, binding: U32 = 0, slot: DescriptorSetSlot = .Bindless, kind: DescriptorKind = .SampledTexture, fallback: TextureViewHandle = .null, name: String = "Bindless") throws(GraphicsError) {
+        if !BindlessTable.isSupported(by: device) {
+            throw .Unsupported("'\(name)' needs an unbounded descriptor array, which this device does not have — GraphicsDeviceFeatures.hasBindless is false. There is no emulated path; the non-bindless one binds a descriptor set per material instead.")
+        }
+
+        if kind != .SampledTexture && kind != .StorageTexture {
+            throw .Invalid("'\(name)' was asked for a table of \(kind). A table holds texture views, so it is one of the two texture kinds.")
+        }
+
+        let limit = device.features.maxBindlessDescriptors
+        if capacity < 0 || capacity > limit {
+            throw .Invalid("'\(name)' asked for \(capacity) slots; this device allows \(limit).")
+        }
+
+        self.device = device
+        self.binding = binding
+        self.kind = kind
+        self.fallback = fallback
+        self.capacity = capacity > 0 ? capacity : limit
+        framesInFlight = device.framesInFlight.max(other: 1)
+        var retiring: U32[>..][>..] = []
+        for _ in 0..<framesInFlight {
+            retiring.append([])
+        }
+
+        state = Mutex<TableState>(TableState(retiring: retiring))
+        // Count 0 makes it the unbounded binding rather than an array of
+        // one; the capacity beside it is how many descriptors that is.
+        layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: slot, bindings: [DescriptorBinding(binding: binding, kind: kind, stages: stages, count: 0)], name: name, bindlessCapacity: self.capacity))
+        descriptorSet = try device.createDescriptorSet(layout, name: name)
+    }
+
+    /// How many distinct views it holds.
+    public var count: Int => state.withLock { $0.live.count }
+
+    /// How many slots have ever been handed out: the next new index.
+    public var highWaterMark: Int => state.withLock { $0.next as Int }
+
+    /// How many descriptors it has written, over its life.
+    public var writeCount: Int => state.withLock { $0.writeCount }
+
+    /// Whether a device can hold a table: bindless, with room for at least
+    /// one descriptor.
+    public static fn isSupported(by device: any GraphicsDevice) -> Bool => device.features.hasBindless && device.features.maxBindlessDescriptors > 0
+
+    /// Moves the retirement ring on a frame: indices released
+    /// `framesInFlight` frames ago may be handed out again. Called once a
+    /// frame.
+    public fn beginFrame() {
+        state.withLock { (s: inout TableState) in
+            precondition(!s.disposed, "a bindless table was used after it was disposed")
+            s.slot = (s.slot + 1) % framesInFlight
+            for index in s.retiring[s.slot] {
+                s.free.append(index)
+            }
+
+            s.retiring[s.slot] = []
+        }
+    }
+
+    /// The index of a view, adding it if it is not there: the same view
+    /// twice is the same index, counted twice. Throws `GraphicsError.Invalid`
+    /// for a null view and `GraphicsError.Refused` when the table is full.
+    public fn add(_ view: TextureViewHandle) throws(GraphicsError) -> U32 {
+        if !view.isValid {
+            throw .Invalid("A bindless slot cannot hold a null view.")
+        }
+
+        return try state.withLock { (s: inout TableState) throws(GraphicsError) -> U32 in
+            precondition(!s.disposed, "a bindless table was used after it was disposed")
+            if let existing = s.live[view] {
+                s.live[view] = TableSlot(index: existing.index, references: existing.references + 1)
+                return existing.index
+            }
+
+            var index: U32 = 0
+            if !s.free.isEmpty {
+                index = s.free.removeLast()
+            } else {
+                if s.next >= U32(capacity) {
+                    throw .Refused("The bindless table is full at \(capacity) slots. Either the device's maxBindlessDescriptors is the ceiling, or views are being added and never released.")
+                }
+
+                index = s.next
+                s.next += 1
+            }
+
+            s.live[view] = TableSlot(index: index, references: 1)
+            try write(index, view, &s)
+            return index
+        }
+    }
+
+    /// The index a view holds, or none if it is not in the table.
+    public fn index(of view: TextureViewHandle) -> U32? => state.withLock { $0.live[view]?.index }
+
+    /// Releases one count of a view. True when that was its last, and its
+    /// index is retired; false while others still hold it, or when it was
+    /// not there.
+    public fn remove(_ view: TextureViewHandle) throws(GraphicsError) -> Bool {
+        return try state.withLock { (s: inout TableState) throws(GraphicsError) -> Bool in
+            precondition(!s.disposed, "a bindless table was used after it was disposed")
+            guard let existing = s.live[view] else {
+                return false
+            }
+
+            if existing.references > 1 {
+                s.live[view] = TableSlot(index: existing.index, references: existing.references - 1)
+                return false
+            }
+
+            s.live[view] = none
+            // Into the ring slot it is on now, so that it comes back the
+            // next time round: framesInFlight frames away, when the frame
+            // that could still read it has finished.
+            s.retiring[s.slot].append(existing.index)
+            if fallback.isValid {
+                try write(existing.index, fallback, &s)
+            }
+
+            return true
+        }
+    }
+
+    /// Forgets every view and every index at once: a level torn down.
+    public fn reset() {
+        state.withLock { (s: inout TableState) in
+            precondition(!s.disposed, "a bindless table was used after it was disposed")
+            s.live = [:]
+            s.free = []
+            s.next = 0
+            for index in 0..<s.retiring.count {
+                s.retiring[index] = []
+            }
+        }
+    }
+
+    /// Destroys the table's set and layout. Called once; a second call does
+    /// nothing.
+    public fn dispose() {
+        let first = state.withLock { (s: inout TableState) -> Bool in
+            if s.disposed {
+                return false
+            }
+
+            s.disposed = true
+            s.live = [:]
+            s.free = []
+            for index in 0..<s.retiring.count {
+                s.retiring[index] = []
+            }
+
+            return true
+        }
+
+        if first {
+            device.destroy(descriptorSet)
+            device.destroy(layout)
+        }
+    }
+
+    fn write(_ index: U32, _ view: TextureViewHandle, _ s: inout TableState) throws(GraphicsError) {
+        try device.updateDescriptorSet(descriptorSet, [DescriptorWrite(binding: binding, kind: kind, textureView: view, arrayIndex: index as Int)])
+        s.writeCount += 1
+    }
+}
+
+// The index a view holds, and how many hold it.
+struct TableSlot: Sendable {
+    let index: U32
+    let references: Int
+}
+
+// What the lock guards.
+struct TableState: Sendable {
+    var live: [TextureViewHandle: TableSlot] = [:]
+    var free: U32[>..] = []
+    var retiring: U32[>..][>..]
+    var next: U32 = 0
+    var slot: Int = 0
+    var disposed: Bool = false
+    var writeCount: Int = 0
+}
