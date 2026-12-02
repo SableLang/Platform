@@ -87,7 +87,9 @@ tools/each.sh test --doc
 ```
 
 `sable check` and `sable fmt` cover every member from the root; the tests
-are run member by member, which is what `tools/each.sh` does. A library
+are run member by member, which is what `tools/each.sh` does, because `sable
+test` at the root tests only the first member
+([Rikarin/Sable#488](https://github.com/Rikarin/Sable/issues/488)). A library
 package is run in three modes, which CI does: the default,
 `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
 
