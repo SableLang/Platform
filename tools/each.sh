@@ -7,9 +7,9 @@
 #     SABLE_GENERICS=unspecialised tools/each.sh test
 #     tools/each.sh test --doc
 #
-# It exists because 'sable test' at the workspace root tests the root, not
-# its members' tests/ (sable 0.6.0), while 'sable check' and 'sable fmt' do
-# cover every member. SABLE may name the sable to run (default: the one on
+# It exists because 'sable test' at the workspace root tests only the first
+# member and reports success (sable 0.6.0, Rikarin/Sable#488, SableLang/Platform#20),
+# while 'sable check' and 'sable fmt' do cover every member. SABLE may name the sable to run (default: the one on
 # the path).
 set -u
 
