@@ -1,0 +1,244 @@
+module DeviceQueuesTests
+
+// DeviceQueues (Platform.Graphics.RenderGraph), from
+// Vixen.Graphics.RenderGraph.Tests' TimelineSubmissionTests: segments that
+// wait on the GPU by timeline where every queue has one, and drain where
+// not, against the Null device's three timelines. Vixen's
+// InvalidOperationException for a wait nothing will signal is a trap.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Null.Testing
+import Platform.Graphics.RenderGraph
+
+fn timelineDevice(_ timelines: Bool = true) -> NullDevice {
+    var features = NullDevice.everything
+    features.hasTimelineSemaphores = timelines
+    return NullDevice(NullDeviceOptions(record: true, features: features))
+}
+
+fn recorded(_ device: NullDevice, _ kind: QueueKind = .Graphics) -> any CommandList {
+    let list = device.beginCommandList(kind, name: "work")
+    list.finish()
+    return list
+}
+
+fn count(_ device: NullDevice, _ kind: RecordedCommandKind) -> Int => device.recorder!.countOf(kind)
+
+// Every command but the submissions and the waits, as text: what the frame
+// asked the GPU to do, however it was ordered.
+fn work(_ device: NullDevice) -> String[>..] {
+    var done: String[>..] = []
+    for command in device.recorder!.all where command.kind != .Submit && command.kind != .WaitForPoint && command.kind != .QueueWaitIdle {
+        var unnumbered = command
+        unnumbered.sequence = 0
+        done.append(unnumbered.description)
+    }
+
+    return done
+}
+
+final class Ran {
+    var passes: String[>..] = []
+}
+
+fn build(_ graph: RenderGraph, _ ran: Ran) throws(RenderGraphError) {
+    let depth = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "depth"))
+    let clusters = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.Storage, .Sampled], name: "clusters"))
+    let output = try graph.importTexture(.null, view: .null, TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "output"), entry: .Undefined, exit: .Present)
+    try graph.addPass("prepass") { pass in
+        try pass.colourAttachment(depth)
+        pass.execute { _ in ran.passes.append("prepass") }
+    }
+
+    try graph.addPass("cluster") { pass in
+        pass.kind = .Compute
+        try pass.reads(depth)
+        try pass.writes(clusters)
+        pass.execute { context in
+            ran.passes.append("cluster")
+            context.commandList.dispatch(1)
+        }
+    }
+
+    try graph.addPass("shade") { pass in
+        try pass.reads(clusters)
+        try pass.colourAttachment(output)
+        pass.execute { _ in ran.passes.append("shade") }
+    }
+}
+
+fn asyncGraph(_ device: NullDevice, _ ran: Ran = Ran()) throws(RenderGraphError) -> RenderGraph {
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    try build(graph, ran)
+    try graph.compile()
+    require(graph.schedule!.isMultiQueue, "The frame under test did not reach a second queue.")
+    return graph
+}
+
+fn runAsyncFrame(_ device: NullDevice, _ queues: any RenderGraphQueues) throws(RenderGraphError) -> String[>..] {
+    let ran = Ran()
+    let graph = try asyncGraph(device, ran)
+    device.beginFrame()
+    try graph.execute(on: queues)
+    device.endFrame()
+    expect(ran.passes == ["prepass", "cluster", "shade"])
+    graph.disposePool()
+    return ran.passes
+}
+
+@test
+fn theNullDeviceOffersTimelinesOnEveryQueue() {
+    let device = timelineDevice()
+    expect(device.features.hasTimelineSemaphores)
+    expect(device.features.hasAsyncCompute)
+    expect(device.graphicsQueue.hasTimeline)
+    expect(device.computeQueue.hasTimeline)
+    expect(device.transferQueue.hasTimeline)
+}
+
+@test
+fn eachQueueCountsItsOwnSubmissions() {
+    let device = timelineDevice()
+    let first = device.graphicsQueue.submit([recorded(device)], waitingFor: [])
+    let second = device.graphicsQueue.submit([recorded(device)], waitingFor: [])
+    let other = device.computeQueue.submit([recorded(device, .Compute)], waitingFor: [])
+    expect(first == TimelinePoint(queue: .Graphics, value: 1))
+    expect(second == TimelinePoint(queue: .Graphics, value: 2))
+    // The compute queue is at 1, not 3: it has had one submission of its own.
+    expect(other == TimelinePoint(queue: .Compute, value: 1))
+}
+
+// On a real device this is a hang with no message.
+@test(traps: "has only issued 0")
+fn aPointNothingWillSignalIsRefused() {
+    let device = timelineDevice()
+    _ = device.graphicsQueue.submit([recorded(device)], waitingFor: [TimelinePoint(queue: .Compute, value: 7)])
+}
+
+@test
+fn aPointAQueueIssuedIsAccepted() {
+    let device = timelineDevice()
+    let produced = device.computeQueue.submit([recorded(device, .Compute)], waitingFor: [])
+    _ = device.graphicsQueue.submit([recorded(device)], waitingFor: [produced])
+    expect(count(device, .Submit) == 2)
+    let waits = device.recorder!.ofKind(.WaitForPoint)
+    require(waits.count == 1)
+    expect(waits[0].a == QueueKind.Compute as Int)
+    expect(waits[0].b == 1)
+}
+
+// ── The two paths, over one frame ───────────────────────────────────────
+
+@test
+fn theFastPathDrainsNoQueue() throws {
+    let device = timelineDevice()
+    let queues = DeviceQueues(device)
+    expect(queues.usesWaitValues)
+    _ = try runAsyncFrame(device, queues)
+    expect(count(device, .QueueWaitIdle) == 0)
+    expect(count(device, .WaitForPoint) > 0)
+}
+
+@test
+fn theFallbackDrainsAQueuePerEdge() throws {
+    let device = timelineDevice()
+    _ = try runAsyncFrame(device, SerialisedQueues(device))
+    expect(count(device, .QueueWaitIdle) > 0)
+    expect(count(device, .WaitForPoint) == 0)
+}
+
+@test
+fn bothPathsRecordTheSameFrame() throws {
+    let fast = timelineDevice()
+    let slow = timelineDevice()
+    let fastPasses = try runAsyncFrame(fast, DeviceQueues(fast))
+    let slowPasses = try runAsyncFrame(slow, SerialisedQueues(slow))
+    expect(slowPasses == fastPasses)
+    expect(work(slow) == work(fast))
+    // And the comparison is over something.
+    expect(!work(fast).isEmpty)
+}
+
+@test
+fn everyDeclaredEdgeBecomesExactlyOneWait() throws {
+    let device = timelineDevice()
+    let graph = try asyncGraph(device)
+    try graph.execute(on: DeviceQueues(device))
+    var declared = 0
+    for segment in graph.schedule!.segments {
+        declared += segment.waitsOn.count
+    }
+
+    expect(declared > 0, "The frame under test has no cross-queue edge to enforce.")
+    expect(count(device, .WaitForPoint) == declared)
+    graph.disposePool()
+}
+
+@test
+fn noSubmissionWaitsForOneThatHasNotHappened() throws {
+    let device = timelineDevice()
+    let graph = try asyncGraph(device)
+    try graph.execute(on: DeviceQueues(device))
+    var issued: [Int: Int] = [:]
+    for command in device.recorder!.all {
+        if command.kind == .WaitForPoint {
+            let have = issued[command.a] ?? 0
+            expect(command.b <= have, "waited for queue \(command.a) value \(command.b), only \(have) issued")
+        } else if command.kind == .Submit {
+            issued[command.a] = command.c
+        }
+    }
+
+    graph.disposePool()
+}
+
+@test
+fn aSingleQueueFrameSynchronisesNothing() throws {
+    let device = timelineDevice()
+    let graph = RenderGraph(device)
+    let ran = Ran()
+    try build(graph, ran)
+    device.beginFrame()
+    try graph.execute(on: DeviceQueues(device))
+    device.endFrame()
+    expect(graph.schedule!.segments.count == 1)
+    expect(ran.passes == ["prepass", "cluster", "shade"])
+    expect(count(device, .QueueWaitIdle) == 0)
+    expect(count(device, .WaitForPoint) == 0)
+    graph.disposePool()
+}
+
+@test
+fn aDeviceWithoutTimelinesFallsBackToDraining() throws {
+    let device = timelineDevice(false)
+    let queues = DeviceQueues(device)
+    expect(!queues.usesWaitValues)
+    _ = try runAsyncFrame(device, queues)
+    expect(count(device, .QueueWaitIdle) > 0)
+    expect(count(device, .WaitForPoint) == 0)
+}
+
+// The second frame's points are its own: the counters climbed rather than
+// restarting, so a wait naming a value of frame one would be met on arrival.
+@test
+fn aSecondFrameOnTheSameQueuesWaitsAsMuchAsTheFirst() throws {
+    let device = timelineDevice()
+    let queues = DeviceQueues(device)
+    let graph = try asyncGraph(device)
+    try graph.execute(on: queues)
+    let first = count(device, .WaitForPoint)
+    device.recorder!.clear()
+    let second = try asyncGraph(device)
+    try second.execute(on: queues)
+    expect(first > 0)
+    expect(count(device, .WaitForPoint) == first)
+    for command in device.recorder!.ofKind(.WaitForPoint) {
+        expect(command.b > 1)
+    }
+
+    graph.disposePool()
+    second.disposePool()
+}

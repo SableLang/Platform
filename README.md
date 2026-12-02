@@ -27,6 +27,7 @@ interface package is seeded, and the other backends are empty packages or
 planned. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
 The workspace, and the graphics interface (`Platform.Graphics`), are in;
 The workspace, the graphics interface (`Platform.Graphics`) and its Null backend are in;
+The workspace, the graphics interface (`Platform.Graphics`), its render graph and its Null backend are in;
 the rest of the interface package and the backends are being ported. [#1](https://github.com/SableLang/Platform/issues/1) tracks the
 work package by package, in the order it has to happen, and lists what is
 waiting on Sable.
@@ -37,7 +38,7 @@ waiting on Sable.
 |---|---|---|---|---|
 | `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
 | | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported, but for the swapchain's description (#4's `SurfaceHandle`) |
-| | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | index |
+| | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | ported |
 | | `Platform.Audio` | an audio device and its streams | the seam under `Vixen.Audio` | index |
 | | `Platform.Xr` | an XR session, its views and swapchains | the engine-free part of `Vixen.Xr` | index |
 | | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |

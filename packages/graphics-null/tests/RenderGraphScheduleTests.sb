@@ -1,0 +1,800 @@
+module RenderGraphScheduleTests
+
+// RenderGraphSchedule and the graph's queue scheduling
+// (Platform.Graphics.RenderGraph), from Vixen.Graphics.RenderGraph.Tests'
+// QueueSchedulingTests: which passes move to the compute queue, the
+// ownership handovers and the waits between segments, that the frame is
+// the same frame on one queue or two, and SerialisedQueues against a
+// device. Vixen's RenderGraphException is RenderGraphError.Graph, and its
+// IRenderGraphQueues is RenderGraphQueues.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Null.Testing
+import Platform.Graphics.RenderGraph
+
+// One segment as the graph handed it back, with the list it recorded.
+struct Recorded {
+    let segment: RenderGraphSegment
+    let list: TrackingCommandList
+}
+
+// Queues that keep each segment's list rather than submitting it.
+final class RecordingQueues: RenderGraphQueues {
+    var recorded: Recorded[>..] = []
+    var pending: TrackingCommandList[>..] = []
+
+    fn begin(_ segment: RenderGraphSegment) -> any CommandList {
+        let list = TrackingCommandList(segment.queue)
+        pending.append(list)
+        return list
+    }
+
+    fn submit(_ segment: RenderGraphSegment, _ list: any CommandList) {
+        expect(!list.isRecorded, "The graph finished a list the queues had not taken back yet.")
+        list.finish()
+        recorded.append(Recorded(segment: segment, list: pending[pending.count - 1]))
+    }
+
+    // Every barrier of every segment, in order.
+    var barriers: ObservedBarrier[>..] {
+        get {
+            var all: ObservedBarrier[>..] = []
+            for entry in recorded {
+                for barrier in entry.list.barriers {
+                    all.append(barrier)
+                }
+            }
+
+            return all
+        }
+    }
+}
+
+// Queues that hand every segment a graphics list.
+final class WrongQueues: RenderGraphQueues {
+    fn begin(_ segment: RenderGraphSegment) -> any CommandList => TrackingCommandList()
+
+    fn submit(_ segment: RenderGraphSegment, _ list: any CommandList) {
+        list.finish()
+    }
+}
+
+fn target(_ name: String, _ size: Int = 64) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.ColourTarget, .Sampled], name: name)
+
+fn storage(_ name: String, _ size: Int = 64) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.Storage, .Sampled], name: name)
+
+fn recordingDevice() -> NullDevice => NullDevice(NullDeviceOptions(record: true))
+
+// A depth prepass, a compute pass that reads it and produces clusters, and
+// a shading pass that reads those into an import.
+final class Ran {
+    var passes: String[>..] = []
+}
+
+fn build(_ graph: RenderGraph, _ imported: TextureHandle, _ ran: Ran) throws(RenderGraphError) {
+    let depth = try graph.createTexture(target("depth"))
+    let clusters = try graph.createTexture(storage("clusters"))
+    let output = try graph.importTexture(imported, view: .null, target("output"), entry: .Undefined, exit: .Present)
+    try graph.addPass("prepass") { pass in
+        try pass.colourAttachment(depth)
+        pass.execute { _ in ran.passes.append("prepass") }
+    }
+
+    try graph.addPass("cluster") { pass in
+        pass.kind = .Compute
+        try pass.reads(depth)
+        try pass.writes(clusters)
+        pass.execute { _ in ran.passes.append("cluster") }
+    }
+
+    try graph.addPass("shade") { pass in
+        try pass.reads(clusters)
+        try pass.colourAttachment(output)
+        pass.execute { _ in ran.passes.append("shade") }
+    }
+}
+
+fn built(_ device: NullDevice, _ scheduling: QueueScheduling = .Single) throws(RenderGraphError) -> RenderGraph {
+    let graph = RenderGraph(device)
+    graph.scheduling = scheduling
+    try build(graph, .null, Ran())
+    return graph
+}
+
+fn segmentsAre(_ waits: RenderGraphSegment[>..], _ expected: RenderGraphSegment...) -> Bool {
+    if waits.count != expected.count {
+        return false
+    }
+
+    for index in 0..<waits.count where waits[index] !== expected[index] {
+        return false
+    }
+
+    return true
+}
+
+// ── The assignment ──────────────────────────────────────────────────────
+
+@test
+fn schedulingIsSingleQueueUnlessAskedFor() throws {
+    let device = recordingDevice()
+    let graph = try built(device)
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(graph.scheduling == .Single)
+    expect(!schedule.isMultiQueue)
+    expect(schedule.segments.count == 1)
+    expect(schedule.queue(of: 1) == .Graphics)
+    graph.disposePool()
+}
+
+@test
+fn aComputePassIsHoistedOntoTheComputeQueue() throws {
+    let device = recordingDevice()
+    let graph = try built(device, .Async)
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(schedule.isMultiQueue)
+    expect(schedule.queue(of: 0) == .Graphics)
+    expect(schedule.queue(of: 1) == .Compute)
+    expect(schedule.queue(of: 2) == .Graphics)
+    expect(schedule.segments.count == 3)
+    graph.disposePool()
+}
+
+@test
+fn aDeviceWithOneQueueIgnoresTheRequest() throws {
+    let single = NullDevice(NullDeviceOptions(features: GraphicsDeviceFeatures.minimum))
+    let graph = try built(single, .Async)
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(!single.features.hasAsyncCompute)
+    expect(!schedule.isMultiQueue)
+    expect(schedule.queue(of: 1) == .Graphics)
+    expect(schedule.ownershipTransferCount == 0)
+    graph.disposePool()
+}
+
+@test
+fn aPassWithAttachmentsIsNotHoistedHoweverItIsMarked() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let output = try graph.createTexture(target("output"))
+    try graph.addPass("confused") { pass in
+        pass.kind = .Compute
+        try pass.colourAttachment(output)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(schedule.queue(of: 0) == .Graphics)
+    expect(!schedule.isMultiQueue)
+}
+
+@test
+fn aTransferPassIsNotHoisted() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let buffer = try graph.createBuffer(BufferDescription(size: 1024, usage: .Storage, name: "staged"))
+    try graph.addPass("upload") { pass in
+        pass.kind = .Transfer
+        try pass.writes(buffer, state: .CopyDestination)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    expect(require(graph.schedule).queue(of: 0) == .Graphics)
+}
+
+// A chain of six storage steps fed by an upload: on one queue, two
+// textures for the six links plus the uniform buffer, both ways.
+fn physicalForCopiedChain(_ scheduling: QueueScheduling) throws(RenderGraphError) -> Int {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = scheduling
+    let uniforms = try graph.createBuffer(BufferDescription(size: 4096, usage: [.Uniform, .CopyDestination], name: "uniforms"))
+    try graph.addPass("upload") { pass in
+        pass.kind = .Transfer
+        try pass.writes(uniforms, state: .CopyDestination)
+        pass.execute { _ in }
+    }
+
+    var previous = try graph.createTexture(storage("step 0", 256))
+    let firstStep = previous
+    try graph.addPass("step 0") { pass in
+        try pass.reads(uniforms, state: .UniformRead)
+        try pass.writes(firstStep)
+        pass.execute { _ in }
+    }
+
+    for index in 1..<6 {
+        let next = try graph.createTexture(storage("step \(index)", 256))
+        let source = previous
+        try graph.addPass("step \(index)") { pass in
+            try pass.reads(source)
+            try pass.writes(next)
+            pass.sideEffect()
+            pass.execute { _ in }
+        }
+
+        previous = next
+    }
+
+    // One queue, so one list is enough: a hoisted copy would throw here.
+    try graph.execute(TrackingCommandList())
+    let schedule = require(graph.schedule)
+    expect(!schedule.isMultiQueue)
+    expect(schedule.queue(of: 0) == .Graphics)
+    let count = graph.pool.count
+    graph.disposePool()
+    return count
+}
+
+@test
+fn aCopyDoesNotCostTheFrameItsTransientAliasing() throws {
+    expect(try physicalForCopiedChain(.Single) == 3)
+    expect(try physicalForCopiedChain(.Async) == 3)
+}
+
+// A reduction into something the graph cannot see (HiZRenderer, exactly):
+// nothing to hand over, so nothing gained by moving it.
+@test
+fn aComputePassThatDeclaresNoWriteIsNotHoisted() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let depth = try graph.createTexture(target("depth"))
+    try graph.addPass("prepass") { pass in
+        try pass.colourAttachment(depth)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("reduce") { pass in
+        pass.kind = .Compute
+        try pass.reads(depth)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(schedule.queue(of: 1) == .Graphics)
+    expect(!schedule.isMultiQueue)
+    expect(schedule.segments.count == 1)
+}
+
+@test
+fn theSamePassWithItsProductionDeclaredIsHoisted() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let depth = try graph.createTexture(target("depth"))
+    let pyramid = try graph.createTexture(storage("pyramid"))
+    try graph.addPass("prepass") { pass in
+        try pass.colourAttachment(depth)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("reduce") { pass in
+        pass.kind = .Compute
+        try pass.reads(depth)
+        try pass.writes(pyramid)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(schedule.queue(of: 1) == .Compute)
+    expect(schedule.isMultiQueue)
+}
+
+@test
+fn aCulledComputePassCreatesNoSegment() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let wasted = try graph.createTexture(storage("wasted"))
+    let kept = try graph.createTexture(target("kept"))
+    try graph.addPass("nobody wants this") { pass in
+        pass.kind = .Compute
+        try pass.writes(wasted)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("kept") { pass in
+        try pass.colourAttachment(kept)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    expect(graph.survivingPassCount == 1)
+    expect(!schedule.isMultiQueue)
+    expect(schedule.segments.count == 1)
+}
+
+// ── The handover ────────────────────────────────────────────────────────
+
+// A release with no acquire, or the reverse, is undefined behaviour.
+@test
+fn everyOwnershipTransferIsRecordedOnBothQueues() throws {
+    let graph = try built(recordingDevice(), .Async)
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    var transfers: ObservedBarrier[>..] = []
+    for barrier in queues.barriers where barrier.transfersOwnership {
+        transfers.append(barrier)
+    }
+
+    expect(!transfers.isEmpty)
+    for transfer in transfers {
+        var sides: QueueKind[>..] = []
+        for other in transfers where other.texture == transfer.texture && other.buffer == transfer.buffer && other.before == transfer.before && other.after == transfer.after && other.sourceQueue == transfer.sourceQueue && other.destinationQueue == transfer.destinationQueue {
+            if !sides.contains(other.recordedOn) {
+                sides.append(other.recordedOn)
+            }
+        }
+
+        let both = sides.count == 2 && sides.contains(transfer.sourceQueue) && sides.contains(transfer.destinationQueue)
+        expect(both, "A transfer from \(transfer.sourceQueue) to \(transfer.destinationQueue) was recorded only on \(sides.count) queue(s).")
+    }
+}
+
+// ── The sharing mode ────────────────────────────────────────────────────
+
+// A depth the compute queue reads, and the shading pass too when bothRead;
+// a clusters buffer (a buffer, so a recorded barrier says which resource it
+// named) the compute queue writes and the shading pass reads.
+fn twoReaders(_ bothRead: Bool) throws(RenderGraphError) -> RenderGraph {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let depth = try graph.createTexture(target("depth"))
+    let clusters = try graph.createBuffer(BufferDescription(size: 4096, usage: .Storage, name: "clusters"))
+    let output = try graph.createTexture(target("output"))
+    try graph.addPass("prepass") { pass in
+        try pass.colourAttachment(depth)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("cluster") { pass in
+        pass.kind = .Compute
+        try pass.reads(depth)
+        try pass.writes(clusters)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("shade") { pass in
+        if bothRead {
+            try pass.reads(depth)
+        }
+
+        try pass.reads(clusters)
+        try pass.colourAttachment(output)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    return graph
+}
+
+fn anyTransfer(_ queues: RecordingQueues, ofTexture: Bool) -> Bool {
+    for barrier in queues.barriers where barrier.transfersOwnership {
+        if ofTexture ? barrier.texture.isValid : barrier.buffer.isValid {
+            return true
+        }
+    }
+
+    return false
+}
+
+// Read by both queues and written by neither after the prepass, the depth
+// is made concurrent and never handed over; the clusters buffer is the
+// frame's one real handover.
+@test
+fn twoQueuesReadingOneResourceDoNotHandItOver() throws {
+    let graph = try twoReaders(true)
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    expect(!anyTransfer(queues, ofTexture: true))
+    expect(require(graph.schedule).ownershipTransferCount == 1)
+}
+
+@test
+fn oneReaderPerQueueStillHandsTheTextureOver() throws {
+    let graph = try twoReaders(false)
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    expect(anyTransfer(queues, ofTexture: true))
+    expect(require(graph.schedule).ownershipTransferCount == 2)
+}
+
+@test
+fn aResourceOneQueueWritesIsStillHandedOver() throws {
+    let graph = try twoReaders(true)
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    expect(anyTransfer(queues, ofTexture: false))
+}
+
+@test
+fn noTransferIsRecordedOnAThirdQueue() throws {
+    let graph = try built(recordingDevice(), .Async)
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    for barrier in queues.barriers where barrier.transfersOwnership {
+        expect(barrier.recordedOn == barrier.sourceQueue || barrier.recordedOn == barrier.destinationQueue, "A \(barrier.sourceQueue)→\(barrier.destinationQueue) transfer was recorded on a \(barrier.recordedOn) list.")
+    }
+}
+
+@test
+fn aSingleQueueFrameNamesNoQueues() throws {
+    let graph = try built(recordingDevice())
+    let list = TrackingCommandList()
+    try graph.execute(list)
+    for barrier in list.barriers {
+        expect(!barrier.transfersOwnership)
+    }
+
+    expect(require(graph.schedule).ownershipTransferCount == 0)
+}
+
+@test
+fn importsAreHandedBackToTheGraphicsQueue() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let imported = try graph.importTexture(.null, view: .null, storage("history"), entry: .ShaderRead, exit: .ShaderRead)
+    try graph.addPass("simulate") { pass in
+        pass.kind = .Compute
+        try pass.writes(imported)
+        pass.execute { _ in }
+    }
+
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    // The last segment is a graphics one that exists only to take it back.
+    require(!queues.recorded.isEmpty)
+    let last = queues.recorded[queues.recorded.count - 1]
+    expect(last.segment.queue == .Graphics)
+    expect(last.segment.isEmpty)
+    var acquires: ObservedBarrier[>..] = []
+    for barrier in last.list.barriers where barrier.transfersOwnership {
+        acquires.append(barrier)
+    }
+
+    require(acquires.count == 1)
+    expect(acquires[0].sourceQueue == .Compute)
+    expect(acquires[0].destinationQueue == .Graphics)
+}
+
+// The owner had it on graphics; a frame that begins on compute still has
+// to take it from there.
+@test
+fn aFrameThatOpensWithComputeStillReleasesItsImportsFromGraphics() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let imported = try graph.importTexture(.null, view: .null, storage("history"), entry: .ShaderRead, exit: .ShaderRead)
+    try graph.addPass("simulate") { pass in
+        pass.kind = .Compute
+        try pass.reads(imported)
+        try pass.writes(imported)
+        pass.execute { _ in }
+    }
+
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    require(queues.recorded.count >= 2)
+    let opening = queues.recorded[0]
+    expect(opening.segment.queue == .Graphics)
+    expect(opening.segment.isEmpty)
+    var releases: ObservedBarrier[>..] = []
+    for barrier in opening.list.barriers where barrier.transfersOwnership {
+        releases.append(barrier)
+    }
+
+    require(releases.count == 1)
+    expect(releases[0].sourceQueue == .Graphics)
+    expect(releases[0].destinationQueue == .Compute)
+    // And the compute segment waits for it rather than starting alongside.
+    expect(segmentsAre(queues.recorded[1].segment.waitsOn, opening.segment))
+}
+
+@test
+fn aFrameWithNoImportsGetsNoEmptySegments() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let clusters = try graph.createTexture(storage("clusters"))
+    try graph.addPass("cluster") { pass in
+        pass.kind = .Compute
+        try pass.writes(clusters)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    require(schedule.segments.count == 1)
+    expect(!schedule.segments[0].isEmpty)
+    expect(schedule.segments[0].queue == .Compute)
+}
+
+// ── The ordering ────────────────────────────────────────────────────────
+
+@test
+fn crossQueueDependenciesBecomeWaits() throws {
+    let graph = try built(recordingDevice(), .Async)
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    require(schedule.segments.count == 3)
+    let compute = schedule.segments[1]
+    let shade = schedule.segments[2]
+    expect(segmentsAre(compute.waitsOn, schedule.segments[0]))
+    expect(segmentsAre(shade.waitsOn, compute))
+}
+
+@test
+fn waitsAreTransitivelyReduced() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let first = try graph.createTexture(storage("first"))
+    let second = try graph.createTexture(storage("second"))
+    let output = try graph.createTexture(target("output"))
+    try graph.addPass("seed") { pass in
+        try pass.writes(first, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("compute a") { pass in
+        pass.kind = .Compute
+        try pass.reads(first)
+        try pass.writes(second)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("draw") { pass in
+        // Reads both, so the naive answer is two waits; the one on the
+        // graphics segment before is already implied.
+        try pass.reads(first)
+        try pass.reads(second)
+        try pass.colourAttachment(output)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    require(schedule.segments.count == 3)
+    expect(segmentsAre(schedule.segments[2].waitsOn, schedule.segments[1]))
+}
+
+@test
+fn sameQueueSegmentsDoNotWaitOnEachOther() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let shared = try graph.createTexture(target("shared"))
+    let aside = try graph.createTexture(storage("aside"))
+    let output = try graph.createTexture(target("output"))
+    try graph.addPass("produce") { pass in
+        try pass.writes(shared, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("unrelated compute") { pass in
+        pass.kind = .Compute
+        try pass.writes(aside)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("consume") { pass in
+        try pass.reads(shared)
+        try pass.colourAttachment(output)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let schedule = require(graph.schedule)
+    require(schedule.segments.count == 3)
+    expect(schedule.segments[2].waitsOn.isEmpty)
+    for segment in schedule.segments {
+        for producer in segment.waitsOn {
+            expect(producer.queue != segment.queue)
+        }
+    }
+}
+
+// ── The frame is the same frame ─────────────────────────────────────────
+
+@test
+fn theSameFrameScheduledBothWaysRunsTheSamePassesInTheSameOrder() throws {
+    let device = recordingDevice()
+    let single = Ran()
+    let singleGraph = RenderGraph(device)
+    try build(singleGraph, .null, single)
+    try singleGraph.execute(TrackingCommandList())
+
+    let hoisted = Ran()
+    let asyncGraph = RenderGraph(device)
+    asyncGraph.scheduling = .Async
+    try build(asyncGraph, .null, hoisted)
+    try asyncGraph.execute(on: RecordingQueues())
+
+    expect(single.passes == ["prepass", "cluster", "shade"])
+    expect(hoisted.passes == single.passes)
+}
+
+fn renderPasses(_ scheduling: QueueScheduling) throws(RenderGraphError) -> String[>..] {
+    let graph = try built(recordingDevice(), scheduling)
+    var names: String[>..] = []
+    if scheduling == .Single {
+        let list = TrackingCommandList()
+        try graph.execute(list)
+        for pass in list.passes {
+            names.append(pass.name)
+        }
+
+        return names
+    }
+
+    let queues = RecordingQueues()
+    try graph.execute(on: queues)
+    for entry in queues.recorded {
+        for pass in entry.list.passes {
+            names.append(pass.name)
+        }
+    }
+
+    return names
+}
+
+@test
+fn theSameFrameScheduledBothWaysBeginsTheSameRenderPasses() throws {
+    expect(try renderPasses(.Single) == renderPasses(.Async))
+}
+
+// The transitions as "before→after", in order.
+fn transitions(_ barriers: ObservedBarrier[>..]) -> String[>..] {
+    var made: String[>..] = []
+    for barrier in barriers {
+        made.append("\(barrier.before)→\(barrier.after)")
+    }
+
+    return made
+}
+
+@test
+fn theSameFrameScheduledBothWaysMakesTheSameTransitions() throws {
+    let singleGraph = try built(recordingDevice())
+    let list = TrackingCommandList()
+    try singleGraph.execute(list)
+    let single = transitions(list.barriers)
+
+    let asyncGraph = try built(recordingDevice(), .Async)
+    let queues = RecordingQueues()
+    try asyncGraph.execute(on: queues)
+    // The releases are the extra half of each handover, and the same
+    // transition again.
+    var acquired: ObservedBarrier[>..] = []
+    for barrier in queues.barriers where !barrier.transfersOwnership || barrier.recordedOn == barrier.destinationQueue {
+        acquired.append(barrier)
+    }
+
+    expect(single == transitions(acquired))
+}
+
+@test
+fn theGraphvizDumpShowsTheSegmentsAndTheirWaits() throws {
+    let graph = try built(recordingDevice(), .Async)
+    let dot = try graph.graphviz()
+    expect(dot.contains("subgraph cluster_s0"))
+    expect(dot.contains("label=\"segment 1 (Compute)\""))
+    expect(dot.contains("label=\"waits\""))
+}
+
+@test
+fn aSingleQueueDumpMentionsNoSegments() throws {
+    let graph = try built(recordingDevice())
+    let dot = try graph.graphviz()
+    expect(!dot.contains("subgraph"))
+    expect(!dot.contains("waits"))
+}
+
+// ── What it refuses ─────────────────────────────────────────────────────
+
+// Vixen's message named IRenderGraphQueues; Sable's names execute(on:).
+@test
+fn aMultiQueueScheduleRefusesASingleCommandList() throws {
+    let graph = try built(recordingDevice(), .Async)
+    let failure = expectThrows(RenderGraphError.self) { try graph.execute(TrackingCommandList()) }
+    expect((failure?.message ?? "").contains("execute(on:)"))
+}
+
+@test
+fn aListForTheWrongQueueIsRefused() throws {
+    let graph = try built(recordingDevice(), .Async)
+    let failure = expectThrows(RenderGraphError.self) { try graph.execute(on: WrongQueues()) }
+    expect((failure?.message ?? "").contains("command list"))
+}
+
+// Three storage textures of one description in a chain, the shape aliasing
+// exists for: one queue gives it two physical textures, two queues three,
+// since passes on two queues overlap.
+fn physicalForChain(_ scheduling: QueueScheduling) throws(RenderGraphError) -> Int {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = scheduling
+    let first = try graph.createTexture(storage("first"))
+    let second = try graph.createTexture(storage("second"))
+    let third = try graph.createTexture(storage("third"))
+    try graph.addPass("seed") { pass in
+        try pass.writes(first)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("first to second") { pass in
+        pass.kind = .Compute
+        try pass.reads(first)
+        try pass.writes(second)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("second to third") { pass in
+        try pass.reads(second)
+        try pass.writes(third)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    if scheduling == .Single {
+        try graph.execute(TrackingCommandList())
+    } else {
+        try graph.execute(on: RecordingQueues())
+    }
+
+    let count = graph.pool.count
+    graph.disposePool()
+    return count
+}
+
+@test
+fn aMultiQueueFrameDoesNotAliasTransients() throws {
+    expect(try physicalForChain(.Single) == 2)
+    expect(try physicalForChain(.Async) == 3)
+}
+
+// ── Against a device (SerialisedQueues) ─────────────────────────────────
+
+@test
+fn aSerialisedFrameRunsThroughTheDevicesOwnQueues() throws {
+    let device = recordingDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let ran = Ran()
+    try build(graph, .null, ran)
+    device.beginFrame()
+    try graph.execute(on: SerialisedQueues(device))
+    device.endFrame()
+    expect(ran.passes == ["prepass", "cluster", "shade"])
+    // Two render passes begun, the prepass and the shade; the dispatch
+    // pass between them went onto a list of its own without one.
+    let log = try device.log()
+    expect(log.countOf(.BeginRenderPass) == 2)
+    expect(log.countOf(.Barrier) > 0)
+    graph.disposePool()
+}
+
+@test
+fn serialisedQueuesAlsoRunsASingleQueueFrame() throws {
+    let device = recordingDevice()
+    let graph = RenderGraph(device)
+    let ran = Ran()
+    try build(graph, .null, ran)
+    device.beginFrame()
+    try graph.execute(on: SerialisedQueues(device))
+    device.endFrame()
+    expect(ran.passes == ["prepass", "cluster", "shade"])
+    expect(require(graph.schedule).segments.count == 1)
+    graph.disposePool()
+}

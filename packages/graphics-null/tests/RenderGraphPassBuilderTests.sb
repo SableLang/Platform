@@ -1,0 +1,406 @@
+module RenderGraphPassBuilderTests
+
+// RenderGraphPassBuilder (Platform.Graphics.RenderGraph), from
+// Vixen.Graphics.RenderGraph.Tests' ResolveAttachmentTests and
+// DepthResolveTests: what a resolved colour or depth attachment reaches the
+// backend as, and the resolves it refuses. Vixen's RenderGraphException is
+// RenderGraphError.Graph.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Null.Testing
+import Platform.Graphics.RenderGraph
+
+final class Frame {
+    let device: NullDevice
+    let pool: TransientResourcePool
+    let graph: RenderGraph
+
+    init() {
+        device = NullDevice(NullDeviceOptions(record: true))
+        pool = TransientResourcePool(device)
+        graph = RenderGraph(device, pool: pool)
+    }
+}
+
+fn multisampled(_ name: String, _ samples: Int = 4, _ size: Int = 64) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: .ColourTarget, sampleCount: samples, name: name)
+
+fn single(_ name: String, _ size: Int = 64) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.ColourTarget, .Sampled], name: name)
+
+fn multisampledDepth(_ name: String, _ samples: Int = 4, _ size: Int = 64) -> TextureDescription => TextureDescription(format: .Depth32Float, width: size, height: size, usage: .DepthStencilTarget, sampleCount: samples, name: name)
+
+fn singleDepth(_ name: String, _ size: Int = 64) -> TextureDescription => TextureDescription(format: .Depth32Float, width: size, height: size, usage: [.DepthStencilTarget, .Sampled], name: name)
+
+fn named(_ list: TrackingCommandList, _ name: String) -> ObservedPass[>..] {
+    var found: ObservedPass[>..] = []
+    for pass in list.passes where pass.name == name {
+        found.append(pass)
+    }
+
+    return found
+}
+
+// A pass that reads a resolve target, so that the pass filling it is kept.
+fn reading(_ graph: RenderGraph, _ resolved: GraphTexture, _ name: String = "read") throws(RenderGraphError) {
+    try graph.addPass(name) { pass in
+        try pass.reads(resolved)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+}
+
+// ── Colour resolves (ResolveAttachmentTests) ────────────────────────────
+
+@test
+fn aResolvedAttachmentStoresAResolveAndCarriesTheView() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(samples, resolve: resolved)
+        pass.execute { context in context.commandList.draw(3) }
+    }
+
+    // Somebody has to read the resolve, or the whole thing is culled.
+    try reading(f.graph, resolved, "present")
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let drawn = named(list, "draw")
+    require(drawn.count == 1)
+    require(drawn[0].colour.count == 1)
+    let attachment = drawn[0].colour[0]
+    expect(attachment.store == .Resolve)
+    expect(attachment.resolveView.isValid, "The resolve target's view never reached the backend.")
+    expect(attachment.view != attachment.resolveView)
+}
+
+@test
+fn theResolveWinsOverTheStoreTheGraphWouldHaveDerived() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(samples, resolve: resolved)
+        pass.execute { _ in }
+    }
+
+    try reading(f.graph, resolved)
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let drawn = named(list, "draw")
+    require(drawn.count == 1 && drawn[0].colour.count == 1)
+    expect(drawn[0].colour[0].store == .Resolve)
+}
+
+@test
+fn theResolveTargetIsAProducerAndKeepsItsPassAlive() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    var ran = false
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(samples, resolve: resolved)
+        pass.execute { _ in ran = true }
+    }
+
+    try reading(f.graph, resolved)
+    try f.graph.execute(TrackingCommandList())
+    expect(ran, "The pass that filled the resolve was culled for writing nothing anybody wanted.")
+    expect(f.graph.survivingPassCount == 2)
+}
+
+// A resolve destination is written by the render pass, not by a transfer,
+// so it moves to ColourTarget and not CopyDestination.
+@test
+fn theResolveTargetIsTransitionedForTheWrite() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(samples, resolve: resolved)
+        pass.execute { _ in }
+    }
+
+    try reading(f.graph, resolved)
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    var written: TextureHandle[>..] = []
+    var sampled = false
+    for barrier in list.barriers {
+        if barrier.after == .ColourTarget && !written.contains(barrier.texture) {
+            written.append(barrier.texture)
+        }
+
+        if barrier.after == .ShaderRead {
+            sampled = true
+        }
+    }
+
+    expect(written.count == 2)
+    // And it moves on to shader-read for the pass that samples it.
+    expect(sampled)
+}
+
+@test
+fn aSingleSampledAttachmentCannotBeResolved() throws {
+    let f = Frame()
+    let source = try f.graph.createTexture(single("source"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in try pass.colourAttachment(source, resolve: resolved) }
+    }
+
+    expect((thrown?.message ?? "").contains("one sample"))
+}
+
+@test
+fn theResolveTargetCannotItselfBeMultisampled() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let alsoSamples = try f.graph.createTexture(multisampled("alsoSamples", 2))
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in try pass.colourAttachment(samples, resolve: alsoSamples) }
+    }
+
+    expect((thrown?.message ?? "").contains("samples stop"))
+}
+
+@test
+fn aResolveCannotChangeFormat() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let resolved = try f.graph.createTexture(TextureDescription(format: .Rgba16Float, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "resolved"))
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in try pass.colourAttachment(samples, resolve: resolved) }
+    }
+
+    expect((thrown?.message ?? "").contains("does not convert"))
+}
+
+@test
+fn aResolveCannotChangeSize() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let resolved = try f.graph.createTexture(single("resolved", 32))
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in try pass.colourAttachment(samples, resolve: resolved) }
+    }
+
+    expect((thrown?.message ?? "").contains("not a blit"))
+}
+
+// Raising the colour targets' samples and leaving the depth behind is the
+// usual way to get here.
+@test
+fn aPassWhoseAttachmentsDisagreeAboutSamplesIsRefused() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let depth = try f.graph.createTexture(TextureDescription(format: .Depth32Float, width: 64, height: 64, usage: .DepthStencilTarget, name: "depth"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(samples, resolve: resolved)
+        try pass.depthAttachment(depth)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let thrown = expectThrows(RenderGraphError.self) { try f.graph.execute(TrackingCommandList()) }
+    expect((thrown?.message ?? "").contains("'depth' at 1×"))
+}
+
+@test
+fn aPassWhoseAttachmentsAgreeAboutSamplesIsNot() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let depth = try f.graph.createTexture(TextureDescription(format: .Depth32Float, width: 64, height: 64, usage: .DepthStencilTarget, sampleCount: 4, name: "depth"))
+    let resolved = try f.graph.createTexture(single("resolved"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(samples, resolve: resolved)
+        try pass.depthAttachment(depth)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(f.graph.survivingPassCount == 1)
+}
+
+@test
+fn anAttachmentWithNoResolveKeepsTheDerivedStore() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(single("target"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(texture)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    require(list.passes.count == 1 && list.passes[0].colour.count == 1)
+    let attachment = list.passes[0].colour[0]
+    expect(attachment.store != .Resolve)
+    expect(!attachment.resolveView.isValid)
+}
+
+// ── Depth resolves (DepthResolveTests) ──────────────────────────────────
+
+// A multisampled depth resolved into a single-sampled one, read after:
+// the depth attachment the backend was given.
+fn resolveDepth(_ f: Frame, _ samples: GraphTexture, _ resolved: GraphTexture, _ mode: DepthResolveMode? = none) throws -> DepthStencilAttachment? {
+    try f.graph.addPass("draw") { pass in
+        if let mode {
+            try pass.depthAttachment(samples, resolve: resolved, resolveMode: mode)
+        } else {
+            try pass.depthAttachment(samples, resolve: resolved)
+        }
+
+        pass.execute { context in context.commandList.draw(3) }
+    }
+
+    try reading(f.graph, resolved)
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let drawn = named(list, "draw")
+    require(drawn.count == 1)
+    return drawn[0].depth
+}
+
+// Under reversed depth the nearest sample is the largest.
+@test
+fn theDefaultResolveKeepsTheNearestSampleWhichUnderReversedZIsTheMaximum() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    let depth = require(try resolveDepth(f, samples, resolved))
+    expect(depth.resolveMode == .Max)
+}
+
+@test
+fn aResolvedDepthAttachmentStoresAResolveAndCarriesTheView() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    let depth = require(try resolveDepth(f, samples, resolved))
+    expect(depth.depthStore == .Resolve)
+    expect(depth.resolveView.isValid, "The resolve target's view never reached the backend.")
+    expect(depth.view != depth.resolveView)
+}
+
+@test(arguments: [DepthResolveMode.Min, DepthResolveMode.Max, DepthResolveMode.SampleZero])
+fn theModeReachesTheBackend(_ mode: DepthResolveMode) throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    let depth = require(try resolveDepth(f, samples, resolved, mode))
+    expect(depth.resolveMode == mode)
+}
+
+// Nothing reads the samples at all, so the derived store is at its most
+// wrong.
+@test
+fn theDepthResolveWinsOverTheStoreTheGraphWouldHaveDerived() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    let depth = require(try resolveDepth(f, samples, resolved))
+    expect(depth.depthStore == .Resolve)
+}
+
+@test
+fn theResolveTargetIsAProducerSoAReaderSurvives() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    try f.graph.addPass("draw") { pass in
+        try pass.depthAttachment(samples, resolve: resolved)
+        pass.execute { context in context.commandList.draw(3) }
+    }
+
+    try reading(f.graph, resolved)
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    expect(named(list, "draw").count == 1)
+}
+
+@test
+fn theStencilStoreIsNotAResolve() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    let depth = require(try resolveDepth(f, samples, resolved))
+    expect(depth.stencilStore != .Resolve)
+}
+
+@test
+fn aReadOnlyDepthAttachmentCannotResolve() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in
+            try pass.depthAttachment(samples, readOnly: true, resolve: resolved)
+            pass.execute { _ in }
+        }
+    }
+
+    expect((thrown?.message ?? "").contains("read-only"))
+}
+
+@test
+fn aSingleSampledDepthAttachmentCannotResolve() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(singleDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved"))
+    _ = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in
+            try pass.depthAttachment(samples, resolve: resolved)
+            pass.execute { _ in }
+        }
+    }
+}
+
+@test
+fn aMultisampledResolveTargetIsRefused() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(multisampledDepth("resolved", 2))
+    _ = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in
+            try pass.depthAttachment(samples, resolve: resolved)
+            pass.execute { _ in }
+        }
+    }
+}
+
+@test
+fn aResolveTargetOfADifferentSizeIsRefused() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampledDepth("depth"))
+    let resolved = try f.graph.createTexture(singleDepth("resolved", 32))
+    _ = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("draw") { pass in
+            try pass.depthAttachment(samples, resolve: resolved)
+            pass.execute { _ in }
+        }
+    }
+}
+
+@test
+fn aDepthAttachmentWithNoResolveTargetCarriesNoResolveView() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(singleDepth("depth"))
+    try f.graph.addPass("draw") { pass in
+        try pass.depthAttachment(texture)
+        pass.sideEffect()
+        pass.execute { context in context.commandList.draw(3) }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    require(list.passes.count == 1)
+    let depth = require(list.passes[0].depth)
+    expect(!depth.resolveView.isValid)
+    expect(depth.depthStore != .Resolve)
+}

@@ -1,0 +1,123 @@
+module Platform.Graphics.RenderGraph
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+/// Two textures a simulation steps between, frame to frame: it reads what
+/// the last step wrote and writes the other.
+///
+/// The textures outlive every frame's graph, so each frame imports them
+/// (`importInto`) and the graph places the barriers between the read and
+/// the write; between frames each rests as a shader resource
+/// (`restingState`). `advance` swaps them once the step has run.
+///
+/// ```sable
+/// fn step(_ device: any GraphicsDevice, _ graph: RenderGraph, _ field: PingPongTextures) throws(RenderGraphError) {
+///     let pair = try field.importInto(graph)
+///     try graph.addPass("simulate") { pass in
+///         pass.kind = .Compute
+///         try pass.reads(pair.read)
+///         try pass.writes(pair.write)
+///         pass.execute { context in context.commandList.dispatch(16, 16) }
+///     }
+///     field.advance()
+/// }
+/// ```
+public final class PingPongTextures {
+    /// The state each texture is left in between frames.
+    public static let restingState: ResourceState = .ShaderRead
+
+    let device: any GraphicsDevice
+    var textures: TextureHandle[>..] = []
+    var views: TextureViewHandle[>..] = []
+    var states: ResourceState[>..] = [.Undefined, .Undefined]
+    var parity: Int = 0
+    var disposed: Bool = false
+
+    /// What both textures were made as.
+    public let description: TextureDescription
+
+    /// How many times it has been advanced.
+    public private(set) var stepCount: Int = 0
+
+    /// Whether the texture to read holds something: it has been cleared, or
+    /// a step has run.
+    public private(set) var hasHistory: Bool = false
+
+    /// Two textures of a description on a device, named `name 0` and
+    /// `name 1`. Throws what the description or the device throws.
+    public init(_ device: any GraphicsDevice, _ description: TextureDescription) throws(GraphicsError) {
+        try description.validate()
+        self.device = device
+        self.description = description
+        for index in 0..<2 {
+            var named = description
+            named.name = description.name.isEmpty ? "pingpong \(index)" : "\(description.name) \(index)"
+            let texture = try device.createTexture(named)
+            textures.append(texture)
+            views.append(try device.createTextureView(texture))
+        }
+    }
+
+    /// The texture last step wrote, to read.
+    public var readTexture: TextureHandle => textures[parity]
+
+    /// The texture this step writes.
+    public var writeTexture: TextureHandle => textures[parity ^ 1]
+
+    /// Both textures, imported into a frame's graph.
+    public fn importInto(_ graph: RenderGraph) throws(RenderGraphError) -> PingPongPair {
+        precondition(!disposed, "a ping-pong pair was used after it was disposed")
+        return PingPongPair(read: try bring(graph, parity), write: try bring(graph, parity ^ 1))
+    }
+
+    /// Clears both textures in a frame's graph, so that the first step reads
+    /// a defined value. Clearing is a render pass, so the textures must be
+    /// colour targets: throws `RenderGraphError.Graph` where they are not.
+    public fn clear(in graph: RenderGraph, to colour: Vector4 = Vector4(repeating: 0)) throws(RenderGraphError) {
+        precondition(!disposed, "a ping-pong pair was used after it was disposed")
+        if !description.usage.contains(.ColourTarget) {
+            throw .Graph("The ping-pong '\(description.name)' cannot be cleared, because clearing is a render pass and its textures were not declared as colour targets. Add ColourTarget to the usage, or have the simulation's first step write every texel rather than reading one it has not written.")
+        }
+
+        for index in 0..<2 {
+            let texture = try bring(graph, index)
+            try graph.addPass("\(description.name) clear \(index)") { pass in
+                try pass.colourAttachment(texture, load: .Clear, clear: colour)
+                pass.sideEffect()
+                pass.execute { _ in }
+            }
+        }
+
+        hasHistory = true
+    }
+
+    /// Swaps the two, once a step has written: what was written is now read.
+    public fn advance() {
+        precondition(!disposed, "a ping-pong pair was used after it was disposed")
+        parity ^= 1
+        stepCount += 1
+        hasHistory = true
+    }
+
+    /// Destroys both textures. Called once; a second call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        for index in 0..<2 {
+            device.destroy(views[index])
+            device.destroy(textures[index])
+        }
+    }
+
+    fn bring(_ graph: RenderGraph, _ index: Int) throws(RenderGraphError) -> GraphTexture {
+        var named = description
+        named.name = "\(description.name) \(index)"
+        let imported = try graph.importTexture(textures[index], view: views[index], named, entry: states[index], exit: PingPongTextures.restingState)
+        states[index] = PingPongTextures.restingState
+        return imported
+    }
+}
