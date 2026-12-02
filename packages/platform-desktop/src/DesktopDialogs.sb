@@ -1,0 +1,320 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+
+/// The system's pickers and message boxes, through SDL 3.
+///
+/// SDL 2 had message boxes alone, and Vixen's supplements brought the
+/// pickers natively: `NSOpenPanel`, `IFileDialog`, and `zenity` or `kdialog`
+/// on Linux. SDL 3 has all three systems' pickers (on Linux through the XDG
+/// desktop portal, or `zenity` where there is no portal), so they are
+/// SDL's here.
+///
+/// A picker answers when the user does, and SDL tells it on the platform's
+/// thread as it pumps events: the task waiting for one must not be what
+/// stops the frame loop from pumping. A message box is modal and answers at
+/// once. Where no picker can be shown, the answer is what Cancel answers:
+/// nothing chosen.
+///
+/// ```sable
+/// import Platform
+///
+/// let images = FileFilter(name: "Images", extensions: ["png", "jpg"])
+/// assert(DesktopDialogs.pattern(of: images) == "png;jpg")
+/// assert(DesktopDialogs.labels(for: .YesNoCancel) == ["Yes", "No", "Cancel"])
+/// ```
+public final class DesktopDialogs: NativeDialogs {
+    let sdl: Sdl
+
+    init(sdl: Sdl) {
+        self.sdl = sdl
+    }
+
+    /// One file to open, or none.
+    public async fn openFile(_ options: FileDialogOptions, owner: (any Window)?) -> FilePath? {
+        var single = options
+        single.allowsMultipleSelection = false
+        let chosen = await show(SDL_FileDialogType.SDL_FILEDIALOG_OPENFILE, single, owner: owner)
+        return chosen.first
+    }
+
+    /// Files to open, none chosen being an empty list.
+    public async fn openFiles(_ options: FileDialogOptions, owner: (any Window)?) -> FilePath[] {
+        var many = options
+        many.allowsMultipleSelection = true
+        return await show(SDL_FileDialogType.SDL_FILEDIALOG_OPENFILE, many, owner: owner) as FilePath[]
+    }
+
+    /// Where to save, or none.
+    public async fn saveFile(_ options: FileDialogOptions, owner: (any Window)?) -> FilePath? {
+        let chosen = await show(SDL_FileDialogType.SDL_FILEDIALOG_SAVEFILE, options, owner: owner)
+        return chosen.first
+    }
+
+    /// A folder, or none.
+    public async fn openFolder(_ options: FileDialogOptions, owner: (any Window)?) -> FilePath? {
+        var single = options
+        single.allowsMultipleSelection = false
+        let chosen = await show(SDL_FileDialogType.SDL_FILEDIALOG_OPENFOLDER, single, owner: owner)
+        return chosen.first
+    }
+
+    /// A message box, modal over its owner where it has one. Return presses
+    /// the first button and Escape the last, as on all three desktops;
+    /// `None` where the system would not show one.
+    public async fn showMessage(_ options: MessageBoxOptions, owner: (any Window)?) -> MessageBoxResult {
+        let labels = DesktopDialogs.labels(for: options.buttons)
+        let results = DesktopDialogs.results(for: options.buttons)
+        var texts: CString[>..] = []
+        for label in labels {
+            if let text = try? CString(label) {
+                texts.append(text)
+            }
+        }
+
+        if texts.count != labels.count {
+            return .None
+        }
+
+        var buttons: SDL_MessageBoxButtonData[>..] = []
+        for index in 0..<texts.count {
+            var button = SDL_MessageBoxButtonData()
+            button.buttonID = index as CInt
+            button.text = texts[index].pointer
+            if index == 0 {
+                button.flags = SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT as CUnsignedInt
+            } else if index == texts.count - 1 {
+                button.flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT as CUnsignedInt
+            }
+
+            buttons.append(button)
+        }
+
+        let flags = match options.severity {
+            case .Warning => SDL_MESSAGEBOX_WARNING
+            case .Error   => SDL_MESSAGEBOX_ERROR
+            case _        => SDL_MESSAGEBOX_INFORMATION
+        }
+
+        let parent = DesktopDialogs.handle(of: owner)
+        var chosen: CInt = -1
+        let shown = options.title.withCString { (title: CStr) -> Bool in
+            return options.message.withCString { (message: CStr) -> Bool in
+                return buttons.withPointer { (list: RawPtr<SDL_MessageBoxButtonData>) -> Bool in
+                    var data = SDL_MessageBoxData()
+                    data.flags = flags as CUnsignedInt
+                    data.window = parent
+                    data.title = title.pointer
+                    data.message = message.pointer
+                    data.numbuttons = texts.count as CInt
+                    data.buttons = list
+                    return Memory.withPointer(to: &data) { (box: RawPtr<SDL_MessageBoxData>) -> Bool in
+                        return Memory.withPointer(to: &chosen) { (answer: RawPtr<CInt>) -> Bool in
+                            unsafe {
+                                return sdl.api.SDL_ShowMessageBox(box, answer)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        _ = texts
+        if !shown || chosen < 0 || chosen as Int >= results.count {
+            return .None
+        }
+
+        return results[chosen as Int]
+    }
+
+    /// The buttons' labels for a set of buttons, in the order they are
+    /// shown.
+    public static fn labels(for buttons: MessageBoxButtons) -> String[] {
+        return match buttons {
+            case .OkCancel    => ["OK", "Cancel"]
+            case .YesNo       => ["Yes", "No"]
+            case .YesNoCancel => ["Yes", "No", "Cancel"]
+            case .Ok          => ["OK"]
+        }
+    }
+
+    /// What each button answers, in the order of `labels`.
+    ///
+    /// ```sable
+    /// import Platform
+    ///
+    /// assert(DesktopDialogs.results(for: .OkCancel) == [.Ok, .Cancel])
+    /// ```
+    public static fn results(for buttons: MessageBoxButtons) -> MessageBoxResult[] {
+        return match buttons {
+            case .OkCancel    => [.Ok, .Cancel]
+            case .YesNo       => [.Yes, .No]
+            case .YesNoCancel => [.Yes, .No, .Cancel]
+            case .Ok          => [.Ok]
+        }
+    }
+
+    /// A filter as SDL's pattern: its extensions joined by `;`, without
+    /// their dots; `*` for a filter of none, which takes every file.
+    ///
+    /// ```sable
+    /// import Platform
+    ///
+    /// assert(DesktopDialogs.pattern(of: FileFilter(name: "Any", extensions: [])) == "*")
+    /// assert(DesktopDialogs.pattern(of: FileFilter(name: "Text", extensions: [".txt"])) == "txt")
+    /// ```
+    public static fn pattern(of filter: FileFilter) -> String {
+        var extensions: String[>..] = []
+        for given in filter.extensions {
+            let bare = given.trimmingPrefix(".")
+            if !bare.isEmpty && bare != "*" {
+                extensions.append(bare)
+            }
+        }
+
+        return extensions.isEmpty ? "*" : extensions.joined(separator: ";")
+    }
+
+    /// Where a picker opens: the initial folder, and for a save the name it
+    /// suggests in it; none where the options name neither.
+    ///
+    /// ```sable
+    /// import Platform
+    /// import Sable.IO
+    ///
+    /// var options = FileDialogOptions()
+    /// options.initialDirectory = FilePath("/tmp")
+    /// options.suggestedFileName = "notes.txt"
+    /// assert(DesktopDialogs.location(of: options, saving: true) == "/tmp/notes.txt")
+    /// assert(DesktopDialogs.location(of: options, saving: false) == "/tmp")
+    /// ```
+    public static fn location(of options: FileDialogOptions, saving: Bool) -> String? {
+        let name = saving ? options.suggestedFileName : none
+        if let directory = options.initialDirectory {
+            if let file = name {
+                return "\(directory.appending(file))"
+            }
+
+            return "\(directory)"
+        }
+
+        return name
+    }
+
+    // Shows a picker and waits for SDL to call back with what was chosen.
+    async fn show(_ type: SDL_FileDialogType, _ options: FileDialogOptions, owner: (any Window)?) -> FilePath[>..] {
+        // What SDL reads until it calls back: the filters' names and
+        // patterns, in memory of their own.
+        var texts: CString[>..] = []
+        var filters: SDL_DialogFileFilter[>..] = []
+        for filter in options.filters {
+            if let name = try? CString(filter.name) {
+                if let pattern = try? CString(DesktopDialogs.pattern(of: filter)) {
+                    var made = SDL_DialogFileFilter()
+                    made.name = name.pointer
+                    made.pattern = pattern.pointer
+                    filters.append(made)
+                    texts.append(name)
+                    texts.append(pattern)
+                }
+            }
+        }
+
+        let chosen = Promise<FilePath[>..], Never>()
+        let callback = CCallback(context: .First) { (_: RawPtr<Opaque>, list: RawPtr<RawPtr<CChar>>, _: CInt) in
+            var paths: FilePath[>..] = []
+            if !list.isNull {
+                unsafe {
+                    var index = 0
+                    while !list.load(at: index).isNull {
+                        paths.append(FilePath(Sdl.string(list.load(at: index))))
+                        index += 1
+                    }
+                }
+            }
+
+            _ = chosen.succeed(paths)
+        }
+
+        unsafe {
+            let properties = sdl.api.SDL_CreateProperties()
+            let parent = DesktopDialogs.handle(of: owner)
+            if !parent.isNull {
+                setPointer(properties, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, RawPtr<Opaque>(address: parent.address))
+            }
+
+            if let title = options.title {
+                setString(properties, SDL_PROP_FILE_DIALOG_TITLE_STRING, title)
+            }
+
+            if let location = DesktopDialogs.location(of: options, saving: type == SDL_FileDialogType.SDL_FILEDIALOG_SAVEFILE) {
+                setString(properties, SDL_PROP_FILE_DIALOG_LOCATION_STRING, location)
+            }
+
+            _ = SDL_PROP_FILE_DIALOG_MANY_BOOLEAN.withCString { (key: CStr) -> Bool in
+                unsafe {
+                    return sdl.api.SDL_SetBooleanProperty(properties, key.pointer, options.allowsMultipleSelection)
+                }
+            }
+
+            filters.withPointer { (list: RawPtr<SDL_DialogFileFilter>) in
+                if filters.count > 0 {
+                    setPointer(properties, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, RawPtr<Opaque>(address: list.address))
+                    _ = SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER.withCString { (key: CStr) -> Bool in
+                        unsafe {
+                            return sdl.api.SDL_SetNumberProperty(properties, key.pointer, filters.count as CLongLong)
+                        }
+                    }
+                }
+
+                unsafe {
+                    sdl.api.SDL_ShowFileDialogWithProperties(type, callback.function, callback.context, properties)
+                }
+            }
+
+            sdl.api.SDL_DestroyProperties(properties)
+        }
+
+        let paths = await chosen.value()
+        // Held until SDL has called back.
+        _ = callback
+        _ = texts
+        _ = filters
+        return paths
+    }
+
+    fn setPointer(_ properties: CUnsignedInt, _ name: String, _ value: RawPtr<Opaque>) {
+        _ = name.withCString { (key: CStr) -> Bool in
+            unsafe {
+                return sdl.api.SDL_SetPointerProperty(properties, key.pointer, value)
+            }
+        }
+    }
+
+    fn setString(_ properties: CUnsignedInt, _ name: String, _ value: String) {
+        _ = name.withCString { (key: CStr) -> Bool in
+            return value.withCString { (text: CStr) -> Bool in
+                unsafe {
+                    return sdl.api.SDL_SetStringProperty(properties, key.pointer, text.pointer)
+                }
+            }
+        }
+    }
+
+    // The SDL window of an owner, or none for none, another platform's or a
+    // closed one.
+    static fn handle(of owner: (any Window)?) -> RawPtr<SDL_Window> {
+        if let given = owner {
+            if let desktop = given as? DesktopWindow {
+                if !desktop.isClosed {
+                    return desktop.handle
+                }
+            }
+        }
+
+        return RawPtr<SDL_Window>.null
+    }
+}

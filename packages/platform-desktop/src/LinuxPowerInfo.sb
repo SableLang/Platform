@@ -1,0 +1,203 @@
+module Platform.Desktop
+
+import Platform
+import Sable.IO
+import Sable.Time
+
+/// SDL's power reading, with what Linux's sysfs adds: the battery's own
+/// status and charge (`/sys/class/power_supply`), how hot the thermal zones
+/// are against their trip points (`/sys/class/thermal`), and the ACPI
+/// platform profile, whose `low-power` and `quiet` are the low-power mode.
+///
+/// Read at most once a second, since a frame loop may ask every frame.
+/// The readings are public over a root folder, so that a test gives a
+/// fixture in place of `/sys`.
+///
+/// ```sable
+/// import Platform
+///
+/// assert(LinuxPowerInfo.thermalState(tripType: "hot") == .Serious)
+/// assert(LinuxPowerInfo.source(status: "Discharging", mainsOnline: false) == .Battery)
+/// ```
+public final class LinuxPowerInfo: PowerInfo {
+    let fallback: any PowerInfo
+    let root: FilePath
+    var readAt: Instant? = none
+    var reading: (PowerSource, F32?, ThermalState, Bool) = (.Unknown, none, .Nominal, false)
+
+    /// Linux's answers over another's, from the sysfs under `root`.
+    public init(_ fallback: any PowerInfo, root: FilePath = FilePath("/")) {
+        self.fallback = fallback
+        self.root = root
+    }
+
+    /// From the power supplies.
+    public var source: PowerSource {
+        get {
+            refresh()
+            return reading.0
+        }
+    }
+
+    /// From the battery's `capacity`.
+    public var batteryLevel: F32? {
+        get {
+            refresh()
+            return reading.1
+        }
+    }
+
+    /// The fallback's: sysfs's estimate is not one.
+    public var estimatedTimeRemaining: Duration? => fallback.estimatedTimeRemaining
+
+    /// The hottest zone's state.
+    public var thermal: ThermalState {
+        get {
+            refresh()
+            return reading.2
+        }
+    }
+
+    /// Whether the platform profile is `low-power` or `quiet`.
+    public var isLowPowerMode: Bool {
+        get {
+            refresh()
+            return reading.3
+        }
+    }
+
+    fn refresh() {
+        let now = Instant.now()
+        if let last = readAt {
+            if now - last < Duration.seconds(1) {
+                return
+            }
+        }
+
+        readAt = now
+        let (source, level) = LinuxPowerInfo.battery(in: root)
+        reading = (source, level, LinuxPowerInfo.thermal(in: root), LinuxPowerInfo.lowPower(in: root))
+    }
+
+    /// Where power comes from and the charge, from the power supplies under
+    /// `root`: mains where there is no battery.
+    public static fn battery(in root: FilePath) -> (PowerSource, F32?) {
+        let supplies = root.appending("sys/class/power_supply")
+        var mains = false
+        var capacity: F32? = none
+        var status: String? = none
+        for supply in LinuxPowerInfo.directories(supplies) {
+            let kind = LinuxPowerInfo.text(supply.appending("type"))
+            if kind == "Mains" || kind == "USB" {
+                mains = mains || LinuxPowerInfo.text(supply.appending("online")) == "1"
+                continue
+            }
+
+            if kind != "Battery" {
+                continue
+            }
+
+            if capacity == none {
+                if let percent = LinuxPowerInfo.integer(supply.appending("capacity")) {
+                    let fraction = F32(percent) / 100
+                    capacity = fraction < 0 ? 0 : (fraction > 1 ? 1 : fraction)
+                }
+            }
+
+            if status == none {
+                status = LinuxPowerInfo.text(supply.appending("status"))
+            }
+        }
+
+        if capacity == none && status == none {
+            return (.Mains, none)
+        }
+
+        return (LinuxPowerInfo.source(status: status ?? "", mainsOnline: mains), capacity)
+    }
+
+    /// Where power comes from by a battery's `status`, and whether a mains
+    /// supply is online for a status that does not say.
+    public static fn source(status: String, mainsOnline: Bool) -> PowerSource {
+        return match status {
+            case "Charging"             => .Charging
+            case "Discharging"          => .Battery
+            case "Full", "Not charging" => .Mains
+            case _                      => mainsOnline ? .Mains : .Battery
+        }
+    }
+
+    /// The worst state of any thermal zone under `root`: each zone's
+    /// temperature against its trip points.
+    public static fn thermal(in root: FilePath) -> ThermalState {
+        var worst = ThermalState.Nominal
+        for zone in LinuxPowerInfo.directories(root.appending("sys/class/thermal")) {
+            if let last = zone.lastComponent {
+                if !"\(last)".hasPrefix("thermal_zone") {
+                    continue
+                }
+            }
+
+            if let temperature = LinuxPowerInfo.integer(zone.appending("temp")) {
+                var trip = 0
+                while let kind = LinuxPowerInfo.text(zone.appending("trip_point_\(trip)_type")) {
+                    if let threshold = LinuxPowerInfo.integer(zone.appending("trip_point_\(trip)_temp")) {
+                        if threshold > 0 && temperature >= threshold {
+                            let state = LinuxPowerInfo.thermalState(tripType: kind)
+                            if state as U8 > worst as U8 {
+                                worst = state
+                            }
+                        }
+                    }
+
+                    trip += 1
+                }
+            }
+        }
+
+        return worst
+    }
+
+    /// The state a trip point of a type means once it is passed.
+    public static fn thermalState(tripType: String) -> ThermalState {
+        return match tripType {
+            case "critical"          => .Critical
+            case "hot"               => .Serious
+            case "passive", "active" => .Fair
+            case _                   => .Nominal
+        }
+    }
+
+    /// Whether the ACPI platform profile under `root` is a low-power one.
+    public static fn lowPower(in root: FilePath) -> Bool {
+        let profile = LinuxPowerInfo.text(root.appending("sys/firmware/acpi/platform_profile"))
+        return profile == "low-power" || profile == "quiet"
+    }
+
+    static fn text(_ path: FilePath) -> String? {
+        if let read = try? File.read(path) {
+            return read.trimmed()
+        }
+
+        return none
+    }
+
+    static fn integer(_ path: FilePath) -> Int? {
+        if let read = text(path) {
+            return try? Int.parse(read)
+        }
+
+        return none
+    }
+
+    static fn directories(_ path: FilePath) -> FilePath[>..] {
+        var found: FilePath[>..] = []
+        if let names = try? Directory.list(path) {
+            for name in names {
+                found.append(path.appending(name))
+            }
+        }
+
+        return found
+    }
+}

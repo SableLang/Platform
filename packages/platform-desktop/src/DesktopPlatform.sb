@@ -1,0 +1,614 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// macOS, Linux and Windows, through SDL 3.
+///
+/// One implementation for the three, because SDL has already absorbed what
+/// differs between them for windows, input, gamepads, text input and the
+/// IME, the clipboard, file pickers and message boxes. What SDL does not
+/// answer (the accent colour, the semantic palette, the accessibility
+/// settings, thermal state and the low-power mode) comes from each
+/// system's supplement (`DesktopSupplements`).
+///
+/// **SDL is opened, not linked.** `libSDL3` is found as the platform is
+/// made, through Platform.Native, and making one where it is missing throws
+/// a `DesktopUnavailable` that says what to install. So does a machine with
+/// no display server: SDL will not start its video there.
+///
+/// **A platform belongs to the thread that made it**, as `Platform` says,
+/// and on macOS that has to be the process's main thread: AppKit will not
+/// make a window anywhere else.
+///
+/// ```sable
+/// import Platform
+///
+/// fn run() throws(DesktopUnavailable) {
+///     let platform = try DesktopPlatform()
+///     var options = WindowOptions()
+///     options.isVisible = true
+///     let window = platform.createWindow(options)
+///     var running = true
+///     while running {
+///         for event in platform.pumpEvents() {
+///             running = running && event.kind != .WindowCloseRequested && event.kind != .Quit
+///         }
+///     }
+///     window.dispose()
+///     platform.dispose()
+/// }
+/// ```
+public final class DesktopPlatform: Platform {
+    let sdl: Sdl
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let owner: Int
+    let startInstant: Instant
+    let startTicks: U64
+    let requestGpuSurface: Bool
+    let requestGlContext: Bool
+    let supplement: (any PlatformSupplement)?
+    let appearance: DesktopAppearance
+    let accessibilitySource: DesktopAccessibility
+    let desktopLifecycle: DesktopLifecycle
+    let desktopInput: DesktopInputSource
+    let desktopTextInput: DesktopTextInput
+    var windowList: DesktopWindow[>..] = []
+    var disposed: Bool = false
+
+    /// Where files live.
+    public let fileSystem: any FileSystemHost
+
+    /// The displays.
+    public let displays: any Displays
+
+    /// The clipboard: SDL's, or a supplement's.
+    public let clipboard: any Clipboard
+
+    /// The pickers and message boxes: SDL's, or a supplement's.
+    public let dialogs: any NativeDialogs
+
+    /// Battery, thermal state and power mode: SDL's, wrapped by the
+    /// supplement.
+    public let power: any PowerInfo
+
+    /// What this platform can do here, decided as it was made from what SDL
+    /// reports rather than from the system's name: Wayland will not let a
+    /// window be placed, and the same Linux program under X11 can.
+    public let capabilities: PlatformCapabilities
+
+    /// Opens SDL, starts its video, events and (unless turned off) gamepads,
+    /// and builds the platform; or throws why it cannot.
+    public init(_ options: DesktopPlatformOptions = DesktopPlatformOptions()) throws(DesktopUnavailable) {
+        owner = Thread.current.id
+        do {
+            sdl = try Sdl.open()
+        } catch {
+            throw DesktopUnavailable(reason: "\(error)")
+        }
+
+        let organisation = options.organisation.trimmed().isEmpty ? "Platform" : options.organisation
+        let application = options.application.trimmed().isEmpty ? "Desktop" : options.application
+
+        // Before SDL starts, which reads them once.
+        sdl.hint(SDL_HINT_APP_NAME, application)
+        if let driver = options.videoDriver {
+            if !driver.trimmed().isEmpty {
+                sdl.hint(SDL_HINT_VIDEO_DRIVER, driver)
+            }
+        }
+
+        var subsystems = SDL_INIT_VIDEO | SDL_INIT_EVENTS
+        if options.enableGameControllers {
+            subsystems = subsystems | SDL_INIT_GAMEPAD
+        }
+
+        unsafe {
+            if !sdl.api.SDL_Init(subsystems as CUnsignedInt) {
+                throw DesktopUnavailable(reason: "SDL could not start: \(sdl.error)")
+            }
+        }
+
+        requestGpuSurface = options.requestGpuSurface
+        requestGlContext = options.requestGlContext
+        startInstant = Instant.now()
+        unsafe {
+            startTicks = sdl.api.SDL_GetTicksNS() as U64
+        }
+
+        if let given = options.fileSystem {
+            fileSystem = given
+        } else {
+            do {
+                fileSystem = try StandardFileSystemHost(organisation: organisation, application: application)
+            } catch {
+                unsafe {
+                    sdl.api.SDL_Quit()
+                }
+
+                throw DesktopUnavailable(reason: "the platform's folders could not be made: \(error)")
+            }
+        }
+
+        displays = DesktopDisplays(sdl: sdl)
+        desktopLifecycle = DesktopLifecycle(events: events)
+        desktopInput = DesktopInputSource(sdl: sdl)
+        desktopTextInput = DesktopTextInput(sdl: sdl)
+
+        // Everything SDL can do, offered to the system's supplement, which
+        // replaces what it does better and hands the rest back.
+        var services = PlatformServices(clipboard: DesktopClipboard(sdl: sdl), dialogs: DesktopDialogs(sdl: sdl), power: DesktopPowerInfo(sdl: sdl), capabilities: DesktopPlatform.detect(sdl, controllers: options.enableGameControllers))
+        if let given = options.supplement {
+            supplement = given
+        } else {
+            supplement = options.useNativeSupplement ? DesktopSupplements.forCurrentOperatingSystem() : none
+        }
+
+        if let chosen = supplement {
+            services = chosen.augment(services)
+        }
+
+        clipboard = services.clipboard
+        dialogs = services.dialogs
+        power = services.power
+        capabilities = services.capabilities
+
+        // Read once here, so that the first frame has them; SDL reads the
+        // scheme, the system's readers the rest.
+        let readers = options.useNativeSupplement
+        let api = sdl
+        appearance = DesktopAppearance(scheme: { DesktopPlatform.scheme(api) }, accent: readers ? DesktopSupplements.accentReader() : none, semanticColors: readers ? DesktopSupplements.semanticColorsReader() : none, repeatable: DesktopSupplements.readsCheaply)
+        accessibilitySource = DesktopAccessibility(read: readers ? DesktopSupplements.accessibilityReader() : none, repeatable: DesktopSupplements.readsCheaply)
+    }
+
+    /// Whether `libSDL3` is here to open. A test that needs a window skips
+    /// without it, and then without a display (making a platform throws).
+    public static var isAvailable: Bool => Sdl.isAvailable
+
+    /// "Desktop (macOS)", "Desktop (Linux)", "Desktop (Windows)".
+    public var name: String {
+        get {
+            return match Sable.Core.Platform.operatingSystem {
+                case .MacOS   => "Desktop (macOS)"
+                case .Windows => "Desktop (Windows)"
+                case _        => "Desktop (Linux)"
+            }
+        }
+    }
+
+    /// Which video driver SDL chose: `cocoa`, `wayland`, `x11`, `windows`,
+    /// `offscreen`. Worth logging at start: on Linux it answers half the bug
+    /// reports by itself.
+    public var videoDriver: String {
+        get {
+            unsafe {
+                let driver = Sdl.string(sdl.api.SDL_GetCurrentVideoDriver())
+                return driver.isEmpty ? "unknown" : driver
+            }
+        }
+    }
+
+    /// The version of SDL that was opened, as SDL numbers it: 3004020 is
+    /// 3.4.20.
+    public var sdlVersion: Int {
+        get {
+            unsafe {
+                return sdl.api.SDL_GetVersion() as Int
+            }
+        }
+    }
+
+    /// Every window not yet forgotten, in the order they were made.
+    public var windows: (any Window)[] {
+        get {
+            var list: (any Window)[>..] = []
+            for window in windowList {
+                list.append(window)
+            }
+
+            return list as (any Window)[]
+        }
+    }
+
+    /// Light or dark, as SDL reads it.
+    public var colorScheme: SystemColorScheme => appearance.scheme
+
+    /// The accessibility settings, as the system's reader last read them.
+    public var accessibility: SystemAccessibility => accessibilitySource.current
+
+    /// The accent colour, as the system's reader last read it.
+    public var accent: SystemAccent => appearance.accent
+
+    /// The semantic palette, as the system's reader last read it.
+    public var semanticColors: SystemSemanticColors => appearance.semanticColors
+
+    /// The lifecycle.
+    public var lifecycle: any Lifecycle => desktopLifecycle
+
+    /// The keyboard, the mouse and the gamepads.
+    public var input: any InputSource => desktopInput
+
+    /// Text input and the IME.
+    public var textInput: any TextInput => desktopTextInput
+
+    /// Makes a window, hidden unless the options say otherwise, ready for
+    /// the graphics API the platform's options chose (Vulkan or Metal, or
+    /// OpenGL), and at the high pixel density the display has.
+    public fn createWindow(_ options: WindowOptions) -> any Window {
+        return create(options)
+    }
+
+    /// The same as `createWindow`, as the desktop's own window, for what
+    /// only it has (a GL context).
+    public fn create(_ options: WindowOptions) -> DesktopWindow {
+        checkUsable()
+        var flags = SDL_WINDOW_HIGH_PIXEL_DENSITY
+        if options.isResizable {
+            flags = flags | SDL_WINDOW_RESIZABLE
+        }
+
+        if !options.isDecorated {
+            flags = flags | SDL_WINDOW_BORDERLESS
+        }
+
+        if !options.isVisible {
+            flags = flags | SDL_WINDOW_HIDDEN
+        }
+
+        if options.isAlwaysOnTop {
+            flags = flags | SDL_WINDOW_ALWAYS_ON_TOP
+        }
+
+        if options.mode == .Maximised {
+            flags = flags | SDL_WINDOW_MAXIMIZED
+        }
+
+        if options.mode == .BorderlessFullscreen || options.mode == .ExclusiveFullscreen {
+            flags = flags | SDL_WINDOW_FULLSCREEN
+        }
+
+        // One graphics API per window, chosen here: SDL cannot add either
+        // later, and a drawable is a Vulkan surface or a GL framebuffer, not
+        // both.
+        if requestGlContext {
+            flags = flags | SDL_WINDOW_OPENGL
+        } else if requestGpuSurface {
+            flags = flags | (Sable.Core.Platform.operatingSystem == .MacOS ? SDL_WINDOW_METAL : SDL_WINDOW_VULKAN)
+        }
+
+        let handle = options.title.withCString { (title: CStr) -> RawPtr<SDL_Window> in
+            unsafe {
+                return sdl.api.SDL_CreateWindow(title.pointer, options.size.x as CInt, options.size.y as CInt, flags as CUnsignedLongLong)
+            }
+        }
+
+        precondition(!handle.isNull, "SDL could not make a window: \(sdl.error)")
+
+        unsafe {
+            if let position = options.position {
+                _ = sdl.api.SDL_SetWindowPosition(handle, position.x as CInt, position.y as CInt)
+            } else if let index = options.displayIndex {
+                let ids = DesktopDisplays.ids(sdl)
+                if index >= 0 && index < ids.count {
+                    let centred = (SDL_WINDOWPOS_CENTERED_MASK | ids[index] as Int) as CInt
+                    _ = sdl.api.SDL_SetWindowPosition(handle, centred, centred)
+                }
+            }
+
+            if let minimum = options.minimumSize {
+                _ = sdl.api.SDL_SetWindowMinimumSize(handle, minimum.x as CInt, minimum.y as CInt)
+            }
+
+            if let maximum = options.maximumSize {
+                _ = sdl.api.SDL_SetWindowMaximumSize(handle, maximum.x as CInt, maximum.y as CInt)
+            }
+        }
+
+        let window = DesktopWindow(sdl: sdl, handle: handle)
+        if options.mode == .ExclusiveFullscreen {
+            window.mode = .ExclusiveFullscreen
+        }
+
+        windowList.append(window)
+        return window
+    }
+
+    /// The window of an id its events carry, while it is open.
+    public fn window(id: U32) -> (any Window)? {
+        if let found = find(id) {
+            return found
+        }
+
+        return none
+    }
+
+    /// Everything SDL has to say, translated, in the order it happened;
+    /// then whatever the appearance and accessibility readers found moved.
+    public fn pumpEvents() -> PlatformEvent[] {
+        checkUsable()
+        windowList = windowList.filter { !$0.isClosed }
+
+        var event = SDL_Event()
+        while Memory.withPointer(to: &event, { (place: RawPtr<SDL_Event>) -> Bool in
+            unsafe {
+                return sdl.api.SDL_PollEvent(place)
+            }
+        }) {
+            translate(event)
+        }
+
+        // After SDL's and before the drain, so a change is in this frame's
+        // batch and not the next's.
+        if appearance.pump() {
+            events.post(PlatformEvent.application(.SystemColorSchemeChanged, at: Instant.now()))
+        }
+
+        if accessibilitySource.pump() {
+            events.post(PlatformEvent.application(.SystemAccessibilityChanged, at: Instant.now()))
+        }
+
+        return events.drain()
+    }
+
+    /// Opens a URL with whatever the user has chosen for it.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        return url.withCString { (text: CStr) -> Bool in
+            unsafe {
+                return sdl.api.SDL_OpenURL(text.pointer)
+            }
+        }
+    }
+
+    /// Closes every window, lets the supplement go and stops SDL. Doing it
+    /// twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        desktopLifecycle.stopping()
+        desktopTextInput.deactivate()
+        desktopInput.closeAll()
+        for window in windowList {
+            window.dispose()
+        }
+
+        windowList = []
+        events.clear()
+        // Before SDL stops: the supplement's services were built over SDL's.
+        if let chosen = supplement {
+            chosen.dispose()
+        }
+
+        unsafe {
+            sdl.api.SDL_Quit()
+        }
+    }
+
+    // SDL's appearance, as a scheme.
+    static fn scheme(_ sdl: Sdl) -> SystemColorScheme {
+        unsafe {
+            return SdlTranslation.colorScheme(sdl.api.SDL_GetSystemTheme().rawValue as Int)
+        }
+    }
+
+    // What SDL can do here, from what it reports.
+    static fn detect(_ sdl: Sdl, controllers: Bool) -> PlatformCapabilities {
+        var capabilities: PlatformCapabilities = [.Windowing, .MultiWindow, .DisplayEnumeration, .Cursor, .Clipboard, .TextInput, .PowerInfo, .DragAndDrop, .GlContext]
+        unsafe {
+            let driver = Sdl.string(sdl.api.SDL_GetCurrentVideoDriver())
+            // Wayland does not let a client know or choose where it is.
+            if driver != "wayland" {
+                capabilities = capabilities | .WindowPositioning
+            }
+        }
+
+        if DesktopPlatform.hasPickers() {
+            capabilities = capabilities | .NativeDialogs
+        }
+
+        if controllers {
+            capabilities = capabilities | .GameControllers | .Haptics
+        }
+
+        return capabilities
+    }
+
+    // Whether SDL's pickers can be shown: always on macOS and Windows; on
+    // Linux where there is a session bus for the desktop portal, or zenity,
+    // which SDL falls back on.
+    static fn hasPickers() -> Bool {
+        return match Sable.Core.Platform.operatingSystem {
+            case .MacOS, .Windows => true
+            case _                => ExternalTool.variable("DBUS_SESSION_BUS_ADDRESS") != none || ExternalTool.exists("zenity")
+        }
+    }
+
+    fn find(_ id: U32) -> DesktopWindow? {
+        for window in windowList {
+            if window.id == id && !window.isClosed {
+                return window
+            }
+        }
+
+        return none
+    }
+
+    fn instant(_ ticks: CUnsignedLongLong) -> Instant {
+        let elapsed = ticks as U64 > startTicks ? (ticks as U64 - startTicks) as Int : 0
+        return startInstant + Duration.nanoseconds(elapsed)
+    }
+
+    fn modifiersNow() -> KeyModifiers => desktopInput.modifiers
+
+    // One SDL event, as the platform's.
+    fn translate(_ event: SDL_Event) {
+        let type = event.type as Int
+        if type >= SDL_EventType.SDL_EVENT_WINDOW_FIRST.rawValue as Int && type <= SDL_EventType.SDL_EVENT_WINDOW_LAST.rawValue as Int {
+            translateWindow(event.window, type)
+            return
+        }
+
+        match type {
+            case 256 => { desktopLifecycle.quitReceived(at: instant(event.quit.timestamp)) }
+            case 258 => { _ = events.post(PlatformEvent.application(.LowMemory, at: instant(event.common.timestamp))) }
+            case 264 => {
+                // SDL_EVENT_SYSTEM_THEME_CHANGED: the scheme moved, and the
+                // accent and the palette may have with it.
+                if appearance.refresh() {
+                    events.post(PlatformEvent.application(.SystemColorSchemeChanged, at: instant(event.common.timestamp)))
+                }
+            }
+            case 768, 769 => {
+                let key = event.key
+                events.post(PlatformEvent.keyboard(type == 768 ? .KeyDown : .KeyUp, window: key.windowID as U32, at: instant(key.timestamp), key: SdlTranslation.key(scancode: key.scancode.rawValue as Int), modifiers: SdlTranslation.modifiers(key.mod as Int), isRepeat: key.repeat_))
+            }
+            case 770 => {
+                let edit = event.edit
+                events.post(PlatformEvent.textEditing(window: edit.windowID as U32, at: instant(edit.timestamp), text: Sdl.string(edit.text), selectionStart: edit.start as Int, selectionLength: edit.length as Int))
+            }
+            case 771 => {
+                let text = event.text
+                events.post(PlatformEvent.textInput(window: text.windowID as U32, at: instant(text.timestamp), text: Sdl.string(text.text)))
+            }
+            case 1024 => {
+                let motion = event.motion
+                events.post(PlatformEvent.mouseMoved(window: motion.windowID as U32, at: instant(motion.timestamp), position: Vector2(motion.x as F32, motion.y as F32), delta: Vector2(motion.xrel as F32, motion.yrel as F32), modifiers: modifiersNow()))
+            }
+            case 1025, 1026 => {
+                let button = event.button
+                let clicks = button.clicks as Int
+                events.post(PlatformEvent.mouseButton(type == 1025 ? .MouseButtonDown : .MouseButtonUp, window: button.windowID as U32, at: instant(button.timestamp), button: SdlTranslation.mouseButton(button.button as Int), position: Vector2(button.x as F32, button.y as F32), clickCount: clicks < 1 ? 1 : clicks, modifiers: modifiersNow()))
+            }
+            case 1027 => {
+                let wheel = event.wheel
+                let delta = Vector2(wheel.x as F32, wheel.y as F32)
+                events.post(PlatformEvent.mouseWheel(window: wheel.windowID as U32, at: instant(wheel.timestamp), position: Vector2(wheel.mouse_x as F32, wheel.mouse_y as F32), delta: SdlTranslation.wheelDelta(delta, flipped: wheel.direction == SDL_MouseWheelDirection.SDL_MOUSEWHEEL_FLIPPED), modifiers: modifiersNow(), notched: SdlTranslation.isNotched(delta)))
+            }
+            case 1792, 1793, 1794, 1795 => { translateFinger(event.tfinger, type) }
+            case 1619 => {
+                let device = event.gdevice
+                desktopInput.add(device.which)
+                events.post(PlatformEvent.gamepadConnection(.GamepadConnected, at: instant(device.timestamp), device: device.which as Int))
+            }
+            case 1620 => {
+                let device = event.gdevice
+                events.post(PlatformEvent.gamepadConnection(.GamepadDisconnected, at: instant(device.timestamp), device: device.which as Int))
+                // After the event, so a handler can still find the pad.
+                desktopInput.remove(device.which)
+            }
+            case 1617, 1618 => {
+                let button = event.gbutton
+                events.post(PlatformEvent.gamepadButton(type == 1617 ? .GamepadButtonDown : .GamepadButtonUp, at: instant(button.timestamp), device: button.which as Int, button: SdlTranslation.gamepadButton(button.button as Int)))
+            }
+            case 1616 => {
+                let motion = event.gaxis
+                let axis = SdlTranslation.gamepadAxis(motion.axis as Int)
+                events.post(PlatformEvent.gamepadAxis(at: instant(motion.timestamp), device: motion.which as Int, axis: axis, position: SdlTranslation.axisValue(axis, raw: motion.value as Int)))
+            }
+            case 338, 339, 340, 341, 342, 343, 344 => { _ = events.post(PlatformEvent.application(.DisplaysChanged, at: instant(event.display.timestamp))) }
+            case 4096, 4097, 4098, 4099 => {
+                let drop = event.drop
+                let kind = match type {
+                    case 4096 => PlatformEventKind.DropFile
+                    case 4097 => PlatformEventKind.DropText
+                    case 4098 => PlatformEventKind.DropBegin
+                    case _    => PlatformEventKind.DropComplete
+                }
+
+                // SDL 3 owns the text, and says where the drop was.
+                events.post(PlatformEvent.drop(kind, window: drop.windowID as U32, at: instant(drop.timestamp), text: Sdl.string(drop.data), position: Vector2(drop.x as F32, drop.y as F32)))
+            }
+            case _ => { }
+        }
+    }
+
+    fn translateWindow(_ event: SDL_WindowEvent, _ type: Int) {
+        let id = event.windowID as U32
+        let at = instant(event.timestamp)
+        match type {
+            case 514 => { _ = events.post(PlatformEvent.window(.WindowShown, window: id, at: at)) }
+            case 515 => { _ = events.post(PlatformEvent.window(.WindowHidden, window: id, at: at)) }
+            case 517 => { _ = events.post(PlatformEvent.windowMoved(window: id, at: at, position: Int2(event.data1 as I32, event.data2 as I32))) }
+            // SDL 3 reports the logical size (RESIZED) and the pixel size
+            // (PIXEL_SIZE_CHANGED) apart, and one resize moves both: posted
+            // once, with both sizes, whichever came first.
+            case 518, 519 => { resized(id, at) }
+            case 521      => { _ = events.post(PlatformEvent.window(.WindowMinimised, window: id, at: at)) }
+            case 522      => { _ = events.post(PlatformEvent.window(.WindowMaximised, window: id, at: at)) }
+            case 523      => { _ = events.post(PlatformEvent.window(.WindowRestored, window: id, at: at)) }
+            case 524      => { _ = events.post(PlatformEvent.window(.WindowMouseEntered, window: id, at: at)) }
+            case 525      => { _ = events.post(PlatformEvent.window(.WindowMouseLeft, window: id, at: at)) }
+            case 526 => {
+                desktopLifecycle.setForeground(true)
+                events.post(PlatformEvent.window(.WindowFocusGained, window: id, at: at))
+            }
+            case 527 => {
+                desktopLifecycle.setForeground(false)
+                events.post(PlatformEvent.window(.WindowFocusLost, window: id, at: at))
+            }
+            case 528 => { _ = events.post(PlatformEvent.window(.WindowCloseRequested, window: id, at: at)) }
+            // The scale moved: a window dragged to another display, or the
+            // display's own scale changed. The pixel size moved with it,
+            // and is reported by the resize it comes with.
+            case 531, 532 => { scaled(id, at) }
+            case _        => { }
+        }
+    }
+
+    fn resized(_ id: U32, _ at: Instant) {
+        if let window = find(id) {
+            let size = window.clientSize
+            let pixels = window.framebufferSize
+            if size != window.reportedSize || pixels != window.reportedPixelSize {
+                window.reportedSize = size
+                window.reportedPixelSize = pixels
+                events.post(PlatformEvent.windowResized(window: id, at: at, size: size, pixelSize: pixels))
+            }
+
+            scaled(id, at)
+        }
+    }
+
+    fn scaled(_ id: U32, _ at: Instant) {
+        if let window = find(id) {
+            let scale = window.dpiScale
+            if scale != window.reportedScale {
+                window.reportedScale = scale
+                events.post(PlatformEvent.windowDpiChanged(window: id, at: at, scale: scale))
+            }
+        }
+    }
+
+    // A finger, in the window's points: SDL 3 gives it from 0 to 1 across
+    // the window. A trackpad's fingers come here too on macOS, with no
+    // window, and so in the trackpad's own 0 to 1.
+    fn translateFinger(_ finger: SDL_TouchFingerEvent, _ type: Int) {
+        var size = Vector2(1, 1)
+        if let window = find(finger.windowID as U32) {
+            size = Vector2(window.clientSize)
+        }
+
+        let kind = match type {
+            case 1792 => PlatformEventKind.TouchDown
+            case 1794 => PlatformEventKind.TouchMoved
+            case _    => PlatformEventKind.TouchUp
+        }
+
+        // SDL's finger ids are 64 bits; one need only be told apart from
+        // the others down at the same time.
+        events.post(PlatformEvent.touch(kind, window: finger.windowID as U32, at: instant(finger.timestamp), finger: (finger.fingerID & 0x7FFF_FFFF_FFFF_FFFF) as Int, position: Vector2(finger.x as F32 * size.x, finger.y as F32 * size.y), delta: Vector2(finger.dx as F32 * size.x, finger.dy as F32 * size.y), pressure: finger.pressure as F32))
+    }
+
+    fn checkUsable() {
+        let current = Thread.current.id
+        precondition(current == owner, "the platform is owned by thread \(owner) and was used from \(current): SDL delivers a window's events to the thread that made it, and AppKit touches windows from the main thread alone")
+        precondition(!disposed, "the platform has been disposed")
+    }
+}
