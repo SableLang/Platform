@@ -1,0 +1,250 @@
+module Platform.Headless
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Time
+import Platform
+
+/// The platform with nothing attached: no window server, no GPU, no audio
+/// device, no user.
+///
+/// Two jobs that are one. It is what a dedicated server and a batch tool
+/// run on, and what every test that needs a platform uses; because the
+/// second happens on every build, the first cannot quietly rot.
+///
+/// Windows exist here, with sizes, events and focus; they show nobody
+/// anything, and their surfaces report `SurfaceKind.None`, so a graphics
+/// backend renders offscreen. The frame loop is the desktop's.
+///
+/// **Nothing here reads the clock or blocks.** Events are stamped with
+/// `now`, which moves only when a test moves it, and come out of
+/// `pumpEvents` only when something put them in: a window, the lifecycle,
+/// a setting a test changed, or `post`.
+///
+/// **It belongs to the thread that made it**, as every platform does.
+/// Nothing here needs the rule, and it is kept anyway: code written against
+/// the headless platform and then run on a desktop should fail in the test
+/// suite, not at the customer's.
+///
+/// ```sable
+/// let platform = try! HeadlessPlatform()
+/// let window = platform.createWindow(WindowOptions(title: "Server", isVisible: true))
+/// let events = platform.pumpEvents()
+/// assert(events.count == 1 && events[0].kind == .WindowShown && events[0].windowId == window.id)
+/// assert(!platform.has(.Windowing) && platform.has(.MultiWindow))
+/// platform.dispose()
+/// ```
+public final class HeadlessPlatform: Platform {
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let clock: HeadlessClock = HeadlessClock()
+    let owner: Int
+    var windowList: (any Window)[>..] = []
+    var nextWindowId: U32 = 1
+    var disposed: Bool = false
+
+    /// Where files are kept.
+    public let fileSystem: any FileSystemHost
+
+    /// The lifecycle, as the type a test drives: suspend, resume, the
+    /// background, memory pressure.
+    public let simulation: HeadlessLifecycle
+
+    /// The input source, as the type a test holds keys down through.
+    public let simulatedInput: HeadlessInputSource = HeadlessInputSource()
+
+    /// The text input, as the type that keeps the caret it was told of.
+    public let simulatedTextInput: HeadlessTextInput = HeadlessTextInput()
+
+    /// The displays: none.
+    public let displays: any Displays = HeadlessDisplays()
+
+    /// The clipboard: refused.
+    public let clipboard: any Clipboard = HeadlessClipboard()
+
+    /// The dialogs: nothing chosen.
+    public let dialogs: any NativeDialogs = HeadlessDialogs()
+
+    /// Mains power and room temperature.
+    public let power: any PowerInfo = HeadlessPowerInfo()
+
+    /// A headless platform. Its file system is the options' or, where they
+    /// give none, the standard places under their organisation and
+    /// application, made now; throws where they cannot be. A blank name
+    /// is taken as the default's.
+    public init(_ options: HeadlessPlatformOptions = HeadlessPlatformOptions()) throws(IoError) {
+        owner = Thread.current.id
+        simulation = HeadlessLifecycle(events: events, clock: clock)
+        if let given = options.fileSystem {
+            fileSystem = given
+        } else {
+            let organisation = options.organisation.trimmed().isEmpty ? "Vixen" : options.organisation
+            let application = options.application.trimmed().isEmpty ? "Headless" : options.application
+            fileSystem = try StandardFileSystemHost(organisation: organisation, application: application)
+        }
+    }
+
+    /// "Headless".
+    public var name: String => "Headless"
+
+    /// `MultiWindow` and nothing else. Many windows, because here they cost
+    /// a few fields; nothing else, because there is nothing else. A
+    /// subsystem that needs what is missing takes its fallback, and that
+    /// fallback being taken on every test run is the point.
+    public var capabilities: PlatformCapabilities => .MultiWindow
+
+    /// Every window, in the order they were made; one disposed is listed
+    /// until the next pump.
+    public var windows: (any Window)[] => windowList as (any Window)[]
+
+    /// The instant events are stamped with: the clock's origin until a test
+    /// moves it. Nothing here reads the real clock.
+    public var now: Instant {
+        get => clock.now
+        set => clock.now = newValue
+    }
+
+    /// `Unknown` until a test says otherwise: a headless run has no
+    /// appearance. Setting it queues `SystemColorSchemeChanged`, as a
+    /// desktop's poll would, so a host wired to the event is exercised the
+    /// way a real platform exercises it, and one wired to nothing fails.
+    /// Setting what it is already queues nothing.
+    public var colorScheme: SystemColorScheme = .Unknown {
+        get
+        set {
+            if field == newValue {
+                return
+            }
+
+            field = newValue
+            events.post(PlatformEvent.application(.SystemColorSchemeChanged, at: clock.now))
+        }
+    }
+
+    /// `unknown` until a test says otherwise: there is no user to have
+    /// asked for anything. Setting it queues `SystemAccessibilityChanged`,
+    /// on the terms `colorScheme` does.
+    public var accessibility: SystemAccessibility = SystemAccessibility.unknown {
+        get
+        set {
+            if field == newValue {
+                return
+            }
+
+            field = newValue
+            events.post(PlatformEvent.application(.SystemAccessibilityChanged, at: clock.now))
+        }
+    }
+
+    /// `unknown` until a test says otherwise. Setting it queues the
+    /// *appearance's* event, as a desktop does: an accent change moves what
+    /// a sheet resolves and nothing else, and a test waiting for an event
+    /// of its own would wait for one no platform posts.
+    public var accent: SystemAccent = SystemAccent.unknown {
+        get
+        set {
+            if field == newValue {
+                return
+            }
+
+            field = newValue
+            events.post(PlatformEvent.application(.SystemColorSchemeChanged, at: clock.now))
+        }
+    }
+
+    /// `unknown` until a test says otherwise. Setting it queues the
+    /// appearance's event, as `accent` does. This is why a test can move a
+    /// platform's palette at all: left to `Platform`'s default, "the host
+    /// is wired" and "the host is not" would make the same document.
+    public var semanticColors: SystemSemanticColors = SystemSemanticColors.unknown {
+        get
+        set {
+            if field == newValue {
+                return
+            }
+
+            field = newValue
+            events.post(PlatformEvent.application(.SystemColorSchemeChanged, at: clock.now))
+        }
+    }
+
+    /// The lifecycle.
+    public var lifecycle: any Lifecycle => simulation
+
+    /// The input source.
+    public var input: any InputSource => simulatedInput
+
+    /// The text input.
+    public var textInput: any TextInput => simulatedTextInput
+
+    /// Makes a window, which is a `HeadlessWindow`; queues `WindowShown`
+    /// where the options make it visible.
+    public fn createWindow(_ options: WindowOptions) -> any Window {
+        checkUsable()
+        let window = HeadlessWindow(id: nextWindowId, options: options, events: events, clock: clock)
+        nextWindowId += 1
+        windowList.append(window)
+        if options.isVisible {
+            events.post(PlatformEvent.window(.WindowShown, window: window.id, at: clock.now))
+        }
+
+        return window
+    }
+
+    /// The window of an id, closed or not, until the pump after it closed.
+    public fn window(id: U32) -> (any Window)? {
+        for candidate in windowList {
+            if candidate.id == id {
+                return candidate
+            }
+        }
+
+        return none
+    }
+
+    /// What was queued since the last pump. Windows disposed since then
+    /// stop being listed here, not when they were disposed, so that the list
+    /// does not change under an application walking it.
+    public fn pumpEvents() -> PlatformEvent[] {
+        checkUsable()
+        windowList = windowList.filter { !$0.isClosed }
+        return events.drain()
+    }
+
+    /// Queues an event, as the system would: false where the queue was
+    /// full. What makes this platform a test rig: a recorded trace of input
+    /// posted here drives an application as a keyboard would, the same way
+    /// every time.
+    @discardable
+    public fn post(_ event: PlatformEvent) -> Bool {
+        return events.post(event)
+    }
+
+    /// False: there is no shell to hand a URL to.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        return false
+    }
+
+    /// Stops the lifecycle, closes every window and drops what is queued.
+    /// Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        simulation.stopping()
+        for window in windowList {
+            window.dispose()
+        }
+
+        windowList = []
+        events.clear()
+    }
+
+    fn checkUsable() {
+        let current = Thread.current.id
+        precondition(current == owner, "the platform is owned by thread \(owner) and was used from \(current); every platform has this restriction (see Platform)")
+        precondition(!disposed, "the platform has been disposed")
+    }
+}
