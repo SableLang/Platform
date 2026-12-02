@@ -1,0 +1,309 @@
+module VulkanCommandListTests
+
+// VulkanCommandList (Platform.Graphics.Vulkan), from Vixen.Graphics.Vulkan.Tests'
+// VulkanPipelineTests, VulkanDrawTests, VulkanComputeTests and
+// VulkanDebugLabelTests: a triangle drawn where it should be on both render
+// paths, culling removing one winding, an indexed draw moved by a push
+// constant with its colour attribute intact, a compute shader through its
+// descriptor set, the refusals inside a pass, and debug groups that stay
+// balanced. Read back, pixel by pixel, under the validation layer.
+
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+
+let side: Int = 64
+let bytes: Int = side * side * 4
+
+fn options(renderPassObjects: Bool = false) -> VulkanDeviceOptions {
+    var options = VulkanDeviceOptions()
+    options.preferRenderPassObjects = renderPassObjects
+    return options
+}
+
+fn zeros(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for _ in 0..<count {
+        bytes.append(0)
+    }
+
+    return bytes
+}
+
+fn floats(_ values: F32[:]) -> U8[>..] {
+    var data = zeros(values.count * 4)
+    for i in 0..<values.count {
+        data.writeF32(values[i], at: i * 4, endian: .Little)
+    }
+
+    return data
+}
+
+fn lit(_ pixels: U8[:], _ x: Int, _ y: Int) -> Bool {
+    let at = (y * side + x) * 4
+    return pixels[at] > 8 || pixels[at + 1] > 8 || pixels[at + 2] > 8
+}
+
+// Clears a target, runs `draw` in a pass over it, and reads it back.
+fn render(_ device: VulkanDevice, _ draw: (any CommandList) -> Void) throws -> U8[>..] {
+    let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "target"))
+    let view = try device.createTextureView(target)
+    let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+    device.beginFrame()
+    let list = device.beginCommandList(.Graphics, name: "render")
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget)]))
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(0, 0, 0, 1))], name: "pass"))
+    draw(list)
+    list.endRenderPass()
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+    list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.endFrame()
+    device.waitIdle()
+    var pixels = zeros(bytes)
+    try device.read(readback, offset: 0, into: &pixels)
+    device.destroy(readback)
+    device.destroy(view)
+    device.destroy(target)
+    return pixels
+}
+
+// The triangle of the test shaders, under a rasterizer state.
+fn triangle(_ device: VulkanDevice, _ rasterizer: RasterizerState) throws -> U8[>..] {
+    let vertex = try device.createShader(.Vertex, TestShaders.vertex, name: "triangle vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "triangle fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "triangle layout"))
+    let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        rasterizer: rasterizer, depthStencil: DepthStencilState.disabled, name: "triangle"))
+    let pixels = try render(device) { list in
+        list.bindPipeline(pipeline)
+        list.draw(3)
+    }
+
+    device.destroy(pipeline)
+    device.destroy(layout)
+    device.destroy(fragment)
+    device.destroy(vertex)
+    return pixels
+}
+
+@test(arguments: [false, true])
+fn aTriangleIsDrawnWhereItShouldBe(_ renderPassObjects: Bool) throws {
+    try VulkanTestDevice.run(options(renderPassObjects: renderPassObjects)) { device in
+        let pixels = try triangle(device, RasterizerState.twoSided)
+        expect(lit(pixels, side / 2, side / 2), "the centre of the target is not covered")
+        expect(!lit(pixels, 1, 1), "the top-left corner is outside the triangle and was painted")
+        expect(!lit(pixels, side - 2, 1), "the top-right corner is outside the triangle")
+        expect(!lit(pixels, side - 2, side - 2), "the bottom-right corner is outside the triangle")
+    }
+}
+
+// The front-face convention and the viewport's flip agree.
+@test
+fn cullingRemovesExactlyOneWinding() throws {
+    try VulkanTestDevice.run { device in
+        let front = lit(try triangle(device, RasterizerState(cull: .Front)), side / 2, side / 2)
+        let back = lit(try triangle(device, RasterizerState(cull: .Back)), side / 2, side / 2)
+        expect(front != back, "culling front faces and back faces gave the same picture")
+    }
+}
+
+// A quad of 2D positions and RGBA colours, in the left half of clip space.
+fn mesh(_ device: VulkanDevice, offsetX: F32) throws -> U8[>..] {
+    let quad: F32[] = [
+        -0.9, -0.9, 1, 0, 1, 1,
+        -0.1, -0.9, 1, 0, 1, 1,
+        -0.9, 0.9, 1, 0, 1, 1,
+        -0.1, 0.9, 1, 0, 1, 1,
+    ]
+    var indexBytes = zeros(12)
+    let indices: U16[] = [0, 1, 2, 2, 1, 3]
+    for i in 0..<indices.count {
+        indexBytes.writeU16(indices[i], at: i * 2, endian: .Little)
+    }
+
+    let vertexShader = try device.createShader(.Vertex, TestShaders.meshVertex, name: "mesh vertex")
+    let fragmentShader = try device.createShader(.Fragment, TestShaders.meshFragment, name: "mesh fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 8)], name: "mesh layout"))
+    let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertexShader, fragment: fragmentShader, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        vertexBuffers: [VertexBufferLayout(stride: 24, attributes: [VertexElement(location: 0, format: .Float32X2, offset: 0), VertexElement(location: 1, format: .Float32X4, offset: 8)])],
+        rasterizer: RasterizerState.twoSided, depthStencil: DepthStencilState.disabled, name: "mesh"))
+    let vertices = try device.createBuffer(BufferDescription(size: quad.count * 4, usage: .Vertex, access: .HostUpload, name: "quad vertices"))
+    let indexBuffer = try device.createBuffer(BufferDescription(size: 12, usage: .Index, access: .HostUpload, name: "quad indices"))
+    try device.write(vertices, offset: 0, floats(quad))
+    try device.write(indexBuffer, offset: 0, indexBytes)
+    let push = floats([offsetX, 0])
+    let pixels = try render(device) { list in
+        list.bindPipeline(pipeline)
+        list.pushConstants(.Vertex, offset: 0, push)
+        list.bindVertexBuffer(0, vertices)
+        list.bindIndexBuffer(indexBuffer)
+        list.drawIndexed(6)
+    }
+
+    device.destroy(indexBuffer)
+    device.destroy(vertices)
+    device.destroy(pipeline)
+    device.destroy(layout)
+    device.destroy(fragmentShader)
+    device.destroy(vertexShader)
+    return pixels
+}
+
+@test
+fn anIndexedDrawLandsWhereItsPushConstantPutsIt() throws {
+    try VulkanTestDevice.run { device in
+        let left = try mesh(device, offsetX: 0)
+        let right = try mesh(device, offsetX: 1)
+        expect(lit(left, side / 4, side / 2), "the quad is not on the left half with no offset")
+        expect(!lit(left, side * 3 / 4, side / 2), "something was drawn on the right half")
+        expect(lit(right, side * 3 / 4, side / 2), "a push constant of +1 did not move the quad right")
+        expect(!lit(right, side / 4, side / 2), "the quad is still on the left after being moved")
+    }
+}
+
+@test
+fn theVertexColourArrivesIntact() throws {
+    try VulkanTestDevice.run { device in
+        let pixels = try mesh(device, offsetX: 0)
+        let at = (side / 2 * side + side / 4) * 4
+        expect(pixels[at] >= 250 && pixels[at + 1] <= 4 && pixels[at + 2] >= 250 && pixels[at + 3] >= 250)
+    }
+}
+
+@test
+fn aComputeShaderReadsAndWritesThroughItsDescriptorSet() throws {
+    try VulkanTestDevice.run { device in
+        let elements = 256
+        let size = elements * 4
+        let shader = try device.createShader(.Compute, TestShaders.compute, name: "multiply")
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "data"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "multiply layout"))
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "multiply"))
+        let data = try device.createBuffer(BufferDescription(size: size, usage: [.Storage, .CopySource, .CopyDestination], access: .HostUpload, name: "data"))
+        let readback = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        let descriptors = try device.createDescriptorSet(setLayout, name: "data set")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, data)])
+        var source = zeros(size)
+        for i in 0..<elements {
+            source.writeU32(U32(i + 1), at: i * 4, endian: .Little)
+        }
+
+        try device.write(data, offset: 0, source)
+        let multiplier: U32 = 7
+        var push = zeros(4)
+        push.writeU32(multiplier, at: 0, endian: .Little)
+        device.beginFrame()
+        let list = device.beginCommandList(.Compute, name: "multiply")
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: data, before: .HostAccess, after: .ShaderWrite)]))
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.pushConstants(.Compute, offset: 0, push)
+        list.dispatch(elements / 64)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: data, before: .ShaderWrite, after: .CopySource)]))
+        list.copyBuffer(data, sourceOffset: 0, to: readback, destinationOffset: 0, size: size)
+        list.finish()
+        device.computeQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var raw = zeros(size)
+        try device.read(readback, offset: 0, into: &raw)
+        for i in 0..<elements {
+            expect(raw.readU32(at: i * 4, endian: .Little) == U32(i + 1) * multiplier + U32(i), "element \(i)")
+        }
+
+        device.destroy(descriptors)
+        device.destroy(readback)
+        device.destroy(data)
+        device.destroy(pipeline)
+        device.destroy(layout)
+        device.destroy(setLayout)
+        device.destroy(shader)
+    }
+}
+
+@test
+fn dispatchingInsideARenderPassTraps() throws {
+    try VulkanTestDevice.run { device in
+        _ = try render(device) { list in
+            _ = expectPanic("inside a render pass") {
+                list.dispatch(1)
+            }
+        }
+    }
+}
+
+@test
+fn aBarrierInsideARenderPassTraps() throws {
+    try VulkanTestDevice.run { device in
+        let other = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "other"))
+        _ = try render(device) { list in
+            _ = expectPanic("inside a render pass") {
+                list.barrier(BarrierGroup(textures: [TextureBarrier(texture: other, before: .Undefined, after: .ShaderRead)]))
+            }
+        }
+
+        device.destroy(other)
+    }
+}
+
+@test
+fn anUnnamedRenderPassLeavesTheGroupsBalanced() throws {
+    try VulkanTestDevice.run { device in
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 16, height: 16, usage: .ColourTarget, name: "unnamed pass target"))
+        let view = try device.createTextureView(target)
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "labels") as! VulkanCommandList
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: ""))
+        expect(list.debugGroupDepth == (device.validationEnabled ? 1 : 0))
+        list.endRenderPass()
+        expect(list.debugGroupDepth == 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        device.destroy(view)
+        device.destroy(target)
+    }
+}
+
+@test
+fn aPopWithNothingOpenIsNotRecorded() throws {
+    try VulkanTestDevice.run { device in
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "stray pop") as! VulkanCommandList
+        list.popDebugGroup()
+        expect(list.debugGroupDepth == 0)
+        list.insertDebugMarker("a marker")
+        list.insertDebugMarker("")
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+    }
+}
+
+@test
+fn anUnnamedGroupNestsInsideANamedOne() throws {
+    try VulkanTestDevice.run { device in
+        try VulkanRequirement.available(device.validationEnabled, "VK_EXT_debug_utils is on only with the validation layer")
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "nesting") as! VulkanCommandList
+        list.pushDebugGroup("outer")
+        expect(list.debugGroupDepth == 1)
+        list.pushDebugGroup("")
+        expect(list.debugGroupDepth == 2)
+        list.popDebugGroup()
+        expect(list.debugGroupDepth == 1)
+        list.popDebugGroup()
+        expect(list.debugGroupDepth == 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+    }
+}
