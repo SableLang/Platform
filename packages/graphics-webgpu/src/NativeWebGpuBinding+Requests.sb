@@ -1,0 +1,240 @@
+module Platform.Graphics.WebGPU
+
+import Platform.Graphics
+import Sable.Interop
+import WebGPU
+
+extension NativeWebGpuBinding {
+    // An adapter: asked for normally, and where none answers, asked again
+    // for the fallback adapter, where the options allow it.
+    static fn requestAdapter(_ api: WGPULibraryDispatch, _ instance: WGPUInstance, _ surface: WGPUSurface, _ options: NativeWebGpuOptions, _ errors: NativeWebGpuErrors,
+        _ slot: RawPtr<Opaque>) throws(GraphicsError) -> WGPUAdapter {
+        var reasons: String[>..] = []
+        let attempts: Bool[>..] = options.allowFallbackAdapter ? [false, true] : [false]
+        for fallback in attempts {
+            let arena = CArena()
+            let result = arena.put(AdapterRequest())
+            let asked = WGPURequestAdapterOptions(powerPreference: WGPUPowerPreference(rawValue: CInt(options.powerPreference as U32)), forceFallbackAdapter: fallback ? 1 : 0, compatibleSurface: surface)
+            let callback = WGPURequestAdapterCallbackInfo(mode: .WGPUCallbackMode_AllowProcessEvents, callback: cFunction(reportAdapter), userdata1: slot, userdata2: result.cast(to: Opaque.self))
+            var answer = AdapterRequest()
+            unsafe {
+                _ = api.wgpuInstanceRequestAdapter(instance, arena.put(asked), callback)
+                answer = settle(api, instance, result)
+            }
+
+            let said = errors.takeCaptured() ?? ""
+            if answer.done && answer.status == .WGPURequestAdapterStatus_Success && !answer.adapter.isNull {
+                return answer.adapter
+            }
+
+            let which = fallback ? "the fallback adapter" : "an adapter"
+            reasons.append(answer.done ? "\(which): \(said.isEmpty ? "status \(answer.status.rawValue)" : said)" : "\(which): no answer")
+        }
+
+        throw .Unsupported("No WebGPU adapter: \(reasons.joined(separator: "; ")). wgpu-native found no GPU driver it can use\(surface.isNull ? "" : " that presents to this window").")
+    }
+
+    // Turns the instance until a request has answered, a bounded number of
+    // times: wgpu-native answers before the request returns, and another
+    // implementation within a few turns.
+    unsafe static fn settle(_ api: WGPULibraryDispatch, _ instance: WGPUInstance, _ result: RawPtr<AdapterRequest>) -> AdapterRequest {
+        var turn = 0
+        while turn < 1024 && !result.load().done {
+            api.wgpuInstanceProcessEvents(instance)
+            turn += 1
+        }
+
+        return result.load()
+    }
+
+    // A device on the adapter, with its limits, whole, and the features
+    // wanted; its errors and its loss reported to the record.
+    static fn requestDevice(_ api: WGPULibraryDispatch, _ instance: WGPUInstance, _ adapter: WGPUAdapter, _ supported: WGPULimits, _ wanted: WgpuFeatureName[:], _ errors: NativeWebGpuErrors,
+        _ slot: RawPtr<Opaque>) throws(GraphicsError) -> WGPUDevice {
+        // The adapter's own limits, handed straight back. A device made with
+        // none reports the specification's floor whatever the hardware does,
+        // and every number reaches a renderer through
+        // GraphicsDeviceFeatures. Whole rather than field by field: two of
+        // them, the offset alignments, run the other way, where zero is not a
+        // weak request but an invalid one.
+        var features: WGPUFeatureName[>..] = []
+        for feature in wanted {
+            features.append(WGPUFeatureName(rawValue: CInt(feature as U32)))
+        }
+
+        let arena = CArena()
+        let result = arena.put(DeviceRequest())
+        let lost = WGPUDeviceLostCallbackInfo(mode: .WGPUCallbackMode_AllowSpontaneous, callback: cFunction(reportDeviceLost), userdata1: slot)
+        let uncaptured = WGPUUncapturedErrorCallbackInfo(callback: cFunction(reportUncapturedError), userdata1: slot)
+        let descriptor = WGPUDeviceDescriptor(label: arena.view("Platform"), requiredFeatureCount: CSize(features.count), requiredFeatures: arena.array(features), requiredLimits: arena.put(supported),
+            deviceLostCallbackInfo: lost, uncapturedErrorCallbackInfo: uncaptured)
+        let callback = WGPURequestDeviceCallbackInfo(mode: .WGPUCallbackMode_AllowProcessEvents, callback: cFunction(reportDevice), userdata1: slot, userdata2: result.cast(to: Opaque.self))
+        var answer = DeviceRequest()
+        unsafe {
+            _ = api.wgpuAdapterRequestDevice(adapter, arena.put(descriptor), callback)
+            var turn = 0
+            while turn < 1024 && !result.load().done {
+                api.wgpuInstanceProcessEvents(instance)
+                turn += 1
+            }
+
+            answer = result.load()
+        }
+
+        let said = errors.takeCaptured() ?? ""
+        if !answer.done || answer.status != .WGPURequestDeviceStatus_Success || answer.device.isNull {
+            throw .Unsupported("wgpuAdapterRequestDevice failed: \(answer.done ? (said.isEmpty ? "status \(answer.status.rawValue)" : said) : "no answer").")
+        }
+
+        return answer.device
+    }
+
+    // What the adapter says it is. A missing name or driver is filled in
+    // rather than left empty, since a log line reads them.
+    static fn readInfo(_ api: WGPULibraryDispatch, _ adapter: WGPUAdapter) -> WebGpuAdapterInfo {
+        let arena = CArena()
+        let read = arena.put(WGPUAdapterInfo())
+        unsafe {
+            if api.wgpuAdapterGetInfo(adapter, read) != .WGPUStatus_Success {
+                return WebGpuAdapterInfo(name: "WebGPU adapter", kind: .Unknown, driverDescription: "")
+            }
+
+            let info = read.load()
+            let name = text(of: info.device)
+            let driver = text(of: info.description)
+            let made = WebGpuAdapterInfo(name: name.isEmpty ? "WebGPU adapter" : name, kind: adapterType(info.adapterType), driverDescription: driver.isEmpty ? backendName(info.backendType) : driver)
+            api.wgpuAdapterInfoFreeMembers(info)
+            return made
+        }
+    }
+
+    // The backend an adapter runs on, for a driver that gave no description.
+    static fn backendName(_ backend: WGPUBackendType) -> String {
+        return match backend.rawValue {
+            case 1 => "Null"
+            case 2 => "WebGPU"
+            case 3 => "D3D11"
+            case 4 => "D3D12"
+            case 5 => "Metal"
+            case 6 => "Vulkan"
+            case 7 => "OpenGL"
+            case 8 => "OpenGLES"
+            case _ => "unknown backend"
+        }
+    }
+
+    // The subset of webgpu.h's limits the backend reports.
+    static fn describe(_ limits: WGPULimits) -> WebGpuLimits {
+        return WebGpuLimits(maxTextureDimension2D: Int(limits.maxTextureDimension2D), maxTextureDimension3D: Int(limits.maxTextureDimension3D), maxTextureArrayLayers: Int(limits.maxTextureArrayLayers),
+            maxBindGroups: Int(limits.maxBindGroups), maxUniformBufferBindingSize: Int(limits.maxUniformBufferBindingSize), minUniformBufferOffsetAlignment: Int(limits.minUniformBufferOffsetAlignment),
+            maxVertexBuffers: Int(limits.maxVertexBuffers), maxBufferSize: Int(limits.maxBufferSize), maxVertexAttributes: Int(limits.maxVertexAttributes),
+            maxColorAttachments: Int(limits.maxColorAttachments), maxDynamicUniformBuffersPerPipelineLayout: Int(limits.maxDynamicUniformBuffersPerPipelineLayout),
+            maxComputeWorkgroupSizeX: Int(limits.maxComputeWorkgroupSizeX), maxComputeWorkgroupSizeY: Int(limits.maxComputeWorkgroupSizeY), maxComputeWorkgroupSizeZ: Int(limits.maxComputeWorkgroupSizeZ))
+    }
+
+    // The specification's floor, for an adapter that will not say: every
+    // field a legal request, which a zeroed struct is not.
+    static fn guaranteedLimits() -> WGPULimits {
+        let floor = WebGpuLimits.guaranteed
+        return WGPULimits(maxTextureDimension1D: U32(floor.maxTextureDimension2D), maxTextureDimension2D: U32(floor.maxTextureDimension2D), maxTextureDimension3D: U32(floor.maxTextureDimension3D),
+            maxTextureArrayLayers: U32(floor.maxTextureArrayLayers), maxBindGroups: U32(floor.maxBindGroups), maxBindGroupsPlusVertexBuffers: 24, maxBindingsPerBindGroup: 1000,
+            maxDynamicUniformBuffersPerPipelineLayout: U32(floor.maxDynamicUniformBuffersPerPipelineLayout), maxDynamicStorageBuffersPerPipelineLayout: 4, maxSampledTexturesPerShaderStage: 16,
+            maxSamplersPerShaderStage: 16, maxStorageBuffersPerShaderStage: 8, maxStorageTexturesPerShaderStage: 4, maxUniformBuffersPerShaderStage: 12,
+            maxUniformBufferBindingSize: U64(floor.maxUniformBufferBindingSize), maxStorageBufferBindingSize: 134217728, minUniformBufferOffsetAlignment: U32(floor.minUniformBufferOffsetAlignment),
+            minStorageBufferOffsetAlignment: 256, maxVertexBuffers: U32(floor.maxVertexBuffers), maxBufferSize: U64(floor.maxBufferSize), maxVertexAttributes: U32(floor.maxVertexAttributes),
+            maxVertexBufferArrayStride: 2048, maxInterStageShaderVariables: 16, maxColorAttachments: U32(floor.maxColorAttachments), maxColorAttachmentBytesPerSample: 32,
+            maxComputeWorkgroupStorageSize: 16384, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupSizeX: U32(floor.maxComputeWorkgroupSizeX),
+            maxComputeWorkgroupSizeY: U32(floor.maxComputeWorkgroupSizeY), maxComputeWorkgroupSizeZ: U32(floor.maxComputeWorkgroupSizeZ), maxComputeWorkgroupsPerDimension: 65535)
+    }
+
+    // Makes an object inside a validation and an out-of-memory error scope,
+    // and throws what either caught: the object, which WebGPU hands back
+    // invalid, is released first. `what` names the call in the message.
+    fn created(_ kind: WebGpuObjectKind, _ what: String, _ label: String, _ make: () -> RawPtr<Opaque>) throws(GraphicsError) -> WebGpuObject {
+        // Under a lock: a device's error scopes are one stack, so two
+        // threads making objects at once would catch each other's errors.
+        let (made, refusal) = scopes.withLock { (_: inout Int) -> (WebGpuObject, String?) in
+            unsafe {
+                api.wgpuDevicePushErrorScope(device, .WGPUErrorFilter_Validation)
+                api.wgpuDevicePushErrorScope(device, .WGPUErrorFilter_OutOfMemory)
+            }
+
+            let object = NativeWebGpuBinding.object(make())
+            // Innermost first: out of memory, then validation.
+            let outOfMemory = popScope()
+            let invalid = popScope()
+            return (object, outOfMemory ?? invalid)
+        }
+
+        if let said = refusal {
+            release(kind, made)
+            let name = label.isEmpty ? "" : " '\(label)'"
+            throw .Invalid("WebGPU refused \(what)\(name): \(said)")
+        }
+
+        if !made.isValid {
+            throw .Invalid("WebGPU made no \(what)\(label.isEmpty ? "" : " '\(label)'"), and said nothing about why.")
+        }
+
+        return made
+    }
+
+    // Pops the innermost error scope: what it caught, or none.
+    fn popScope() -> String? {
+        let arena = CArena()
+        let done = arena.put(false)
+        _ = errors.takeCaptured()
+        let callback = WGPUPopErrorScopeCallbackInfo(mode: .WGPUCallbackMode_AllowProcessEvents, callback: cFunction(reportScope), userdata1: errorsSlot, userdata2: done.cast(to: Opaque.self))
+        unsafe {
+            _ = api.wgpuDevicePopErrorScope(device, callback)
+            var turn = 0
+            while turn < 1024 && !done.load() {
+                api.wgpuInstanceProcessEvents(instance)
+                turn += 1
+            }
+        }
+
+        return errors.takeCaptured()
+    }
+}
+
+// What an adapter request answered, written by its callback where C can
+// reach it.
+struct AdapterRequest {
+    var done: Bool = false
+    var status: WGPURequestAdapterStatus = WGPURequestAdapterStatus(rawValue: 0)
+    var adapter: WGPUAdapter = WGPUAdapter.null
+}
+
+// What a device request answered.
+struct DeviceRequest {
+    var done: Bool = false
+    var status: WGPURequestDeviceStatus = WGPURequestDeviceStatus(rawValue: 0)
+    var device: WGPUDevice = WGPUDevice.null
+}
+
+fn reportAdapter(_ status: WGPURequestAdapterStatus, _ adapter: WGPUAdapter, _ message: WGPUStringView, _ user: RawPtr<Opaque>, _ result: RawPtr<Opaque>) {
+    if let errors = NativeWebGpuErrors.find(user) {
+        errors.capture(text(of: message))
+    }
+
+    unsafe {
+        result.cast(to: AdapterRequest.self).store(AdapterRequest(done: true, status: status, adapter: adapter))
+    }
+}
+
+fn reportDevice(_ status: WGPURequestDeviceStatus, _ device: WGPUDevice, _ message: WGPUStringView, _ user: RawPtr<Opaque>, _ result: RawPtr<Opaque>) {
+    if let errors = NativeWebGpuErrors.find(user) {
+        errors.capture(text(of: message))
+    }
+
+    unsafe {
+        result.cast(to: DeviceRequest.self).store(DeviceRequest(done: true, status: status, device: device))
+    }
+}
+
+fn reportMapped(_ status: WGPUMapAsyncStatus, _ _message: WGPUStringView, _ _user: RawPtr<Opaque>, _ result: RawPtr<Opaque>) {
+    unsafe {
+        result.cast(to: WGPUMapAsyncStatus.self).store(status)
+    }
+}

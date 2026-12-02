@@ -1,0 +1,162 @@
+module NativeWebGpuSurfacesTests
+
+// NativeWebGpuSurfaces (Platform.Graphics.WebGPU), and the binding's surface
+// through them: which windows webgpu.h presents to, and, on macOS, a real
+// one. A CAMetalLayer needs no window to vend drawables, so a layer made
+// here through the Objective-C runtime is a surface that configures,
+// acquires and presents on a runner with no display. Off macOS those tests
+// skip with the reason; a window surface on Linux needs a display, which
+// the CI job has not, and nothing here asks for one.
+
+import Sable.Testing
+import Sable.Interop
+import Sable.Math
+import Sable.Math.Geometry
+import Platform
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+// The few messages a CAMetalLayer takes to make: [[CAMetalLayer alloc]
+// init], and release. As platform-desktop's ObjectiveC does it, which a
+// backend may not depend on.
+final class MetalLayer {
+    let send: (RawPtr<Opaque>, RawPtr<Opaque>) -> RawPtr<Opaque>
+    let registerName: (RawPtr<CChar>) -> RawPtr<Opaque>
+    let layer: RawPtr<Opaque>
+
+    init(send: @escaping (RawPtr<Opaque>, RawPtr<Opaque>) -> RawPtr<Opaque>, registerName: @escaping (RawPtr<CChar>) -> RawPtr<Opaque>, layer: RawPtr<Opaque>) {
+        self.send = send
+        self.registerName = registerName
+        self.layer = layer
+    }
+
+    // A new layer; none off macOS, or where the runtime will not make one.
+    static fn make() -> MetalLayer? {
+        if Sable.Core.Platform.operatingSystem != .MacOS {
+            return none
+        }
+
+        unsafe {
+            guard let runtime = try? DynamicLibrary.open("/usr/lib/libobjc.A.dylib") else {
+                return none
+            }
+
+            guard let _ = try? DynamicLibrary.open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore") else {
+                return none
+            }
+
+            guard let getClass = try? runtime.function("objc_getClass") as (RawPtr<CChar>) -> RawPtr<Opaque> else {
+                return none
+            }
+
+            guard let register = try? runtime.function("sel_registerName") as (RawPtr<CChar>) -> RawPtr<Opaque> else {
+                return none
+            }
+
+            guard let message = try? runtime.function("objc_msgSend") as (RawPtr<Opaque>, RawPtr<Opaque>) -> RawPtr<Opaque> else {
+                return none
+            }
+
+            let cls = "CAMetalLayer".withCString { (text: CStr) -> RawPtr<Opaque> in getClass(text.pointer) }
+            if cls.isNull {
+                return none
+            }
+
+            let layer = message(message(cls, selector(register, "alloc")), selector(register, "init"))
+            return layer.isNull ? none : MetalLayer(send: message, registerName: register, layer: layer)
+        }
+    }
+
+    var handle: SurfaceHandle => SurfaceHandle(kind: .Metal, display: 0, handle: layer.address)
+
+    fn release() {
+        unsafe {
+            _ = send(layer, MetalLayer.selector(registerName, "release"))
+        }
+    }
+
+    static fn selector(_ register: (RawPtr<CChar>) -> RawPtr<Opaque>, _ name: String) -> RawPtr<Opaque> {
+        return name.withCString { (text: CStr) -> RawPtr<Opaque> in
+            unsafe {
+                return register(text.pointer)
+            }
+        }
+    }
+}
+
+// A layer, or the test skipped saying why there is none.
+fn metalLayer() throws -> MetalLayer {
+    try skip(if: Sable.Core.Platform.operatingSystem != .MacOS, "a Metal surface is macOS's")
+    let made = MetalLayer.make()
+    try WebGpuRequirement.available(made != none, "QuartzCore would not make a CAMetalLayer")
+    return made!
+}
+
+@test(arguments: [SurfaceKind.Win32, .Xlib, .Wayland, .Metal, .Android])
+fn aWindowIsASurface(_ kind: SurfaceKind) {
+    expect(NativeWebGpuSurfaces.canPresent(kind))
+    expect(NativeWebGpuSurfaces.refusal(kind) == none)
+}
+
+@test(arguments: [(SurfaceKind.None, "no window"), (.Headless, "no headless surface"), (.Web, "navigator.gpu")])
+fn whatIsNotAWindowIsRefusedByName(_ kind: SurfaceKind, _ saying: String) {
+    expect(!NativeWebGpuSurfaces.canPresent(kind))
+    expect(NativeWebGpuSurfaces.refusal(kind)!.contains(saying))
+}
+
+@test(arguments: [SurfaceKind.Headless, .Web])
+fn aBindingIsNotMadeForWhatIsNotAWindow(_ kind: SurfaceKind) {
+    // Refused before any library is opened, so this runs everywhere.
+    let error = expectThrows(GraphicsError.self) { _ = try NativeWebGpuBinding.create(NativeWebGpuOptions(surface: SurfaceHandle(kind: kind, display: 0, handle: 0))) }
+    expect(error == GraphicsError.Unsupported(NativeWebGpuSurfaces.refusal(kind)!))
+}
+
+@test
+fn aMetalLayerIsASurfaceThatSaysWhatItTakes() throws {
+    let layer = try metalLayer()
+    let binding = try WebGpuRequirement.binding(NativeWebGpuOptions(surface: layer.handle))
+    expect(binding.hasSurface)
+    expect(binding.preferredSurfaceFormat != .Undefined)
+    // What the surface says (WGPUSurfaceCapabilities.usages), which Vixen's
+    // binding could not ask: wgpu-native 29 on Metal says a render
+    // attachment and a copy source. Whatever it says, the swapchain
+    // configures no usage outside it.
+    expect(binding.surfaceUsages.contains(.RenderAttachment), "\(binding.surfaceUsages)")
+    let negotiated = WebGpuSwapChain.negotiate(binding.surfaceUsages)
+    expect(binding.surfaceUsages.contains(negotiated.configured), "configured \(negotiated.configured), the surface takes \(binding.surfaceUsages)")
+    expect(binding.errors.isClean, binding.errors.report)
+    binding.dispose()
+    layer.release()
+}
+
+@test
+fn aSwapChainOnAMetalLayerAcquiresDrawsAndPresents() throws {
+    let layer = try metalLayer()
+    let binding = try WebGpuRequirement.binding(NativeWebGpuOptions(surface: layer.handle))
+    let device = WebGpuDevice(binding)
+    let chain = try device.createSwapChain(SwapChainDescription(surface: layer.handle, size: Int2(64, 64), format: .Bgra8UNorm))
+    for _ in 0..<3 {
+        device.beginFrame()
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .Ready || status == .Suboptimal, "\(status)")
+        expect(view.isValid)
+        let list = device.beginCommandList(.Graphics, name: "Frame")
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(0, 0, 1, 1))], name: "Frame"))
+        list.endRenderPass()
+        list.finish()
+        device.graphicsQueue.submit([list])
+        let presented = chain.present()
+        expect(presented == .Ready || presented == .Suboptimal, "\(presented)")
+        device.endFrame()
+    }
+
+    // A frame acquired and not presented is let go of by the next acquire.
+    _ = chain.acquireNextImage()
+    _ = chain.acquireNextImage()
+    device.waitIdle()
+    expect(binding.errors.isClean, binding.errors.report)
+    chain.dispose()
+    device.dispose()
+    layer.release()
+}

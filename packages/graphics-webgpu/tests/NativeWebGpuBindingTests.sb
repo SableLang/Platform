@@ -1,0 +1,655 @@
+module NativeWebGpuBindingTests
+
+// NativeWebGpuBinding (Platform.Graphics.WebGPU), from
+// Vixen.Graphics.WebGPU.Tests' NativeWebGpuTests: the backend against
+// wgpu-native, everything the fake cannot check. A recording binding proves
+// the device made the calls it meant to; it cannot prove those are calls a C
+// library takes: struct layouts, field order, enum values, what the
+// implementation validates. And these read the pixels back: a test asserting
+// a recorded stream passes against a backend that draws nothing at all, so
+// the draws here assert where the picture is, which cannot pass by accident.
+//
+// Each test makes its own binding and device (WebGpuRequirement), and skips
+// with the reason where wgpu-native or an adapter is missing, unless
+// PLATFORM_REQUIRE_WEBGPU says it may not. Each ends by asking that the
+// implementation said nothing unasked (`clean`).
+
+import Sable.Testing
+import Sable.Diagnostics
+import Sable.Math
+import Sable.Math.Geometry
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+let green: U32 = 0xFF00_FF00
+let red: U32 = 0xFF00_00FF
+let size = 64
+
+// A device over a binding of its own, and the binding, to ask what it heard.
+fn devicePair(framesInFlight: Int = 2) throws -> (device: WebGpuDevice, binding: NativeWebGpuBinding) {
+    let binding = try WebGpuRequirement.binding()
+    var options = WebGpuDeviceOptions()
+    options.framesInFlight = framesInFlight
+    return (device: WebGpuDevice(binding, options), binding: binding)
+}
+
+// That the implementation said nothing unasked, and the device is disposed.
+fn clean(_ device: WebGpuDevice, _ binding: NativeWebGpuBinding, file: String = #file, line: Int = #line) {
+    device.waitIdle()
+    expect(binding.errors.isClean, binding.errors.report, file: file, line: line)
+    device.dispose()
+}
+
+fn pipeline(_ device: WebGpuDevice, _ vertexShader: U8[], _ rasterizer: RasterizerState) throws -> PipelineHandle {
+    let vertex = try device.createShader(.Vertex, vertexShader, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    return try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        rasterizer: rasterizer, depthStencil: DepthStencilState.disabled, name: "Triangle"))
+}
+
+// What came back from a 64×64 target, addressed by pixel, as 0xAABBGGRR.
+struct Picture {
+    let bytes: U8[>..]
+
+    fn at(_ x: Int, _ y: Int) -> U32 {
+        let i = (y * size + x) * 4
+        return U32(bytes[i]) | U32(bytes[i + 1]) << 8 | U32(bytes[i + 2]) << 16 | U32(bytes[i + 3]) << 24
+    }
+}
+
+// Renders one pass into a 64×64 target, cleared red, and copies it back: 64
+// wide because a row of Rgba8UNorm is then exactly 256 bytes, WebGPU's row
+// alignment, so there is no padding to step over. `draw` records what is
+// drawn, after the viewport, scissor and pipeline.
+fn render(_ device: WebGpuDevice, _ pipeline: PipelineHandle?, push: F32? = none, _ draw: (any CommandList) -> () = { $0.draw(3) }) throws -> Picture {
+    let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.ColourTarget, .CopySource], name: "Target"))
+    let view = try device.createTextureView(target)
+    let readback = try device.createBuffer(BufferDescription(size: size * size * 4, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let list = device.beginCommandList(.Graphics, name: "Offscreen")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(1, 0, 0, 1))], name: "Offscreen"))
+    list.setViewport(Viewport(width: F32(size), height: F32(size)))
+    list.setScissor(ScissorRect.full(Int2(I32(size), I32(size))))
+    if let bound = pipeline {
+        list.bindPipeline(bound)
+        if let offset = push {
+            list.pushConstants(.Vertex, offset: 0, words([offset.bits]))
+        }
+
+        draw(list)
+    }
+
+    list.endRenderPass()
+    list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(size), I32(size), 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[>..](repeating: 0, count: size * size * 4)
+    try device.read(readback, offset: 0, into: &bytes)
+    return Picture(bytes: bytes)
+}
+
+fn word(_ bytes: U8[>..], _ index: Int) -> U32 {
+    let i = index * 4
+    return U32(bytes[i]) | U32(bytes[i + 1]) << 8 | U32(bytes[i + 2]) << 16 | U32(bytes[i + 3]) << 24
+}
+
+fn words(_ values: U32[]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for value in values {
+        bytes.append(U8(value & 0xFF))
+        bytes.append(U8((value >> 8) & 0xFF))
+        bytes.append(U8((value >> 16) & 0xFF))
+        bytes.append(U8(value >> 24))
+    }
+
+    return bytes
+}
+
+// A layout of a uniform and a storage buffer, for the compute shader.
+fn computeLayout(_ device: WebGpuDevice) throws -> DescriptorSetLayoutHandle {
+    return try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Compute),
+        DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute)], name: "Compute"))
+}
+
+// Vixen's tests
+
+@test
+fn aDeviceComesUpAndSaysWhatItIs() throws {
+    let (device, binding) = try devicePair()
+    expect(!device.adapter.name.isEmpty)
+    expect(device.features.hasCompute)
+    expect(device.features.hasDynamicRendering)
+    // Every limit comes through WGPULimits, whose field order is what a
+    // mismatched header would scramble: a zero here is a struct read wrongly,
+    // not small hardware.
+    expect(device.features.maxTextureSize >= 8192, "maxTextureSize was \(device.features.maxTextureSize)")
+    expect(device.features.maxDescriptorSets >= 4, "maxBindGroups was \(device.features.maxDescriptorSets)")
+    expect(device.features.maxColourAttachments >= 4)
+    expect(device.features.maxVertexBuffers >= 8)
+    expect(device.features.maxComputeWorkgroupSize.x >= 128)
+    clean(device, binding)
+}
+
+@test
+fn theDeviceGotTheAdaptersLimitsAndNotTheGuaranteedFloor() throws {
+    let binding = try WebGpuRequirement.binding()
+    let floor = WebGpuLimits.guaranteed
+    let limits = binding.limits
+    expect(limits.maxTextureDimension2D > floor.maxTextureDimension2D || limits.maxBufferSize > floor.maxBufferSize || limits.maxTextureArrayLayers > floor.maxTextureArrayLayers,
+        "Every limit equals the specification's floor, which an adapter does not report unless the device was made without asking for its own.")
+    binding.dispose()
+}
+
+@test
+fn resourcesAreCreatedAndReleased() throws {
+    let (device, binding) = try devicePair()
+    let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: [.Vertex, .CopyDestination], name: "Mesh"))
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.Sampled, .CopyDestination], mipLevels: 4, name: "Albedo"))
+    let view = try device.createTextureView(texture)
+    let sampler = try device.createSampler(SamplerDescription.linearRepeat)
+    expect(buffer.isValid && view.isValid && sampler.isValid)
+    expect(device.liveResourceCount == 4)
+    device.destroy(sampler)
+    device.destroy(view)
+    device.destroy(texture)
+    device.destroy(buffer)
+    expect(device.liveResourceCount == 0)
+    // Released by the arithmetic of frames, as the interface promises.
+    for _ in 0..<3 {
+        device.beginFrame()
+        device.endFrame()
+    }
+
+    clean(device, binding)
+}
+
+@test
+fn aCubeViewIsAccepted() throws {
+    let (device, binding) = try devicePair()
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 32, height: 32, usage: .Sampled, arrayLayers: 6, dimension: .TextureCube, name: "Environment"))
+    expect(try device.createTextureView(texture).isValid)
+    clean(device, binding)
+}
+
+@test
+fn anUnalignedHostWriteIsAccepted() throws {
+    let (device, binding) = try devicePair()
+    let buffer = try device.createBuffer(BufferDescription(size: 256, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    try device.write(buffer, offset: 5, [1, 2, 3])
+    try device.write(buffer, offset: 0, [1, 2, 3, 4, 5, 6, 7, 8])
+    clean(device, binding)
+}
+
+@test
+fn aShaderCompilesAndAPipelineIsBuiltFromIt() throws {
+    let (device, binding) = try devicePair()
+    expect(try pipeline(device, TestShaders.vertex, RasterizerState.standard).isValid)
+    clean(device, binding)
+}
+
+@test
+fn everyBlendStateTheInterfaceShipsCompiles() throws {
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertex, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    for blend in [BlendState.opaque, BlendState.alphaBlend, BlendState.premultipliedAlpha, BlendState.additive] {
+        let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm, blend: blend)],
+            depthStencil: DepthStencilState.disabled, name: "Blend"))
+        expect(made.isValid)
+    }
+
+    clean(device, binding)
+}
+
+@test
+fn aDepthPipelineCompilesWithTheInterfacesComparison() throws {
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertex, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        depthStencil: DepthStencilState.standard, depthFormat: .Depth32Float, name: "Depth"))
+    expect(made.isValid)
+    clean(device, binding)
+}
+
+@test
+fn aVertexLayoutIsValidatedAgainstItsStride() throws {
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertexWithAttributes, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    let attributes = [VertexElement(location: 0, format: .Float32X3, offset: 0), VertexElement(location: 1, format: .Float32X2, offset: 12), VertexElement(location: 2, format: .UNorm8X4, offset: 20),
+        VertexElement(location: 3, format: .SNorm16X4, offset: 24)]
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        vertexBuffers: [VertexBufferLayout(stride: 32, attributes: attributes)], depthStencil: DepthStencilState.disabled, name: "Mesh"))
+    expect(made.isValid)
+    // And a stride too short for them is refused, by the implementation.
+    let error = expectThrows(GraphicsError.self) {
+        _ = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+            vertexBuffers: [VertexBufferLayout(stride: 16, attributes: attributes)], depthStencil: DepthStencilState.disabled, name: "Short"))
+    }
+    let said = error?.message ?? "nothing was thrown"
+    expect(said.contains("'Short'"), said)
+    clean(device, binding)
+}
+
+@test
+fn aComputePipelineAndItsBindGroupAreAccepted() throws {
+    let (device, binding) = try devicePair()
+    let setLayout = try computeLayout(device)
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Compute"))
+    let shader = try device.createShader(.Compute, TestShaders.compute, name: "Compute")
+    let made = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "Compute"))
+    let uniform = try device.createBuffer(BufferDescription(size: 16, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    let storage = try device.createBuffer(BufferDescription(size: 64, usage: [.Storage, .CopySource], name: "Output"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Compute")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, uniform), DescriptorWrite.storage(1, storage)])
+    expect(made.isValid && descriptors.isValid)
+    clean(device, binding)
+}
+
+@test
+fn aComputeShaderRunsAndItsOutputComesBack() throws {
+    let (device, binding) = try devicePair()
+    let setLayout = try computeLayout(device)
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Compute"))
+    let shader = try device.createShader(.Compute, TestShaders.compute, name: "Compute")
+    let made = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "Compute"))
+    let uniform = try device.createBuffer(BufferDescription(size: 16, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    let storage = try device.createBuffer(BufferDescription(size: 64, usage: [.Storage, .CopySource], name: "Output"))
+    let readback = try device.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Compute")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, uniform), DescriptorWrite.storage(1, storage)])
+    // The multiplier the shader applies, so the answer is not what a zeroed
+    // buffer gives.
+    try device.write(uniform, offset: 0, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let list = device.beginCommandList(.Compute, name: "Compute")
+    list.bindPipeline(made)
+    list.bindDescriptorSet(.PerFrame, descriptors)
+    list.dispatch(16)
+    list.copyBuffer(storage, sourceOffset: 0, to: readback, destinationOffset: 0, size: 64)
+    list.finish()
+    device.computeQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[>..](repeating: 0, count: 64)
+    try device.read(readback, offset: 0, into: &bytes)
+    for index in 0..<16 {
+        expect(word(bytes, index) == U32(index * 7), "invocation \(index) wrote \(word(bytes, index))")
+    }
+
+    clean(device, binding)
+}
+
+@test
+fn aTriangleIsDrawnWhereItWasAimed() throws {
+    let (device, binding) = try devicePair()
+    // Two-sided, so this is about where the picture is; the winding is
+    // asserted on its own below.
+    let picture = try render(device, try pipeline(device, TestShaders.vertex, RasterizerState.twoSided))
+    expect(picture.at(32, 40) == green, "the centre is \(picture.at(32, 40))")
+    expect(picture.at(1, 1) == red && picture.at(62, 1) == red && picture.at(1, 62) == red && picture.at(62, 62) == red)
+    clean(device, binding)
+}
+
+@test
+fn cullingRemovesExactlyOneWinding() throws {
+    // What pins the winding and viewport conventions together, the same
+    // assertion the Vulkan backend's suite makes. Which of the two survives
+    // is not asserted: that is a fact about WebGPU's framebuffer orientation.
+    let (device, binding) = try devicePair()
+    let front = try render(device, try pipeline(device, TestShaders.vertex, RasterizerState(cull: .Front)))
+    let back = try render(device, try pipeline(device, TestShaders.vertex, RasterizerState(cull: .Back)))
+    expect((front.at(32, 40) == green) != (back.at(32, 40) == green),
+        "Culling front faces and culling back faces drew the same picture, so the front-face convention and the viewport's Y flip disagree.")
+    clean(device, binding)
+}
+
+@test
+fn aPushConstantMovesTheTriangle() throws {
+    // The shader offsets the triangle along X by what it reads from
+    // @group(0) @binding(0); a block bound at the wrong group, written at the
+    // wrong offset or handed the wrong dynamic offset leaves it unmoved.
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertexPushed, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "Pushed"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        rasterizer: RasterizerState.twoSided, depthStencil: DepthStencilState.disabled, name: "Pushed"))
+    let left = try render(device, made, push: -0.5)
+    let right = try render(device, made, push: 0.5)
+    expect(left.at(16, 36) == green && left.at(48, 36) == red)
+    expect(right.at(48, 36) == green && right.at(16, 36) == red)
+    clean(device, binding)
+}
+
+// Beyond Vixen's
+
+@test
+fn aClearedTextureReadsBackItsColour() throws {
+    let (device, binding) = try devicePair()
+    let picture = try render(device, none)
+    expect(picture.at(0, 0) == red && picture.at(63, 63) == red && picture.at(32, 32) == red)
+    clean(device, binding)
+}
+
+@test
+fn aBufferRoundTripsThroughTheQueue() throws {
+    let (device, binding) = try devicePair()
+    let upload = try device.createBuffer(BufferDescription(size: 16, usage: .CopySource, access: .HostUpload, name: "Up"))
+    let down = try device.createBuffer(BufferDescription(size: 16, usage: .CopyDestination, access: .HostReadback, name: "Down"))
+    try device.write(upload, offset: 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let list = device.beginCommandList(.Transfer, name: "Copy")
+    list.copyBuffer(upload, sourceOffset: 0, to: down, destinationOffset: 0, size: 16)
+    list.finish()
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[>..](repeating: 0, count: 16)
+    try device.read(down, offset: 0, into: &bytes)
+    expect(bytes == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    // A read from the middle, at an offset WebGPU would not map at.
+    var middle = U8[>..](repeating: 0, count: 3)
+    try device.read(down, offset: 5, into: &middle)
+    expect(middle == [6, 7, 8])
+    clean(device, binding)
+}
+
+@test
+fn aTextureUploadedAndCopiedReadsBack() throws {
+    let (device, binding) = try devicePair()
+    var texels: U8[>..] = []
+    for i in 0..<(size * 4 * 4) {
+        texels.append(U8(i % 251))
+    }
+
+    let staging = try device.createBuffer(BufferDescription(size: texels.count, usage: .CopySource, access: .HostUpload, name: "Staging"))
+    let first = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: 4, usage: [.CopyDestination, .CopySource], name: "First"))
+    let second = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: 4, usage: [.CopyDestination, .CopySource], name: "Second"))
+    let readback = try device.createBuffer(BufferDescription(size: texels.count, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    try device.write(staging, offset: 0, texels)
+    let list = device.beginCommandList(.Graphics, name: "Copies")
+    list.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: first), size: Int3(I32(size), 4, 1))
+    list.copyTexture(TextureRegion(texture: first), to: TextureRegion(texture: second), size: Int3(I32(size), 4, 1))
+    list.copyTextureToBuffer(TextureRegion(texture: second), size: Int3(I32(size), 4, 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[>..](repeating: 0, count: texels.count)
+    try device.read(readback, offset: 0, into: &bytes)
+    expect(bytes == texels)
+    clean(device, binding)
+}
+
+@test
+fn anIndexedDrawFromBuffersDrawsTheTriangle() throws {
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertexFromBuffer, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        vertexBuffers: [VertexBufferLayout(stride: 8, attributes: [VertexElement(location: 0, format: .Float32X2, offset: 0)])], rasterizer: RasterizerState.twoSided,
+        depthStencil: DepthStencilState.disabled, name: "Indexed"))
+    var bits: U32[>..] = []
+    for value in [F32(0.0), 0.6, -0.6, -0.6, 0.6, -0.6] {
+        bits.append(value.bits)
+    }
+
+    let corners = words(bits as U32[])
+
+    let vertices = try device.createBuffer(BufferDescription(size: corners.count, usage: .Vertex, access: .HostUpload, name: "Corners"))
+    let indices = try device.createBuffer(BufferDescription(size: 8, usage: .Index, access: .HostUpload, name: "Indices"))
+    let arguments = try device.createBuffer(BufferDescription(size: 20, usage: .Indirect, access: .HostUpload, name: "Arguments"))
+    try device.write(vertices, offset: 0, corners)
+    try device.write(indices, offset: 0, [0, 0, 1, 0, 2, 0, 0, 0])
+    // indexCount, instanceCount, firstIndex, baseVertex, firstInstance.
+    try device.write(arguments, offset: 0, words([3, 1, 0, 0, 0]))
+    let direct = try render(device, made) { (list: any CommandList) in
+        list.bindVertexBuffer(0, vertices)
+        list.bindIndexBuffer(indices, format: .UInt16)
+        list.drawIndexed(3)
+    }
+
+    let indirect = try render(device, made) { (list: any CommandList) in
+        list.bindVertexBuffer(0, vertices)
+        list.bindIndexBuffer(indices, format: .UInt16)
+        list.drawIndexedIndirect(arguments)
+    }
+
+    expect(direct.at(32, 40) == green && direct.at(1, 1) == red)
+    expect(indirect.at(32, 40) == green && indirect.at(62, 62) == red)
+    clean(device, binding)
+}
+
+@test
+fn anIndirectDispatchRunsTheGridTheGpuWasGiven() throws {
+    let (device, binding) = try devicePair()
+    let setLayout = try computeLayout(device)
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Compute"))
+    let made = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, TestShaders.compute, name: "Compute"), layout: layout, name: "Compute"))
+    let uniform = try device.createBuffer(BufferDescription(size: 16, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    let storage = try device.createBuffer(BufferDescription(size: 64, usage: [.Storage, .CopySource], name: "Output"))
+    let arguments = try device.createBuffer(BufferDescription(size: 12, usage: .Indirect, access: .HostUpload, name: "Grid"))
+    let readback = try device.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Compute")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, uniform), DescriptorWrite.storage(1, storage)])
+    try device.write(uniform, offset: 0, words([3, 0, 0, 0]))
+    // Eight of the sixteen: the rest stay zero.
+    try device.write(arguments, offset: 0, words([8, 1, 1]))
+    let list = device.beginCommandList(.Compute, name: "Indirect")
+    list.bindPipeline(made)
+    list.bindDescriptorSet(.PerFrame, descriptors)
+    list.dispatchIndirect(arguments, offset: 0)
+    list.copyBuffer(storage, sourceOffset: 0, to: readback, destinationOffset: 0, size: 64)
+    list.finish()
+    device.computeQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[>..](repeating: 0, count: 64)
+    try device.read(readback, offset: 0, into: &bytes)
+    expect(word(bytes, 7) == 21 && word(bytes, 8) == 0)
+    clean(device, binding)
+}
+
+@test
+fn debugGroupsMarkersAndPassStateAreAccepted() throws {
+    let (device, binding) = try devicePair()
+    let made = try pipeline(device, TestShaders.vertex, RasterizerState.twoSided)
+    let picture = try render(device, made) { (list: any CommandList) in
+        list.pushDebugGroup("Pass")
+        list.insertDebugMarker("Draw")
+        list.setBlendConstant(Vector4(0.5, 0.5, 0.5, 1))
+        list.setStencilReference(1)
+        list.draw(3)
+        list.popDebugGroup()
+    }
+
+    expect(picture.at(32, 40) == green)
+    let setLayout = try computeLayout(device)
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Compute"))
+    let compute = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, TestShaders.compute, name: "Compute"), layout: layout, name: "Compute"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Compute")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, try device.createBuffer(BufferDescription(size: 16, usage: .Uniform, access: .HostUpload, name: "U"))),
+        DescriptorWrite.storage(1, try device.createBuffer(BufferDescription(size: 64, usage: .Storage, name: "S")))])
+    let list = device.beginCommandList(.Compute, name: "Groups")
+    list.pushDebugGroup("Outside")
+    list.insertDebugMarker("Before")
+    list.popDebugGroup()
+    list.bindPipeline(compute)
+    list.bindDescriptorSet(.PerFrame, descriptors)
+    list.pushDebugGroup("Dispatch")
+    list.insertDebugMarker("Go")
+    list.dispatch(1)
+    list.popDebugGroup()
+    list.finish()
+    device.computeQueue.submit([list])
+    clean(device, binding)
+}
+
+@test
+fn aSampledTextureAndItsSamplerAreBound() throws {
+    let (device, binding) = try devicePair()
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment),
+        DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment)], name: "Material"))
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "Albedo"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Material")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, try device.createTextureView(texture)), DescriptorWrite.samplerAt(1, try device.createSampler(SamplerDescription.linearClamp))])
+    expect(descriptors.isValid)
+    clean(device, binding)
+}
+
+@test
+fn aShaderThatDoesNotCompileIsRefusedWithWhatTheCompilerSaid() throws {
+    let (device, binding) = try devicePair()
+    let error = expectThrows(GraphicsError.self) { _ = try device.createShader(.Fragment, TestShaders.broken, name: "Broken") }
+    let message = error?.message ?? ""
+    expect(message.contains("'Broken'") && message.contains("Validation"), message)
+    // Caught by the scope, so not uncaptured, and nothing left alive.
+    expect(device.liveResourceCount == 0)
+    clean(device, binding)
+}
+
+@test
+fn anErrorNobodyAskedAboutIsKeptAndLogged() throws {
+    let log = FakeLogger()
+    let binding = try WebGpuRequirement.binding(NativeWebGpuOptions(logger: log))
+    // A write into a buffer that is not a copy destination: the queue
+    // refuses it, and nothing was asked.
+    let buffer = try binding.createBuffer(WgpuBufferDescriptor(size: 16, usage: .Uniform, label: "NotADestination"))
+    binding.writeBuffer(buffer, offset: 0, [1, 2, 3, 4])
+    binding.tick()
+    expect(!binding.errors.isClean)
+    expect(binding.errors.count >= 1)
+    expect(binding.errors.report.contains("Validation"), binding.errors.report)
+    let logged = log.messages(at: Level.Error)
+    expect(!logged.isEmpty && logged[0].contains("Validation"))
+    // Logged once: a second tick says nothing new.
+    binding.tick()
+    expect(log.messages(at: Level.Error).count == logged.count)
+    binding.release(.Buffer, buffer)
+    binding.dispose()
+}
+
+@test
+fn theBindingReadsAnyRangeOfAMappableBuffer() throws {
+    let binding = try WebGpuRequirement.binding()
+    let buffer = try binding.createBuffer(WgpuBufferDescriptor(size: 16, usage: [.MapRead, .CopyDst], label: "Mappable"))
+    binding.writeBuffer(buffer, offset: 0, [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+    // A queue's write goes with its next submission, so one is made.
+    binding.submit([])
+    expect(binding.waitIdle())
+    var middle = U8[>..](repeating: 0, count: 3)
+    expect(binding.readBuffer(buffer, offset: 5, into: &middle))
+    expect(middle[0] == 15 && middle[1] == 16 && middle[2] == 17)
+    var tail = U8[>..](repeating: 0, count: 2)
+    expect(binding.readBuffer(buffer, offset: 14, into: &tail))
+    expect(tail[0] == 24 && tail[1] == 25)
+    var nothing = U8[>..]()
+    expect(binding.readBuffer(buffer, offset: 0, into: &nothing))
+    expect(binding.errors.isClean, binding.errors.report)
+    binding.release(.Buffer, buffer)
+    binding.dispose()
+}
+
+@test
+fn aBufferThatCannotBeMappedReadsNothing() throws {
+    let binding = try WebGpuRequirement.binding()
+    let buffer = try binding.createBuffer(WgpuBufferDescriptor(size: 16, usage: .CopyDst, label: "Unmappable"))
+    var bytes = U8[>..](repeating: 9, count: 4)
+    expect(!binding.readBuffer(buffer, offset: 0, into: &bytes))
+    expect(bytes[0] == 9)
+    binding.release(.Buffer, buffer)
+    binding.dispose()
+}
+
+@test
+fn aBindingSaysWhatItRunsOnAndWhatItHasEnabled() throws {
+    let binding = try WebGpuRequirement.binding()
+    expect(!binding.adapterInfo.name.isEmpty && !binding.adapterInfo.driverDescription.isEmpty)
+    expect(!binding.hasSurface && binding.preferredSurfaceFormat == .Undefined && binding.surfaceUsages == .None)
+    expect(NativeWebGpuBinding.libraryPath == WebGpuLoader.resolvedPath)
+    // Only what the backend wants is enabled; a feature it never asks for
+    // is not, whatever the adapter has.
+    for feature in [WgpuFeatureName.DepthClipControl, .Depth32FloatStencil8, .TextureCompressionBc, .TextureCompressionEtc2, .TextureCompressionAstc, .TimestampQuery, .IndirectFirstInstance,
+        .ShaderF16, .Rg11B10UfloatRenderable, .Bgra8UnormStorage, .Float32Filterable] where binding.hasFeature(feature) {
+        expect(WebGpuCapabilities.wanted { $0 == feature }.contains(feature))
+    }
+
+    binding.dispose()
+    // A second dispose does nothing.
+    binding.dispose()
+}
+
+@test
+fn withoutASurfaceThereIsNothingToPresent() throws {
+    let binding = try WebGpuRequirement.binding()
+    let (status, texture) = binding.acquireSurfaceTexture()
+    expect(status == .Lost && !texture.isValid)
+    binding.configureSurface(WgpuSurfaceConfiguration(format: .Bgra8Unorm, usage: .RenderAttachment, width: 8, height: 8, presentMode: .Fifo, alphaMode: .Auto))
+    binding.presentSurface()
+    expect(binding.errors.isClean)
+    binding.dispose()
+}
+
+@test
+fn theFallbackIsAskedForOnlyWhereAllowed() throws {
+    // Without the fallback, an adapter is found on a machine with a GPU and
+    // perhaps not on one without; either way the answer says which.
+    try WebGpuRequirement.available(WebGpuLoader.isAvailable, WebGpuLoader.failure ?? "no wgpu-native")
+    do {
+        let binding = try NativeWebGpuBinding.create(NativeWebGpuOptions(powerPreference: .LowPower, allowFallbackAdapter: false))
+        expect(!binding.adapterInfo.name.isEmpty)
+        binding.dispose()
+    } catch {
+        expect(error.message.contains("No WebGPU adapter") && !error.message.contains("fallback"), error.message)
+    }
+}
+
+@test(arguments: [(PixelFormat.Depth32Float, false, CompareFunction.GreaterEqual), (PixelFormat.Depth32Float, true, CompareFunction.GreaterEqual),
+    (PixelFormat.Depth32Float, false, CompareFunction.Greater)])
+fn aDepthTestedPassDrawsWhatPassesTheTest(_ format: PixelFormat, _ readOnly: Bool, _ compare: CompareFunction) throws {
+    // A depth attachment cleared to 0, which the triangle (at depth 0) passes
+    // under GreaterEqual and fails under the interface's reversed-Z Greater:
+    // so the attachment is really tested against. One only read (cleared by
+    // a pass before) tests the same; a read-only aspect takes no load or
+    // store operation, which WebGPU refuses on one. Depth32Float only: the
+    // device's view of a combined depth-stencil format reads its depth
+    // aspect alone, in the texture's own format, which WebGPU refuses (an
+    // aspect view takes the aspect's format), and which could not be an
+    // attachment anyway; that is the device's to settle (#13).
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertex, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    let state = DepthStencilState(depthWrite: !readOnly, depthCompare: compare)
+    let passes = compare == .GreaterEqual
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        rasterizer: RasterizerState.twoSided, depthStencil: state, depthFormat: format, name: "Depth"))
+    let depth = try device.createTexture(TextureDescription(format: format, width: size, height: size, usage: .DepthStencilTarget, name: "Depth"))
+    let depthView = try device.createTextureView(depth)
+    let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.ColourTarget, .CopySource], name: "Target"))
+    let view = try device.createTextureView(target)
+    let readback = try device.createBuffer(BufferDescription(size: size * size * 4, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let list = device.beginCommandList(.Graphics, name: "Depth")
+    if readOnly {
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(1, 0, 0, 1))],
+            depthStencil: DepthStencilAttachment(view: depthView), name: "Clear"))
+        list.endRenderPass()
+    }
+
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: readOnly ? .Load : .Clear, store: .Store, clearColour: Vector4(1, 0, 0, 1))],
+        depthStencil: DepthStencilAttachment(view: depthView, isReadOnly: readOnly), name: "Draw"))
+    list.bindPipeline(made)
+    list.draw(3)
+    list.endRenderPass()
+    list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(size), I32(size), 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[>..](repeating: 0, count: size * size * 4)
+    try device.read(readback, offset: 0, into: &bytes)
+    let picture = Picture(bytes: bytes)
+    expect((picture.at(32, 40) == green) == passes && picture.at(1, 1) == red, "centre \(picture.at(32, 40))")
+    clean(device, binding)
+}
