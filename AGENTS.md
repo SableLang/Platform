@@ -42,7 +42,9 @@ commands; this file is what to hold to while changing things.
 - **Each module has an index file,** `src/<Module>/<Module>.sb` (`src/lib.sb`
   for a package's root module), holding the module's own comment — what
   belongs in it, what it was ported from, what it is waiting on — and
-  declaring nothing at all.
+  declaring nothing at all. Where the module has a type named like its last
+  segment, the type keeps `<Type>.sb` and the index is
+  `src/<Module>/<Segment>Module.sb` (`RenderGraphModule.sb`).
 - **Every module is listed in its package's `package.sb`** with its tier.
 
 ## Building and testing

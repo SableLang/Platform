@@ -15,7 +15,11 @@
 
 A module's directory is the part of its name after the package's root
 module, dots and all: in `platform`, `Platform.Graphics.RenderGraph` is
-`src/Graphics.RenderGraph/`, whose index file is `RenderGraph.sb`.
+`src/Graphics.RenderGraph/`. Its index file is named after the last segment
+of the module's name, `<Segment>.sb`, unless the module has a type of that
+name: then the type keeps `<Type>.sb` and the index is `<Segment>Module.sb`,
+as `src/Graphics.RenderGraph/RenderGraphModule.sb` is beside the
+`RenderGraph` class's `RenderGraph.sb`.
 
 **One public type per file, named after it** — see [AGENTS.md](AGENTS.md).
 
