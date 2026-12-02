@@ -30,7 +30,7 @@ waiting on Sable.
 
 | Package | Modules | What it is | Ported from | |
 |---|---|---|---|---|
-| `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines), the devices of `Vixen.Input` | seeded |
+| `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | seeded |
 | | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | seeded |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | index |
 | | `Platform.Audio` | an audio device and its streams | the seam under `Vixen.Audio` | index |
@@ -51,7 +51,12 @@ What is in Vixen's `Platform/` and is **not** ported here: the golden-image
 tests (`Vixen.Graphics.Golden.Tests`, 47k lines) and the GPU tests of Raven
 and VFX, which test the renderer and go with it to vixen-engine; the mixer,
 spatial audio and ECS systems of `Vixen.Audio`, and the components of
-`Vixen.Xr`, which depend on the engine and go there too.
+`Vixen.Xr`, which depend on the engine and go there too; and `Vixen.Input`,
+the engine's input management (action maps, bindings, rebinding), which is
+the engine's own.
+
+Nothing here depends on Anbu except `platform-ui`, its window host, which
+translates the platform's events into `Anbu.Input`'s.
 
 ## Building
 

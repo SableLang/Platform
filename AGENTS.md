@@ -20,7 +20,14 @@ commands; this file is what to hold to while changing things.
   shader compiler. Those are vixen-engine and Raven, and a dependency may
   point from them at this repository, never the other way. Where Vixen's
   project mixed the two (`Vixen.Audio`, `Vixen.Xr`), only the engine-free
-  seam is ported here.
+  seam is ported here. `Vixen.Input` is the engine's input management and is
+  not ported here at all.
+- **No Anbu, except in `platform-ui`.** The platform's events and input
+  values are its own (`Key`, `KeyModifiers`, `MouseButton`, `PlatformEvent`),
+  so a game with no UI builds no UI. `platform-ui`, Anbu's window host, is the
+  one package that depends on Anbu, and it translates the platform's events
+  into `Anbu.Input`'s. `Key` stays on the USB HID usage table, as Anbu's
+  `KeyCode` is, so that translation is a cast.
 - **A gap in Sable is fixed in Sable.** Where the fix is too big for the
   change at hand, a workaround may stay only with an issue here that shows
   the gap, links the Sable issue, and names every place the workaround is
