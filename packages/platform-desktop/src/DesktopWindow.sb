@@ -1,0 +1,418 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// A window SDL made: on macOS an `NSWindow`, on Linux an X11 window or a
+/// Wayland surface, on Windows an `HWND`.
+///
+/// Every property asks SDL, so what reads back is the system's answer and
+/// not the last thing asked for: a tiling window manager may refuse a size,
+/// and a window made for a GL context reports the context's framebuffer.
+/// `dpiScale` is SDL 3's pixel density, the framebuffer's size over the
+/// client area's, which is what a swapchain needs; SDL 2's display DPI
+/// guessed at it and was wrong on every mixed-DPI desktop.
+///
+/// Made by `DesktopPlatform.createWindow` on the platform's thread, and used
+/// from there alone. Disposed by the platform when it is, if not before.
+///
+/// ```sable
+/// fn halve(_ window: DesktopWindow) {
+///     window.clientSize = window.clientSize / 2
+/// }
+/// ```
+public final class DesktopWindow: Window, GlContextSource {
+    let sdl: Sdl
+    var handle: RawPtr<SDL_Window>
+    var cursor: RawPtr<SDL_Cursor> = RawPtr<SDL_Cursor>.null
+    var gl: DesktopGlContext? = none
+    var desktopSurface: DesktopSurface? = none
+    var storedCursorMode: CursorMode = .Normal
+    var storedCursorShape: CursorShape = .Arrow
+
+    // What the platform last reported of the window's size and scale, so
+    // that a change SDL reports twice (a resize moves the logical size and
+    // the pixel size, and SDL 3 says each) is posted once.
+    var reportedSize: Int2 = Int2.zero
+    var reportedPixelSize: Int2 = Int2.zero
+    var reportedScale: F32 = 0
+
+    /// The id its events carry: SDL's window id, which is never 0 and is
+    /// not reused while SDL runs.
+    public let id: U32
+
+    init(sdl: Sdl, handle: RawPtr<SDL_Window>) {
+        self.sdl = sdl
+        self.handle = handle
+        unsafe {
+            id = sdl.api.SDL_GetWindowID(handle) as U32
+        }
+
+        reportedSize = clientSize
+        reportedPixelSize = framebufferSize
+        reportedScale = dpiScale
+    }
+
+    /// The title bar's text.
+    public var title: String {
+        get {
+            checkOpen()
+            unsafe {
+                return Sdl.string(sdl.api.SDL_GetWindowTitle(handle))
+            }
+        }
+        set {
+            checkOpen()
+            _ = newValue.withCString { (text: CStr) -> Bool in
+                unsafe {
+                    return sdl.api.SDL_SetWindowTitle(handle, text.pointer)
+                }
+            }
+        }
+    }
+
+    /// The client area's size in logical points.
+    public var clientSize: Int2 {
+        get {
+            checkOpen()
+            return pair { (x: RawPtr<CInt>, y: RawPtr<CInt>) in
+                unsafe {
+                    _ = sdl.api.SDL_GetWindowSize(handle, x, y)
+                }
+            }
+        }
+        set {
+            checkOpen()
+            unsafe {
+                _ = sdl.api.SDL_SetWindowSize(handle, newValue.x as CInt, newValue.y as CInt)
+            }
+        }
+    }
+
+    /// The framebuffer's size in physical pixels.
+    public var framebufferSize: Int2 {
+        get {
+            checkOpen()
+            return pair { (x: RawPtr<CInt>, y: RawPtr<CInt>) in
+                unsafe {
+                    _ = sdl.api.SDL_GetWindowSizeInPixels(handle, x, y)
+                }
+            }
+        }
+    }
+
+    /// The top left corner in desktop coordinates. Under Wayland, which
+    /// does not tell a client where it is, it reads as zero and a write is
+    /// ignored (`PlatformCapabilities.WindowPositioning` is absent there).
+    public var position: Int2 {
+        get {
+            checkOpen()
+            return pair { (x: RawPtr<CInt>, y: RawPtr<CInt>) in
+                unsafe {
+                    _ = sdl.api.SDL_GetWindowPosition(handle, x, y)
+                }
+            }
+        }
+        set {
+            checkOpen()
+            unsafe {
+                _ = sdl.api.SDL_SetWindowPosition(handle, newValue.x as CInt, newValue.y as CInt)
+            }
+        }
+    }
+
+    /// Physical pixels to a logical point: SDL 3's pixel density, 2 on a
+    /// Retina display, 1 where the system scales nothing.
+    public var dpiScale: F32 {
+        get {
+            checkOpen()
+            unsafe {
+                let density = sdl.api.SDL_GetWindowPixelDensity(handle) as F32
+                return density > 0 ? density : 1
+            }
+        }
+    }
+
+    /// How the window relates to its display. Exclusive full screen takes
+    /// the display's current mode, so it changes nothing on the display but
+    /// who owns it.
+    public var mode: WindowMode {
+        get {
+            let flags = windowFlags()
+            if (flags & SDL_WINDOW_FULLSCREEN) != 0 {
+                unsafe {
+                    return sdl.api.SDL_GetWindowFullscreenMode(handle).isNull ? .BorderlessFullscreen : .ExclusiveFullscreen
+                }
+            }
+
+            return (flags & SDL_WINDOW_MAXIMIZED) != 0 ? .Maximised : .Windowed
+        }
+        set {
+            checkOpen()
+            unsafe {
+                match newValue {
+                    case .ExclusiveFullscreen => {
+                        let display = sdl.api.SDL_GetDisplayForWindow(handle)
+                        _ = sdl.api.SDL_SetWindowFullscreenMode(handle, sdl.api.SDL_GetCurrentDisplayMode(display))
+                        _ = sdl.api.SDL_SetWindowFullscreen(handle, true)
+                    }
+                    case .BorderlessFullscreen => {
+                        _ = sdl.api.SDL_SetWindowFullscreenMode(handle, RawPtr<SDL_DisplayMode>.null)
+                        _ = sdl.api.SDL_SetWindowFullscreen(handle, true)
+                    }
+                    case .Maximised => {
+                        _ = sdl.api.SDL_SetWindowFullscreen(handle, false)
+                        _ = sdl.api.SDL_MaximizeWindow(handle)
+                    }
+                    case .Windowed => {
+                        _ = sdl.api.SDL_SetWindowFullscreen(handle, false)
+                        _ = sdl.api.SDL_RestoreWindow(handle)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the user may resize it.
+    public var isResizable: Bool {
+        get => (windowFlags() & SDL_WINDOW_RESIZABLE) != 0
+        set {
+            checkOpen()
+            unsafe {
+                _ = sdl.api.SDL_SetWindowResizable(handle, newValue)
+            }
+        }
+    }
+
+    /// Whether it is on screen.
+    public var isVisible: Bool => (windowFlags() & SDL_WINDOW_HIDDEN) == 0
+
+    /// Whether it has keyboard focus.
+    public var isFocused: Bool => (windowFlags() & SDL_WINDOW_INPUT_FOCUS) != 0
+
+    /// Whether it is minimised.
+    public var isMinimised: Bool => (windowFlags() & SDL_WINDOW_MINIMIZED) != 0
+
+    /// Whether it has been disposed.
+    public var isClosed: Bool => handle.isNull
+
+    /// Which display it is mostly on, as an index into
+    /// `DesktopPlatform.displays`; 0 where SDL cannot say.
+    public var displayIndex: Int {
+        get {
+            checkOpen()
+            unsafe {
+                return DesktopDisplays.index(of: sdl.api.SDL_GetDisplayForWindow(handle), in: sdl) ?? 0
+            }
+        }
+    }
+
+    /// What the cursor does over it. Relative mode hides the cursor and
+    /// reports only movement; confined keeps it inside; hidden hides it.
+    /// SDL 3 holds relative mode per window, so another window's mode is
+    /// not disturbed, but the cursor's visibility is the process's.
+    public var cursorMode: CursorMode {
+        get {
+            checkOpen()
+            return storedCursorMode
+        }
+        set {
+            checkOpen()
+            if newValue == storedCursorMode {
+                return
+            }
+
+            storedCursorMode = newValue
+            unsafe {
+                _ = sdl.api.SDL_SetWindowRelativeMouseMode(handle, newValue == .Relative)
+                _ = sdl.api.SDL_SetWindowMouseGrab(handle, newValue == .Confined)
+                if newValue == .Hidden || newValue == .Relative {
+                    _ = sdl.api.SDL_HideCursor()
+                } else {
+                    _ = sdl.api.SDL_ShowCursor()
+                }
+            }
+        }
+    }
+
+    /// Which stock cursor is drawn.
+    public var cursorShape: CursorShape {
+        get {
+            checkOpen()
+            return storedCursorShape
+        }
+        set {
+            checkOpen()
+            if newValue == storedCursorShape && !cursor.isNull {
+                return
+            }
+
+            storedCursorShape = newValue
+            unsafe {
+                let replacement = sdl.api.SDL_CreateSystemCursor(SDL_SystemCursor(rawValue: SdlTranslation.systemCursor(newValue) as CInt))
+                if replacement.isNull {
+                    return
+                }
+
+                _ = sdl.api.SDL_SetCursor(replacement)
+                // Let go of only once the new one is in: SDL draws the
+                // active cursor until it is replaced.
+                if !cursor.isNull {
+                    sdl.api.SDL_DestroyCursor(cursor)
+                }
+
+                cursor = replacement
+            }
+        }
+    }
+
+    /// What a graphics backend presents to: on macOS the `CAMetalLayer` of
+    /// a Metal view SDL makes over the window, elsewhere the window system's
+    /// own handles.
+    public var surface: any Surface {
+        get {
+            checkOpen()
+            if let made = desktopSurface {
+                return made
+            }
+
+            let made = DesktopSurface(sdl: sdl, window: self)
+            desktopSurface = made
+            return made
+        }
+    }
+
+    /// Shows the window.
+    public fn show() {
+        checkOpen()
+        unsafe {
+            _ = sdl.api.SDL_ShowWindow(handle)
+        }
+    }
+
+    /// Hides the window.
+    public fn hide() {
+        checkOpen()
+        unsafe {
+            _ = sdl.api.SDL_HideWindow(handle)
+        }
+    }
+
+    /// Raises the window and asks for focus.
+    public fn focus() {
+        checkOpen()
+        unsafe {
+            _ = sdl.api.SDL_RaiseWindow(handle)
+        }
+    }
+
+    /// Centres the window on its display.
+    public fn centre() {
+        checkOpen()
+        unsafe {
+            let centred = (SDL_WINDOWPOS_CENTERED_MASK | sdl.api.SDL_GetDisplayForWindow(handle) as Int) as CInt
+            _ = sdl.api.SDL_SetWindowPosition(handle, centred, centred)
+        }
+    }
+
+    /// Flashes the taskbar button or bounces the dock icon until the window
+    /// is focused.
+    public fn requestAttention() {
+        checkOpen()
+        unsafe {
+            _ = sdl.api.SDL_FlashWindow(handle, SDL_FlashOperation.SDL_FLASH_UNTIL_FOCUSED)
+        }
+    }
+
+    /// Sets the icon from straight RGBA8 pixels. Traps where the pixels are
+    /// not `size.x * size.y * 4` bytes.
+    public fn setIcon(_ pixels: U8[:], size: Int2) {
+        checkOpen()
+        let expected = size.x as Int * size.y as Int * 4
+        precondition(size.x > 0 && size.y > 0 && pixels.count == expected, "an icon of \(size.x)x\(size.y) needs \(expected) bytes of RGBA8, not \(pixels.count)")
+        pixels.withPointer { (bytes: RawPtr<U8>) in
+            unsafe {
+                // SDL_PIXELFORMAT_RGBA32, bytes R, G, B, A in memory whatever
+                // the byte order: by value, as bindgen numbers SDL_pixels.h's
+                // formats wrongly (Rikarin/Sable#489, SableLang/Platform#29).
+                let image = sdl.api.SDL_CreateSurfaceFrom(size.x as CInt, size.y as CInt, SDL_PixelFormat(rawValue: 0x16762004), RawPtr<Opaque>(address: bytes.address), size.x as CInt * 4)
+                if image.isNull {
+                    return
+                }
+
+                _ = sdl.api.SDL_SetWindowIcon(handle, image)
+                sdl.api.SDL_DestroySurface(image)
+            }
+        }
+    }
+
+    /// An OpenGL context over the window, made once: a second call gives
+    /// the first context. Throws where the window was not made for OpenGL
+    /// (`DesktopPlatformOptions.requestGlContext`), or the driver has no
+    /// context of the version asked for, with SDL's reason.
+    public fn createGlContext(_ request: GlContextRequest) throws(GlContextUnavailable) -> any GlContext {
+        checkOpen()
+        if let made = gl {
+            return made
+        }
+
+        let made = try DesktopGlContext.create(sdl: sdl, window: handle, request: request)
+        gl = made
+        return made
+    }
+
+    /// Destroys the window, its GL context and its Metal view first.
+    public fn dispose() {
+        if handle.isNull {
+            return
+        }
+
+        // The context and the view before the window: both are the window's
+        // children on every system SDL covers.
+        if let context = gl {
+            context.dispose()
+        }
+
+        gl = none
+        if let made = desktopSurface {
+            made.release()
+        }
+
+        desktopSurface = none
+        unsafe {
+            if !cursor.isNull {
+                sdl.api.SDL_DestroyCursor(cursor)
+                cursor = RawPtr<SDL_Cursor>.null
+            }
+
+            sdl.api.SDL_DestroyWindow(handle)
+        }
+
+        handle = RawPtr<SDL_Window>.null
+    }
+
+    fn windowFlags() -> U64 {
+        checkOpen()
+        unsafe {
+            return sdl.api.SDL_GetWindowFlags(handle) as U64
+        }
+    }
+
+    fn checkOpen() {
+        precondition(!handle.isNull, "window \(id) has been disposed")
+    }
+
+    // Two C ints filled by SDL, as an Int2.
+    fn pair(_ fill: (RawPtr<CInt>, RawPtr<CInt>) -> ()) -> Int2 {
+        var x: CInt = 0
+        var y: CInt = 0
+        Memory.withPointer(to: &x) { (first: RawPtr<CInt>) in
+            Memory.withPointer(to: &y) { (second: RawPtr<CInt>) in
+                fill(first, second)
+            }
+        }
+
+        return Int2(x as I32, y as I32)
+    }
+}

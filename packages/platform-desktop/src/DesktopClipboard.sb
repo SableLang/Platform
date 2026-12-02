@@ -1,0 +1,298 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// The system clipboard through SDL 3: text, data of any MIME type, and
+/// images.
+///
+/// SDL 2 had text alone, and Vixen's per-system supplements put images and
+/// other formats on the clipboard natively (NSPasteboard, the Win32
+/// clipboard, `xclip` and `wl-copy`). SDL 3 takes data by MIME type on all
+/// three, so this does it once: an image goes on as `image/png` and
+/// `image/bmp` (which Windows' own `CF_DIB` turns into), encoded and decoded
+/// by Sable.Drawing, and comes off as whichever of the two is there.
+///
+/// ```sable
+/// let red = ClipboardImage(pixels: [255, 0, 0, 255], size: Int2(1, 1))
+/// let png = DesktopClipboard.encoded(red, as: "image/png")!
+/// let back = DesktopClipboard.decoded(png, as: "image/png")!
+/// assert(back.size == Int2(1, 1) && back.pixels == red.pixels)
+/// ```
+public final class DesktopClipboard: Clipboard {
+    let sdl: Sdl
+    var offer: ClipboardOffer? = none
+
+    /// The MIME types an image is offered and looked for as, in order.
+    public static let imageTypes: String[] = ["image/png", "image/bmp"]
+
+    init(sdl: Sdl) {
+        self.sdl = sdl
+    }
+
+    /// Whether there is text on the clipboard.
+    public var hasText: Bool {
+        get {
+            unsafe {
+                return sdl.api.SDL_HasClipboardText()
+            }
+        }
+    }
+
+    /// Whether there is an image this can read.
+    public var hasImage: Bool {
+        get {
+            for type in DesktopClipboard.imageTypes {
+                if has(type) {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// The text on the clipboard, or none where there is none.
+    public fn text() -> String? {
+        if !hasText {
+            return none
+        }
+
+        unsafe {
+            let text = sdl.taken(sdl.api.SDL_GetClipboardText())
+            return text.isEmpty ? none : text
+        }
+    }
+
+    /// Puts text on the clipboard; false where the system refused.
+    @discardable
+    public fn setText(_ text: String) -> Bool {
+        offer = none
+        return text.withCString { (value: CStr) -> Bool in
+            unsafe {
+                return sdl.api.SDL_SetClipboardText(value.pointer)
+            }
+        }
+    }
+
+    /// The image on the clipboard, as straight RGBA8; none where there is
+    /// none, or none this can decode.
+    public fn image() -> ClipboardImage? {
+        for type in DesktopClipboard.imageTypes {
+            if let bytes = data(format: type) {
+                if let image = DesktopClipboard.decoded(bytes, as: type) {
+                    return image
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Puts an image on the clipboard, as PNG and as BMP. Traps where the
+    /// pixels are not the size's worth of RGBA8.
+    @discardable
+    public fn setImage(_ image: ClipboardImage) -> Bool {
+        var formats: (String, U8[>..])[>..] = []
+        for type in DesktopClipboard.imageTypes {
+            if let bytes = DesktopClipboard.encoded(image, as: type) {
+                formats.append((type, bytes))
+            }
+        }
+
+        return put(formats)
+    }
+
+    /// The clipboard's data of a MIME type, or none where it has none.
+    public fn data(format: String) -> U8[]? {
+        if !has(format) {
+            return none
+        }
+
+        var size: CSize = 0
+        return format.withCString { (type: CStr) -> U8[]? in
+            return Memory.withPointer(to: &size) { (count: RawPtr<CSize>) -> U8[]? in
+                unsafe {
+                    let found = sdl.api.SDL_GetClipboardData(type.pointer, count)
+                    if found.isNull {
+                        return none
+                    }
+
+                    let bytes = found.cast(to: U8.self)
+                    var copied: U8[>..] = []
+                    for index in 0..<count.load() as Int {
+                        copied.append(bytes.load(at: index))
+                    }
+
+                    sdl.api.SDL_free(found)
+                    return copied as U8[]
+                }
+            }
+        }
+    }
+
+    /// Puts data of a MIME type on the clipboard, in place of what was there.
+    @discardable
+    public fn setData(_ data: U8[:], format: String) -> Bool {
+        var bytes: U8[>..] = []
+        for byte in data {
+            bytes.append(byte)
+        }
+
+        return put([(format, bytes)])
+    }
+
+    /// Empties the clipboard.
+    public fn clear() {
+        unsafe {
+            _ = sdl.api.SDL_ClearClipboardData()
+        }
+
+        offer = none
+    }
+
+    /// An image in a format the clipboard carries (`image/png`,
+    /// `image/bmp`); none for another format. Traps where the pixels are not
+    /// the size's worth of RGBA8.
+    public static fn encoded(_ image: ClipboardImage, as type: String) -> U8[>..]? {
+        let width = image.size.x as Int
+        let height = image.size.y as Int
+        precondition(width > 0 && height > 0 && image.pixels.count == width * height * 4, "an image of \(width)x\(height) needs \(width * height * 4) bytes of RGBA8, not \(image.pixels.count)")
+        var pixels: Rgba8[>..] = []
+        for at in 0..<width * height {
+            pixels.append(Rgba8(r: image.pixels[at * 4], g: image.pixels[at * 4 + 1], b: image.pixels[at * 4 + 2], a: image.pixels[at * 4 + 3]))
+        }
+
+        let decoded = Image<Rgba8>(width: width, height: height, pixels: pixels)
+        return match type {
+            case "image/png" => Png.encode(decoded)
+            case "image/bmp" => Bmp.encode(decoded)
+            case _           => none
+        }
+    }
+
+    /// The image in bytes of a clipboard format, as straight RGBA8; none
+    /// where the bytes are not that format, or the format is neither PNG
+    /// nor BMP.
+    public static fn decoded(_ bytes: U8[:], as type: String) -> ClipboardImage? {
+        var image: Image<Rgba8>? = none
+        if type == "image/png" {
+            image = try? Png.decode(bytes) as Image<Rgba8>
+        } else if type == "image/bmp" {
+            image = try? Bmp.decode(bytes) as Image<Rgba8>
+        }
+
+        if let found = image {
+            var pixels: U8[>..] = []
+            for y in 0..<found.height {
+                for pixel in found.row(y) {
+                    pixels.append(pixel.r)
+                    pixels.append(pixel.g)
+                    pixels.append(pixel.b)
+                    pixels.append(pixel.a)
+                }
+            }
+
+            return ClipboardImage(pixels: pixels as U8[], size: Int2(found.width as I32, found.height as I32))
+        }
+
+        return none
+    }
+
+    fn has(_ type: String) -> Bool {
+        return type.withCString { (text: CStr) -> Bool in
+            unsafe {
+                return sdl.api.SDL_HasClipboardData(text.pointer)
+            }
+        }
+    }
+
+    // Offers the formats to SDL, which asks for each as something pastes it.
+    fn put(_ formats: (String, U8[>..])[:]) -> Bool {
+        let made = ClipboardOffer(formats)
+        var types: CString[>..] = []
+        for (type, _) in formats {
+            if let text = try? CString(type) {
+                types.append(text)
+            }
+        }
+
+        var pointers: RawPtr<CChar>[>..] = []
+        for text in types {
+            pointers.append(text.pointer)
+        }
+
+        let done = pointers.withPointer { (list: RawPtr<RawPtr<CChar>>) -> Bool in
+            unsafe {
+                return sdl.api.SDL_SetClipboardData(made.data.function, SDL_ClipboardCleanupCallback.null, made.data.context, list, pointers.count as CSize)
+            }
+        }
+
+        offer = done ? made : none
+        _ = types
+        return done
+    }
+}
+
+// What was put on the clipboard, kept until something else is: SDL asks for
+// a format's bytes when something pastes it, and they must stay where they
+// were given until the clipboard is replaced. The bytes are in memory of
+// their own, as C holds them. SDL hands its one userdata to the data
+// function and to the clean-up function alike, so there is no clean-up
+// function (SDL takes none): a CCallback's context is its own closure's.
+final class ClipboardOffer {
+    let stored: ClipboardBytes[>..]
+    let data: CCallback<(RawPtr<Opaque>, RawPtr<CChar>, RawPtr<CSize>) -> RawPtr<Opaque>>
+
+    init(_ formats: (String, U8[>..])[:]) {
+        var stored: ClipboardBytes[>..] = []
+        for (type, bytes) in formats {
+            unsafe {
+                let place = RawPtr<U8>.allocate(count: bytes.count == 0 ? 1 : bytes.count)
+                for index in 0..<bytes.count {
+                    place.initialize(to: bytes[index], at: index)
+                }
+
+                stored.append(ClipboardBytes(type: type, address: place.address, count: bytes.count))
+            }
+        }
+
+        self.stored = stored
+        let offered = stored
+        data = CCallback(context: .First) { (_: RawPtr<Opaque>, type: RawPtr<CChar>, size: RawPtr<CSize>) -> RawPtr<Opaque> in
+            let asked = Sdl.string(type)
+            for bytes in offered {
+                if bytes.type == asked {
+                    unsafe {
+                        size.store(bytes.count as CSize)
+                    }
+
+                    return RawPtr<Opaque>(address: bytes.address)
+                }
+            }
+
+            unsafe {
+                size.store(0)
+            }
+
+            return RawPtr<Opaque>.null
+        }
+    }
+
+    deinit {
+        for bytes in stored {
+            unsafe {
+                RawPtr<U8>(address: bytes.address).deallocate()
+            }
+        }
+    }
+}
+
+// One format's bytes, where they are.
+struct ClipboardBytes: Sendable {
+    let type: String
+    let address: Int
+    let count: Int
+}
