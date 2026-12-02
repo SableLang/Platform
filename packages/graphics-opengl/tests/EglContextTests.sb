@@ -1,0 +1,393 @@
+module EglContextTests
+
+// EglContext (Platform.Graphics.OpenGL), from Vixen.Graphics.OpenGL.Tests'
+// EglContextTests, against a recorder of the EGL calls: the order a context
+// comes up in, the version ladder, the native window's visual, and taking
+// it down backwards, after a failure too. What Vixen threw on a context in
+// use (a failed present, a disposed context) traps here. Then the same
+// against libEGL, where there is one: skipped with the reason elsewhere,
+// required on the CI job with Mesa.
+
+import Sable.Testing
+import Sable.Math.Geometry
+import OpenGL.EGL
+import Platform
+import Platform.Graphics.OpenGL
+import Platform.Graphics.OpenGL.Testing
+
+// A windowed context's options, whose window takes the config's format.
+fn windowed(_ egl: RecordingEglApi, _ profile: GlProfile? = none) -> EglContextOptions {
+    return EglContextOptions(nativeWindow: 0x900, profile: profile, prepareNativeWindow: { (_: Int, visual: Int) in
+        egl.windowFormat = visual
+    })
+}
+
+// The minor version a CreateContext call asked for.
+fn minorOf(_ call: GlCall) -> Int {
+    let list = call.arguments[3].trimmingPrefix("[").trimmingSuffix("]").split(separator: ' ')
+    var index = 0
+    while index + 1 < list.count {
+        if list[index] == "\(EGL_CONTEXT_MINOR_VERSION)" {
+            return (try? Int.parse(list[index + 1])) ?? -1
+        }
+
+        index += 2
+    }
+
+    return 0
+}
+
+fn failure(_ make: () throws(GlContextUnavailable) -> EglContext) -> String {
+    do {
+        _ = try make()
+        return ""
+    } catch {
+        return error.reason
+    }
+}
+
+@test
+fn bringsAContextUpInOrder() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    expect(egl.names == ["GetDisplay", "Initialise", "BindApi", "ChooseConfig", "GetConfigAttrib", "CreateContext", "CreateWindowSurface", "MakeCurrent", "SwapInterval"])
+    expect(context.handle == egl.context && context.displayHandle == egl.displayHandle && context.surfaceHandle == egl.surface)
+    expect(context.eglVersion == (major: 1, minor: 5))
+    expect(context.swapInterval == 1)
+}
+
+@test
+fn bindsTheClientApiBeforeChoosingAnything() throws {
+    let egl = RecordingEglApi()
+    _ = try EglContext(egl, windowed(egl))
+    expect(egl.precedes("BindApi", "ChooseConfig"))
+    expect(egl.single("BindApi").int(0) == EGL_OPENGL_ES_API)
+}
+
+@test
+fn takesTheHighestProfileOnOffer() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.profile == .Es32 && context.isEmbedded && context.majorVersion == 3 && context.minorVersion == 2)
+    expect(egl.count("CreateContext") == 1 && minorOf(egl.single("CreateContext")) == 2)
+}
+
+@test
+fn fallsBackToEs30WhenThirtyTwoIsRefused() throws {
+    let egl = RecordingEglApi()
+    egl.refusedMinorVersions = [2]
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.profile == .Es30 && context.minorVersion == 0 && !context.profile.hasCompute)
+    let calls = egl.named("CreateContext")
+    expect(calls.count == 2 && minorOf(calls[0]) == 2 && minorOf(calls[1]) == 0)
+}
+
+@test
+fn drainsTheErrorBetweenAttempts() throws {
+    let egl = RecordingEglApi()
+    egl.refusedMinorVersions = [2]
+    _ = try EglContext(egl, windowed(egl))
+    let names = egl.names
+    let first = names.firstIndex(of: "CreateContext")!
+    let second = names.lastIndex(of: "CreateContext")!
+    expect(names[first + 1] == "GetError" && first + 1 < second)
+}
+
+@test
+fn asksOnceWhenAProfileIsNamed() {
+    let egl = RecordingEglApi()
+    egl.refusedMinorVersions = [2]
+    let reason = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, windowed(egl, .Es32))
+    }
+
+    expect(egl.count("CreateContext") == 1)
+    expect(reason.contains("3.2"), reason)
+}
+
+@test
+fn refusesWebGl2BeforeCallingEgl() {
+    let egl = RecordingEglApi()
+    let reason = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, windowed(egl, .WebGl2))
+    }
+
+    expect(reason.contains("browser"), reason)
+    expect(egl.calls.isEmpty)
+}
+
+@test
+fn makesDesktopOpenGlThroughTheOpenGlApi() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, EglContextOptions(offscreenSize: Int2(16, 16), profile: .Core45))
+    expect(context.profile == .Core45 && !context.isEmbedded && context.majorVersion == 4 && context.minorVersion == 5)
+    expect(egl.single("BindApi").int(0) == EGL_OPENGL_API)
+    expect(egl.single("ChooseConfig").arguments[1].contains(" \(EGL_RENDERABLE_TYPE) \(EGL_OPENGL_BIT) "))
+}
+
+@test
+fn takesThePlatformsDisplayWhereOneIsNamed() throws {
+    let egl = RecordingEglApi()
+    _ = try EglContext(egl, EglContextOptions(platform: EGL_PLATFORM_SURFACELESS_MESA))
+    expect(egl.single("GetPlatformDisplay").int(0) == EGL_PLATFORM_SURFACELESS_MESA && egl.count("GetDisplay") == 0)
+}
+
+@test
+fn makesAPbufferWhenThereIsNoWindow() throws {
+    let egl = RecordingEglApi()
+    _ = try EglContext(egl, EglContextOptions(offscreenSize: Int2(320, 240)))
+    expect(egl.count("CreateWindowSurface") == 0)
+    expect(egl.single("CreatePbufferSurface").arguments[2] == "[\(EGL_WIDTH) 320 \(EGL_HEIGHT) 240 \(EGL_NONE)]")
+}
+
+@test
+fn doesNotSetTheSwapIntervalOffscreen() throws {
+    let egl = RecordingEglApi()
+    _ = try EglContext(egl, EglContextOptions(offscreenSize: Int2(64, 64)))
+    expect(egl.count("SwapInterval") == 0)
+}
+
+@test
+fn setsTheSwapIntervalAsAsked() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    context.swapInterval = 0
+    expect(context.swapInterval == 0 && egl.named("SwapInterval")[1].int(1) == 0)
+}
+
+@test
+fn stopsWhenNoConfigMatches() {
+    let egl = RecordingEglApi()
+    egl.configCount = 0
+    let reason = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, windowed(egl))
+    }
+
+    expect(egl.count("CreateContext") == 0 && reason.contains("eglChooseConfig"), reason)
+}
+
+@test
+fn stopsWhenTheConfigQueryFails() {
+    let egl = RecordingEglApi()
+    egl.choosesConfig = false
+    let reason = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, windowed(egl))
+    }
+
+    expect(reason.contains("eglChooseConfig failed: the query failed"), reason)
+    expect(egl.count("Terminate") == 1)
+}
+
+@test
+fn stopsWhenTheApiIsMissingOrTheDisplayWillNotInitialise() {
+    let unbound = RecordingEglApi()
+    unbound.bindsApi = false
+    expect(failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(unbound, windowed(unbound))
+    }.contains("eglBindAPI"))
+
+    let uninitialised = RecordingEglApi()
+    uninitialised.initialises = false
+    expect(failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(uninitialised, windowed(uninitialised))
+    }.contains("eglInitialize"))
+
+    expect(uninitialised.count("Terminate") == 0)
+}
+
+@test
+fn unwindsWhatItMadeWhenAStepFails() {
+    let egl = RecordingEglApi()
+    egl.makesCurrent = false
+    _ = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, windowed(egl))
+    }
+
+    expect(egl.count("DestroySurface") == 1 && egl.count("DestroyContext") == 1 && egl.count("Terminate") == 1)
+    expect(egl.precedes("DestroySurface", "DestroyContext") && egl.precedes("DestroyContext", "Terminate"))
+}
+
+@test
+fn destroysNothingWhenThereIsNoDisplay() {
+    let egl = RecordingEglApi()
+    egl.displayHandle = 0
+    _ = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, windowed(egl))
+    }
+
+    expect(egl.names == ["GetDisplay", "GetError"])
+}
+
+@test
+fn takesItselfDownInReverse() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    context.dispose()
+    let unbinds = egl.named("MakeCurrent")
+    expect(unbinds[unbinds.count - 1].int(3) == 0)
+    expect(egl.precedes("DestroySurface", "DestroyContext") && egl.precedes("DestroyContext", "Terminate") && egl.precedes("Terminate", "ReleaseThread"))
+}
+
+@test
+fn disposesOnce() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    context.dispose()
+    context.dispose()
+    expect(egl.count("Terminate") == 1)
+    expect(context.procAddress("glDrawArrays") == 0)
+}
+
+@test
+fn asksTheClientLibraryFirst() throws {
+    let egl = RecordingEglApi()
+    egl.clientSymbols["glDrawArrays"] = 0x1234
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.procAddress("glDrawArrays") == 0x1234)
+    expect(egl.count("GetClientProcAddress") == 1 && egl.count("GetProcAddress") == 0)
+    expect(egl.single("GetClientProcAddress").bool(1))
+}
+
+@test
+fn fallsBackToEglForExtensions() throws {
+    let egl = RecordingEglApi()
+    egl.eglSymbols["glDiscardFramebufferEXT"] = 0x5678
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.procAddress("glDiscardFramebufferEXT") == 0x5678)
+    expect(context.procAddress("glNotAThing") == 0 && context.procAddress("") == 0)
+}
+
+@test
+fn asksForTheSizeEachTime() throws {
+    let egl = RecordingEglApi()
+    egl.surfaceSize = (width: 800, height: 600)
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.size == Int2(800, 600))
+    egl.surfaceSize = (width: 600, height: 800)
+    expect(context.size == Int2(600, 800))
+}
+
+@test
+fn presents() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    context.swapBuffers()
+    expect(egl.single("SwapBuffers").arguments == ["\(egl.displayHandle)", "\(egl.surface)"])
+}
+
+@test(traps: "eglSwapBuffers failed")
+fn aFailedPresentTraps() {
+    let egl = RecordingEglApi()
+    let context = try! EglContext(egl, windowed(egl))
+    egl.swaps = false
+    context.swapBuffers()
+}
+
+@test(traps: "used after it was disposed")
+fn refusesAPresentAfterDispose() {
+    let egl = RecordingEglApi()
+    let context = try! EglContext(egl, windowed(egl))
+    context.dispose()
+    context.swapBuffers()
+}
+
+@test(traps: "used after it was disposed")
+fn refusesMakingCurrentAfterDispose() {
+    let egl = RecordingEglApi()
+    let context = try! EglContext(egl, windowed(egl))
+    context.dispose()
+    context.makeCurrent()
+}
+
+@test(traps: "eglMakeCurrent failed")
+fn aFailedMakeCurrentTraps() {
+    let egl = RecordingEglApi()
+    let context = try! EglContext(egl, windowed(egl))
+    egl.makesCurrent = false
+    context.makeCurrent()
+}
+
+@test
+fn asksEglWhatIsCurrent() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.isCurrent)
+    context.clearCurrent()
+    expect(!context.isCurrent)
+    context.makeCurrent()
+    expect(context.isCurrent)
+}
+
+@test
+fn readsTheNativeVisualBeforeMakingAWindowSurface() throws {
+    let egl = RecordingEglApi()
+    egl.configAttributes[EGL_NATIVE_VISUAL_ID] = 4
+    let context = try EglContext(egl, windowed(egl))
+    expect(context.nativeVisualId == 4)
+    expect(egl.precedes("ChooseConfig", "GetConfigAttrib") && egl.precedes("GetConfigAttrib", "CreateWindowSurface"))
+    let read = egl.single("GetConfigAttrib")
+    expect(read.int(1) == egl.config && read.int(2) == EGL_NATIVE_VISUAL_ID)
+}
+
+@test
+fn preparesTheNativeWindowWithTheVisualItNeeds() throws {
+    let egl = RecordingEglApi()
+    egl.configAttributes[EGL_NATIVE_VISUAL_ID] = 4
+    var prepared: (window: Int, visual: Int)[>..] = []
+    _ = try EglContext(egl, EglContextOptions(nativeWindow: 0x900, prepareNativeWindow: { (window: Int, visual: Int) in
+        prepared.append((window: window, visual: visual))
+        egl.windowFormat = visual
+    }))
+
+    expect(prepared.count == 1 && prepared[0].window == 0x900 && prepared[0].visual == 4)
+}
+
+@test
+fn refusesAWindowWhoseFormatIsNotTheConfigs() {
+    let egl = RecordingEglApi()
+    egl.configAttributes[EGL_NATIVE_VISUAL_ID] = 4
+    egl.windowFormat = 1
+    let reason = failure { () throws(GlContextUnavailable) -> EglContext in
+        return try EglContext(egl, EglContextOptions(nativeWindow: 0x900))
+    }
+
+    expect(reason.contains("eglCreateWindowSurface") && reason.contains("prepareNativeWindow") && reason.contains("EGL_BAD_MATCH"), reason)
+}
+
+@test
+fn anOffscreenContextReadsNoNativeVisual() throws {
+    let egl = RecordingEglApi()
+    let context = try EglContext(egl, EglContextOptions(offscreenSize: Int2(64, 64)))
+    expect(egl.count("GetConfigAttrib") == 0 && context.nativeVisualId == 0)
+}
+
+@test
+fn aDriverWithNoNativeVisualStillBringsUpAContext() throws {
+    let egl = RecordingEglApi()
+    egl.reportsConfigAttributes = false
+    egl.enforcesWindowFormat = false
+    let context = try EglContext(egl, EglContextOptions(nativeWindow: 0x900))
+    expect(context.nativeVisualId == 0 && context.surfaceHandle == egl.surface)
+}
+
+// Against libEGL.
+
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn aDriverMakesAContextOfEachProfileOffscreen(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile, size: Int2(32, 16)) { (gl: OpenGlTestContext) throws in
+        expect(gl.context.profile == profile)
+        expect(gl.context.isCurrent)
+        expect(gl.context.size == Int2(32, 16))
+        expect(gl.context.procAddress("glDrawArrays") != 0)
+        expect(gl.context.procAddress("glNotAThing") == 0)
+        expect(gl.context.eglVersion.major == 1 && gl.context.eglVersion.minor >= 4)
+    }
+}
+
+@test
+fn libEglOpensOrSaysWhatToInstall() throws {
+    try OpenGlRequirement.available(NativeEglApi.isAvailable, NativeEglApi.failure ?? "no EGL")
+    let egl = try NativeEglApi.open()
+    expect(NativeEglApi.failure == none)
+    expect(egl.queryString(0, EGL_EXTENSIONS) != none)
+}
