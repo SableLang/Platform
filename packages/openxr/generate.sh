@@ -4,7 +4,7 @@
 # `sable bindgen`, from the headers of the OpenXR-SDK release pinned here, so
 # that the binding changes only when the pin does.
 #
-# Three things `sable bindgen` does not do yet are done here, and all are
+# Four things `sable bindgen` does not do yet are done here, and all are
 # SableLang/Platform#36 (Rikarin/Sable#491, #499):
 #
 # - It binds what the header it is given declares, not what that header
