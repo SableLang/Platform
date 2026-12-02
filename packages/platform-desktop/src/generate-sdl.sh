@@ -7,7 +7,7 @@
 # and /usr are tried); SABLE names the sable to run.
 #
 # Two things bindgen does not do yet are done here, and both are
-# SableLang/Platform#GAP (Rikarin/Sable#SGAP):
+# SableLang/Platform#29 (Rikarin/Sable#491):
 #
 # - It binds what the header it is given declares, not what that header
 #   includes, and SDL.h is nothing but includes. So the headers this package
