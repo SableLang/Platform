@@ -18,7 +18,7 @@
 # in is the context's business, not the binding's.
 #
 # Two things `sable bindgen` does not do yet are done here, and both are
-# SableLang/Platform#29's (Rikarin/Sable#491):
+# SableLang/Platform#35 (Rikarin/Sable#491, #498):
 #
 # - It binds what the header it is given declares, not what that header
 #   includes, so khrplatform.h, eglplatform.h, egl.h and eglext.h are written
