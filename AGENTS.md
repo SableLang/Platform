@@ -58,8 +58,9 @@ tools/each.sh test --doc
 ```
 
 - `sable check` and `sable fmt` cover every member from the root; `sable
-  test` at the root does not reach a member's `tests/`, so tests run through
-  `tools/each.sh`, or from the member's own directory.
+  test` at the root tests only the first member and still reports success
+  (Rikarin/Sable#488, #20), so tests run through `tools/each.sh`, or from the
+  member's own directory.
 - Every package is run in three modes, as CI does: the default,
   `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
