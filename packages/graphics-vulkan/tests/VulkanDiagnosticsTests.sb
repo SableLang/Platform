@@ -1,0 +1,197 @@
+module VulkanDiagnosticsTests
+
+// VulkanDiagnostics (Platform.Graphics.Vulkan), from Vixen.Graphics.Vulkan.Tests'
+// ValidationCleanTests: everything the backend does, with the validation
+// layer watching, and the layer saying nothing — a full frame on both render
+// paths, destroying what a frame in flight still reads, and making and
+// tearing down a device. And the record itself: counted, capped, reset.
+//
+// Vixen's diagnostics were process-wide, so its tests ran one at a time and
+// reset them first; here each instance has its own, and a test reads its
+// device's. Vixen's logged summary at teardown (an ILogger record) is not
+// ported: the diagnostics outlive the device and say the same.
+
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+
+fn validated(renderPassObjects: Bool = false) throws -> VulkanDevice {
+    try VulkanRequirement.available(VulkanInstance.validationLayerInstalled, "the validation layer is not installed")
+    var options = VulkanDeviceOptions()
+    options.preferRenderPassObjects = renderPassObjects
+    let device = try VulkanTestDevice.make(options)
+    try VulkanRequirement.available(device.validationEnabled, "the instance came up without validation, so there is nothing to assert")
+    return device
+}
+
+fn checked(_ device: VulkanDevice) {
+    let diagnostics = device.diagnostics
+    device.dispose()
+    expect(diagnostics.isClean, diagnostics.report)
+}
+
+@test(arguments: [false, true])
+fn aFullFrameSaysNothing(_ renderPassObjects: Bool) throws {
+    let device = try validated(renderPassObjects: renderPassObjects)
+    // After the device is made: its making is a test of its own.
+    device.diagnostics.reset()
+    try exercise(device)
+    checked(device)
+}
+
+@test
+fn destroyingWhatAFrameInFlightReadsSaysNothing() throws {
+    let device = try validated()
+    device.diagnostics.reset()
+    var buffer = try device.createBuffer(BufferDescription(size: 256, usage: .CopySource, access: .HostUpload, name: "growing"))
+    for frame in 1...(device.framesInFlight + 2) {
+        let destination = try device.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, access: .DeviceLocal, name: "sink"))
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "retirement")
+        commands.copyBuffer(buffer, sourceOffset: 0, to: destination, destinationOffset: 0, size: 256)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        // Inside the frame, while the GPU may still be reading them.
+        device.destroy(buffer)
+        device.destroy(destination)
+        device.endFrame()
+        buffer = try device.createBuffer(BufferDescription(size: 256 * (frame + 1), usage: .CopySource, access: .HostUpload, name: "growing"))
+    }
+
+    device.waitIdle()
+    device.destroy(buffer)
+    checked(device)
+}
+
+@test
+fn destroyingBetweenFramesSaysNothing() throws {
+    let device = try validated()
+    device.diagnostics.reset()
+    var buffer = try device.createBuffer(BufferDescription(size: 256, usage: .CopySource, access: .HostUpload, name: "read between"))
+    for frame in 1...(device.framesInFlight + 2) {
+        let destination = try device.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, access: .DeviceLocal, name: "sink"))
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "between frames")
+        commands.copyBuffer(buffer, sourceOffset: 0, to: destination, destinationOffset: 0, size: 256)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        // After the frame ended, before the next began.
+        device.destroy(buffer)
+        device.destroy(destination)
+        buffer = try device.createBuffer(BufferDescription(size: 256 * (frame + 1), usage: .CopySource, access: .HostUpload, name: "read between"))
+    }
+
+    device.waitIdle()
+    device.destroy(buffer)
+    checked(device)
+}
+
+@test
+fn makingAndTearingDownADeviceSaysNothing() throws {
+    let device = try validated()
+    let diagnostics = device.diagnostics
+    device.dispose()
+    expect(diagnostics.errorCount == 0, diagnostics.report)
+}
+
+@test
+fn theDiagnosticsOutliveTheirDevice() throws {
+    let device = try VulkanTestDevice.make()
+    let diagnostics = device.diagnostics
+    device.dispose()
+    // Read after the instance is gone: the record is the caller's.
+    expect(diagnostics.isClean, diagnostics.report)
+    expect(diagnostics.messages.isEmpty)
+}
+
+@test
+fn errorsAndWarningsAreCountedApart() {
+    let diagnostics = VulkanDiagnostics()
+    diagnostics.record(isError: true, "an error")
+    diagnostics.record(isError: false, "a warning")
+    diagnostics.record(isError: false, "another")
+    expect(diagnostics.errorCount == 1 && diagnostics.warningCount == 2)
+    expect(diagnostics.messages == ["an error", "a warning", "another"])
+    expect(diagnostics.report.contains("1 error(s) and 2 warning(s)"))
+}
+
+@test
+fn theOldestMessagesAreDroppedPastTheCapacity() {
+    let diagnostics = VulkanDiagnostics()
+    for index in 0..<(VulkanDiagnostics.capacity + 10) {
+        diagnostics.record(isError: false, "message \(index)")
+    }
+
+    expect(diagnostics.messages.count == VulkanDiagnostics.capacity)
+    expect(diagnostics.messages[0] == "message 10")
+    expect(diagnostics.warningCount == VulkanDiagnostics.capacity + 10)
+}
+
+@test
+fn aResetForgetsEverything() {
+    let diagnostics = VulkanDiagnostics()
+    diagnostics.record(isError: true, "gone")
+    diagnostics.reset()
+    expect(diagnostics.isClean && diagnostics.messages.isEmpty)
+}
+
+// A frame of everything a renderer does: uploads, barriers, a cleared pass
+// with depth, a descriptor set and a pipeline layout, a copy back, three
+// times over.
+fn exercise(_ device: VulkanDevice) throws {
+    let side = 8
+    let bytes = side * side * 4
+    let upload = try device.createBuffer(BufferDescription(size: bytes, usage: .CopySource, access: .HostUpload, name: "upload"))
+    let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+    let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource, .CopyDestination], name: "target"))
+    let depth = try device.createTexture(TextureDescription(format: .Depth32Float, width: side, height: side, usage: .DepthStencilTarget, name: "depth"))
+    let view = try device.createTextureView(target)
+    let depthView = try device.createTextureView(depth)
+    let sampler = try device.createSampler(SamplerDescription.linearClamp)
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
+        DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .AllGraphics),
+        DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment),
+    ], name: "per frame"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 64)], name: "layout"))
+    let uniform = try device.createBuffer(BufferDescription(size: 256, usage: .Uniform, access: .HostUpload, name: "uniform"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "set")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, uniform), DescriptorWrite.samplerAt(1, sampler)])
+    var zeros: U8[>..] = []
+    for _ in 0..<bytes {
+        zeros.append(0)
+    }
+
+    try device.write(upload, offset: 0, zeros)
+    for frame in 0..<3 {
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "frame \(frame)")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .CopyDestination), TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite)]))
+        list.copyBufferToTexture(upload, sourceOffset: 0, to: TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1))
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .CopyDestination, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(0.1, 0.2, 0.3, 1))], depthStencil: DepthStencilAttachment(view: depthView), name: "pass"))
+        list.setViewport(Viewport(width: F32(side), height: F32(side)))
+        list.setScissor(ScissorRect.full(Int2(I32(side), I32(side))))
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+    }
+
+    device.waitIdle()
+    device.destroy(descriptors)
+    device.destroy(layout)
+    device.destroy(setLayout)
+    device.destroy(uniform)
+    device.destroy(sampler)
+    device.destroy(depthView)
+    device.destroy(view)
+    device.destroy(depth)
+    device.destroy(target)
+    device.destroy(readback)
+    device.destroy(upload)
+}

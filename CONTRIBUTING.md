@@ -12,6 +12,7 @@
 | `packages/<package>/src/<Module>/<Type>.sb` | one file per type, named after it |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/each.sh` | runs a `sable` command in every member |
+| `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
 
 A module's directory is the part of its name after the package's root
 module, dots and all: in `platform`, `Platform.Graphics.RenderGraph` is
@@ -57,7 +58,10 @@ from source.
 2. Give it a root module `Platform.<Area>.<Backend>` with an index file
    `src/lib.sb` holding the module's comment and no declarations.
 3. Generate its C binding with `sable bindgen`, and keep the script that
-   generated it beside it.
+   generated it beside it, with the headers' version pinned. A binding big
+   enough to be worth sharing (Vulkan's) is a package of its own,
+   `packages/<api>`, that the backend depends on; a small one lives in the
+   backend.
 4. Its tests `skip(if:)` with the reason where the runner has no driver or
    display.
 5. Add a row to the table in [README.md](README.md).

@@ -1,0 +1,201 @@
+module VulkanQueueTests
+
+// VulkanQueue (Platform.Graphics.Vulkan), from Vixen.Graphics.Vulkan.Tests'
+// TimelineSubmitTests and QueueOwnershipTests: timelines where the device has
+// them, points that climb, a copy behind a wait that sees what was written
+// before it, the wait-value path clean under validation; and ownership
+// transfers that are two halves on their own queues, or nothing where the
+// queues are one family.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+
+fn queue(_ device: VulkanDevice, _ kind: QueueKind) -> any CommandSubmitter {
+    return match kind {
+        case .Compute  => device.computeQueue
+        case .Transfer => device.transferQueue
+        case _         => device.graphicsQueue
+    }
+}
+
+// An empty list submitted to a queue after the points given.
+fn submit(_ device: VulkanDevice, _ waits: TimelinePoint[:], _ kind: QueueKind = .Graphics) -> TimelinePoint {
+    let list = device.beginCommandList(kind, name: "\(kind) work")
+    list.finish()
+    return queue(device, kind).submit([list], waitingFor: waits)
+}
+
+// A driver without timelines is a driver, not a missing one: a skip
+// everywhere.
+fn timelines(_ device: VulkanDevice) throws {
+    try skip(if: !device.features.hasTimelineSemaphores, "'\(device.adapter.name)' has no timeline semaphores")
+}
+
+@test
+fn theCapabilityMeansTheQueuesHaveATimeline() throws {
+    try VulkanTestDevice.run { device in
+        let claimed = device.features.hasTimelineSemaphores
+        expect(device.graphicsQueue.hasTimeline == claimed)
+        expect(device.computeQueue.hasTimeline == claimed)
+        expect(device.transferQueue.hasTimeline == claimed)
+    }
+}
+
+@test
+fn pointsClimbWithEachSubmission() throws {
+    try VulkanTestDevice.run { device in
+        try timelines(device)
+        let first = submit(device, [])
+        let second = submit(device, [first])
+        expect(!first.isEmpty)
+        expect(second.value > first.value)
+        expect(submit(device, []).queue == .Graphics)
+        device.waitIdle()
+    }
+}
+
+@test
+fn aQueueWithoutATimelineTraps() throws {
+    try VulkanTestDevice.run { device in
+        if device.features.hasTimelineSemaphores {
+            expect(device.graphicsQueue.hasTimeline)
+            return
+        }
+
+        let list = device.beginCommandList(.Graphics, name: "work")
+        list.finish()
+        _ = expectPanic("timeline") {
+            _ = device.graphicsQueue.submit([list], waitingFor: [])
+        }
+    }
+}
+
+@test
+fn submittingNothingIsNothing() throws {
+    try VulkanTestDevice.run { device in
+        device.graphicsQueue.submit([])
+        if device.graphicsQueue.hasTimeline {
+            expect(device.graphicsQueue.submit([], waitingFor: []).isEmpty)
+        }
+
+        device.graphicsQueue.waitIdle()
+    }
+}
+
+@test
+fn aCopyBehindAWaitSeesWhatWasWrittenBeforeIt() throws {
+    try VulkanTestDevice.run { device in
+        try timelines(device)
+        let size = 256
+        let source = try device.createBuffer(BufferDescription(size: size, usage: .CopySource, access: .HostUpload, name: "source"))
+        let middle = try device.createBuffer(BufferDescription(size: size, usage: [.CopySource, .CopyDestination], name: "middle"))
+        let readback = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        var written: U8[>..] = []
+        for index in 0..<size {
+            written.append(U8.truncating(index * 7))
+        }
+
+        try device.write(source, offset: 0, written)
+        let producer = device.beginCommandList(.Compute, name: "produce")
+        producer.copyBuffer(source, sourceOffset: 0, to: middle, destinationOffset: 0, size: size)
+        producer.finish()
+        let produced = device.computeQueue.submit([producer], waitingFor: [])
+        let consumer = device.beginCommandList(.Graphics, name: "consume")
+        consumer.copyBuffer(middle, sourceOffset: 0, to: readback, destinationOffset: 0, size: size)
+        consumer.finish()
+        _ = device.graphicsQueue.submit([consumer], waitingFor: [produced])
+        device.waitIdle()
+        var read: U8[>..] = []
+        for _ in 0..<size {
+            read.append(0)
+        }
+
+        try device.read(readback, offset: 0, into: &read)
+        expect(read == written)
+        device.destroy(source)
+        device.destroy(middle)
+        device.destroy(readback)
+    }
+}
+
+@test
+fn theWaitValuePathIsCleanUnderValidation() throws {
+    try VulkanRequirement.available(VulkanInstance.validationLayerInstalled, "the validation layer is not installed")
+    try VulkanTestDevice.run { device in
+        try timelines(device)
+        let first = submit(device, [])
+        let second = submit(device, [first], .Compute)
+        let third = submit(device, [second], .Transfer)
+        _ = submit(device, [second, third])
+        device.waitIdle()
+    }
+}
+
+@test
+fn twoKindsOnOneFamilyAreNoTransfer() throws {
+    try VulkanTestDevice.run { device in
+        let (source, destination) = device.families(from: .Graphics, to: .Compute)
+        if device.features.hasAsyncCompute {
+            expect(source != destination && source != U32.max)
+            return
+        }
+
+        expect(source == U32.max && destination == U32.max)
+    }
+}
+
+@test(arguments: [QueueKind.Graphics, .Compute, .Transfer])
+fn oneKindIsNeverATransfer(_ kind: QueueKind) throws {
+    try VulkanTestDevice.run { device in
+        let (source, destination) = device.families(from: kind, to: kind)
+        expect(source == U32.max && destination == U32.max)
+    }
+}
+
+@test
+fn aThirdQueueTrapsEvenWhereTheFamiliesAreOne() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: .Storage, name: "shared"))
+        let list = device.beginCommandList(.Transfer, name: "bystander")
+        _ = expectPanic("neither end") {
+            list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .ShaderWrite, after: .ShaderRead, sourceQueue: .Graphics, destinationQueue: .Compute)]))
+        }
+
+        list.finish()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn bothHalvesAreTakenOnTheirOwnQueues() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: .Storage, name: "shared"))
+        let transfer = BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .ShaderWrite, after: .ShaderRead, sourceQueue: .Graphics, destinationQueue: .Compute)])
+        let release = device.beginCommandList(.Graphics, name: "release")
+        release.barrier(transfer)
+        release.finish()
+        let acquire = device.beginCommandList(.Compute, name: "acquire")
+        acquire.barrier(transfer)
+        acquire.finish()
+        device.graphicsQueue.submit([release])
+        device.computeQueue.submit([acquire])
+        device.waitIdle()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn listsForDifferentQueuesAreSubmittedToEach() throws {
+    try VulkanTestDevice.run { device in
+        let graphics = device.beginCommandList(.Graphics, name: "graphics")
+        let compute = device.beginCommandList(.Compute, name: "compute")
+        graphics.finish()
+        compute.finish()
+        device.graphicsQueue.submit([graphics])
+        device.computeQueue.submit([compute])
+        device.waitIdle()
+        compute.dispose()
+    }
+}

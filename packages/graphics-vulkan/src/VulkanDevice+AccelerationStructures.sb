@@ -1,0 +1,121 @@
+module Platform.Graphics.Vulkan
+
+import Platform.Graphics
+import Sable.Interop
+import Vulkan
+
+extension VulkanDevice {
+    /// How much memory a build of an input needs, as the driver says.
+    public fn accelerationStructureSizes(_ input: AccelerationStructureBuildInput) throws(GraphicsError) -> AccelerationStructureSizes {
+        try requireRayTracing("Acceleration-structure sizes were")
+        let arena = CArena()
+        let (geometry, count) = try describeGeometry(input, addressed: false)
+        let build = VulkanDevice.describeBuild(input.kind, arena.put(geometry))
+        let sizes = arena.put(VkAccelerationStructureBuildSizesInfoKHR())
+        unsafe {
+            api.vkGetAccelerationStructureBuildSizesKHR(handle, .VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, arena.put(build), arena.put(count), sizes)
+            return AccelerationStructureSizes(structure: Int(sizes.load().accelerationStructureSize), scratch: Int(sizes.load().buildScratchSize))
+        }
+    }
+
+    /// Makes an acceleration structure, in a device-local buffer of its own.
+    public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
+        try requireRayTracing("Acceleration structure '\(description.name)' was")
+        if description.size <= 0 {
+            throw .Invalid("Acceleration structure '\(description.name)' asked for \(description.size) bytes; ask the device with accelerationStructureSizes.")
+        }
+
+        let backing = try createBuffer(BufferDescription(size: description.size, usage: [.AccelerationStructureStorage, .ShaderDeviceAddress], access: .DeviceLocal, name: description.name.isEmpty ? "" : "\(description.name) storage"))
+        let buffer = try resolve(backing)
+        let arena = CArena()
+        let written = arena.put(VkAccelerationStructureKHR.null)
+        var result = VkResult.VK_SUCCESS
+        unsafe {
+            result = api.vkCreateAccelerationStructureKHR(handle, arena.put(VkAccelerationStructureCreateInfoKHR(buffer: buffer.handle, offset: 0, size: U64(description.size), type: VulkanEnums.toVulkan(description.kind))), RawPtr<VkAllocationCallbacks>.null, written)
+        }
+
+        if result != .VK_SUCCESS {
+            destroy(backing)
+            throw .Refused("vkCreateAccelerationStructureKHR failed with \(result.name).")
+        }
+
+        var structure = VkAccelerationStructureKHR.null
+        var address: U64 = 0
+        unsafe {
+            structure = written.load()
+            address = api.vkGetAccelerationStructureDeviceAddressKHR(handle, arena.put(VkAccelerationStructureDeviceAddressInfoKHR(accelerationStructure: structure)))
+        }
+
+        name(.VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, U64(structure.raw.address), description.name)
+        let record = VulkanAccelerationStructure(handle: structure, buffer: backing, address: address, kind: description.kind)
+        return state.withLock { AccelerationStructureHandle($0.structures.insert(record)) }
+    }
+
+    /// A structure's GPU address, for an instance of it in a top level.
+    public fn accelerationStructureAddress(_ structure: AccelerationStructureHandle) throws(GraphicsError) -> U64 {
+        try requireRayTracing("An acceleration-structure address was")
+        return (try resolve(structure)).address
+    }
+
+    /// Destroys an acceleration structure and its buffer, once no frame in
+    /// flight can read them.
+    public fn destroy(_ handle: AccelerationStructureHandle) {
+        if let structure = state.withLock({ $0.structures.remove(handle.slot(of: VulkanAccelerationStructure.self)) }) {
+            retire(.AccelerationStructure(structure.handle))
+            destroy(structure.buffer)
+        }
+    }
+
+    fn resolve(_ handle: AccelerationStructureHandle) throws(GraphicsError) -> VulkanAccelerationStructure {
+        return try state.withLock { (s: inout DeviceState) throws(GraphicsError) -> VulkanAccelerationStructure in
+            let slot = handle.slot(of: VulkanAccelerationStructure.self)
+            if !s.structures.contains(slot) {
+                throw .Invalid("The acceleration structure does not exist, or has been destroyed.")
+            }
+
+            return s.structures[slot]
+        }
+    }
+
+    // The input's one geometry, and how many primitives it has: addressed
+    // for a build, and not for a size query, which reads no memory.
+    fn describeGeometry(_ input: AccelerationStructureBuildInput, addressed: Bool) throws(GraphicsError) -> (VkAccelerationStructureGeometryKHR, U32) {
+        if input.kind == .TopLevel {
+            let instances = input.instances
+            let address = addressed ? (try address(of: instances.buffer, "instance")) + U64(instances.offset) : 0
+            let data = VkAccelerationStructureGeometryInstancesDataKHR(arrayOfPointers: 0, data: VkDeviceOrHostAddressConstKHR(deviceAddress: address))
+            return (VkAccelerationStructureGeometryKHR(geometryType: .VK_GEOMETRY_TYPE_INSTANCES_KHR, geometry: VkAccelerationStructureGeometryDataKHR(instances: data)), U32(instances.count.max(other: 0)))
+        }
+
+        let triangles = input.triangles
+        let vertices = addressed ? (try address(of: triangles.vertexBuffer, "vertex")) + U64(triangles.vertexOffset) : 0
+        let indices = addressed ? (try address(of: triangles.indexBuffer, "index")) + U64(triangles.indexOffset) : 0
+        let data = VkAccelerationStructureGeometryTrianglesDataKHR(vertexFormat: .VK_FORMAT_R32G32B32_SFLOAT, vertexData: VkDeviceOrHostAddressConstKHR(deviceAddress: vertices), vertexStride: U64(triangles.vertexStride),
+            maxVertex: U32((triangles.vertexCount - 1).max(other: 0)), indexType: .VK_INDEX_TYPE_UINT32, indexData: VkDeviceOrHostAddressConstKHR(deviceAddress: indices))
+        return (VkAccelerationStructureGeometryKHR(geometryType: .VK_GEOMETRY_TYPE_TRIANGLES_KHR, geometry: VkAccelerationStructureGeometryDataKHR(triangles: data), flags: [.VK_GEOMETRY_OPAQUE_BIT_KHR]), U32((triangles.indexCount / 3).max(other: 0)))
+    }
+
+    // A build of one geometry, preferring fast tracing.
+    static fn describeBuild(_ kind: AccelerationStructureKind, _ geometry: RawPtr<VkAccelerationStructureGeometryKHR>) -> VkAccelerationStructureBuildGeometryInfoKHR {
+        return VkAccelerationStructureBuildGeometryInfoKHR(type: VulkanEnums.toVulkan(kind), flags: [.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR], mode: .VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, geometryCount: 1, pGeometries: geometry)
+    }
+
+    // A buffer's GPU address, which it has only where it was made to.
+    fn address(of buffer: BufferHandle, _ role: String) throws(GraphicsError) -> U64 {
+        let resolved = try resolve(buffer)
+        if !resolved.description.usage.contains(.ShaderDeviceAddress) {
+            throw .Invalid("The \(role) buffer '\(resolved.description.name)' was made without ShaderDeviceAddress, and a build reads it by its GPU address: the usage is declared when it is made, like every other.")
+        }
+
+        let arena = CArena()
+        unsafe {
+            return api.vkGetBufferDeviceAddress(handle, arena.put(VkBufferDeviceAddressInfo(buffer: resolved.handle)))
+        }
+    }
+
+    fn requireRayTracing(_ what: String) throws(GraphicsError) {
+        if !features.hasRayTracing {
+            throw .Unsupported("\(what) asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+    }
+}

@@ -1,0 +1,450 @@
+module Platform.Graphics.Vulkan
+
+import Platform
+import Platform.Graphics
+import Sable.Interop
+import Vulkan
+
+extension VulkanDevice {
+    /// Makes a descriptor-set layout. An unbounded binding is a bindless
+    /// table: partially bound and updatable after binding, which needs
+    /// `GraphicsDeviceFeatures.hasBindless`.
+    public fn createDescriptorSetLayout(_ description: DescriptorSetLayoutDescription) throws(GraphicsError) -> DescriptorSetLayoutHandle {
+        try description.validate()
+        let capacity = description.capacity(for: features)
+        var entries: VkDescriptorSetLayoutBinding[>..] = []
+        var flags: VkDescriptorBindingFlags[>..] = []
+        var unbounded = false
+        for binding in description.bindings {
+            var flag: VkDescriptorBindingFlags = []
+            if binding.isUnbounded {
+                if !features.hasBindless {
+                    throw .Invalid("Binding \(binding.binding) of '\(description.name)' is unbounded, which needs GraphicsDeviceFeatures.hasBindless. This device reports it absent, so the path without bindless is the one to take.")
+                }
+
+                unbounded = true
+                flag = [.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, .VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT]
+            }
+
+            flags.append(flag)
+            entries.append(VkDescriptorSetLayoutBinding(binding: binding.binding, descriptorType: VulkanEnums.toVulkan(binding.kind), descriptorCount: U32(binding.isUnbounded ? capacity : binding.count.max(other: 1)), stageFlags: VulkanEnums.toVulkan(binding.stages)))
+        }
+
+        let arena = CArena()
+        var info = VkDescriptorSetLayoutCreateInfo(flags: unbounded ? [.VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT] : [], bindingCount: U32(entries.count), pBindings: arena.array(entries))
+        if unbounded {
+            info.chain(arena.put(VkDescriptorSetLayoutBindingFlagsCreateInfo(bindingCount: U32(flags.count), pBindingFlags: arena.array(flags))))
+        }
+
+        let written = arena.put(VkDescriptorSetLayout.null)
+        var layout = VkDescriptorSetLayout.null
+        unsafe {
+            try check(api.vkCreateDescriptorSetLayout(handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateDescriptorSetLayout")
+            layout = written.load()
+        }
+
+        name(.VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, U64(layout.raw.address), description.name)
+        let record = VulkanDescriptorSetLayout(handle: layout, bindings: description.bindings, isBindless: unbounded, bindlessCapacity: capacity)
+        return state.withLock { DescriptorSetLayoutHandle($0.setLayouts.insert(record)) }
+    }
+
+    /// Makes a pipeline layout. Its sets' sampled images, once any set is a
+    /// bindless table, are held to the device's bindless limit, and its push
+    /// constants to its push-constant block.
+    public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
+        var layouts: VkDescriptorSetLayout[>..] = []
+        var sampledImages = 0
+        var updateAfterBind = false
+        for descriptorSet in description.sets {
+            let resolved = try resolve(descriptorSet)
+            layouts.append(resolved.handle)
+            updateAfterBind = updateAfterBind || resolved.isBindless
+            for binding in resolved.bindings where binding.kind == .SampledTexture {
+                sampledImages += binding.isUnbounded ? resolved.bindlessCapacity : binding.count.max(other: 1)
+            }
+        }
+
+        if updateAfterBind && sampledImages > features.maxBindlessDescriptors {
+            throw .Invalid("Pipeline layout '\(description.name)' declares \(sampledImages) sampled images across its sets, and this device allows \(features.maxBindlessDescriptors) once any set is update-after-bind. An unbounded binding takes its layout's whole capacity, so the usual cause is several unbounded arrays each sized as if the budget were theirs alone: state a smaller capacity where the layouts are made.")
+        }
+
+        var ranges: VkPushConstantRange[>..] = []
+        for range in description.pushConstants {
+            if range.offset + range.size > features.maxPushConstantSize {
+                throw .Invalid("Push-constant range \(range.offset)..\(range.offset + range.size) of '\(description.name)' is past this device's \(features.maxPushConstantSize)-byte block.")
+            }
+
+            ranges.append(VkPushConstantRange(stageFlags: VulkanEnums.toVulkan(range.stages), offset: U32(range.offset), size: U32(range.size)))
+        }
+
+        let arena = CArena()
+        let written = arena.put(VkPipelineLayout.null)
+        var layout = VkPipelineLayout.null
+        unsafe {
+            try check(api.vkCreatePipelineLayout(handle, arena.put(VkPipelineLayoutCreateInfo(setLayoutCount: U32(layouts.count), pSetLayouts: arena.array(layouts), pushConstantRangeCount: U32(ranges.count), pPushConstantRanges: arena.array(ranges))), RawPtr<VkAllocationCallbacks>.null, written), "vkCreatePipelineLayout")
+            layout = written.load()
+        }
+
+        name(.VK_OBJECT_TYPE_PIPELINE_LAYOUT, U64(layout.raw.address), description.name)
+        let record = VulkanPipelineLayout(handle: layout, pushConstants: description.pushConstants)
+        return state.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(record)) }
+    }
+
+    /// Makes a descriptor set of a layout: from the device's shared pools,
+    /// or, for a bindless table, from a pool of its own.
+    public fn createDescriptorSet(_ layout: DescriptorSetLayoutHandle, name: String) throws(GraphicsError) -> DescriptorSetHandle {
+        let resolved = try resolve(layout)
+        if resolved.isBindless {
+            return try createBindlessSet(resolved, name)
+        }
+
+        let arena = CArena()
+        let layouts = arena.put(resolved.handle)
+        let written = arena.put(VkDescriptorSet.null)
+        let made = try state.withLock { (s: inout DeviceState) throws(GraphicsError) -> VulkanDescriptorSet in
+            if s.descriptorPools.isEmpty {
+                s.descriptorPools.append(try makeDescriptorPool())
+            }
+
+            var pool = s.descriptorPools[s.descriptorPools.count - 1]
+            var result = VkResult.VK_SUCCESS
+            unsafe {
+                result = api.vkAllocateDescriptorSets(handle, arena.put(VkDescriptorSetAllocateInfo(descriptorPool: pool, descriptorSetCount: 1, pSetLayouts: layouts)), written)
+            }
+
+            if result == .VK_ERROR_OUT_OF_POOL_MEMORY || result == .VK_ERROR_FRAGMENTED_POOL {
+                pool = try makeDescriptorPool()
+                s.descriptorPools.append(pool)
+                unsafe {
+                    result = api.vkAllocateDescriptorSets(handle, arena.put(VkDescriptorSetAllocateInfo(descriptorPool: pool, descriptorSetCount: 1, pSetLayouts: layouts)), written)
+                }
+            }
+
+            try check(result, "vkAllocateDescriptorSets")
+            unsafe {
+                return VulkanDescriptorSet(handle: written.load(), pool: pool, layout: resolved, ownsPool: false)
+            }
+        }
+
+        self.name(.VK_OBJECT_TYPE_DESCRIPTOR_SET, U64(made.handle.raw.address), name)
+        return state.withLock { DescriptorSetHandle($0.sets.insert(made)) }
+    }
+
+    // A bindless table's descriptorSet, in a pool of its own that is updatable after
+    // binding, sized to its layout.
+    fn createBindlessSet(_ layout: VulkanDescriptorSetLayout, _ name: String) throws(GraphicsError) -> DescriptorSetHandle {
+        var sizes: VkDescriptorPoolSize[>..] = []
+        for binding in layout.bindings {
+            sizes.append(VkDescriptorPoolSize(type: VulkanEnums.toVulkan(binding.kind), descriptorCount: U32(binding.isUnbounded ? layout.bindlessCapacity : binding.count.max(other: 1))))
+        }
+
+        let arena = CArena()
+        let poolOut = arena.put(VkDescriptorPool.null)
+        let setOut = arena.put(VkDescriptorSet.null)
+        var pool = VkDescriptorPool.null
+        unsafe {
+            try check(api.vkCreateDescriptorPool(handle, arena.put(VkDescriptorPoolCreateInfo(flags: [.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT], maxSets: 1, poolSizeCount: U32(sizes.count), pPoolSizes: arena.array(sizes))), RawPtr<VkAllocationCallbacks>.null, poolOut), "vkCreateDescriptorPool")
+            pool = poolOut.load()
+            let result = api.vkAllocateDescriptorSets(handle, arena.put(VkDescriptorSetAllocateInfo(descriptorPool: pool, descriptorSetCount: 1, pSetLayouts: arena.put(layout.handle))), setOut)
+            if result != .VK_SUCCESS {
+                api.vkDestroyDescriptorPool(handle, pool, RawPtr<VkAllocationCallbacks>.null)
+                try check(result, "vkAllocateDescriptorSets")
+            }
+        }
+
+        var descriptorSet = VkDescriptorSet.null
+        unsafe {
+            descriptorSet = setOut.load()
+        }
+
+        self.name(.VK_OBJECT_TYPE_DESCRIPTOR_SET, U64(descriptorSet.raw.address), name)
+        let record = VulkanDescriptorSet(handle: descriptorSet, pool: pool, layout: layout, ownsPool: true)
+        return state.withLock { DescriptorSetHandle($0.sets.insert(record)) }
+    }
+
+    /// Writes descriptors of a descriptorSet, each checked against its layout: the
+    /// binding declared, of the same kind, the element inside it, a sampled
+    /// texture of a format its sample type takes, and a comparison binding
+    /// given a sampler that compares. Vulkan checks none of these, and the
+    /// shader reads whatever it was compiled for.
+    public fn updateDescriptorSet(_ descriptors: DescriptorSetHandle, _ writes: DescriptorWrite[:]) throws(GraphicsError) {
+        if writes.isEmpty {
+            return
+        }
+
+        let descriptorSet = try resolve(descriptors)
+        let arena = CArena()
+        var entries: VkWriteDescriptorSet[>..] = []
+        for write in writes {
+            let declared = try VulkanDevice.declared(descriptorSet.layout, write.binding)
+            if declared.kind != write.kind {
+                throw .Invalid("Binding \(write.binding) was declared as \(declared.kind) and is being written as \(write.kind). Vulkan does not check this and the shader reads whichever it was compiled for, so the result would be silently wrong.")
+            }
+
+            let length = declared.isUnbounded ? descriptorSet.layout.bindlessCapacity : declared.count.max(other: 1)
+            if write.arrayIndex < 0 || write.arrayIndex >= length {
+                throw .Invalid("Binding \(write.binding) holds \(length) descriptor(s), so element \(write.arrayIndex) is outside it.")
+            }
+
+            var entry = VkWriteDescriptorSet(dstSet: descriptorSet.handle, dstBinding: write.binding, dstArrayElement: U32(write.arrayIndex), descriptorCount: 1, descriptorType: VulkanEnums.toVulkan(write.kind))
+            match write.kind {
+                case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
+                    let buffer = try resolve(write.buffer)
+                    entry.pBufferInfo = arena.put(VkDescriptorBufferInfo(buffer: buffer.handle, offset: U64(write.offset), range: write.size > 0 ? U64(write.size) : U64.max))
+                }
+                case .SampledTexture, .StorageTexture => {
+                    let view = try resolve(write.textureView)
+                    if write.kind == .SampledTexture && declared.sampleType != .Float && !declared.sampleType.accepts(view.format) {
+                        throw .Invalid("Binding \(write.binding) declares \(declared.sampleType) and a \(view.format) view is being written to it, which is \(view.format.sampleType). Vulkan would take it and WebGPU would not, so the layout and the view have to agree here too.")
+                    }
+
+                    let layout: VkImageLayout = write.kind == .StorageTexture ? .VK_IMAGE_LAYOUT_GENERAL : .VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    entry.pImageInfo = arena.put(VkDescriptorImageInfo(imageView: view.handle, imageLayout: layout))
+                }
+                case .Sampler => {
+                    let sampler = try resolve(write.sampler)
+                    if declared.isComparisonSampler && !sampler.compares {
+                        throw .Invalid("Binding \(write.binding) declares a comparison sampler and '\(sampler.name)' does not compare. It would read the shadow map's depth rather than a visibility: a wrong picture on Vulkan and a refusal on WebGPU.")
+                    }
+
+                    entry.pImageInfo = arena.put(VkDescriptorImageInfo(sampler: sampler.handle))
+                }
+                case .AccelerationStructure => {
+                    let structure = try resolve(write.structure)
+                    entry.chain(arena.put(VkWriteDescriptorSetAccelerationStructureKHR(accelerationStructureCount: 1, pAccelerationStructures: arena.put(structure.handle))))
+                }
+            }
+
+            entries.append(entry)
+        }
+
+        unsafe {
+            api.vkUpdateDescriptorSets(handle, U32(entries.count), arena.array(entries), 0, RawPtr<VkCopyDescriptorSet>.null)
+        }
+    }
+
+    /// Makes a graphics pipeline. Viewport, scissor, blend constant and
+    /// stencil reference are dynamic, descriptorSet by the command list.
+    public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        let layout = try resolve(description.layout)
+        let vertex = try resolve(description.vertex)
+        let arena = CArena()
+        let main = arena.text("main")
+        var stages: VkPipelineShaderStageCreateInfo[>..] = [VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_VERTEX_BIT], module_: vertex.handle, pName: main)]
+        if description.fragment.isValid {
+            let fragment = try resolve(description.fragment)
+            stages.append(VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_FRAGMENT_BIT], module_: fragment.handle, pName: main))
+        }
+
+        var bindings: VkVertexInputBindingDescription[>..] = []
+        var attributes: VkVertexInputAttributeDescription[>..] = []
+        for index in 0..<description.vertexBuffers.count {
+            let buffer = description.vertexBuffers[index]
+            bindings.append(VkVertexInputBindingDescription(binding: U32(index), stride: U32(buffer.stride), inputRate: VulkanEnums.toVulkan(buffer.stepMode)))
+            for element in buffer.attributes {
+                attributes.append(VkVertexInputAttributeDescription(location: element.location, binding: U32(index), format: VulkanEnums.toVulkan(element.format), offset: U32(element.offset)))
+            }
+        }
+
+        let vertexInput = VkPipelineVertexInputStateCreateInfo(vertexBindingDescriptionCount: U32(bindings.count), pVertexBindingDescriptions: arena.array(bindings), vertexAttributeDescriptionCount: U32(attributes.count), pVertexAttributeDescriptions: arena.array(attributes))
+        let assembly = VkPipelineInputAssemblyStateCreateInfo(topology: VulkanEnums.toVulkan(description.topology))
+        let viewport = VkPipelineViewportStateCreateInfo(viewportCount: 1, scissorCount: 1)
+        let raster = description.rasterizer
+        let rasterizer = VkPipelineRasterizationStateCreateInfo(depthClampEnable: raster.depthClamp && features.hasDepthClamp ? 1 : 0, polygonMode: features.hasWireframe ? VulkanEnums.toVulkan(raster.fill) : .VK_POLYGON_MODE_FILL,
+            cullMode: VulkanEnums.toVulkan(raster.cull), frontFace: VulkanEnums.toVulkan(raster.frontFace), depthBiasEnable: raster.depthBias != 0 || raster.depthBiasSlope != 0 ? 1 : 0,
+            depthBiasConstantFactor: raster.depthBias, depthBiasSlopeFactor: raster.depthBiasSlope, lineWidth: 1)
+        let multisample = VkPipelineMultisampleStateCreateInfo(rasterizationSamples: VulkanFormats.sampleCount(description.sampleCount))
+        let depth = description.depthStencil
+        let depthStencil = VkPipelineDepthStencilStateCreateInfo(depthTestEnable: depth.depthTest ? 1 : 0, depthWriteEnable: depth.depthWrite ? 1 : 0, depthCompareOp: VulkanEnums.toVulkan(depth.depthCompare),
+            stencilTestEnable: depth.stencilTest ? 1 : 0, front: VulkanDevice.stencil(depth.front, depth), back: VulkanDevice.stencil(depth.back, depth), maxDepthBounds: 1)
+        var blends: VkPipelineColorBlendAttachmentState[>..] = []
+        var formats: VkFormat[>..] = []
+        for target in description.colourTargets {
+            formats.append(VulkanFormats.toVulkan(target.format))
+            let blend = target.blend
+            blends.append(VkPipelineColorBlendAttachmentState(blendEnable: blend.enabled ? 1 : 0, srcColorBlendFactor: VulkanEnums.toVulkan(blend.sourceColour), dstColorBlendFactor: VulkanEnums.toVulkan(blend.destinationColour),
+                colorBlendOp: VulkanEnums.toVulkan(blend.colourOperation), srcAlphaBlendFactor: VulkanEnums.toVulkan(blend.sourceAlpha), dstAlphaBlendFactor: VulkanEnums.toVulkan(blend.destinationAlpha),
+                alphaBlendOp: VulkanEnums.toVulkan(blend.alphaOperation), colorWriteMask: VulkanEnums.toVulkan(blend.writeMask)))
+        }
+
+        let blend = VkPipelineColorBlendStateCreateInfo(attachmentCount: U32(blends.count), pAttachments: arena.array(blends))
+        let dynamicStates: VkDynamicState[>..] = [.VK_DYNAMIC_STATE_VIEWPORT, .VK_DYNAMIC_STATE_SCISSOR, .VK_DYNAMIC_STATE_BLEND_CONSTANTS, .VK_DYNAMIC_STATE_STENCIL_REFERENCE]
+        let dynamic = VkPipelineDynamicStateCreateInfo(dynamicStateCount: U32(dynamicStates.count), pDynamicStates: arena.array(dynamicStates))
+        var info = VkGraphicsPipelineCreateInfo(stageCount: U32(stages.count), pStages: arena.array(stages), pVertexInputState: arena.put(vertexInput), pInputAssemblyState: arena.put(assembly),
+            pViewportState: arena.put(viewport), pRasterizationState: arena.put(rasterizer), pMultisampleState: arena.put(multisample), pDepthStencilState: arena.put(depthStencil),
+            pColorBlendState: arena.put(blend), pDynamicState: arena.put(dynamic), layout: layout.handle)
+        if usesDynamicRendering {
+            let depthFormat = VulkanFormats.toVulkan(description.depthFormat)
+            info.chain(arena.put(VkPipelineRenderingCreateInfo(colorAttachmentCount: U32(formats.count), pColorAttachmentFormats: arena.array(formats), depthAttachmentFormat: depthFormat,
+                stencilAttachmentFormat: description.depthFormat.hasStencil ? depthFormat : .VK_FORMAT_UNDEFINED)))
+        } else {
+            info.renderPass = renderPasses.pass(VulkanDevice.compatibilityKey(description))
+        }
+
+        let written = arena.put(VkPipeline.null)
+        var pipeline = VkPipeline.null
+        unsafe {
+            try check(api.vkCreateGraphicsPipelines(handle, pipelineCache, 1, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateGraphicsPipelines")
+            pipeline = written.load()
+        }
+
+        name(.VK_OBJECT_TYPE_PIPELINE, U64(pipeline.raw.address), description.name)
+        let record = VulkanPipeline(handle: pipeline, layout: layout.handle, bindPoint: .VK_PIPELINE_BIND_POINT_GRAPHICS, pushConstants: layout.pushConstants)
+        return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
+    }
+
+    /// Makes a compute pipeline; with `dispatchBase`, one that
+    /// `CommandList.dispatchBase` may start anywhere.
+    public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        let layout = try resolve(description.layout)
+        let shader = try resolve(description.compute)
+        let arena = CArena()
+        let info = VkComputePipelineCreateInfo(flags: description.dispatchBase ? [.VK_PIPELINE_CREATE_DISPATCH_BASE_BIT] : [],
+            stage: VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_COMPUTE_BIT], module_: shader.handle, pName: arena.text("main")), layout: layout.handle)
+        let written = arena.put(VkPipeline.null)
+        var pipeline = VkPipeline.null
+        unsafe {
+            try check(api.vkCreateComputePipelines(handle, pipelineCache, 1, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateComputePipelines")
+            pipeline = written.load()
+        }
+
+        name(.VK_OBJECT_TYPE_PIPELINE, U64(pipeline.raw.address), description.name)
+        let record = VulkanPipeline(handle: pipeline, layout: layout.handle, bindPoint: .VK_PIPELINE_BIND_POINT_COMPUTE, pushConstants: layout.pushConstants)
+        return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
+    }
+
+    /// Makes a swapchain: of the surface, or, for `SurfaceHandle.nothing`,
+    /// one that renders offscreen and presents to nothing.
+    public fn createSwapChain(_ description: SwapChainDescription) throws(GraphicsError) -> any SwapChain {
+        precondition(!state.withLock { $0.disposed }, "The Vulkan device was used after it was disposed.")
+        if description.surface.kind == .None {
+            return VulkanOffscreenSwapChain(self, description)
+        }
+
+        return try VulkanSwapChain(self, description)
+    }
+
+    public fn destroy(_ handle: PipelineHandle) {
+        if let pipeline = state.withLock({ $0.pipelines.remove(handle.slot(of: VulkanPipeline.self)) }) {
+            retire(.Pipeline(pipeline.handle))
+        }
+    }
+
+    public fn destroy(_ handle: PipelineLayoutHandle) {
+        if let layout = state.withLock({ $0.pipelineLayouts.remove(handle.slot(of: VulkanPipelineLayout.self)) }) {
+            retire(.PipelineLayout(layout.handle))
+        }
+    }
+
+    public fn destroy(_ handle: DescriptorSetLayoutHandle) {
+        if let layout = state.withLock({ $0.setLayouts.remove(handle.slot(of: VulkanDescriptorSetLayout.self)) }) {
+            retire(.SetLayout(layout.handle))
+        }
+    }
+
+    /// Destroys a descriptor set: a bindless table's pool with it, a shared
+    /// pool's descriptorSet when the pool goes.
+    public fn destroy(_ handle: DescriptorSetHandle) {
+        if let descriptorSet = state.withLock({ $0.sets.remove(handle.slot(of: VulkanDescriptorSet.self)) }) {
+            if descriptorSet.ownsPool {
+                retire(.DescriptorPool(descriptorSet.pool))
+            }
+        }
+    }
+
+    fn resolve(_ handle: DescriptorSetLayoutHandle) throws(GraphicsError) -> VulkanDescriptorSetLayout {
+        return try state.withLock { (s: inout DeviceState) throws(GraphicsError) -> VulkanDescriptorSetLayout in
+            let slot = handle.slot(of: VulkanDescriptorSetLayout.self)
+            if !s.setLayouts.contains(slot) {
+                throw .Invalid("The descriptor-set layout does not exist, or has been destroyed.")
+            }
+
+            return s.setLayouts[slot]
+        }
+    }
+
+    fn resolve(_ handle: PipelineLayoutHandle) throws(GraphicsError) -> VulkanPipelineLayout {
+        return try state.withLock { (s: inout DeviceState) throws(GraphicsError) -> VulkanPipelineLayout in
+            let slot = handle.slot(of: VulkanPipelineLayout.self)
+            if !s.pipelineLayouts.contains(slot) {
+                throw .Invalid("The pipeline layout does not exist, or has been destroyed.")
+            }
+
+            return s.pipelineLayouts[slot]
+        }
+    }
+
+    fn resolve(_ handle: DescriptorSetHandle) throws(GraphicsError) -> VulkanDescriptorSet {
+        return try state.withLock { (s: inout DeviceState) throws(GraphicsError) -> VulkanDescriptorSet in
+            let slot = handle.slot(of: VulkanDescriptorSet.self)
+            if !s.sets.contains(slot) {
+                throw .Invalid("The descriptor set does not exist, or has been destroyed.")
+            }
+
+            return s.sets[slot]
+        }
+    }
+
+    fn resolve(_ handle: PipelineHandle) throws(GraphicsError) -> VulkanPipeline {
+        return try state.withLock { (s: inout DeviceState) throws(GraphicsError) -> VulkanPipeline in
+            let slot = handle.slot(of: VulkanPipeline.self)
+            if !s.pipelines.contains(slot) {
+                throw .Invalid("The pipeline does not exist, or has been destroyed.")
+            }
+
+            return s.pipelines[slot]
+        }
+    }
+
+    // A pool for ordinary sets: room for 256 sets of a mix of kinds.
+    fn makeDescriptorPool() throws(GraphicsError) -> VkDescriptorPool {
+        let per = VulkanDevice.setsPerPool
+        var sizes: VkDescriptorPoolSize[>..] = [
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptorCount: per * 4),
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptorCount: per * 2),
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: per * 4),
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, descriptorCount: per),
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorCount: per * 8),
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount: per * 2),
+            VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount: per * 2),
+        ]
+        if features.hasRayTracing {
+            sizes.append(VkDescriptorPoolSize(type: .VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, descriptorCount: per))
+        }
+
+        let arena = CArena()
+        let written = arena.put(VkDescriptorPool.null)
+        unsafe {
+            try check(api.vkCreateDescriptorPool(handle, arena.put(VkDescriptorPoolCreateInfo(maxSets: per, poolSizeCount: U32(sizes.count), pPoolSizes: arena.array(sizes))), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateDescriptorPool")
+            return written.load()
+        }
+    }
+
+    static fn declared(_ layout: VulkanDescriptorSetLayout, _ binding: U32) throws(GraphicsError) -> DescriptorBinding {
+        for declared in layout.bindings where declared.binding == binding {
+            return declared
+        }
+
+        throw .Invalid("Binding \(binding) is not declared by this descriptor-set layout, so writing it would do nothing the shader could read.")
+    }
+
+    static fn stencil(_ face: StencilFaceState, _ state: DepthStencilState) -> VkStencilOpState {
+        return VkStencilOpState(failOp: VulkanEnums.toVulkan(face.fail), passOp: VulkanEnums.toVulkan(face.pass), depthFailOp: VulkanEnums.toVulkan(face.depthFail), compareOp: VulkanEnums.toVulkan(face.compare),
+            compareMask: U32(state.stencilReadMask), writeMask: U32(state.stencilWriteMask))
+    }
+
+    // The render pass a pipeline is made against on the render-pass-object
+    // path: compatible with every pass of its formats and sample count.
+    static fn compatibilityKey(_ description: GraphicsPipelineDescription) -> RenderPassKey {
+        let samples = VulkanFormats.sampleCount(description.sampleCount)
+        var colour: AttachmentKey[>..] = []
+        for target in description.colourTargets {
+            colour.append(AttachmentKey(format: VulkanFormats.toVulkan(target.format), samples: samples, load: .VK_ATTACHMENT_LOAD_OP_DONT_CARE, store: .VK_ATTACHMENT_STORE_OP_STORE))
+        }
+
+        let depth: AttachmentKey? = description.depthFormat == .Undefined ? none : AttachmentKey(format: VulkanFormats.toVulkan(description.depthFormat), samples: samples, load: .VK_ATTACHMENT_LOAD_OP_DONT_CARE, store: .VK_ATTACHMENT_STORE_OP_STORE)
+        return RenderPassKey(colour: colour, depth: depth)
+    }
+}

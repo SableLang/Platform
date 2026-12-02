@@ -1,0 +1,243 @@
+module Platform.Graphics.Vulkan
+
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Interop
+import Vulkan
+
+/// A device's memory: blocks of `blockSize` bytes, each of one memory type,
+/// that resources are placed in, and memory of its own for a resource
+/// larger than a block.
+///
+/// Blocks are kept apart by type, by whether what is in them is linear (a
+/// buffer, or an image of linear tiling) or not, and by whether they may be
+/// addressed from a shader: placing linear and optimal resources apart is
+/// what keeps `bufferImageGranularity` from mattering. A block is mapped once
+/// when it is made, where its type is host-visible, and freed when the last
+/// thing in it is.
+///
+/// ```sable
+/// let blocks = VulkanAllocator.blockSize
+/// assert(blocks == 64 << 20)
+/// ```
+public final class VulkanAllocator {
+    /// How large a block is.
+    public static let blockSize: Int = 64 << 20
+
+    let api: VkDeviceDispatch
+    let device: VkDevice
+    let memory: VkPhysicalDeviceMemoryProperties
+    let state: Mutex<AllocatorState> = Mutex<AllocatorState>(AllocatorState())
+
+    init(api: VkDeviceDispatch, device: VkDevice, memory: VkPhysicalDeviceMemoryProperties) {
+        self.api = api
+        self.device = device
+        self.memory = memory
+    }
+
+    /// How many blocks are alive.
+    public var liveBlockCount: Int => state.withLock { $0.liveBlocks }
+
+    /// How many bytes are handed out from blocks.
+    public var usedBytes: Int => state.withLock { $0.used }
+
+    /// The most bytes handed out at once since the last `resetPeak`.
+    public var peakUsedBytes: Int => state.withLock { $0.peak }
+
+    /// Starts measuring the peak again from what is handed out now.
+    public fn resetPeak() {
+        state.withLock { $0.peak = $0.used }
+    }
+
+    /// Memory for a resource with these requirements; or
+    /// `GraphicsError.Refused` where no memory type will do or the driver
+    /// has none left.
+    public fn allocate(_ requirements: VkMemoryRequirements, access: MemoryAccess, linear: Bool, deviceAddress: Bool = false) throws(GraphicsError) -> VulkanAllocation {
+        let (needed, preferred) = MemoryTypeSelection.properties(for: access)
+        guard let type = MemoryTypeSelection.select(memory, typeBits: requirements.memoryTypeBits, needing: needed, preferring: preferred) else {
+            throw .Refused("No memory type on this device is \(access) for a resource that takes types \(requirements.memoryTypeBits) (a mask).")
+        }
+
+        let size = Int(requirements.size)
+        let alignment = Int(requirements.alignment)
+        return try state.withLock { (s: inout AllocatorState) throws(GraphicsError) -> VulkanAllocation in
+            if size > VulkanAllocator.blockSize {
+                let (own, mapped) = try makeBlock(type, size, deviceAddress, s.liveBlocks)
+                return VulkanAllocation(memory: own, offset: 0, size: size, typeIndex: type, blockIndex: -1, mapped: mapped)
+            }
+
+            for index in 0..<s.blocks.count {
+                guard var block = s.blocks[index] else {
+                    continue
+                }
+
+                if block.type != type || block.linear != linear || block.deviceAddress != deviceAddress {
+                    continue
+                }
+
+                if let offset = block.space.allocate(size: size, alignment: alignment) {
+                    s.blocks[index] = block
+                    s.handed(size)
+                    return VulkanAllocation(memory: block.memory, offset: offset, size: size, typeIndex: type, blockIndex: index, mapped: block.mapped.isNull ? block.mapped : block.mapped.advanced(by: offset))
+                }
+            }
+
+            let (made, mapped) = try makeBlock(type, VulkanAllocator.blockSize, deviceAddress, s.liveBlocks)
+            var block = MemoryBlock(memory: made, space: Suballocator(size: VulkanAllocator.blockSize), mapped: mapped, type: type, linear: linear, deviceAddress: deviceAddress)
+            guard let offset = block.space.allocate(size: size, alignment: alignment) else {
+                fatalError("A \(size)-byte allocation did not fit in a new \(VulkanAllocator.blockSize)-byte block, aligned to \(alignment).")
+            }
+
+            var slot = -1
+            for index in 0..<s.blocks.count where s.blocks[index] == none {
+                slot = index
+                break
+            }
+
+            if slot < 0 {
+                slot = s.blocks.count
+                s.blocks.append(block)
+            } else {
+                s.blocks[slot] = block
+            }
+
+            s.liveBlocks += 1
+            s.handed(size)
+            return VulkanAllocation(memory: made, offset: offset, size: size, typeIndex: type, blockIndex: slot, mapped: mapped.isNull ? mapped : mapped.advanced(by: offset))
+        }
+    }
+
+    /// Gives memory back; a block left empty is freed.
+    public fn free(_ allocation: VulkanAllocation) {
+        if allocation.memory.raw.isNull {
+            return
+        }
+
+        state.withLock { (s: inout AllocatorState) in
+            if s.disposed {
+                return
+            }
+
+            if allocation.blockIndex < 0 {
+                unsafe {
+                    if allocation.isMapped {
+                        api.vkUnmapMemory(device, allocation.memory)
+                    }
+
+                    api.vkFreeMemory(device, allocation.memory, RawPtr<VkAllocationCallbacks>.null)
+                }
+
+                return
+            }
+
+            if allocation.blockIndex >= s.blocks.count {
+                return
+            }
+
+            guard var block = s.blocks[allocation.blockIndex] else {
+                return
+            }
+
+            block.space.free(offset: allocation.offset, size: allocation.size)
+            s.used -= allocation.size
+            if !block.space.isEmpty {
+                s.blocks[allocation.blockIndex] = block
+                return
+            }
+
+            destroy(block)
+            s.blocks[allocation.blockIndex] = none
+            s.liveBlocks -= 1
+            while !s.blocks.isEmpty && s.blocks[s.blocks.count - 1] == none {
+                _ = s.blocks.removeLast()
+            }
+        }
+    }
+
+    /// Frees every block. Called once, as the device is disposed.
+    fn dispose() {
+        state.withLock { (s: inout AllocatorState) in
+            if s.disposed {
+                return
+            }
+
+            s.disposed = true
+            for slot in s.blocks {
+                if let block = slot {
+                    destroy(block)
+                }
+            }
+
+            s.blocks = []
+            s.liveBlocks = 0
+        }
+    }
+
+    // A memory object of the type, mapped where the host can see it.
+    fn makeBlock(_ type: Int, _ size: Int, _ deviceAddress: Bool, _ live: Int) throws(GraphicsError) -> (VkDeviceMemory, RawPtr<U8>) {
+        let arena = CArena()
+        var info = VkMemoryAllocateInfo(allocationSize: U64(size), memoryTypeIndex: U32(type))
+        if deviceAddress {
+            info.chain(arena.put(VkMemoryAllocateFlagsInfo(flags: [.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT])))
+        }
+
+        let made = arena.put(VkDeviceMemory.null)
+        var result = VkResult.VK_SUCCESS
+        unsafe {
+            result = api.vkAllocateMemory(device, arena.put(info), RawPtr<VkAllocationCallbacks>.null, made)
+        }
+
+        if result != .VK_SUCCESS {
+            throw .Refused("vkAllocateMemory failed with \(result.name) for \(size) bytes of memory type \(type), with \(live) blocks already alive.")
+        }
+
+        var handle = VkDeviceMemory.null
+        var mapped = RawPtr<U8>.null
+        unsafe {
+            handle = made.load()
+            if memory.memoryTypes[type].propertyFlags.contains(.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                let address = arena.put(RawPtr<Opaque>.null)
+                if api.vkMapMemory(device, handle, 0, U64(size), [], address) == .VK_SUCCESS {
+                    mapped = address.load().cast(to: U8.self)
+                }
+            }
+        }
+
+        return (handle, mapped)
+    }
+
+    fn destroy(_ block: MemoryBlock) {
+        unsafe {
+            if !block.mapped.isNull {
+                api.vkUnmapMemory(device, block.memory)
+            }
+
+            api.vkFreeMemory(device, block.memory, RawPtr<VkAllocationCallbacks>.null)
+        }
+    }
+}
+
+// A block: its memory, its free space, where it is mapped, and what may be
+// placed in it.
+struct MemoryBlock {
+    let memory: VkDeviceMemory
+    var space: Suballocator
+    let mapped: RawPtr<U8>
+    let type: Int
+    let linear: Bool
+    let deviceAddress: Bool
+}
+
+// The blocks, by index (none for a slot freed), and the counts, behind the lock.
+struct AllocatorState {
+    var blocks: MemoryBlock?[>..] = []
+    var liveBlocks: Int = 0
+    var used: Int = 0
+    var peak: Int = 0
+    var disposed: Bool = false
+
+    mutating fn handed(_ size: Int) {
+        used += size
+        peak = peak.max(other: used)
+    }
+}

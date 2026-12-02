@@ -1,0 +1,437 @@
+module Platform.Graphics.Vulkan
+
+import Platform
+import Platform.Graphics
+import Sable.Interop
+import Sable.Math.Geometry
+import Vulkan
+
+/// A swapchain of a surface: images the surface shows, acquired, drawn and
+/// presented in turn.
+///
+/// The format, present mode, size and image count asked for are chosen
+/// among what the surface offers: the format asked for in sRGB, else any
+/// sRGB format the interface names; FIFO where the mode asked for is not
+/// offered (FIFO always is); the surface's own size where it has one; and
+/// at least the surface's least image count. A wide gamut asked for takes
+/// the deepest format of a wide colour space the surface offers (half
+/// floats, then ten bits), and sRGB where there is none.
+///
+/// Acquiring leaves a semaphore the next submission waits for, and each
+/// submission until the present signals one; presenting waits for the last,
+/// through a semaphore of the image's own, so that a present never waits on
+/// a semaphore a later acquire may signal again.
+///
+/// A surface other than the device's is made for the swapchain, and its
+/// device must be able to present to it.
+///
+/// ```sable
+/// var options = VulkanDeviceOptions()
+/// options.surface = SurfaceHandle.windowless
+/// if let device = try? VulkanDevice.create(options) {
+///     let chain = try! device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+///     assert(chain.imageCount >= 1)
+///     chain.dispose()
+///     device.dispose()
+/// }
+/// ```
+public final class VulkanSwapChain: SwapChain {
+    let device: VulkanDevice
+    let surface: VkSurfaceKHR
+    let owned: VkSurfaceKHR
+    let acquired: VkSemaphore[>..]
+    let requestedGamut: ColorGamut
+    var presentable: VkSemaphore[>..] = []
+    var handle: VkSwapchainKHR = VkSwapchainKHR.null
+    var images: TextureHandle[>..] = []
+    var imageViews: TextureViewHandle[>..] = []
+    var currentImage: U32 = 0
+    var acquireCursor: Int = 0
+    var imageAcquired: Bool = false
+    var disposed: Bool = false
+
+    /// The images' format.
+    public private(set) var format: PixelFormat = .Undefined
+
+    /// The size of its images.
+    public private(set) var size: Int2 = Int2(0, 0)
+
+    /// How it presents.
+    public private(set) var presentMode: PresentMode = .Fifo
+
+    /// The gamut of the colour space chosen.
+    public private(set) var gamut: ColorGamut = .Srgb
+
+    /// What its images can be used as: a colour target and a copy's
+    /// destination always, and sampled where the surface allows it.
+    public private(set) var usage: TextureUsage = .ColourTarget
+
+    init(_ device: VulkanDevice, _ description: SwapChainDescription) throws(GraphicsError) {
+        self.device = device
+        requestedGamut = description.gamut
+        if !device.vulkanAdapter.extensions.contains(VulkanFeatures.swapchain) || device.surface.raw.isNull && description.surface == device.presenting {
+            throw .Invalid("A swapchain was asked for on a device made without a surface, so without VK_KHR_swapchain. Give the window's SurfaceHandle to VulkanDeviceOptions.surface.")
+        }
+
+        var made = VkSurfaceKHR.null
+        if description.surface != device.presenting {
+            made = try VulkanSurface.create(device.instance, description.surface)
+        }
+
+        owned = made
+        surface = made.raw.isNull ? device.surface : made
+        if surface.raw.isNull {
+            throw .Invalid("This device has no surface, so it cannot present.")
+        }
+
+        let arena = CArena()
+        let semaphoreOut = arena.put(VkSemaphore.null)
+        var semaphores: VkSemaphore[>..] = []
+        for _ in 0..<(device.framesInFlight + 1) {
+            unsafe {
+                try check(device.api.vkCreateSemaphore(device.handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, semaphoreOut), "vkCreateSemaphore")
+                semaphores.append(semaphoreOut.load())
+            }
+        }
+
+        acquired = semaphores
+        if !owned.raw.isNull {
+            try supported()
+        }
+
+        try build(description.size, description.format, description.presentMode, description.imageCount)
+    }
+
+    /// How many images it has.
+    public var imageCount: Int => images.count
+
+    /// The image acquired last, until it is presented.
+    public var currentTexture: TextureHandle => imageAcquired && Int(currentImage) < images.count ? images[Int(currentImage)] : TextureHandle.null
+
+    public fn acquireNextImage() -> (status: SwapChainStatus, view: TextureViewHandle) {
+        if disposed || handle.raw.isNull {
+            return (status: .DeviceLost, view: TextureViewHandle.null)
+        }
+
+        let semaphore = acquired[acquireCursor]
+        acquireCursor = (acquireCursor + 1) % acquired.count
+        let arena = CArena()
+        let index = arena.put(U32(0))
+        var result = VkResult.VK_SUCCESS
+        unsafe {
+            result = device.api.vkAcquireNextImageKHR(device.handle, handle, U64.max, semaphore, VkFence.null, index)
+        }
+
+        let status = VulkanSwapChain.status(of: result)
+        if status == .OutOfDate || status == .DeviceLost {
+            return (status: status, view: TextureViewHandle.null)
+        }
+
+        unsafe {
+            currentImage = index.load()
+        }
+
+        imageAcquired = true
+        device.waitBeforeNextSubmit(semaphore, [.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT])
+        return (status: status, view: imageViews[Int(currentImage)])
+    }
+
+    public fn present() -> SwapChainStatus {
+        if disposed || handle.raw.isNull {
+            return .DeviceLost
+        }
+
+        if !imageAcquired {
+            fatalError("present() was called with no image acquired: there is nothing to show.")
+        }
+
+        imageAcquired = false
+        let wait = presentable[Int(currentImage)]
+        let previous = device.takePresentWait()
+        let queue = device.queue(for: .Graphics).handle
+        let arena = CArena()
+        // The hand-over: waits for the last submission (or the acquire) and
+        // signals the image's own semaphore, which the present waits on.
+        let waits = previous.raw.isNull ? 0 : 1
+        let handover = VkSubmitInfo(waitSemaphoreCount: U32(waits), pWaitSemaphores: waits == 0 ? RawPtr<VkSemaphore>.null : arena.put(previous),
+            pWaitDstStageMask: waits == 0 ? RawPtr<VkPipelineStageFlags>.null : arena.put(VkPipelineStageFlags.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT), signalSemaphoreCount: 1, pSignalSemaphores: arena.put(wait))
+        unsafe {
+            require(device.api.vkQueueSubmit(queue, 1, arena.put(handover), VkFence.null), "vkQueueSubmit")
+            let info = VkPresentInfoKHR(waitSemaphoreCount: 1, pWaitSemaphores: arena.put(wait), swapchainCount: 1, pSwapchains: arena.put(handle), pImageIndices: arena.put(currentImage))
+            return VulkanSwapChain.status(of: device.api.vkQueuePresentKHR(queue, arena.put(info)))
+        }
+    }
+
+    public fn resize(_ size: Int2) {
+        if disposed {
+            return
+        }
+
+        device.waitIdle()
+        do {
+            try build(size, format, presentMode, images.count)
+        } catch {
+            fatalError("The swapchain could not be made again at \(size): \(error.message)")
+        }
+    }
+
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        device.waitIdle()
+        teardown()
+        unsafe {
+            for semaphore in acquired {
+                device.api.vkDestroySemaphore(device.handle, semaphore, RawPtr<VkAllocationCallbacks>.null)
+            }
+        }
+
+        VulkanSurface.destroy(device.instance, owned)
+    }
+
+    /// A present's or an acquire's result, as the interface's status.
+    public static fn status(of result: VkResult) -> SwapChainStatus {
+        if result == .VK_SUCCESS {
+            return .Ready
+        }
+
+        if result == .VK_SUBOPTIMAL_KHR {
+            return .Suboptimal
+        }
+
+        if result == .VK_ERROR_OUT_OF_DATE_KHR {
+            return .OutOfDate
+        }
+
+        return .DeviceLost
+    }
+
+    /// The surface format to make images of, among those offered.
+    public static fn chooseFormat(_ available: VkSurfaceFormatKHR[:], _ wanted: PixelFormat, gamut: ColorGamut = .Srgb) -> VkSurfaceFormatKHR {
+        let target = VulkanFormats.toVulkan(wanted)
+        if gamut != .Srgb {
+            for space in wideSpaces(gamut) {
+                var found = VkSurfaceFormatKHR()
+                var best = 0
+                for format in available where format.colorSpace == space {
+                    let rank = precision(format.format, space)
+                    if rank > best || (rank == best && rank > 0 && format.format == target) {
+                        found = format
+                        best = rank
+                    }
+                }
+
+                if best > 0 {
+                    return found
+                }
+            }
+        }
+
+        for format in available where format.format == target && format.colorSpace == .VK_COLOR_SPACE_SRGB_NONLINEAR_KHR {
+            return format
+        }
+
+        for format in available where format.colorSpace == .VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && VulkanFormats.fromVulkan(format.format) != .Undefined {
+            return format
+        }
+
+        return available.isEmpty ? VkSurfaceFormatKHR(format: .VK_FORMAT_UNDEFINED) : available[0]
+    }
+
+    /// The gamut a colour space shows.
+    public static fn gamut(of space: VkColorSpaceKHR) -> ColorGamut {
+        if space == .VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT || space == .VK_COLOR_SPACE_BT2020_LINEAR_EXT {
+            return .Rec2020
+        }
+
+        if space == .VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT || space == .VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT {
+            return .DisplayP3
+        }
+
+        return .Srgb
+    }
+
+    /// The present mode asked for where it is offered, else FIFO.
+    public static fn choosePresentMode(_ available: VkPresentModeKHR[:], _ wanted: PresentMode) -> VkPresentModeKHR {
+        let target = VulkanEnums.toVulkan(wanted)
+        for mode in available where mode == target {
+            return mode
+        }
+
+        return .VK_PRESENT_MODE_FIFO_KHR
+    }
+
+    /// The image count asked for, within the surface's bounds.
+    public static fn chooseImageCount(_ capabilities: VkSurfaceCapabilitiesKHR, _ wanted: Int) -> U32 {
+        var count = U32(wanted.max(other: 1)).max(other: capabilities.minImageCount)
+        if capabilities.maxImageCount > 0 {
+            count = count.min(other: capabilities.maxImageCount)
+        }
+
+        return count
+    }
+
+    /// The surface's own size where it has one; else the size asked for,
+    /// within its bounds.
+    public static fn chooseExtent(_ capabilities: VkSurfaceCapabilitiesKHR, _ size: Int2) -> VkExtent2D {
+        if capabilities.currentExtent.width != U32.max {
+            return capabilities.currentExtent
+        }
+
+        let width = U32(Int(size.x).max(other: 0)).clamped(to: capabilities.minImageExtent.width...capabilities.maxImageExtent.width.max(other: capabilities.minImageExtent.width))
+        let height = U32(Int(size.y).max(other: 0)).clamped(to: capabilities.minImageExtent.height...capabilities.maxImageExtent.height.max(other: capabilities.minImageExtent.height))
+        return VkExtent2D(width: width, height: height)
+    }
+
+    static fn wideSpaces(_ gamut: ColorGamut) -> VkColorSpaceKHR[>..] {
+        return match gamut {
+            case .DisplayP3 => [.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, .VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT]
+            case .Rec2020   => [.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, .VK_COLOR_SPACE_BT2020_LINEAR_EXT]
+            case _          => []
+        }
+    }
+
+    // How deep a format is, in a space: half floats, then ten bits where
+    // the space is not linear (ten bits of linear light bands).
+    static fn precision(_ format: VkFormat, _ space: VkColorSpaceKHR) -> Int {
+        let linear = space == .VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT || space == .VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT || space == .VK_COLOR_SPACE_BT2020_LINEAR_EXT
+        if format == .VK_FORMAT_R16G16B16A16_SFLOAT {
+            return 3
+        }
+
+        if (format == .VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == .VK_FORMAT_A2R10G10B10_UNORM_PACK32) && !linear {
+            return 2
+        }
+
+        return 0
+    }
+
+    // Whether the device's graphics family can present to the surface.
+    fn supported() throws(GraphicsError) {
+        let arena = CArena()
+        let answer = arena.put(U32(0))
+        unsafe {
+            try check(device.instance.api.vkGetPhysicalDeviceSurfaceSupportKHR(device.vulkanAdapter.handle, device.queue(for: .Graphics).family, surface, answer), "vkGetPhysicalDeviceSurfaceSupportKHR")
+            if answer.load() == 0 {
+                throw .Unsupported("This device's graphics queue cannot present to that surface. It is on a display or a GPU the device was not made for, and presenting to it needs a device of its own.")
+            }
+        }
+    }
+
+    // Whether images of the format can be sampled as well as drawn into.
+    fn samples(_ format: VkFormat) -> Bool {
+        let arena = CArena()
+        unsafe {
+            return device.instance.api.vkGetPhysicalDeviceImageFormatProperties(device.vulkanAdapter.handle, format, .VK_IMAGE_TYPE_2D, .VK_IMAGE_TILING_OPTIMAL,
+                [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_DST_BIT, .VK_IMAGE_USAGE_SAMPLED_BIT], [], arena.put(VkImageFormatProperties())) == .VK_SUCCESS
+        }
+    }
+
+    // Makes the swapchain (again), retiring the one before.
+    fn build(_ wantedSize: Int2, _ wantedFormat: PixelFormat, _ wantedMode: PresentMode, _ wantedCount: Int) throws(GraphicsError) {
+        let api = device.instance.api
+        let physical = device.vulkanAdapter.handle
+        let arena = CArena()
+        let capabilitiesOut = arena.put(VkSurfaceCapabilitiesKHR())
+        let count = arena.put(U32(0))
+        var formats: VkSurfaceFormatKHR[>..] = []
+        var modes: VkPresentModeKHR[>..] = []
+        var capabilities = VkSurfaceCapabilitiesKHR()
+        unsafe {
+            try check(api.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, capabilitiesOut), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+            capabilities = capabilitiesOut.load()
+            try check(api.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, RawPtr<VkSurfaceFormatKHR>.null), "vkGetPhysicalDeviceSurfaceFormatsKHR")
+            let foundFormats = arena.room(Int(count.load()), VkSurfaceFormatKHR())
+            try check(api.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, foundFormats), "vkGetPhysicalDeviceSurfaceFormatsKHR")
+            for i in 0..<Int(count.load()) {
+                formats.append(foundFormats.load(at: i))
+            }
+
+            try check(api.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, count, RawPtr<VkPresentModeKHR>.null), "vkGetPhysicalDeviceSurfacePresentModesKHR")
+            let foundModes = arena.room(Int(count.load()), VkPresentModeKHR.VK_PRESENT_MODE_FIFO_KHR)
+            try check(api.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, count, foundModes), "vkGetPhysicalDeviceSurfacePresentModesKHR")
+            for i in 0..<Int(count.load()) {
+                modes.append(foundModes.load(at: i))
+            }
+        }
+
+        let chosen = VulkanSwapChain.chooseFormat(formats, wantedFormat, gamut: requestedGamut)
+        let mode = VulkanSwapChain.choosePresentMode(modes, wantedMode)
+        let extent = VulkanSwapChain.chooseExtent(capabilities, wantedSize)
+        let imageCount = VulkanSwapChain.chooseImageCount(capabilities, wantedCount)
+        let sampled = capabilities.supportedUsageFlags.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) && samples(chosen.format)
+        var imageUsage: VkImageUsageFlags = [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_DST_BIT]
+        if sampled {
+            imageUsage = imageUsage | .VK_IMAGE_USAGE_SAMPLED_BIT
+        }
+
+        let info = VkSwapchainCreateInfoKHR(surface: surface, minImageCount: imageCount, imageFormat: chosen.format, imageColorSpace: chosen.colorSpace, imageExtent: extent, imageArrayLayers: 1,
+            imageUsage: imageUsage, imageSharingMode: .VK_SHARING_MODE_EXCLUSIVE, preTransform: capabilities.currentTransform, compositeAlpha: [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR],
+            presentMode: mode, clipped: 1, oldSwapchain: handle)
+        let swapchainOut = arena.put(VkSwapchainKHR.null)
+        unsafe {
+            try check(device.api.vkCreateSwapchainKHR(device.handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, swapchainOut), "vkCreateSwapchainKHR")
+        }
+
+        teardown()
+        unsafe {
+            handle = swapchainOut.load()
+        }
+
+        format = VulkanFormats.fromVulkan(chosen.format)
+        gamut = VulkanSwapChain.gamut(of: chosen.colorSpace)
+        presentMode = VulkanEnums.presentMode(mode)
+        size = Int2(I32(extent.width), I32(extent.height))
+        usage = sampled ? [.ColourTarget, .CopyDestination, .Sampled] : [.ColourTarget, .CopyDestination]
+        var raw: VkImage[>..] = []
+        unsafe {
+            try check(device.api.vkGetSwapchainImagesKHR(device.handle, handle, count, RawPtr<VkImage>.null), "vkGetSwapchainImagesKHR")
+            let found = arena.room(Int(count.load()), VkImage.null)
+            try check(device.api.vkGetSwapchainImagesKHR(device.handle, handle, count, found), "vkGetSwapchainImagesKHR")
+            for i in 0..<Int(count.load()) {
+                raw.append(found.load(at: i))
+            }
+        }
+
+        let description = TextureDescription(format: format, width: Int(extent.width), height: Int(extent.height), usage: usage, name: "SwapChain image")
+        let semaphoreOut = arena.put(VkSemaphore.null)
+        for image in raw {
+            unsafe {
+                try check(device.api.vkCreateSemaphore(device.handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, semaphoreOut), "vkCreateSemaphore")
+                presentable.append(semaphoreOut.load())
+            }
+
+            let texture = device.adoptSwapChainImage(image, description)
+            images.append(texture)
+            imageViews.append(try device.createTextureView(texture))
+        }
+    }
+
+    // Lets go of the images, their views and semaphores, and the swapchain.
+    fn teardown() {
+        for view in imageViews {
+            device.destroy(view)
+        }
+
+        for image in images {
+            device.destroy(image)
+        }
+
+        imageViews = []
+        images = []
+        unsafe {
+            for semaphore in presentable {
+                device.api.vkDestroySemaphore(device.handle, semaphore, RawPtr<VkAllocationCallbacks>.null)
+            }
+
+            presentable = []
+            if !handle.raw.isNull {
+                device.api.vkDestroySwapchainKHR(device.handle, handle, RawPtr<VkAllocationCallbacks>.null)
+                handle = VkSwapchainKHR.null
+            }
+        }
+    }
+}

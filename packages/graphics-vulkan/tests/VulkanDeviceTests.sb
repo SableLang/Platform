@@ -1,0 +1,560 @@
+module VulkanDeviceTests
+
+// VulkanDevice (Platform.Graphics.Vulkan), from Vixen.Graphics.Vulkan.Tests'
+// VulkanDeviceTests: a device is made, objects are made and destroyed, data
+// survives a round trip through the GPU, misuse is refused, frames run,
+// lists record on many threads, a cleared pass is the clear colour on both
+// render paths, descriptors are checked, memory is suballocated and given
+// back, and the deny-list is heeded. Every device runs under the validation
+// layer, which fails the test if it says anything.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+
+// What a call refused with; empty where it did not refuse.
+fn refusal(_ body: () throws -> Void) -> String {
+    do {
+        try body()
+        return ""
+    } catch {
+        if let refused = error as? GraphicsError {
+            return refused.message
+        }
+
+        return "\(error)"
+    }
+}
+
+fn options(renderPassObjects: Bool = false) -> VulkanDeviceOptions {
+    var options = VulkanDeviceOptions()
+    options.preferRenderPassObjects = renderPassObjects
+    return options
+}
+
+@test
+fn aDeviceIsMade() throws {
+    try VulkanTestDevice.run { device in
+        expect(!device.adapter.name.isEmpty)
+        expect(device.framesInFlight == 2)
+        expect(device.validationEnabled || !VulkanInstance.validationLayerInstalled)
+    }
+}
+
+@test
+fn reportedFeaturesAgreeWithThemselves() throws {
+    try VulkanTestDevice.run { device in
+        let features = device.features
+        expect(features.hasCompute, "Vulkan has no device without compute.")
+        expect(features.maxTextureSize >= 4096)
+        expect(features.maxDescriptorSets >= 4, "four sets are the floor the interface is written to")
+        expect(features.maxPushConstantSize >= 128)
+        expect(features.supportsSampleCount(1))
+        expect(features.maxAnisotropy >= 1)
+        if !features.hasAnisotropicFiltering {
+            expect(features.maxAnisotropy == 1)
+        }
+    }
+}
+
+@test
+fn theThreeQueuesAreThere() throws {
+    try VulkanTestDevice.run { device in
+        expect(device.graphicsQueue.kind == .Graphics)
+        expect(device.computeQueue.kind != .Transfer)
+        expect(device.transferQueue.kind != .Compute)
+    }
+}
+
+@test
+fn buffersAndTexturesAreMadeAndDestroyed() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: .Vertex, name: "vertices"))
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.Sampled, .CopyDestination], name: "albedo"))
+        let view = try device.createTextureView(texture)
+        let sampler = try device.createSampler(SamplerDescription.linearClamp)
+        expect(buffer.isValid && texture.isValid && view.isValid && sampler.isValid)
+        expect(device.liveResourceCount == 4)
+        device.destroy(view)
+        device.destroy(texture)
+        device.destroy(buffer)
+        device.destroy(sampler)
+        expect(device.liveResourceCount == 0)
+    }
+}
+
+@test
+fn dataSurvivesARoundTripThroughTheGpu() throws {
+    try VulkanTestDevice.run { device in
+        let size = 4096
+        var source: U8[>..] = []
+        for index in 0..<size {
+            source.append(U8(index * 31 % 251))
+        }
+
+        let upload = try device.createBuffer(BufferDescription(size: size, usage: .CopySource, access: .HostUpload, name: "upload"))
+        let local = try device.createBuffer(BufferDescription(size: size, usage: [.CopySource, .CopyDestination], access: .DeviceLocal, name: "gpu"))
+        let readback = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        try device.write(upload, offset: 0, source)
+        device.beginFrame()
+        let list = device.beginCommandList(.Transfer, name: "round trip")
+        list.copyBuffer(upload, sourceOffset: 0, to: local, destinationOffset: 0, size: size)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: local, before: .CopyDestination, after: .CopySource)]))
+        list.copyBuffer(local, sourceOffset: 0, to: readback, destinationOffset: 0, size: size)
+        list.finish()
+        device.transferQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var destination: U8[>..] = []
+        for _ in 0..<size {
+            destination.append(0)
+        }
+
+        try device.read(readback, offset: 0, into: &destination)
+        expect(destination == source)
+        device.destroy(upload)
+        device.destroy(local)
+        device.destroy(readback)
+    }
+}
+
+@test
+fn writingDeviceLocalMemoryIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: .Storage, name: "device-local"))
+        expect(refusal {
+            try device.write(buffer, offset: 0, [0, 0, 0, 0])
+        }.contains("device-local"))
+
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn readingUploadMemoryIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: .CopySource, access: .HostUpload, name: "upload"))
+        var bytes: U8[>..] = [0, 0, 0, 0]
+        expect(refusal {
+            try device.read(buffer, offset: 0, into: &bytes)
+        }.contains("not HostReadback"))
+
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn writingPastTheEndOfABufferIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 64, usage: .CopySource, access: .HostUpload, name: "small"))
+        var bytes: U8[>..] = []
+        for _ in 0..<64 {
+            bytes.append(1)
+        }
+
+        expect(refusal {
+            try device.write(buffer, offset: 32, bytes)
+        }.contains("64 bytes at offset 32"))
+
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn aStaleHandleDoesNotResolve() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 64, usage: .Storage, name: "doomed"))
+        device.destroy(buffer)
+        expect(refusal {
+            try device.write(buffer, offset: 0, [0])
+        }.contains("does not exist"))
+
+        // A second destroy of the same handle does nothing.
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn drawingOutsideARenderPassTraps() throws {
+    try VulkanTestDevice.run { device in
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "no pass")
+        _ = expectPanic("outside a render pass") {
+            list.draw(3)
+        }
+
+        list.finish()
+        device.endFrame()
+        device.waitIdle()
+    }
+}
+
+@test
+fn recordingAfterFinishTraps() throws {
+    try VulkanTestDevice.run { device in
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "finished")
+        list.finish()
+        _ = expectPanic("after finish()") {
+            list.setScissor(ScissorRect(x: 0, y: 0, width: 1, height: 1))
+        }
+
+        device.endFrame()
+        device.waitIdle()
+    }
+}
+
+@test
+fn submittingAnUnfinishedListTraps() throws {
+    try VulkanTestDevice.run { device in
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "unfinished")
+        _ = expectPanic("before finish()") {
+            device.graphicsQueue.submit([list])
+        }
+
+        list.finish()
+        device.endFrame()
+        device.waitIdle()
+    }
+}
+
+@test
+fn manyFramesRunWithoutHanging() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "per frame"))
+        for index in 0..<8 {
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: "frame \(index)")
+            list.copyBuffer(buffer, sourceOffset: 0, to: buffer, destinationOffset: 128, size: 128)
+            list.finish()
+            device.graphicsQueue.submit([list])
+            device.endFrame()
+        }
+
+        expect(device.frameCount == 8)
+        device.waitIdle()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn listsRecordOnManyThreadsAtOnce() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: [.CopySource, .CopyDestination], name: "shared"))
+        device.beginFrame()
+        let recorded = Mutex<(any CommandList)[>..]>([])
+        Thread.scope { scope in
+            for index in 0..<4 {
+                // The device is made to be shared: its state is behind
+                // its lock, and each thread records from a pool of its own.
+                unsafe {
+                    _ = scope.spawn {
+                        let list = device.beginCommandList(.Graphics, name: "thread \(index)")
+                        list.copyBuffer(buffer, sourceOffset: 0, to: buffer, destinationOffset: 512, size: 256)
+                        list.finish()
+                        recorded.withLock { $0.append(list) }
+                    }
+                }
+            }
+        }
+
+        let lists = recorded.withLock { $0 }
+        expect(lists.count == 4)
+        device.graphicsQueue.submit(lists)
+        device.endFrame()
+        device.waitIdle()
+        device.destroy(buffer)
+    }
+}
+
+@test(arguments: [false, true])
+fn aClearedRenderPassIsTheClearColour(_ renderPassObjects: Bool) throws {
+    try VulkanTestDevice.run(options(renderPassObjects: renderPassObjects)) { device in
+        expect(device.usesDynamicRendering == !renderPassObjects)
+        let side = 16
+        let bytes = side * side * 4
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "clear target"))
+        let view = try device.createTextureView(target)
+        let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "clear readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "clear")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(0.25, 0.5, 0.75, 1))], name: "clear pass"))
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var pixels: U8[>..] = []
+        for _ in 0..<bytes {
+            pixels.append(0)
+        }
+
+        try device.read(readback, offset: 0, into: &pixels)
+        expect(pixels[0] >= 62 && pixels[0] <= 66)
+        expect(pixels[1] >= 126 && pixels[1] <= 130)
+        expect(pixels[2] >= 189 && pixels[2] <= 193)
+        var index = 0
+        while index < bytes {
+            expect(pixels[index] >= 62 && pixels[index] <= 66 && pixels[index + 3] == 255, "pixel \(index / 4) is not the clear colour")
+            index += 4
+        }
+
+        device.destroy(view)
+        device.destroy(target)
+        device.destroy(readback)
+    }
+}
+
+@test
+fn descriptorSetsAreMadeAndWritten() throws {
+    try VulkanTestDevice.run { device in
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: [.Vertex, .Fragment])], name: "per frame"))
+        let descriptors = try device.createDescriptorSet(layout, name: "per frame set")
+        let uniform = try device.createBuffer(BufferDescription(size: 256, usage: .Uniform, access: .HostUpload, name: "uniforms"))
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, uniform)])
+        expect(refusal {
+            try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, uniform)])
+        }.contains("declared as UniformBuffer"))
+
+        expect(refusal {
+            try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(7, uniform)])
+        }.contains("not declared"))
+
+        device.destroy(descriptors)
+        device.destroy(uniform)
+        device.destroy(layout)
+    }
+}
+
+@test
+fn aStatedSampleTypeIsCheckedAndAnUnstatedOneIsNot() throws {
+    try VulkanTestDevice.run { device in
+        let declared = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [
+            DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, sampleType: .Depth),
+            DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment, sampleType: .Depth),
+        ], name: "shadow"))
+        let silent = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "unstated"))
+        let shadowSet = try device.createDescriptorSet(declared, name: "shadow set")
+        let silentSet = try device.createDescriptorSet(silent, name: "unstated set")
+        let depth = try device.createTexture(TextureDescription(format: .Depth32Float, width: 64, height: 64, usage: [.DepthStencilTarget, .Sampled], name: "shadow map"))
+        let colour = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .Sampled, name: "albedo"))
+        let depthView = try device.createTextureView(depth)
+        let colourView = try device.createTextureView(colour)
+        let comparison = try device.createSampler(SamplerDescription.shadow)
+        let ordinary = try device.createSampler(SamplerDescription.linearClamp)
+        try device.updateDescriptorSet(shadowSet, [DescriptorWrite.texture(0, depthView), DescriptorWrite.samplerAt(1, comparison)])
+        expect(refusal {
+            try device.updateDescriptorSet(shadowSet, [DescriptorWrite.texture(0, colourView)])
+        }.contains("declares Depth"))
+
+        expect(refusal {
+            try device.updateDescriptorSet(shadowSet, [DescriptorWrite.samplerAt(1, ordinary)])
+        }.contains("comparison sampler"))
+
+        try device.updateDescriptorSet(silentSet, [DescriptorWrite.texture(0, depthView)])
+        device.destroy(ordinary)
+        device.destroy(comparison)
+        device.destroy(colourView)
+        device.destroy(depthView)
+        device.destroy(colour)
+        device.destroy(depth)
+        device.destroy(silentSet)
+        device.destroy(shadowSet)
+        device.destroy(silent)
+        device.destroy(declared)
+    }
+}
+
+@test
+fn thousandsOfBuffersDoNotExhaustTheAllocationCount() throws {
+    try VulkanTestDevice.run { device in
+        var handles: BufferHandle[>..] = []
+        for _ in 0..<5000 {
+            handles.append(try device.createBuffer(BufferDescription(size: 1024, usage: .Storage)))
+        }
+
+        expect(device.allocator.liveBlockCount < 64, "5000 buffers took \(device.allocator.liveBlockCount) device allocations; suballocation is meant to keep this in the dozens")
+        for handle in handles {
+            device.destroy(handle)
+        }
+    }
+}
+
+@test
+fn waitingForAnIdleDeviceGivesBackWhatWasDestroyedBetweenFrames() throws {
+    try VulkanTestDevice.run { device in
+        let before = device.allocator.liveBlockCount
+        let buffer = try device.createBuffer(BufferDescription(size: 48 << 20, usage: .CopyDestination, access: .DeviceLocal, name: "retired between frames"))
+        device.beginFrame()
+        device.endFrame()
+        expect(device.allocator.liveBlockCount == before + 1)
+        device.destroy(buffer)
+        expect(device.allocator.liveBlockCount == before + 1)
+        device.waitIdle()
+        expect(device.allocator.liveBlockCount == before)
+    }
+}
+
+@test
+fn anEmptiedBlockIsFreedThoughALaterOneIsInUse() throws {
+    try VulkanTestDevice.run { device in
+        let before = device.allocator.liveBlockCount
+        let make = { (name: String) throws(GraphicsError) -> BufferHandle in try device.createBuffer(BufferDescription(size: 48 << 20, usage: .CopyDestination, access: .DeviceLocal, name: name)) }
+        let first = try make("first")
+        let middle = try make("middle")
+        let last = try make("last")
+        expect(device.allocator.liveBlockCount == before + 3)
+        device.destroy(middle)
+        device.waitIdle()
+        expect(device.allocator.liveBlockCount == before + 2)
+        let again = try make("into the hole")
+        expect(device.allocator.liveBlockCount == before + 3)
+        device.destroy(last)
+        device.waitIdle()
+        expect(device.allocator.liveBlockCount == before + 2)
+        device.destroy(again)
+        device.destroy(first)
+        device.waitIdle()
+        expect(device.allocator.liveBlockCount == before)
+    }
+}
+
+@test
+fn aDeniedAdapterIsRefusedByDeviceCreation() throws {
+    let name = try VulkanTestDevice.run { device in device.adapter.name }
+    var denied = VulkanDeviceOptions()
+    denied.denyList = try GpuDenyList([GpuDenyRule(adapter: name, driverVersion: GpuDenyList.wildcard, reason: "refused by this test on purpose")])
+    expect(refusal {
+        _ = try VulkanDevice.create(denied)
+    }.contains("refused by this test on purpose"))
+}
+
+@test
+fn anUnrelatedRuleDoesNotRefuseThisMachine() throws {
+    var options = VulkanDeviceOptions()
+    options.denyList = try GpuDenyList([GpuDenyRule(adapter: "a GPU no machine running these tests has", driverVersion: GpuDenyList.wildcard, reason: "not this one")])
+    try VulkanTestDevice.run(options) { device in
+        expect(!device.adapter.name.isEmpty)
+    }
+}
+
+@test
+fn theNativeHandlesAreTheDevicesOwn() throws {
+    try VulkanTestDevice.run { device in
+        let handles = device.nativeHandles
+        expect(handles.instance != 0 && handles.physicalDevice != 0 && handles.device != 0)
+        expect(handles.graphicsQueueIndex == 0)
+    }
+}
+
+@test
+fn aDisposedDeviceDisposesOnce() throws {
+    let device = try VulkanTestDevice.make()
+    device.dispose()
+    device.dispose()
+    expect(device.diagnostics.isClean, device.diagnostics.report)
+}
+
+@test
+fn aShaderModuleIsMade() throws {
+    try VulkanTestDevice.run { device in
+        let shader = try device.createShader(.Vertex, TestShaders.vertex, name: "triangle vertex")
+        expect(shader.isValid)
+        device.destroy(shader)
+    }
+}
+
+@test
+fn malformedBytecodeIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        expect(refusal {
+            _ = try device.createShader(.Vertex, [0, 0, 0, 0, 0, 0, 0], name: "truncated")
+        }.contains("not a whole number of words"))
+        expect(refusal {
+            _ = try device.createShader(.Vertex, [], name: "empty")
+        }.contains("0 bytes"))
+    }
+}
+
+@test
+fn aPushConstantRangePastTheDevicesBlockIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        expect(refusal {
+            _ = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: device.features.maxPushConstantSize + 4)], name: "too big"))
+        }.contains("Push-constant range"))
+    }
+}
+
+@test
+fn aTextureLargerThanTheDeviceIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        expect(refusal {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: device.features.maxTextureSize + 1, height: 1, usage: .Sampled, name: "huge"))
+        }.contains("limit"))
+    }
+}
+
+// A compute pipeline, made through the device's pipeline cache.
+fn compile(_ device: VulkanDevice) throws {
+    let shader = try device.createShader(.Compute, TestShaders.compute, name: "multiply")
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "data"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "multiply layout"))
+    _ = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "multiply"))
+}
+
+@test
+fn aCacheWrittenByOneDeviceSeedsTheNext() throws {
+    let directory = try Temp.directory()
+    var cold = VulkanDeviceOptions()
+    cold.pipelineCachePath = directory.path.appending("empty.vkcache")
+    var warm = VulkanDeviceOptions()
+    warm.pipelineCachePath = directory.path.appending("pipelines.vkcache")
+    try VulkanTestDevice.run(cold) { device in
+        expect(device.pipelineCacheSeedBytes == 0)
+    }
+
+    try VulkanTestDevice.run(warm) { device in
+        expect(device.pipelineCacheSeedBytes == 0)
+        try compile(device)
+    }
+
+    expect(File.exists(cold.pipelineCachePath!), "no pipeline cache was written with no pipelines")
+    expect(File.exists(warm.pipelineCachePath!), "no pipeline cache was written")
+    let nothing = try File.readBytes(cold.pipelineCachePath!).count
+    let learned = try File.readBytes(warm.pipelineCachePath!).count
+    expect(learned >= nothing && nothing >= VulkanPipelineCacheBlob.headerSize, "the caches are \(nothing) and \(learned) bytes")
+    try VulkanTestDevice.run(warm) { device in
+        expect(device.pipelineCacheSeedBytes == learned, "the device wrote a \(learned)-byte cache and took back \(device.pipelineCacheSeedBytes)")
+    }
+
+    try skip(if: learned == nothing, "the driver stores nothing in a pipeline cache, which the specification permits: whether a cache seeds the next device cannot be shown here")
+}
+
+@test
+fn aForeignCacheIsLetGoRatherThanHandedToTheDriver() throws {
+    let directory = try Temp.directory()
+    let path = directory.path.appending("pipelines.vkcache")
+    var foreign: U8[>..] = []
+    for _ in 0..<(32 + 4096) {
+        foreign.append(0xAB)
+    }
+
+    foreign.writeU32(32, at: 0, endian: .Little)
+    foreign.writeU32(1, at: 4, endian: .Little)
+    foreign.writeU32(0x10DE, at: 8, endian: .Little)
+    foreign.writeU32(0x2204, at: 12, endian: .Little)
+    try File.writeBytes(path, foreign)
+    var options = VulkanDeviceOptions()
+    options.pipelineCachePath = path
+    try VulkanTestDevice.run(options) { device in
+        expect(device.pipelineCacheSeedBytes == 0)
+    }
+}

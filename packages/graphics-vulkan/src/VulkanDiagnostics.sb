@@ -1,0 +1,147 @@
+module Platform.Graphics.Vulkan
+
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Vulkan
+
+/// What the validation layer said about one instance, so that a test can
+/// require that it said nothing.
+///
+/// A message printed to the console is not a gate: it scrolls past, and a
+/// test run with one in it is green. So every warning and error the layer
+/// reports is counted and kept here, as well as printed, and a test asks
+/// `isClean`. At most `capacity` messages are kept, the oldest dropped: a
+/// backend gone wrong can say something on every draw.
+///
+/// Vixen kept one of these for the whole process, since its callback had no
+/// room for a `this`. Here the callback is handed the instance's own, through
+/// its user-data pointer, so that tests on separate devices may run at once
+/// and each hears only its own messages.
+///
+/// The layer calls in on whatever thread met the problem, inside a driver
+/// call, so recording is a short lock and nothing else.
+///
+/// ```sable
+/// let diagnostics = VulkanDiagnostics()
+/// assert(diagnostics.isClean)
+/// diagnostics.record(isError: true, "vkCmdDraw: no pipeline bound")
+/// assert(diagnostics.errorCount == 1 && !diagnostics.isClean)
+/// assert(diagnostics.report.contains("no pipeline bound"))
+/// diagnostics.reset()
+/// assert(diagnostics.isClean)
+/// ```
+@immutable
+public final class VulkanDiagnostics: Sendable {
+    /// How many messages are kept before the oldest are dropped.
+    public static let capacity: Int = 64
+
+    let state: Mutex<DiagnosticsState> = Mutex<DiagnosticsState>(DiagnosticsState())
+
+    /// An empty record.
+    public init() { }
+
+    /// How many errors the layer reported.
+    public var errorCount: Int => state.withLock { $0.errors }
+
+    /// How many warnings the layer reported.
+    public var warningCount: Int => state.withLock { $0.warnings }
+
+    /// What it said, oldest first, up to `capacity` messages.
+    public var messages: String[>..] => state.withLock { $0.messages }
+
+    /// Whether it said nothing at all, warning or error.
+    public var isClean: Bool => errorCount == 0 && warningCount == 0
+
+    /// The counts and every message kept, for a failing test to show.
+    public var report: String {
+        get {
+            return state.withLock { (s: inout DiagnosticsState) -> String in
+                var text = "The validation layer reported \(s.errors) error(s) and \(s.warnings) warning(s)"
+                for message in s.messages {
+                    text = "\(text)\n\n\(message)"
+                }
+
+                return text
+            }
+        }
+    }
+
+    /// Forgets everything, so that what follows is attributed to what follows.
+    public fn reset() {
+        state.withLock { $0 = DiagnosticsState() }
+    }
+
+    /// Records a message, as an error or a warning.
+    public fn record(isError: Bool, _ message: String) {
+        state.withLock { (s: inout DiagnosticsState) in
+            if isError {
+                s.errors += 1
+            } else {
+                s.warnings += 1
+            }
+
+            s.messages.append(message)
+            if s.messages.count > VulkanDiagnostics.capacity {
+                var kept: String[>..] = []
+                for i in (s.messages.count - VulkanDiagnostics.capacity)..<s.messages.count {
+                    kept.append(s.messages[i])
+                }
+
+                s.messages = kept
+            }
+        }
+    }
+
+    // A place in the registry the callback finds this by: what the
+    // instance's messenger is given as its user data.
+    fn register() -> RawPtr<Opaque> {
+        let slot = registry.withLock { $0.insert(self) }
+        return RawPtr<Opaque>(address: slot.generation << 32 | slot.index)
+    }
+
+    // Takes this out of the registry, once its messenger is destroyed.
+    static fn unregister(_ user: RawPtr<Opaque>) {
+        registry.withLock { _ = $0.remove(slot(of: user)) }
+    }
+
+    static fn slot(of user: RawPtr<Opaque>) -> SlabHandle<VulkanDiagnostics> {
+        return SlabHandle<VulkanDiagnostics>(index: user.address & 0xFFFF_FFFF, generation: user.address >> 32)
+    }
+
+    // Whose diagnostics a callback's user data names; none once unregistered.
+    static fn find(_ user: RawPtr<Opaque>) -> VulkanDiagnostics? {
+        let slot = slot(of: user)
+        return registry.withLock { (pool: inout SlabPool<VulkanDiagnostics>) -> VulkanDiagnostics? in
+            return pool.contains(slot) ? pool[slot] : none
+        }
+    }
+}
+
+// The counts and messages, behind the lock.
+struct DiagnosticsState {
+    var errors: Int = 0
+    var warnings: Int = 0
+    var messages: String[>..] = []
+}
+
+// Every live instance's diagnostics, by the slot its messenger was given.
+let registry = Mutex<SlabPool<VulkanDiagnostics>>(SlabPool<VulkanDiagnostics>())
+
+// What the validation layer calls when it has something to say: printed, and
+// recorded in the diagnostics the user data names. It returns false, always:
+// true would abort the call the message is about, which the specification
+// keeps for developing layers.
+fn reportValidation(_ severity: VkDebugUtilsMessageSeverityFlagBitsEXT, _ _types: VkDebugUtilsMessageTypeFlagsEXT,
+    _ data: RawPtr<VkDebugUtilsMessengerCallbackDataEXT>, _ user: RawPtr<Opaque>) -> U32 {
+    unsafe {
+        let text = data.isNull || data.load().pMessage.isNull ? "(no message)" : CStr.viewing(data.load().pMessage).string
+        let isError = severity.contains(.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+        Console.writeErrorLine("[vulkan] \(isError ? "error" : "warning"): \(text)")
+        if let diagnostics = VulkanDiagnostics.find(user) {
+            diagnostics.record(isError: isError, text)
+        }
+    }
+
+    return 0
+}

@@ -1,0 +1,672 @@
+module Platform.Graphics.Vulkan
+
+import Platform.Graphics
+import Sable.Interop
+import Sable.Math.Geometry
+import Vulkan
+
+/// `CommandList` on Vulkan: a primary command buffer of the device's pool
+/// for this thread, frame and queue family.
+///
+/// A call out of order is a mistake in the caller's code, and traps, naming
+/// it: drawing outside a render pass or with no pipeline bound, dispatching
+/// or placing a barrier inside one, recording after `finish`. Vulkan checks
+/// none of these, and its answer to most is a crash inside the driver.
+///
+/// The viewport is flipped (a negative height, core since 1.1), so that y
+/// is up in clip space as it is on every other backend. Each render pass
+/// is a debug group of its name, where validation is on.
+///
+/// ```sable
+/// if let device = try? VulkanDevice.create() {
+///     let commands = device.beginCommandList(.Graphics, name: "nothing")
+///     commands.pushDebugGroup("empty")
+///     commands.popDebugGroup()
+///     commands.finish()
+///     device.graphicsQueue.submit([commands])
+///     device.waitIdle()
+///     device.dispose()
+/// }
+/// ```
+public final class VulkanCommandList: CommandList {
+    /// What a debug group of no name is called.
+    public static let unnamedGroup: String = "(unnamed)"
+
+    let device: VulkanDevice
+    let api: VkDeviceDispatch
+    var inRenderPass: Bool = false
+    var usingRenderPassObject: Bool = false
+    var bound: VulkanPipeline? = none
+    var disposed: Bool = false
+
+    /// The command buffer recorded into.
+    public let buffer: VkCommandBuffer
+
+    /// Which queue it is for.
+    public let kind: QueueKind
+
+    /// Its name, in messages and captures.
+    public let name: String
+
+    /// Whether `finish` was called.
+    public private(set) var isRecorded: Bool = false
+
+    /// How deep the debug groups are nested.
+    public private(set) var debugGroupDepth: Int = 0
+
+    init(_ device: VulkanDevice, _ buffer: VkCommandBuffer, _ kind: QueueKind, name: String) {
+        self.device = device
+        api = device.api
+        self.buffer = buffer
+        self.kind = kind
+        self.name = name
+        device.name(.VK_OBJECT_TYPE_COMMAND_BUFFER, U64(buffer.raw.address), name)
+    }
+
+    public fn finish() {
+        if isRecorded {
+            return
+        }
+
+        if inRenderPass {
+            fatalError("Command list '\(name)' finished with a render pass open. Vulkan needs a pass to end in the list it began in.")
+        }
+
+        unsafe {
+            require(api.vkEndCommandBuffer(buffer), "vkEndCommandBuffer")
+        }
+
+        isRecorded = true
+    }
+
+    public fn beginRenderPass(_ description: RenderPassDescription) {
+        refuseRecorded()
+        if inRenderPass {
+            fatalError("'\(description.name)' began while '\(name)' had a pass open. Passes do not nest.")
+        }
+
+        if !kind.canDraw {
+            fatalError("'\(description.name)' began on '\(name)', a \(kind) list, which cannot draw.")
+        }
+
+        if description.colourAttachments.isEmpty && description.depthStencil == none {
+            fatalError("Render pass '\(description.name)' has no attachments, so nothing could be rendered.")
+        }
+
+        let extent = self.extent(description)
+        pushDebugGroup(description.name)
+        if device.usesDynamicRendering {
+            beginDynamic(description, extent)
+            usingRenderPassObject = false
+        } else {
+            beginWithPassObject(description, extent)
+            usingRenderPassObject = true
+        }
+
+        inRenderPass = true
+        setViewport(Viewport(width: F32(extent.width), height: F32(extent.height)))
+        setScissor(ScissorRect(x: 0, y: 0, width: Int(extent.width), height: Int(extent.height)))
+    }
+
+    public fn endRenderPass() {
+        refuseRecorded()
+        if !inRenderPass {
+            fatalError("'\(name)' ended a render pass it never began.")
+        }
+
+        unsafe {
+            if usingRenderPassObject {
+                api.vkCmdEndRenderPass(buffer)
+            } else {
+                api.vkCmdEndRendering(buffer)
+            }
+        }
+
+        inRenderPass = false
+        bound = none
+        popDebugGroup()
+    }
+
+    public fn setViewport(_ viewport: Viewport) {
+        refuseRecorded()
+        let arena = CArena()
+        unsafe {
+            api.vkCmdSetViewport(buffer, 0, 1, arena.put(VkViewport(x: viewport.x, y: viewport.y + viewport.height, width: viewport.width, height: -viewport.height, minDepth: viewport.minDepth, maxDepth: viewport.maxDepth)))
+        }
+    }
+
+    public fn setScissor(_ scissor: ScissorRect) {
+        refuseRecorded()
+        let arena = CArena()
+        let rect = VkRect2D(offset: VkOffset2D(x: CInt(scissor.x), y: CInt(scissor.y)), extent: VkExtent2D(width: U32(scissor.width.max(other: 0)), height: U32(scissor.height.max(other: 0))))
+        unsafe {
+            api.vkCmdSetScissor(buffer, 0, 1, arena.put(rect))
+        }
+    }
+
+    public fn setBlendConstant(_ colour: Vector4) {
+        refuseRecorded()
+        let arena = CArena()
+        let constants = arena.array([colour.x, colour.y, colour.z, colour.w])
+        unsafe {
+            api.vkCmdSetBlendConstants(buffer, constants)
+        }
+    }
+
+    public fn setStencilReference(_ reference: U32) {
+        refuseRecorded()
+        unsafe {
+            api.vkCmdSetStencilReference(buffer, [.VK_STENCIL_FACE_FRONT_AND_BACK], reference)
+        }
+    }
+
+    public fn bindPipeline(_ pipeline: PipelineHandle) {
+        refuseRecorded()
+        let resolved = trapping { () throws(GraphicsError) -> VulkanPipeline in try device.resolve(pipeline) }
+        if resolved.bindPoint == .VK_PIPELINE_BIND_POINT_GRAPHICS && !kind.canDraw {
+            fatalError("A graphics pipeline was bound on '\(name)', a \(kind) list, which cannot draw.")
+        }
+
+        unsafe {
+            api.vkCmdBindPipeline(buffer, resolved.bindPoint, resolved.handle)
+        }
+
+        bound = resolved
+    }
+
+    public fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets: U32[:]) {
+        refuseRecorded()
+        let pipeline = requirePipeline("bindDescriptorSet")
+        let descriptorSet = trapping { () throws(GraphicsError) -> VulkanDescriptorSet in try device.resolve(descriptors) }
+        let arena = CArena()
+        unsafe {
+            api.vkCmdBindDescriptorSets(buffer, pipeline.bindPoint, pipeline.layout, U32(slot as U8), 1, arena.put(descriptorSet.handle), U32(dynamicOffsets.count), arena.array(dynamicOffsets))
+        }
+    }
+
+    public fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
+        refuseRecorded()
+        let pipeline = requirePipeline("pushConstants")
+        let arena = CArena()
+        unsafe {
+            api.vkCmdPushConstants(buffer, pipeline.layout, VulkanEnums.toVulkan(stages), U32(offset), U32(data.count), arena.bytes(data).cast(to: Opaque.self))
+        }
+    }
+
+    public fn bindVertexBuffer(_ slot: Int, _ vertices: BufferHandle, offset: Int) {
+        refuseRecorded()
+        let resolved = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(vertices) }
+        let arena = CArena()
+        unsafe {
+            api.vkCmdBindVertexBuffers(buffer, U32(slot), 1, arena.put(resolved.handle), arena.put(U64(offset)))
+        }
+    }
+
+    public fn bindIndexBuffer(_ indices: BufferHandle, format: IndexFormat, offset: Int) {
+        refuseRecorded()
+        let resolved = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(indices) }
+        unsafe {
+            api.vkCmdBindIndexBuffer(buffer, resolved.handle, U64(offset), VulkanEnums.toVulkan(format))
+        }
+    }
+
+    public fn draw(vertexCount: Int, instanceCount: Int, firstVertex: Int, firstInstance: Int) {
+        requireRenderPass("draw")
+        _ = requirePipeline("draw")
+        unsafe {
+            api.vkCmdDraw(buffer, U32(vertexCount), U32(instanceCount), U32(firstVertex), U32(firstInstance))
+        }
+    }
+
+    public fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
+        requireRenderPass("drawIndexed")
+        _ = requirePipeline("drawIndexed")
+        unsafe {
+            api.vkCmdDrawIndexed(buffer, U32(indexCount), U32(instanceCount), U32(firstIndex), CInt(vertexOffset), U32(firstInstance))
+        }
+    }
+
+    public fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
+        requireRenderPass("drawIndexedIndirect")
+        _ = requirePipeline("drawIndexedIndirect")
+        if drawCount > 1 && !device.features.hasMultiDrawIndirect {
+            fatalError("\(drawCount) indirect draws were asked for on a device without multi-draw-indirect. Issue them one at a time, which is what the capability is there to decide.")
+        }
+
+        let resolved = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(arguments) }
+        unsafe {
+            api.vkCmdDrawIndexedIndirect(buffer, resolved.handle, U64(offset), U32(drawCount), U32(stride))
+        }
+    }
+
+    public fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
+        requireRenderPass("drawIndexedIndirectCount")
+        _ = requirePipeline("drawIndexedIndirectCount")
+        if !device.features.hasDrawIndirectCount {
+            fatalError("drawIndexedIndirectCount needs GraphicsDeviceFeatures.hasDrawIndirectCount, which this device reports absent. The fallback is drawIndexedIndirect at the run's longest, with the culled arguments zeroed.")
+        }
+
+        let resolved = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(arguments) }
+        let counted = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(count) }
+        unsafe {
+            api.vkCmdDrawIndexedIndirectCount(buffer, resolved.handle, U64(offset), counted.handle, U64(countOffset), U32(maxDrawCount), U32(stride))
+        }
+    }
+
+    public fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
+        refuseRecorded()
+        refuseInPass("dispatched")
+        _ = requirePipeline("dispatch")
+        unsafe {
+            api.vkCmdDispatch(buffer, U32(groupsX), U32(groupsY), U32(groupsZ))
+        }
+    }
+
+    public fn dispatchBase(baseX: Int, baseY: Int, groupsX: Int, groupsY: Int) {
+        refuseRecorded()
+        refuseInPass("dispatched")
+        _ = requirePipeline("dispatchBase")
+        unsafe {
+            api.vkCmdDispatchBase(buffer, U32(baseX), U32(baseY), 0, U32(groupsX), U32(groupsY), 1)
+        }
+    }
+
+    public fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
+        refuseRecorded()
+        refuseInPass("dispatched")
+        _ = requirePipeline("dispatchIndirect")
+        let resolved = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(arguments) }
+        unsafe {
+            api.vkCmdDispatchIndirect(buffer, resolved.handle, U64(offset))
+        }
+    }
+
+    public fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
+        refuseRecorded()
+        refuseInPass("built an acceleration structure")
+        if !device.features.hasRayTracing {
+            fatalError("buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing, which this device reports absent.")
+        }
+
+        let structure = trapping { () throws(GraphicsError) -> VulkanAccelerationStructure in try device.resolve(target) }
+        let (geometry, count) = trapping { () throws(GraphicsError) -> (VkAccelerationStructureGeometryKHR, U32) in try device.describeGeometry(input, addressed: true) }
+        let scratchAddress = trapping { () throws(GraphicsError) -> U64 in try device.address(of: scratch, "scratch") }
+        let arena = CArena()
+        var build = VulkanDevice.describeBuild(input.kind, arena.put(geometry))
+        build.dstAccelerationStructure = structure.handle
+        build.scratchData = VkDeviceOrHostAddressKHR(deviceAddress: scratchAddress + U64(scratchOffset))
+        let range = arena.put(VkAccelerationStructureBuildRangeInfoKHR(primitiveCount: count))
+        let barrier = VkMemoryBarrier(srcAccessMask: [.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR], dstAccessMask: [.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, .VK_ACCESS_SHADER_READ_BIT])
+        unsafe {
+            api.vkCmdBuildAccelerationStructuresKHR(buffer, 1, arena.put(build), arena.put(range))
+            api.vkCmdPipelineBarrier(buffer, [.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR], [.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, .VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, .VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT], [],
+                1, arena.put(barrier), 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
+        }
+    }
+
+    public fn barrier(_ barriers: BarrierGroup) {
+        refuseRecorded()
+        if barriers.isEmpty {
+            return
+        }
+
+        refuseInPass("recorded a barrier")
+        let stages = VulkanBarriers.supportedStages(kind)
+        let accesses = VulkanBarriers.supportedAccess(kind)
+        let nothing: VkAccessFlags = []
+        var source: VkPipelineStageFlags = []
+        var destination: VkPipelineStageFlags = []
+        var bufferBarriers: VkBufferMemoryBarrier[>..] = []
+        var imageBarriers: VkImageMemoryBarrier[>..] = []
+        for barrier in barriers.buffers {
+            let resolved = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(barrier.buffer) }
+            let families = ownership(barrier.sourceQueue, barrier.destinationQueue, resolved.description.name)
+            let half = halfOf(families, barrier.sourceQueue)
+            if half != .Acquire {
+                source = source | (VulkanBarriers.sourceStage(of: barrier.before) & stages)
+            }
+
+            if half != .Release {
+                destination = destination | (VulkanBarriers.stage(of: barrier.after) & stages)
+            }
+
+            bufferBarriers.append(VkBufferMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
+                srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination, buffer: resolved.handle, offset: 0, size: U64.max))
+        }
+
+        for barrier in barriers.textures {
+            let texture = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(barrier.texture) }
+            let families = ownership(barrier.sourceQueue, barrier.destinationQueue, texture.description.name)
+            let half = halfOf(families, barrier.sourceQueue)
+            if half != .Acquire {
+                source = source | (VulkanBarriers.sourceStage(of: barrier.before) & stages)
+            }
+
+            if half != .Release {
+                destination = destination | (VulkanBarriers.stage(of: barrier.after) & stages)
+            }
+
+            let range = VkImageSubresourceRange(aspectMask: VulkanFormats.aspect(of: texture.description.format), baseMipLevel: U32(barrier.baseMipLevel), levelCount: barrier.mipLevelCount > 0 ? U32(barrier.mipLevelCount) : U32.max,
+                baseArrayLayer: U32(barrier.baseArrayLayer), layerCount: barrier.arrayLayerCount > 0 ? U32(barrier.arrayLayerCount) : U32.max)
+            imageBarriers.append(VkImageMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
+                oldLayout: VulkanBarriers.layout(of: barrier.before), newLayout: VulkanBarriers.layout(of: barrier.after), srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination,
+                image: texture.handle, subresourceRange: range))
+        }
+
+        let arena = CArena()
+        unsafe {
+            api.vkCmdPipelineBarrier(buffer, source == [] ? [.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT] : source, destination == [] ? [.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT] : destination, [],
+                0, RawPtr<VkMemoryBarrier>.null, U32(bufferBarriers.count), arena.array(bufferBarriers), U32(imageBarriers.count), arena.array(imageBarriers))
+        }
+    }
+
+    public fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
+        refuseRecorded()
+        let from = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(source) }
+        let to = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(destination) }
+        let arena = CArena()
+        unsafe {
+            api.vkCmdCopyBuffer(buffer, from.handle, to.handle, 1, arena.put(VkBufferCopy(srcOffset: U64(sourceOffset), dstOffset: U64(destinationOffset), size: U64(size))))
+        }
+    }
+
+    public fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
+        refuseRecorded()
+        let from = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(source) }
+        let texture = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(destination.texture) }
+        let arena = CArena()
+        unsafe {
+            api.vkCmdCopyBufferToImage(buffer, from.handle, texture.handle, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, arena.put(VulkanCommandList.copyRegion(texture, destination, sourceOffset, size)))
+        }
+    }
+
+    public fn copyTextureToBuffer(_ source: TextureRegion, size: Int3, to destination: BufferHandle, destinationOffset: Int) {
+        refuseRecorded()
+        let texture = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(source.texture) }
+        let to = trapping { () throws(GraphicsError) -> VulkanBuffer in try device.resolve(destination) }
+        let arena = CArena()
+        unsafe {
+            api.vkCmdCopyImageToBuffer(buffer, texture.handle, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.handle, 1, arena.put(VulkanCommandList.copyRegion(texture, source, destinationOffset, size)))
+        }
+    }
+
+    public fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
+        refuseRecorded()
+        let from = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(source.texture) }
+        let to = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(destination.texture) }
+        let copy = VkImageCopy(srcSubresource: VulkanCommandList.layers(from, source), srcOffset: VkOffset3D(x: source.origin.x, y: source.origin.y, z: source.origin.z),
+            dstSubresource: VulkanCommandList.layers(to, destination), dstOffset: VkOffset3D(x: destination.origin.x, y: destination.origin.y, z: destination.origin.z),
+            extent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: U32(size.z)))
+        let arena = CArena()
+        unsafe {
+            api.vkCmdCopyImage(buffer, from.handle, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.handle, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, arena.put(copy))
+        }
+    }
+
+    public fn resetQueries(_ pool: QueryPoolHandle, first: Int, count: Int) {
+        refuseRecorded()
+        if count <= 0 {
+            return
+        }
+
+        if inRenderPass {
+            fatalError("Command list '\(name)' reset queries inside a render pass, which Vulkan does not allow. Reset the range at the top of the list, before the first pass.")
+        }
+
+        let resolved = bounds(pool, first, count)
+        unsafe {
+            api.vkCmdResetQueryPool(buffer, resolved.handle, U32(first), U32(count))
+        }
+    }
+
+    public fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
+        refuseRecorded()
+        let resolved = bounds(pool, index, 1)
+        unsafe {
+            api.vkCmdWriteTimestamp(buffer, [.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT], resolved.handle, U32(index))
+        }
+    }
+
+    /// Opens a named group in a capture, where validation is on.
+    public fn pushDebugGroup(_ name: String) {
+        if !device.validationEnabled || api.PFN_vkCmdBeginDebugUtilsLabelEXT == none {
+            return
+        }
+
+        let arena = CArena()
+        unsafe {
+            api.vkCmdBeginDebugUtilsLabelEXT(buffer, arena.put(VkDebugUtilsLabelEXT(pLabelName: arena.text(name.isEmpty ? VulkanCommandList.unnamedGroup : name))))
+        }
+
+        debugGroupDepth += 1
+    }
+
+    /// Closes the group opened last; nothing where none is open.
+    public fn popDebugGroup() {
+        if !device.validationEnabled || debugGroupDepth == 0 || api.PFN_vkCmdEndDebugUtilsLabelEXT == none {
+            return
+        }
+
+        debugGroupDepth -= 1
+        unsafe {
+            api.vkCmdEndDebugUtilsLabelEXT(buffer)
+        }
+    }
+
+    /// Marks a point in a capture, where validation is on.
+    public fn insertDebugMarker(_ name: String) {
+        if !device.validationEnabled || name.isEmpty || api.PFN_vkCmdInsertDebugUtilsLabelEXT == none {
+            return
+        }
+
+        let arena = CArena()
+        unsafe {
+            api.vkCmdInsertDebugUtilsLabelEXT(buffer, arena.put(VkDebugUtilsLabelEXT(pLabelName: arena.text(name))))
+        }
+    }
+
+    /// Lets go of the list without submitting it: its buffer goes back with
+    /// its pool, as the frame's pools are reset.
+    public fn dispose() {
+        disposed = true
+    }
+
+    fn beginDynamic(_ description: RenderPassDescription, _ extent: VkExtent2D) {
+        let arena = CArena()
+        var attachments: VkRenderingAttachmentInfo[>..] = []
+        for attachment in description.colourAttachments {
+            let view = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(attachment.view) }
+            var info = VkRenderingAttachmentInfo(imageView: view.handle, imageLayout: .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, loadOp: VulkanEnums.toVulkan(attachment.load), storeOp: VulkanEnums.toVulkan(attachment.store),
+                clearValue: VulkanCommandList.clear(attachment.clearColour))
+            if attachment.store == .Resolve && attachment.resolveView.isValid {
+                let resolveView = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(attachment.resolveView) }
+                info.resolveMode = [.VK_RESOLVE_MODE_AVERAGE_BIT]
+                info.resolveImageView = resolveView.handle
+                info.resolveImageLayout = .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            }
+
+            attachments.append(info)
+        }
+
+        var depth = RawPtr<VkRenderingAttachmentInfo>.null
+        var stencil = RawPtr<VkRenderingAttachmentInfo>.null
+        if let target = description.depthStencil {
+            let view = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(target.view) }
+            let layout: VkImageLayout = target.isReadOnly ? .VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : .VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            let clear = VkClearValue(depthStencil: VkClearDepthStencilValue(depth: target.clearDepth, stencil: U32(target.clearStencil)))
+            var info = VkRenderingAttachmentInfo(imageView: view.handle, imageLayout: layout, loadOp: VulkanEnums.toVulkan(target.depthLoad), storeOp: VulkanEnums.toVulkan(target.depthStore), clearValue: clear)
+            if view.format.hasStencil {
+                stencil = arena.put(VkRenderingAttachmentInfo(imageView: view.handle, imageLayout: layout, loadOp: VulkanEnums.toVulkan(target.stencilLoad), storeOp: VulkanEnums.toVulkan(target.stencilStore), clearValue: clear))
+            }
+
+            if target.depthStore == .Resolve && target.resolveView.isValid {
+                let resolveView = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(target.resolveView) }
+                info.resolveMode = VulkanEnums.toVulkan(device.features.clampDepthResolveMode(target.resolveMode))
+                info.resolveImageView = resolveView.handle
+                info.resolveImageLayout = .VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            }
+
+            depth = arena.put(info)
+        }
+
+        let info = VkRenderingInfo(renderArea: VulkanCommandList.area(description, extent), layerCount: 1, colorAttachmentCount: U32(attachments.count), pColorAttachments: arena.array(attachments), pDepthAttachment: depth, pStencilAttachment: stencil)
+        unsafe {
+            api.vkCmdBeginRendering(buffer, arena.put(info))
+        }
+    }
+
+    fn beginWithPassObject(_ description: RenderPassDescription, _ extent: VkExtent2D) {
+        for attachment in description.colourAttachments where attachment.store == .Resolve && attachment.resolveView.isValid {
+            fatalError(VulkanCommandList.unresolvable("A colour attachment"))
+        }
+
+        if let target = description.depthStencil {
+            if target.depthStore == .Resolve && target.resolveView.isValid {
+                fatalError(VulkanCommandList.unresolvable("The depth attachment"))
+            }
+        }
+
+        var keys: AttachmentKey[>..] = []
+        var views: VkImageView[>..] = []
+        var clears: VkClearValue[>..] = []
+        for attachment in description.colourAttachments {
+            let view = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(attachment.view) }
+            let texture = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(view.texture) }
+            keys.append(AttachmentKey(format: VulkanFormats.toVulkan(view.format), samples: VulkanFormats.sampleCount(texture.description.sampleCount), load: VulkanEnums.toVulkan(attachment.load), store: VulkanEnums.toVulkan(attachment.store)))
+            views.append(view.handle)
+            clears.append(VulkanCommandList.clear(attachment.clearColour))
+        }
+
+        var depthKey: AttachmentKey? = none
+        if let target = description.depthStencil {
+            let view = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(target.view) }
+            let texture = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(view.texture) }
+            depthKey = AttachmentKey(format: VulkanFormats.toVulkan(view.format), samples: VulkanFormats.sampleCount(texture.description.sampleCount), load: VulkanEnums.toVulkan(target.depthLoad), store: VulkanEnums.toVulkan(target.depthStore),
+                stencilLoad: VulkanEnums.toVulkan(target.stencilLoad), stencilStore: VulkanEnums.toVulkan(target.stencilStore))
+            views.append(view.handle)
+            clears.append(VkClearValue(depthStencil: VkClearDepthStencilValue(depth: target.clearDepth, stencil: U32(target.clearStencil))))
+        }
+
+        let pass = device.renderPasses.pass(RenderPassKey(colour: keys, depth: depthKey))
+        let framebuffer = device.renderPasses.framebuffer(pass, views, width: extent.width, height: extent.height)
+        let arena = CArena()
+        unsafe {
+            api.vkCmdBeginRenderPass(buffer, arena.put(VkRenderPassBeginInfo(renderPass: pass, framebuffer: framebuffer, renderArea: VulkanCommandList.area(description, extent), clearValueCount: U32(clears.count), pClearValues: arena.array(clears))), .VK_SUBPASS_CONTENTS_INLINE)
+        }
+    }
+
+    static fn clear(_ colour: Vector4) -> VkClearValue {
+        return VkClearValue(color: VkClearColorValue(float32: [colour.x, colour.y, colour.z, colour.w]))
+    }
+
+    static fn unresolvable(_ what: String) -> String {
+        return "\(what) of StoreAction.Resolve was recorded on a device using VkRenderPass objects, and that path cannot resolve yet: it would store the multisampled image and leave the resolve target alone, saying nothing. The device has no dynamic rendering, or VulkanDeviceOptions.preferRenderPassObjects was descriptorSet; render single-sampled there."
+    }
+
+    // The render area: the description's, clamped to the attachments, or
+    // all of them.
+    static fn area(_ description: RenderPassDescription, _ extent: VkExtent2D) -> VkRect2D {
+        guard let area = description.renderArea else {
+            return VkRect2D(offset: VkOffset2D(), extent: extent)
+        }
+
+        let x = area.x.clamped(to: 0...Int(extent.width))
+        let y = area.y.clamped(to: 0...Int(extent.height))
+        let width = area.width.clamped(to: 0...(Int(extent.width) - x))
+        let height = area.height.clamped(to: 0...(Int(extent.height) - y))
+        return VkRect2D(offset: VkOffset2D(x: CInt(x), y: CInt(y)), extent: VkExtent2D(width: U32(width), height: U32(height)))
+    }
+
+    // The size of the first attachment, at its view's level.
+    fn extent(_ description: RenderPassDescription) -> VkExtent2D {
+        let handle = description.colourAttachments.isEmpty ? description.depthStencil!.view : description.colourAttachments[0].view
+        let view = trapping { () throws(GraphicsError) -> VulkanTextureView in try device.resolve(handle) }
+        let texture = trapping { () throws(GraphicsError) -> VulkanTexture in try device.resolve(view.texture) }
+        return VkExtent2D(width: U32((texture.description.width >> view.baseMipLevel).max(other: 1)), height: U32((texture.description.height >> view.baseMipLevel).max(other: 1)))
+    }
+
+    static fn copyRegion(_ texture: VulkanTexture, _ place: TextureRegion, _ offset: Int, _ size: Int3) -> VkBufferImageCopy {
+        return VkBufferImageCopy(bufferOffset: U64(offset), bufferRowLength: 0, bufferImageHeight: 0, imageSubresource: layers(texture, place), imageOffset: VkOffset3D(x: place.origin.x, y: place.origin.y, z: place.origin.z),
+            imageExtent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: U32(size.z)))
+    }
+
+    static fn layers(_ texture: VulkanTexture, _ place: TextureRegion) -> VkImageSubresourceLayers {
+        return VkImageSubresourceLayers(aspectMask: VulkanFormats.aspect(of: texture.description.format), mipLevel: U32(place.mipLevel), baseArrayLayer: U32(place.arrayLayer), layerCount: 1)
+    }
+
+    // Which half of an ownership transfer this list records: the release on
+    // the source queue's list, the acquire on the destination's, or neither
+    // where the queues are one family.
+    fn halfOf(_ families: (source: U32, destination: U32), _ from: QueueKind) -> Handover {
+        if families.source == U32.max {
+            return .Neither
+        }
+
+        return kind == from ? .Release : .Acquire
+    }
+
+    fn ownership(_ source: QueueKind, _ destination: QueueKind, _ resource: String) -> (source: U32, destination: U32) {
+        if source != destination && kind != source && kind != destination {
+            fatalError("'\(name)' is a \(kind) list and recorded a transfer of '\(resource)' from \(source) to \(destination). A transfer is two barriers, the release on the source queue's list and the acquire on the destination's, and a list at neither end records neither.")
+        }
+
+        return device.families(from: source, to: destination)
+    }
+
+    fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int) -> VulkanQueryPool {
+        let resolved = trapping { () throws(GraphicsError) -> VulkanQueryPool in try device.resolve(pool) }
+        if first < 0 || count < 0 || first + count > resolved.count {
+            fatalError("Queries \(first)..<\(first + count) are outside a pool of \(resolved.count). Vulkan's behaviour there is undefined rather than an error.")
+        }
+
+        return resolved
+    }
+
+    fn requirePipeline(_ call: String) -> VulkanPipeline {
+        guard let pipeline = bound else {
+            fatalError("\(call) on '\(name)' with no pipeline bound. Vulkan does not check this and the result is undefined.")
+        }
+
+        return pipeline
+    }
+
+    fn requireRenderPass(_ call: String) {
+        refuseRecorded()
+        if !inRenderPass {
+            fatalError("\(call) on '\(name)' outside a render pass. Every API needs one, and Vulkan says so with a crash inside the driver.")
+        }
+    }
+
+    fn refuseInPass(_ what: String) {
+        if inRenderPass {
+            fatalError("'\(name)' \(what) inside a render pass. End the pass first.")
+        }
+    }
+
+    fn refuseRecorded() {
+        if isRecorded {
+            fatalError("'\(name)' was recorded into after finish(). A finished list cannot change until its pool is reset.")
+        }
+
+        if disposed {
+            fatalError("'\(name)' was recorded into after dispose().")
+        }
+    }
+
+    // A handle that names nothing, in a call that cannot throw: a mistake
+    // in the caller's code, trapped with what was wrong.
+    fn trapping<T>(_ body: () throws(GraphicsError) -> T) -> T {
+        do {
+            return try body()
+        } catch {
+            fatalError("'\(name)': \(error.message)")
+        }
+    }
+}
+
+// Which half of an ownership transfer a barrier is.
+enum Handover {
+    Neither
+    Release
+    Acquire
+}
