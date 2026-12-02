@@ -1,0 +1,186 @@
+module OpenXrSessionTests
+
+// OpenXrSession (Platform.Xr.OpenXR) against a runtime: a headless session
+// (XR_MND_headless, Monado's), so that no GPU is needed, walked through the
+// states the runtime drives, its views located, its actions attached and
+// synced, and its exit. A headless session has no frames; the frame loop is
+// tested on xr-null, and against a runtime only with a graphics device. The session model itself is
+// tested on xr-null; this is the runtime's side of it. Every test skips with
+// the reason where there is no runtime, unless PLATFORM_REQUIRE_OPENXR=1.
+//
+// Nothing here waits on a clock: a test polls the runtime's events a number
+// of times, not for a number of seconds. One poll drains every event queued,
+// so the states passed through are read from the log, not from one poll each.
+
+import Sable.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Time
+import Platform.Xr
+import Platform.Xr.OpenXR
+
+// A headless backend, or a skip (a failure where a runtime is required).
+fn headless(_ lines: Ref<String[>..]>? = none) throws -> OpenXrBackend {
+    var options = OpenXrOptions(applicationName: "xr-openxr tests", headless: true)
+    if let log = lines {
+        options.log = { log.value.append($0) }
+    }
+
+    let backend = OpenXrBackend(options: options)
+    if !backend.isAvailable && Environment.variable("PLATFORM_REQUIRE_OPENXR") == "1" {
+        expect(false, "PLATFORM_REQUIRE_OPENXR is set and there is no OpenXR runtime with XR_MND_headless: \(backend.unavailableReason)")
+    }
+
+    try skip(if: !backend.isAvailable, backend.unavailableReason)
+    return backend
+}
+
+fn session(_ backend: OpenXrBackend, _ options: XrSessionOptions = XrSessionOptions()) throws -> OpenXrSession {
+    return try backend.createSession(XrVulkanBinding(), options: options, importer: none) as! OpenXrSession
+}
+
+// Polls, and runs empty frames where there are any, until the state is
+// reached or the polls run out; gives the states seen after each poll.
+fn run(_ session: OpenXrSession, until wanted: XrSessionState, polls: Int = 2000) throws -> XrSessionState[>..] {
+    var seen: XrSessionState[>..] = [session.state]
+    for _ in 0..<polls {
+        let usable = try session.pollEvents()
+        if seen[seen.count - 1] != session.state {
+            seen.append(session.state)
+        }
+
+        if session.state == wanted || !usable {
+            return seen
+        }
+
+        if let frame = try session.beginFrame() {
+            _ = try session.locateViews(frame)
+            try session.endFrame(frame, [])
+        }
+    }
+
+    return seen
+}
+
+final class Ref<T> {
+    var value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+}
+
+@test
+fn aSessionWalksUpToFocusAsTheRuntimeSays() throws {
+    let lines = Ref<String[>..]>([])
+    let backend = try headless(lines)
+    let running = try session(backend)
+    expect(running.state == .Idle)
+    expect(running.system == backend.system!)
+    _ = try run(running, until: .Focused)
+    for state in ["Ready", "Synchronised", "Focused"] {
+        expect(lines.value.contains("The OpenXR session moved to \(state)."), "the log says \(lines.value)")
+    }
+
+    expect(running.state == .Focused)
+    expect(running.hasFocus && running.isRunning)
+    running.dispose()
+    running.dispose()
+    backend.dispose()
+}
+
+@test
+fn aHeadlessSessionHasNoFramesAndStillLocatesItsViews() throws {
+    let backend = try headless()
+    let running = try session(backend)
+    _ = try run(running, until: .Focused)
+    expect(try running.beginFrame() == none)
+    let when = XrFrameState(predictedDisplayTime: 1_000_000, predictedDisplayPeriod: Duration.nanoseconds(11_111_111), shouldRender: false)
+    let views = try running.locateViews(when)
+    expect(views.count == running.viewCount && running.views.count == views.count)
+    expect(try running.locateSpace(running.referenceSpace, when) == XrPose.identity)
+    _ = try running.locateSpace(.View, when)
+    running.dispose()
+    backend.dispose()
+}
+
+@test
+fn noFrameIsBegunBeforeTheSessionIsRunning() throws {
+    let backend = try headless()
+    let waiting = try session(backend)
+    expect(try waiting.beginFrame() == none)
+    waiting.dispose()
+    backend.dispose()
+}
+
+@test
+fn aHeadlessSessionHasNoSwapchain() throws {
+    let backend = try headless()
+    let running = try session(backend, XrSessionOptions(referenceSpace: .Local))
+    expect(running.referenceSpace == .Local && !running.isPassthrough)
+    let refused = expectThrows(XrError.self) {
+        _ = try running.createSwapchain(XrSwapchainDescription(size: Int2(64, 64)))
+    }
+
+    expect((refused?.message ?? "").contains("no swapchain"))
+    running.dispose()
+    backend.dispose()
+}
+
+@test
+fn actionsAreAttachedSyncedAndPlayed() throws {
+    let backend = try headless()
+    let running = try session(backend)
+    let gameplay = XrActionSet("gameplay", localisedName: "Gameplay")
+    let fire = try gameplay.createAction("fire", .Boolean, localisedName: "Fire")
+    let squeeze = try gameplay.createAction("squeeze", .Float)
+    let stick = try gameplay.createAction("stick", .Vector2)
+    let grip = try gameplay.createAction("grip", .Pose)
+    let rumble = try gameplay.createAction("rumble", .Haptic)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.simple, fire, XrPaths.selectClick)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.simple, grip, XrPaths.gripPose)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.simple, rumble, XrPaths.haptic)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.oculusTouch, squeeze, XrPaths.squeezeValue)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.oculusTouch, stick, XrPaths.thumbstickPosition)
+
+    // A profile the runtime has never heard of is refused, and not fatal.
+    try gameplay.suggestBinding("/interaction_profiles/nobody/no_controller", fire, "/user/hand/left/input/select/click")
+    let menu = XrActionSet("menu")
+    menu.isActive = false
+    let confirm = try menu.createAction("confirm", .Boolean)
+    try running.attachActionSets([gameplay, menu])
+    expect(gameplay.isAttached && menu.isAttached)
+    expect(gameplay.backendHandle != 0 && fire.backendHandle != 0 && confirm.backendHandle != 0)
+
+    // Unfocused, nothing is read.
+    try running.syncActions()
+    expect(!fire.state(.Left).isActive)
+
+    _ = try run(running, until: .Focused)
+    try running.syncActions()
+    expect(!confirm.state(.Left).isActive && !rumble.state(.Right).isActive)
+    try running.applyHaptics(rumble, .Left, XrHapticPulse.click)
+    try running.applyHaptics(rumble, .Right, XrHapticPulse(duration: XrHapticPulse.click.duration * 0))
+    _ = expectPanic("already been attached") {
+        try? running.attachActionSets([gameplay])
+    }
+
+    running.dispose()
+    backend.dispose()
+}
+
+@test
+fn requestingAnExitWalksTheSessionDown() throws {
+    let lines = Ref<String[>..]>([])
+    let backend = try headless(lines)
+    let leaving = try session(backend)
+    _ = try run(leaving, until: .Focused)
+    try leaving.requestExit()
+    _ = try run(leaving, until: .Exiting)
+    expect(lines.value.contains("The OpenXR session moved to Stopping."), "the log says \(lines.value)")
+    expect(leaving.state == .Exiting)
+    expect(!leaving.isRunning)
+    expect(!(try leaving.pollEvents()))
+    leaving.dispose()
+    backend.dispose()
+}

@@ -1,0 +1,186 @@
+module Platform.Xr.OpenXR
+
+import OpenXR as C
+import Platform.Graphics
+import Platform.Xr
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// Eye buffers the runtime owns and the program renders into: what
+/// `OpenXrSession.createSwapchain` makes.
+///
+/// The images are the compositor's, allocated by the runtime and handed
+/// over as `VkImage`s, which the session's `XrImageImporter` adopts.
+/// Disposing gives the adoptions back and destroys the OpenXR swapchain,
+/// which is what frees the images. With no importer the images are null
+/// handles: a session that will not render.
+///
+/// Acquiring waits as well, in one call: the specification separates them
+/// so an application can work in between, and nothing does, while the
+/// ordering is easy to get wrong and shows only as tearing on the headset.
+public final class OpenXrSwapchain: XrSwapchain {
+    let api: C.XrInstanceDispatch
+    let importer: (any XrImageImporter)?
+    var handle: C.XrSwapchain = C.XrSwapchain.null
+    var images: TextureHandle[>..] = []
+    var imageViews: TextureViewHandle[>..] = []
+    var disposed: Bool = false
+
+    /// The size asked for.
+    public let size: Int2
+
+    /// The format the runtime granted.
+    public let format: PixelFormat
+
+    /// The layers of each image.
+    public let arrayLayers: Int
+
+    /// The image acquired, or none.
+    public private(set) var acquiredIndex: Int? = none
+
+    init(session: OpenXrSession, importer: (any XrImageImporter)?, description: XrSwapchainDescription) throws(XrError) {
+        api = session.runtime.api
+        self.importer = importer
+        let arena = CArena()
+        let offered = try OpenXrSwapchain.formats(session)
+        let (chosen, granted) = OpenXrFormats.pick(description.format, from: offered)
+        if !granted {
+            session.backend.say("The OpenXR runtime offers no swapchain format of \(description.format); \(OpenXrFormats.fromVulkan(chosen)) was taken instead.")
+        }
+
+        size = description.size
+        format = OpenXrFormats.fromVulkan(chosen)
+        arrayLayers = description.arrayLayers.max(other: 1)
+        let sampleCount = description.sampleCount.max(other: 1)
+        let usage = C.XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | C.XR_SWAPCHAIN_USAGE_SAMPLED_BIT
+        let info = arena.put(C.XrSwapchainCreateInfo(type: C.XrStructureType.XR_TYPE_SWAPCHAIN_CREATE_INFO, usageFlags: usage, format: I64(chosen), sampleCount: U32(sampleCount), width: U32(description.size.x), height: U32(description.size.y), faceCount: 1, arraySize: U32(arrayLayers), mipCount: 1))
+        let made = arena.put(C.XrSwapchain.null)
+        unsafe {
+            try api.xrCreateSwapchain(session.handle, info, made).check("xrCreateSwapchain")
+            handle = made.load()
+        }
+
+        let native = try enumerateImages()
+        images = TextureHandle[>..](repeating: .null, count: native.count)
+        imageViews = TextureViewHandle[>..](repeating: .null, count: native.count)
+        if let importer = importer {
+            let texture = TextureDescription(format: format, width: description.size.x as Int, height: description.size.y as Int, usage: description.usage, arrayLayers: arrayLayers, sampleCount: sampleCount, name: description.name.isEmpty ? "xr swapchain" : description.name)
+            do {
+                for index in 0..<native.count {
+                    images[index] = try importer.adopt(native[index], texture)
+                    imageViews[index] = try importer.createView(images[index])
+                }
+            } catch {
+                dispose()
+                throw .Invalid(error.message)
+            }
+        }
+    }
+
+    /// How many images the runtime gave.
+    public var imageCount: Int => images.count
+
+    /// One of the images. Traps where there is no such image.
+    public fn image(_ index: Int) -> TextureHandle {
+        precondition(index >= 0 && index < images.count, "There is no image \(index) of the \(images.count) of this swapchain.")
+        return images[index]
+    }
+
+    /// A view of one of the images. Traps where there is no such image.
+    public fn view(_ index: Int) -> TextureViewHandle {
+        precondition(index >= 0 && index < imageViews.count, "There is no image \(index) of the \(imageViews.count) of this swapchain.")
+        return imageViews[index]
+    }
+
+    /// Acquires the next image and waits, as long as it takes, until the
+    /// compositor is done with it: a timeout would mean rendering into an
+    /// image still being read. Traps where one is acquired.
+    public fn acquireImage() throws(XrError) -> Int {
+        precondition(!disposed, "The OpenXR swapchain was used after it was disposed.")
+        precondition(acquiredIndex == none, "An image is already acquired from this swapchain.")
+        let arena = CArena()
+        let index = arena.put(U32(0))
+        let wait = arena.put(C.XrSwapchainImageWaitInfo(type: C.XrStructureType.XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, timeout: I64.max))
+        unsafe {
+            try api.xrAcquireSwapchainImage(handle, arena.put(C.XrSwapchainImageAcquireInfo(type: C.XrStructureType.XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO)), index).check("xrAcquireSwapchainImage")
+            try api.xrWaitSwapchainImage(handle, wait).check("xrWaitSwapchainImage")
+            acquiredIndex = Int(index.load())
+            return Int(index.load())
+        }
+    }
+
+    /// Gives the image back. Traps where none is acquired.
+    public fn releaseImage() throws(XrError) {
+        precondition(!disposed, "The OpenXR swapchain was used after it was disposed.")
+        precondition(acquiredIndex != none, "No image is acquired from this swapchain.")
+        let arena = CArena()
+        unsafe {
+            try api.xrReleaseSwapchainImage(handle, arena.put(C.XrSwapchainImageReleaseInfo(type: C.XrStructureType.XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO))).check("xrReleaseSwapchainImage")
+        }
+
+        acquiredIndex = none
+    }
+
+    /// Gives the adopted images back and destroys the swapchain. A second
+    /// call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        if let importer = importer {
+            for index in 0..<images.count {
+                if imageViews[index].isValid {
+                    importer.release(imageViews[index])
+                }
+
+                if images[index].isValid {
+                    importer.release(images[index])
+                }
+            }
+        }
+
+        if !handle.raw.isNull {
+            unsafe {
+                _ = api.xrDestroySwapchain(handle)
+            }
+
+            handle = C.XrSwapchain.null
+        }
+    }
+
+    // The formats the runtime offers a session's swapchains, in its order.
+    static fn formats(_ session: OpenXrSession) throws(XrError) -> Int[>..] {
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            try session.runtime.api.xrEnumerateSwapchainFormats(session.handle, 0, count, RawPtr<I64>.null).check("xrEnumerateSwapchainFormats")
+            let found = arena.room(Int(count.load()), I64(0))
+            try session.runtime.api.xrEnumerateSwapchainFormats(session.handle, count.load(), count, found).check("xrEnumerateSwapchainFormats")
+            var formats: Int[>..] = []
+            for index in 0..<Int(count.load()) {
+                formats.append(Int(found.load(at: index)))
+            }
+
+            return formats
+        }
+    }
+
+    // The swapchain's VkImages, as addresses.
+    fn enumerateImages() throws(XrError) -> Int[>..] {
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            try api.xrEnumerateSwapchainImages(handle, 0, count, RawPtr<C.XrSwapchainImageBaseHeader>.null).check("xrEnumerateSwapchainImages")
+            let found = arena.room(Int(count.load()), C.XrSwapchainImageVulkanKHR(type: C.XrStructureType.XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR))
+            try api.xrEnumerateSwapchainImages(handle, count.load(), count, found.cast(to: C.XrSwapchainImageBaseHeader.self)).check("xrEnumerateSwapchainImages")
+            var images: Int[>..] = []
+            for index in 0..<Int(count.load()) {
+                images.append(found.load(at: index).image.raw.address)
+            }
+
+            return images
+        }
+    }
+}
