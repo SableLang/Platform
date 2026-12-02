@@ -1,0 +1,403 @@
+module Platform.Audio.OpenAL
+
+import Platform.Audio
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Time
+
+/// One source, a ring of buffers, and a thread that keeps it fed.
+///
+/// **A thread, because OpenAL has no callback.** It is a pull with nobody
+/// to pull: something asks how many of the buffers queued on the source have
+/// been played, refills those, and queues them again. That cannot be the
+/// game's thread, or a frame that took 40 ms would be 40 ms of silence.
+///
+/// **Small buffers, and several.** Four of 480 frames is 40 ms queued
+/// ahead at 48 kHz, and that queue is the whole margin: the thread has four
+/// blocks' time to be scheduled before the source runs dry, which is the one
+/// failure a listener notices at once. When it does run dry, `underruns`
+/// counts it.
+///
+/// **Floats where OpenAL takes them** (AL_EXT_FLOAT32, which every OpenAL
+/// Soft has); where it does not, quantised to 16 bits here.
+///
+/// `start` fills and queues every buffer, and starts the source, before it
+/// returns; the thread only refills. A loopback device (from
+/// `OpenALBackend.openLoopbackDevice`) has no thread: `renderLoopback` mixes
+/// the next frames into the caller's buffer, refilling as it goes.
+///
+/// ```sable
+/// class Hum: AudioRenderSource {
+///     fn prepare(_ format: AudioFormat, maxFrames: Int) { }
+///     fn render(_ destination: inout F32[:], frameCount: Int) {
+///         for i in 0..<destination.count {
+///             destination[i] = 0.25
+///         }
+///     }
+/// }
+///
+/// let backend = OpenALBackend()
+/// if backend.supportsLoopback {
+///     let device = try! backend.openLoopbackDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 64))
+///     try! device.start(Hum())
+///     var heard = F32[>..](repeating: 0, count: 64)
+///     assert(device.renderLoopback(&heard) == 64)
+///     device.dispose()
+/// }
+/// ```
+public final class OpenALDevice: AudioDevice {
+    let al: OpenAL
+    let device: RawPtr<ALCdevice>
+    let context: RawPtr<ALCcontext>
+    let source: CUnsignedInt
+    let buffers: CUnsignedInt[>..]
+    let loopback: Bool
+    let running: Atomic<Bool> = Atomic<Bool>(false)
+    let dryRuns: Atomic<Int> = Atomic<Int>(0)
+    let rendered: Atomic<Int> = Atomic<Int>(0)
+    var mix: F32[>..]
+    var quantised: I16[>..]
+    var renderSource: (any AudioRenderSource)? = none
+    var pump: JoinHandle<(), Never>? = none
+    var disposed: Bool = false
+
+    init(_ al: OpenAL, device: RawPtr<ALCdevice>, context: RawPtr<ALCcontext>, source: CUnsignedInt, buffers: CUnsignedInt[>..], info: AudioDeviceInfo, format: AudioFormat, bufferFrames: Int, floatOutput: Bool, loopback: Bool) {
+        self.al = al
+        self.device = device
+        self.context = context
+        self.source = source
+        self.buffers = buffers
+        self.info = info
+        self.format = format
+        self.bufferFrames = bufferFrames
+        self.isFloatOutput = floatOutput
+        self.loopback = loopback
+        mix = F32[>..](repeating: 0, count: bufferFrames * format.channels)
+        quantised = floatOutput ? [] : I16[>..](repeating: 0, count: bufferFrames * format.channels)
+    }
+
+    // Makes a context on an open device, and the source and buffers on it;
+    // closes the device and throws where any of it fails.
+    static fn make(_ al: OpenAL, device: RawPtr<ALCdevice>, attributes: CInt[>..], info: AudioDeviceInfo, format: AudioFormat, options: AudioDeviceOptions, loopback: Bool) throws(AudioError) -> OpenALDevice {
+        let context = attributes.withPointer { (list: RawPtr<CInt>) -> RawPtr<ALCcontext> in
+            unsafe {
+                return al.api.alcCreateContext(device, list)
+            }
+        }
+
+        if context.isNull {
+            let reason = al.deviceError(device)
+            unsafe {
+                _ = al.api.alcCloseDevice(device)
+            }
+
+            throw .Refused("alcCreateContext failed: \(reason).")
+        }
+
+        let frames = options.bufferFrames > 0 ? options.bufferFrames : 480
+        let count = options.bufferCount.max(other: 2)
+        var buffers = CUnsignedInt[>..](repeating: 0, count: count)
+        var source: CUnsignedInt = 0
+        let setUp = al.current(context) { () -> (Bool, String?) in
+            unsafe {
+                // Everything OpenAL would do to the signal is turned off:
+                // the mix above has placed and attenuated it already.
+                al.api.alDistanceModel(CInt(AL_NONE))
+                Memory.withPointer(to: &source) { (place: RawPtr<CUnsignedInt>) in
+                    unsafe {
+                        al.api.alGenSources(1, place)
+                    }
+                }
+
+                al.api.alSourcei(source, CInt(AL_SOURCE_RELATIVE), CInt(AL_TRUE))
+                al.api.alSource3f(source, CInt(AL_POSITION), 0, 0, 0)
+                al.api.alSourcef(source, CInt(AL_GAIN), 1)
+                if al.extension("AL_SOFT_direct_channels") {
+                    // A stereo buffer's channels to the speakers' as they
+                    // are, rather than panned as two virtual sources.
+                    al.api.alSourcei(source, CInt(AL_DIRECT_CHANNELS_SOFT), CInt(AL_TRUE))
+                }
+
+                buffers.withMutablePointer { (place: RawPtr<CUnsignedInt>) in
+                    unsafe {
+                        al.api.alGenBuffers(CInt(count), place)
+                    }
+                }
+            }
+
+            return (al.extension("AL_EXT_FLOAT32"), al.error())
+        }
+
+        if let reason = setUp.1 {
+            OpenALDevice.release(al, device: device, context: context, source: source, buffers: buffers)
+            throw .Refused("OpenAL reported \(reason) while opening the device.")
+        }
+
+        return OpenALDevice(al, device: device, context: context, source: source, buffers: buffers, info: info, format: format, bufferFrames: frames, floatOutput: setUp.0, loopback: loopback)
+    }
+
+    /// Which device this is.
+    public let info: AudioDeviceInfo
+
+    /// The format it was opened in: mono or stereo.
+    public let format: AudioFormat
+
+    /// How many frames it asks its source for at a time.
+    public let bufferFrames: Int
+
+    /// Whether the source's floats are handed to OpenAL as they are
+    /// (AL_EXT_FLOAT32), rather than quantised to 16 bits.
+    public let isFloatOutput: Bool
+
+    /// How many buffers are queued ahead of the speaker.
+    public var bufferCount: Int => buffers.count
+
+    /// Whether this is a loopback device, which renders when asked rather
+    /// than to a speaker.
+    public var isLoopback: Bool => loopback
+
+    /// Whether it is pulling.
+    public var isRunning: Bool => running.load()
+
+    /// How many times the source had played every queued buffer before the
+    /// refill reached it: each an audible gap.
+    public var underruns: Int => dryRuns.load()
+
+    /// How many frames it has asked its source for since it was opened.
+    public var renderedFrames: Int => rendered.load()
+
+    /// Starts pulling: prepares the source, fills and queues every buffer,
+    /// starts OpenAL's source playing, and (unless this is a loopback
+    /// device) starts the thread that refills them.
+    public fn start(_ renderSource: any AudioRenderSource) throws(AudioError) {
+        if disposed {
+            throw AudioError.Refused("The OpenAL device was disposed.")
+        }
+
+        if running.load() {
+            throw AudioError.Refused("The device is already running.")
+        }
+
+        self.renderSource = renderSource
+        renderSource.prepare(format, maxFrames: bufferFrames)
+        let failure = al.current(context) { () -> String? in
+            for buffer in buffers {
+                fill(buffer)
+            }
+
+            unsafe {
+                buffers.withPointer { (queued: RawPtr<CUnsignedInt>) in
+                    unsafe {
+                        al.api.alSourceQueueBuffers(source, CInt(buffers.count), queued)
+                    }
+                }
+
+                al.api.alSourcePlay(source)
+            }
+
+            return al.error()
+        }
+
+        if let reason = failure {
+            throw AudioError.Refused("OpenAL reported \(reason) while starting the device.")
+        }
+
+        running.store(true)
+        if !loopback {
+            // The thread refills on this device, which is not Sendable: it
+            // alone touches the source while it runs, and stop joins it
+            // before anything else may.
+            unsafe {
+                pump = Thread.spawn(name: "OpenAL", priority: .High) {
+                    self.pumpLoop()
+                }
+            }
+        }
+    }
+
+    /// Stops pulling: the thread is joined, the source stopped, and its
+    /// queue emptied, so that a `start` begins afresh.
+    public fn stop() {
+        if !running.exchange(false) {
+            return
+        }
+
+        if let thread = pump {
+            thread.join()
+        }
+
+        pump = none
+        al.current(context) { () -> () in
+            unsafe {
+                al.api.alSourceStop(source)
+                al.api.alSourcei(source, CInt(AL_BUFFER), 0)
+            }
+
+            _ = al.error()
+        }
+    }
+
+    /// Stops, and lets go of the source, the buffers, the context and the
+    /// device.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        stop()
+        disposed = true
+        OpenALDevice.release(al, device: device, context: context, source: source, buffers: buffers)
+    }
+
+    /// Mixes the next frames into `destination` (interleaved floats, in this
+    /// device's format), as many whole frames as it holds, refilling the
+    /// queue as it goes, and says how many frames that was. Zero, and
+    /// `destination` untouched, where this is not a running loopback device.
+    @discardable
+    public fn renderLoopback(_ destination: inout F32[:]) -> Int {
+        if !loopback || !running.load() {
+            return 0
+        }
+
+        let channels = format.channels
+        let frames = destination.count / channels
+        var done = 0
+        al.current(context) { () -> () in
+            while done < frames {
+                // A block at a time, so that the queue is never asked for
+                // more than it holds between refills.
+                let block = bufferFrames.min(other: frames - done)
+                var chunk = F32[>..](repeating: 0, count: block * channels)
+                chunk.withMutablePointer { (place: RawPtr<F32>) in
+                    unsafe {
+                        al.api.alcRenderSamplesSOFT(device, place.cast(to: Opaque.self), CInt(block))
+                    }
+                }
+
+                for i in 0..<chunk.count {
+                    destination[done * channels + i] = chunk[i]
+                }
+
+                done += block
+                _ = refill()
+            }
+        }
+
+        return done
+    }
+
+    // The thread: refills what OpenAL has played, waking several times a
+    // block so the queue never drains while it sleeps through a refill.
+    fn pumpLoop() {
+        al.current(context) { () -> () in
+            while running.load() {
+                if refill() == 0 {
+                    Thread.sleep(Duration.milliseconds(1))
+                }
+            }
+        }
+    }
+
+    // One turn of the pump, with the context current: each buffer OpenAL has
+    // played is unqueued, refilled and queued again; where the source had
+    // stopped (it ran out of queued buffers first), that is an underrun, and
+    // it is started again. Says how many buffers were refilled.
+    fn refill() -> Int {
+        var processed = al.source(source, AL_BUFFERS_PROCESSED)
+        let refilled = processed
+        if processed == 0 {
+            return 0
+        }
+
+        while processed > 0 {
+            var buffer: CUnsignedInt = 0
+            Memory.withPointer(to: &buffer) { (place: RawPtr<CUnsignedInt>) in
+                unsafe {
+                    al.api.alSourceUnqueueBuffers(source, 1, place)
+                }
+            }
+
+            fill(buffer)
+            Memory.withPointer(to: &buffer) { (place: RawPtr<CUnsignedInt>) in
+                unsafe {
+                    al.api.alSourceQueueBuffers(source, 1, place)
+                }
+            }
+
+            processed -= 1
+        }
+
+        if al.source(source, AL_SOURCE_STATE) != AL_PLAYING {
+            _ = dryRuns.add(1)
+            unsafe {
+                al.api.alSourcePlay(source)
+            }
+        }
+
+        return refilled
+    }
+
+    // Renders a block from the source into a buffer, with the context
+    // current: as floats, or quantised to 16 bits (32,767 rather than 32,768,
+    // so that exactly 1 lands on the rail rather than past it).
+    fn fill(_ buffer: CUnsignedInt) {
+        let channels = format.channels
+        if let current = renderSource {
+            current.render(&mix, frameCount: bufferFrames)
+        }
+
+        _ = rendered.add(bufferFrames)
+        if isFloatOutput {
+            let kind = channels == 1 ? AL_FORMAT_MONO_FLOAT32 : AL_FORMAT_STEREO_FLOAT32
+            mix.withPointer { (data: RawPtr<F32>) in
+                unsafe {
+                    al.api.alBufferData(buffer, CInt(kind), data.cast(to: Opaque.self), CInt(mix.count * 4), CInt(format.sampleRate))
+                }
+            }
+
+            return
+        }
+
+        for i in 0..<mix.count {
+            quantised[i] = I16.clamping(mix[i] * 32767)
+        }
+
+        let kind = channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16
+        quantised.withPointer { (data: RawPtr<I16>) in
+            unsafe {
+                al.api.alBufferData(buffer, CInt(kind), data.cast(to: Opaque.self), CInt(quantised.count * 2), CInt(format.sampleRate))
+            }
+        }
+    }
+
+    // Lets go of what make made, in the order OpenAL wants it back.
+    static fn release(_ al: OpenAL, device: RawPtr<ALCdevice>, context: RawPtr<ALCcontext>, source: CUnsignedInt, buffers: CUnsignedInt[>..]) {
+        let sources: CUnsignedInt[>..] = [source]
+        al.current(context) { () -> () in
+            unsafe {
+                if source != 0 {
+                    al.api.alSourceStop(source)
+                    al.api.alSourcei(source, CInt(AL_BUFFER), 0)
+                    sources.withPointer { (place: RawPtr<CUnsignedInt>) in
+                        unsafe {
+                            al.api.alDeleteSources(1, place)
+                        }
+                    }
+                }
+
+                buffers.withPointer { (place: RawPtr<CUnsignedInt>) in
+                    unsafe {
+                        al.api.alDeleteBuffers(CInt(buffers.count), place)
+                    }
+                }
+            }
+
+            _ = al.error()
+        }
+
+        unsafe {
+            al.api.alcDestroyContext(context)
+            _ = al.api.alcCloseDevice(device)
+        }
+    }
+}
