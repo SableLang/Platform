@@ -1,0 +1,313 @@
+module Platform.Graphics.OpenGL
+
+import OpenGL.EGL
+import Platform
+import Sable.Math.Geometry
+
+/// An OpenGL ES or OpenGL context made through EGL, on a native window or
+/// offscreen, and the surface it presents to: a `Platform.GlContext`, so
+/// `GlDevice.create(context:)` takes it as it takes a window's.
+///
+/// **The version ladder.** With no profile named, the driver is asked for
+/// GLES 3.2 and then, if it refuses, 3.0: `GL_VERSION` can be read only
+/// through a context that exists, so asking is how the profile is found.
+/// Each refusal's error is drained before the next attempt, so a later
+/// failure is never reported with an earlier reason. A profile named is one
+/// attempt: "3.2 or nothing" is a fair thing to want, and getting 3.0 with
+/// no compute would not be an answer to it. `Core45` is desktop OpenGL 4.5
+/// core through `EGL_OPENGL_API`, which Vixen's EglContext did not make:
+/// it is how the desktop profile runs on a machine with no window system
+/// (Mesa's surfaceless platform, in CI).
+///
+/// **A config that matched is not yet one a window takes.** An
+/// `ANativeWindow` has a buffer format of its own, and
+/// `eglCreateWindowSurface` is `EGL_BAD_MATCH` where it differs from the
+/// config's `EGL_NATIVE_VISUAL_ID`. So the visual is read between choosing
+/// the config and making the surface, and handed to
+/// `EglContextOptions.prepareNativeWindow`.
+///
+/// **Taking it down is making it, backwards, and happens on a failure
+/// too.** EGL leaks quietly: a display initialised and a context made
+/// outlive a constructor that failed between them, and on Android that is a
+/// process that cannot bring graphics up again. **One display, terminated
+/// on dispose**: `eglTerminate` marks everything on it for deletion, so a
+/// second context sharing the display would lose its own; nothing makes two.
+///
+/// ```sable
+/// let egl = RecordingEglApi()
+/// let context = try! EglContext(egl, EglContextOptions(offscreenSize: Int2(64, 64)))
+/// assert(context.profile == .Es32 && context.isEmbedded)
+/// assert(egl.count("CreatePbufferSurface") == 1)
+/// context.dispose()
+/// assert(egl.count("Terminate") == 1)
+/// ```
+public final class EglContext: GlContext {
+    let egl: any EglApi
+    var display: Int = 0
+    var config: Int = 0
+    var context: Int = 0
+    var surface: Int = 0
+    var disposed: Bool = false
+    var interval: Int = 0
+
+    /// Which profile the driver gave: the one to make a device of.
+    public private(set) var profile: GlProfile = .Es30
+
+    /// The EGL version the driver implements.
+    public private(set) var eglVersion: (major: Int, minor: Int) = (major: 0, minor: 0)
+
+    /// The chosen config's `EGL_NATIVE_VISUAL_ID`: 0 offscreen, or where
+    /// the driver would not say, which is no failure.
+    public private(set) var nativeVisualId: Int = 0
+
+    /// Brings a context up, current on this thread, or throws saying which
+    /// step failed and what EGL said. A profile EGL cannot make (WebGL2,
+    /// which is a browser's) is refused before EGL is called at all.
+    public init(_ egl: any EglApi, _ options: EglContextOptions) throws(GlContextUnavailable) {
+        self.egl = egl
+        let ladder = try EglContext.ladder(options.profile)
+        let windowed = options.nativeWindow != 0
+        let desktop = ladder[0] == .Core45
+        display = options.platform != 0 ? egl.platformDisplay(options.platform, native: options.nativeDisplay) : egl.display(options.nativeDisplay)
+        if display == 0 {
+            throw failed(options.platform != 0 ? "eglGetPlatformDisplay" : "eglGetDisplay", "there is no EGL display on this platform")
+        }
+
+        guard let version = egl.initialise(display) else {
+            let failure = failed("eglInitialize", "the display could not be initialised")
+            display = 0
+            throw failure
+        }
+
+        eglVersion = version
+        do {
+            // Before anything is made: the client API is per-thread state, and
+            // its default holds only for a thread that has used EGL for nothing.
+            if !egl.bindApi(desktop ? EGL_OPENGL_API : EGL_OPENGL_ES_API) {
+                throw failed("eglBindAPI", desktop ? "this driver does not offer desktop OpenGL" : "this driver does not offer OpenGL ES")
+            }
+
+            config = try chooseConfig(options, windowed: windowed)
+            if windowed {
+                nativeVisualId = egl.configAttribute(display, config, EGL_NATIVE_VISUAL_ID) ?? 0
+            }
+
+            try makeContext(ladder, options, eglMinor: version.minor)
+            if windowed {
+                if let prepare = options.prepareNativeWindow {
+                    prepare(options.nativeWindow, nativeVisualId)
+                }
+            }
+
+            try makeSurface(options, windowed: windowed)
+            if !egl.makeCurrent(display, draw: surface, read: surface, context: context) {
+                throw failed("eglMakeCurrent", "the context could not be made current")
+            }
+
+            // Best effort, and only on a window: eglSwapInterval on a pbuffer
+            // is defined to fail, and a driver that ignores it presents at its
+            // own rate. Neither is a reason to refuse a working context.
+            if windowed {
+                _ = egl.swapInterval(display, options.swapInterval)
+                interval = options.swapInterval
+            }
+        } catch {
+            release()
+            throw error
+        }
+    }
+
+    /// The display.
+    public var displayHandle: Int => display
+
+    /// The surface presented to.
+    public var surfaceHandle: Int => surface
+
+    /// The context.
+    public var handle: Int => context
+
+    /// Whether the context is OpenGL ES.
+    public var isEmbedded: Bool => profile.isEmbedded
+
+    /// The major version made: 4 for `Core45`, else 3.
+    public var majorVersion: Int => profile == .Core45 ? 4 : 3
+
+    /// The minor version made.
+    public var minorVersion: Int => match profile {
+        case .Core45 => 5
+        case .Es32   => 2
+        case _       => 0
+    }
+
+    /// Whether this context is current on this thread.
+    public var isCurrent: Bool => context != 0 && egl.currentContext() == context
+
+    /// How big the surface is now, asked rather than remembered: a window
+    /// surface follows its window, so a rotation changes it with nothing
+    /// here told.
+    public var size: Int2 {
+        get {
+            checkAlive()
+            let width = egl.querySurface(display, surface, EGL_WIDTH) ?? 0
+            let height = egl.querySurface(display, surface, EGL_HEIGHT) ?? 0
+            return Int2(width as I32, height as I32)
+        }
+    }
+
+    /// The swap interval asked for last; setting it is best effort.
+    public var swapInterval: Int {
+        get {
+            return interval
+        }
+        set {
+            checkAlive()
+            if egl.swapInterval(display, newValue) {
+                interval = newValue
+            }
+        }
+    }
+
+    /// Makes the context current on this thread.
+    public fn makeCurrent() {
+        checkAlive()
+        if !egl.makeCurrent(display, draw: surface, read: surface, context: context) {
+            preconditionFailure("eglMakeCurrent failed: the context could not be made current. EGL says \(EglError.describe(egl.getError())).")
+        }
+    }
+
+    /// Lets go of whatever is current on this thread.
+    public fn clearCurrent() {
+        checkAlive()
+        _ = egl.makeCurrent(display, draw: 0, read: 0, context: 0)
+    }
+
+    /// Presents the surface: what `GlDeviceOptions.present` calls, once
+    /// `GlSwapChain` has blitted the frame into the default framebuffer.
+    public fn swapBuffers() {
+        checkAlive()
+        if !egl.swapBuffers(display, surface) {
+            preconditionFailure("eglSwapBuffers failed: the frame could not be presented. EGL says \(EglError.describe(egl.getError())).")
+        }
+    }
+
+    /// A GL function's address: the client library's first, then
+    /// `eglGetProcAddress`'s (see `EglApi.clientProcAddress` for why that
+    /// order is right on a driver older than EGL 1.5); 0 where neither has
+    /// it.
+    public fn procAddress(_ name: String) -> Int {
+        if disposed || name.isEmpty {
+            return 0
+        }
+
+        let address = egl.clientProcAddress(name, embedded: profile.isEmbedded)
+        return address != 0 ? address : egl.procAddress(name)
+    }
+
+    /// Takes the context down: the surface, then the context, then the
+    /// display, then the thread's state, the making backwards. Twice is
+    /// once.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        release()
+    }
+
+    // What profiles to try, in order: the highest GLES first where none is
+    // named, since 3.2 has what every GPU-driven path asks for, and a device
+    // that settled for 3.0 on a phone with 3.2 would take the fallback path
+    // for ever.
+    static fn ladder(_ requested: GlProfile?) throws(GlContextUnavailable) -> GlProfile[>..] {
+        guard let profile = requested else {
+            return [.Es32, .Es30]
+        }
+
+        if profile == .WebGl2 {
+            throw GlContextUnavailable(reason: "WebGL2 is not a profile EGL can make: it is a browser's context, and a web platform hands it over.")
+        }
+
+        return [profile]
+    }
+
+    fn chooseConfig(_ options: EglContextOptions, windowed: Bool) throws(GlContextUnavailable) -> Int {
+        let attributes = EglAttributes.config(options, window: windowed)
+        guard let found = egl.chooseConfig(display, attributes, room: 1) else {
+            throw failed("eglChooseConfig", "the query failed")
+        }
+
+        if found.isEmpty {
+            let samples = options.samples > 1 ? ", \(options.samples)× multisampling" : ""
+            let api = options.profile == .Core45 ? "desktop OpenGL" : "OpenGL ES 3"
+            throw failed("eglChooseConfig", "no config matches RGBA8888 with \(options.depthBits.max(other: 0)) bits of depth, \(options.stencilBits.max(other: 0)) of stencil\(samples) and \(windowed ? "a window" : "a pbuffer") surface, renderable by \(api)")
+        }
+
+        return found[0]
+    }
+
+    fn makeContext(_ ladder: GlProfile[:], _ options: EglContextOptions, eglMinor: Int) throws(GlContextUnavailable) {
+        for rung in ladder {
+            let made = egl.createContext(display, config, share: options.shareContext, EglAttributes.context(rung, debug: options.debug, eglMinor: eglMinor))
+            if made != 0 {
+                context = made
+                profile = rung
+                return
+            }
+
+            // Drained between attempts: EGL keeps one error per thread until it
+            // is read, and 3.2's refusal would otherwise be the reason given
+            // for a later failure.
+            _ = egl.getError()
+        }
+
+        let last = ladder[ladder.count - 1]
+        let what = ladder.count > 1 ? "no OpenGL ES 3 context could be made: 3.2 and then 3.0 were both refused" : "an \(last == .Core45 ? "OpenGL 4.5 core" : last == .Es32 ? "OpenGL ES 3.2" : "OpenGL ES 3.0") context was asked for by name and refused"
+        throw failed("eglCreateContext", what)
+    }
+
+    fn makeSurface(_ options: EglContextOptions, windowed: Bool) throws(GlContextUnavailable) {
+        let made = windowed ? egl.createWindowSurface(display, config, window: options.nativeWindow, EglAttributes.windowSurface()) : egl.createPbufferSurface(display, config, EglAttributes.pbufferSurface(options.offscreenSize))
+        if made != 0 {
+            surface = made
+            return
+        }
+
+        if windowed {
+            throw failed("eglCreateWindowSurface", "the native window could not be made a surface. On Android a window outlives its Surface by nothing at all, so check that surfaceDestroyed has not arrived; on EGL_BAD_MATCH, check that EglContextOptions.prepareNativeWindow set the window's buffer format to the config's EGL_NATIVE_VISUAL_ID, which is \(nativeVisualId)")
+        }
+
+        throw failed("eglCreatePbufferSurface", "an offscreen surface could not be made")
+    }
+
+    // Takes down what exists, the making backwards. Unbound first: deleting
+    // what is current only flags it.
+    fn release() {
+        if display == 0 {
+            return
+        }
+
+        _ = egl.makeCurrent(display, draw: 0, read: 0, context: 0)
+        if surface != 0 {
+            _ = egl.destroySurface(display, surface)
+            surface = 0
+        }
+
+        if context != 0 {
+            _ = egl.destroyContext(display, context)
+            context = 0
+        }
+
+        _ = egl.terminate(display)
+        _ = egl.releaseThread()
+        display = 0
+    }
+
+    fn checkAlive() {
+        precondition(!disposed, "The EGL context was used after it was disposed.")
+    }
+
+    fn failed(_ entryPoint: String, _ what: String) -> GlContextUnavailable {
+        return GlContextUnavailable(reason: "\(entryPoint) failed: \(what). EGL says \(EglError.describe(egl.getError())).")
+    }
+}

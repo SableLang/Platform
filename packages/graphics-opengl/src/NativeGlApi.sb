@@ -1,0 +1,878 @@
+module Platform.Graphics.OpenGL
+
+import OpenGL
+import Platform
+import Platform.Graphics
+import Sable.Interop
+
+/// The GL entry points of a context, through the generated binding.
+///
+/// Every function is looked up by name once, as this is made, through the
+/// procAddress of the context it is made for: a window's
+/// (`Platform.GlContext`, which `platform-desktop` gives) or EGL's
+/// (`EglContext`). So which library holds GL (libGL, libGLESv2, ANGLE, the
+/// macOS framework) is the context's business, and one binding serves
+/// desktop GL and GLES alike. The context must be current on the thread
+/// that calls this, as GL requires.
+///
+/// The profiles differ here in three places only: a readback is
+/// `glGetBufferSubData` on desktop GL and `glMapBufferRange` and a copy on
+/// GLES, which has no `glGetBufferSubData`; `glShaderStorageBlockBinding`
+/// is desktop GL's and GLES needs none; and a multi-draw is a loop on GLES,
+/// which has `glDrawElementsIndirect` for one draw at a time. A function
+/// the profile lacks (`glPolygonMode`, `glClipControl` on GLES) is never
+/// called by `GlDevice`, which asks the profile first; called anyway, it
+/// traps with its name.
+///
+/// Not exercised by the suite on a machine with no driver, as Vixen's
+/// SilkGlApi was not: what can be wrong here is a signature, which a driver
+/// finds at once. On the CI job with llvmpipe, the device tests run through
+/// it.
+///
+/// ```sable
+/// fn device(on context: any GlContext) throws(GraphicsError) -> GlDevice {
+///     context.makeCurrent()
+///     return GlDevice(GlDeviceOptions(api: try NativeGlApi(context: context), present: { context.swapBuffers() }))
+/// }
+/// ```
+public final class NativeGlApi: GlApi {
+    let gl: GLLoaderDispatch
+
+    /// Which dialect the context speaks.
+    public let profile: GlProfile
+
+    /// The entry points of a context, whose profile is what its version
+    /// says (`GlProfile.of`). Throws `GraphicsError.Unsupported` for a
+    /// context below GL 4.5 core or GLES 3.0, which this backend cannot
+    /// drive: macOS's OpenGL stops at 4.1, which has no `glClipControl`.
+    public convenience init(context: any GlContext) throws(GraphicsError) {
+        guard let found = GlProfile.of(embedded: context.isEmbedded, major: context.majorVersion, minor: context.minorVersion) else {
+            let api = context.isEmbedded ? "OpenGL ES" : "OpenGL"
+            throw .Unsupported("The context is \(api) \(context.majorVersion).\(context.minorVersion), and this backend needs OpenGL 4.5 core (glClipControl) or OpenGL ES 3.0. macOS's OpenGL stops at 4.1 core; run it there through ANGLE's GLES, or use the Vulkan backend on MoltenVK.")
+        }
+
+        self.init(profile: found) { (name: String) -> Int in
+            return context.procAddress(name)
+        }
+    }
+
+    /// The entry points found by name through `procAddress` (0 for one the
+    /// driver lacks), for a context of a profile the caller knows.
+    public init(profile: GlProfile, procAddress: (String) -> Int) {
+        self.profile = profile
+        unsafe {
+            gl = GLLoaderDispatch(GLLoader.null) { (_: GLLoader, name: RawPtr<CChar>) -> PFN_GLLoaderFunction in
+                let address = procAddress(CStr.viewing(name).string)
+                return PFN_GLLoaderFunction(pointer: RawPtr<Opaque>(address: address))
+            }
+        }
+    }
+
+    // Buffers
+
+    public fn genBuffer() -> U32 {
+        var name: U32 = 0
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glGenBuffers(1, place)
+            }
+        }
+
+        return name
+    }
+
+    public fn deleteBuffer(_ buffer: U32) {
+        var name = buffer
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glDeleteBuffers(1, place)
+            }
+        }
+    }
+
+    public fn bindBuffer(_ target: U32, _ buffer: U32) {
+        unsafe {
+            gl.glBindBuffer(target, buffer)
+        }
+    }
+
+    public fn bindBufferRange(_ target: U32, _ index: U32, _ buffer: U32, offset: Int, size: Int) {
+        unsafe {
+            gl.glBindBufferRange(target, index, buffer, offset as CLong, size as CLong)
+        }
+    }
+
+    public fn bufferData(_ target: U32, size: Int, usage: U32) {
+        unsafe {
+            gl.glBufferData(target, size as CLong, RawPtr<Opaque>.null, usage)
+        }
+    }
+
+    public fn bufferSubData(_ target: U32, offset: Int, _ data: U8[:]) {
+        if data.isEmpty {
+            return
+        }
+
+        data.withPointer { (start: RawPtr<U8>) in
+            unsafe {
+                gl.glBufferSubData(target, offset as CLong, data.count as CLong, start.cast(to: Opaque.self))
+            }
+        }
+    }
+
+    public fn copyBufferSubData(_ readTarget: U32, _ writeTarget: U32, readOffset: Int, writeOffset: Int, size: Int) {
+        unsafe {
+            gl.glCopyBufferSubData(readTarget, writeTarget, readOffset as CLong, writeOffset as CLong, size as CLong)
+        }
+    }
+
+    public fn getBufferSubData(_ target: U32, offset: Int, into destination: inout U8[:]) {
+        let count = destination.count
+        if count == 0 {
+            return
+        }
+
+        if !profile.isEmbedded {
+            destination.withMutablePointer { (start: RawPtr<U8>) in
+                unsafe {
+                    gl.glGetBufferSubData(target, offset as CLong, count as CLong, start.cast(to: Opaque.self))
+                }
+            }
+
+            return
+        }
+
+        unsafe {
+            let mapped = gl.glMapBufferRange(target, offset as CLong, count as CLong, GL_MAP_READ_BIT as U32)
+            if mapped.isNull {
+                preconditionFailure("A \(count)-byte readback at offset \(offset) could not be mapped. GLES has no glGetBufferSubData, so a readback here is glMapBufferRange and a copy, and the map is what failed: check that the buffer was made with MemoryAccess.HostReadback.")
+            }
+
+            let bytes = mapped.cast(to: U8.self)
+            for i in 0..<count {
+                destination[i] = bytes.load(at: i)
+            }
+
+            _ = gl.glUnmapBuffer(target)
+        }
+    }
+
+    // Textures
+
+    public fn genTexture() -> U32 {
+        var name: U32 = 0
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glGenTextures(1, place)
+            }
+        }
+
+        return name
+    }
+
+    public fn deleteTexture(_ texture: U32) {
+        var name = texture
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glDeleteTextures(1, place)
+            }
+        }
+    }
+
+    public fn bindTexture(_ target: U32, _ texture: U32) {
+        unsafe {
+            gl.glBindTexture(target, texture)
+        }
+    }
+
+    public fn activeTexture(_ unit: U32) {
+        unsafe {
+            gl.glActiveTexture(GL_TEXTURE0 as U32 + unit)
+        }
+    }
+
+    public fn bindImageTexture(_ unit: U32, _ texture: U32, level: Int, layered: Bool, layer: Int, access: U32, format: U32) {
+        unsafe {
+            gl.glBindImageTexture(unit, texture, level as CInt, NativeGlApi.boolean(layered), layer as CInt, access, format)
+        }
+    }
+
+    public fn texStorage2D(_ target: U32, levels: Int, _ internalFormat: U32, width: Int, height: Int) {
+        unsafe {
+            gl.glTexStorage2D(target, levels as CInt, internalFormat, width as CInt, height as CInt)
+        }
+    }
+
+    public fn texStorage3D(_ target: U32, levels: Int, _ internalFormat: U32, width: Int, height: Int, depth: Int) {
+        unsafe {
+            gl.glTexStorage3D(target, levels as CInt, internalFormat, width as CInt, height as CInt, depth as CInt)
+        }
+    }
+
+    public fn texStorage2DMultisample(_ target: U32, samples: Int, _ internalFormat: U32, width: Int, height: Int) {
+        unsafe {
+            gl.glTexStorage2DMultisample(target, samples as CInt, internalFormat, width as CInt, height as CInt, 1)
+        }
+    }
+
+    public fn texSubImage2D(_ target: U32, level: Int, x: Int, y: Int, width: Int, height: Int, format: U32, type: U32, bufferOffset: Int) {
+        unsafe {
+            gl.glTexSubImage2D(target, level as CInt, x as CInt, y as CInt, width as CInt, height as CInt, format, type, RawPtr<Opaque>(address: bufferOffset))
+        }
+    }
+
+    public fn texSubImage3D(_ target: U32, level: Int, x: Int, y: Int, z: Int, width: Int, height: Int, depth: Int, format: U32, type: U32, bufferOffset: Int) {
+        unsafe {
+            gl.glTexSubImage3D(target, level as CInt, x as CInt, y as CInt, z as CInt, width as CInt, height as CInt, depth as CInt, format, type, RawPtr<Opaque>(address: bufferOffset))
+        }
+    }
+
+    public fn texParameter(_ target: U32, _ parameter: U32, _ value: Int) {
+        unsafe {
+            gl.glTexParameteri(target, parameter, value as CInt)
+        }
+    }
+
+    public fn generateMipmap(_ target: U32) {
+        unsafe {
+            gl.glGenerateMipmap(target)
+        }
+    }
+
+    public fn copyImageSubData(source: U32, sourceTarget: U32, sourceLevel: Int, sourceX: Int, sourceY: Int, sourceZ: Int, destination: U32, destinationTarget: U32, destinationLevel: Int, destinationX: Int, destinationY: Int, destinationZ: Int, width: Int, height: Int, depth: Int) {
+        unsafe {
+            gl.glCopyImageSubData(source, sourceTarget, sourceLevel as CInt, sourceX as CInt, sourceY as CInt, sourceZ as CInt, destination, destinationTarget, destinationLevel as CInt, destinationX as CInt, destinationY as CInt, destinationZ as CInt, width as CInt, height as CInt, depth as CInt)
+        }
+    }
+
+    // Samplers
+
+    public fn genSampler() -> U32 {
+        var name: U32 = 0
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glGenSamplers(1, place)
+            }
+        }
+
+        return name
+    }
+
+    public fn deleteSampler(_ sampler: U32) {
+        var name = sampler
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glDeleteSamplers(1, place)
+            }
+        }
+    }
+
+    public fn bindSampler(_ unit: U32, _ sampler: U32) {
+        unsafe {
+            gl.glBindSampler(unit, sampler)
+        }
+    }
+
+    public fn samplerParameter(_ sampler: U32, _ parameter: U32, int value: Int) {
+        unsafe {
+            gl.glSamplerParameteri(sampler, parameter, value as CInt)
+        }
+    }
+
+    public fn samplerParameter(_ sampler: U32, _ parameter: U32, float value: F32) {
+        unsafe {
+            gl.glSamplerParameterf(sampler, parameter, value)
+        }
+    }
+
+    public fn samplerParameter(_ sampler: U32, _ parameter: U32, floats values: F32[:]) {
+        values.withPointer { (start: RawPtr<F32>) in
+            unsafe {
+                gl.glSamplerParameterfv(sampler, parameter, start)
+            }
+        }
+    }
+
+    // Framebuffers
+
+    public fn genFramebuffer() -> U32 {
+        var name: U32 = 0
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glGenFramebuffers(1, place)
+            }
+        }
+
+        return name
+    }
+
+    public fn deleteFramebuffer(_ framebuffer: U32) {
+        var name = framebuffer
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glDeleteFramebuffers(1, place)
+            }
+        }
+    }
+
+    public fn bindFramebuffer(_ target: U32, _ framebuffer: U32) {
+        unsafe {
+            gl.glBindFramebuffer(target, framebuffer)
+        }
+    }
+
+    public fn framebufferTexture2D(_ target: U32, _ attachment: U32, _ textureTarget: U32, _ texture: U32, level: Int) {
+        unsafe {
+            gl.glFramebufferTexture2D(target, attachment, textureTarget, texture, level as CInt)
+        }
+    }
+
+    public fn framebufferTextureLayer(_ target: U32, _ attachment: U32, _ texture: U32, level: Int, layer: Int) {
+        unsafe {
+            gl.glFramebufferTextureLayer(target, attachment, texture, level as CInt, layer as CInt)
+        }
+    }
+
+    public fn checkFramebufferStatus(_ target: U32) -> U32 {
+        unsafe {
+            return gl.glCheckFramebufferStatus(target)
+        }
+    }
+
+    public fn drawBuffers(_ attachments: U32[:]) {
+        attachments.withPointer { (start: RawPtr<U32>) in
+            unsafe {
+                gl.glDrawBuffers(attachments.count as CInt, start)
+            }
+        }
+    }
+
+    public fn readBuffer(_ attachment: U32) {
+        unsafe {
+            gl.glReadBuffer(attachment)
+        }
+    }
+
+    public fn invalidateFramebuffer(_ target: U32, _ attachments: U32[:]) {
+        attachments.withPointer { (start: RawPtr<U32>) in
+            unsafe {
+                gl.glInvalidateFramebuffer(target, attachments.count as CInt, start)
+            }
+        }
+    }
+
+    public fn blitFramebuffer(sourceX0: Int, sourceY0: Int, sourceX1: Int, sourceY1: Int, destinationX0: Int, destinationY0: Int, destinationX1: Int, destinationY1: Int, mask: U32, filter: U32) {
+        unsafe {
+            gl.glBlitFramebuffer(sourceX0 as CInt, sourceY0 as CInt, sourceX1 as CInt, sourceY1 as CInt, destinationX0 as CInt, destinationY0 as CInt, destinationX1 as CInt, destinationY1 as CInt, mask, filter)
+        }
+    }
+
+    public fn readPixels(x: Int, y: Int, width: Int, height: Int, format: U32, type: U32, bufferOffset: Int) {
+        unsafe {
+            gl.glReadPixels(x as CInt, y as CInt, width as CInt, height as CInt, format, type, RawPtr<Opaque>(address: bufferOffset))
+        }
+    }
+
+    // Clearing
+
+    public fn clearBuffer(_ buffer: U32, _ drawBuffer: Int, _ value: F32[:]) {
+        value.withPointer { (start: RawPtr<F32>) in
+            unsafe {
+                gl.glClearBufferfv(buffer, drawBuffer as CInt, start)
+            }
+        }
+    }
+
+    public fn clearBuffer(_ buffer: U32, _ drawBuffer: Int, integers value: I32[:]) {
+        value.withPointer { (start: RawPtr<I32>) in
+            unsafe {
+                gl.glClearBufferiv(buffer, drawBuffer as CInt, start)
+            }
+        }
+    }
+
+    public fn clearBufferDepthStencil(_ drawBuffer: Int, depth: F32, stencil: Int) {
+        unsafe {
+            gl.glClearBufferfi(GL_DEPTH_STENCIL as U32, drawBuffer as CInt, depth, stencil as CInt)
+        }
+    }
+
+    // Vertex arrays
+
+    public fn genVertexArray() -> U32 {
+        var name: U32 = 0
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glGenVertexArrays(1, place)
+            }
+        }
+
+        return name
+    }
+
+    public fn deleteVertexArray(_ array: U32) {
+        var name = array
+        Memory.withPointer(to: &name) { (place: RawPtr<U32>) in
+            unsafe {
+                gl.glDeleteVertexArrays(1, place)
+            }
+        }
+    }
+
+    public fn bindVertexArray(_ array: U32) {
+        unsafe {
+            gl.glBindVertexArray(array)
+        }
+    }
+
+    public fn enableVertexAttribArray(_ index: U32) {
+        unsafe {
+            gl.glEnableVertexAttribArray(index)
+        }
+    }
+
+    public fn disableVertexAttribArray(_ index: U32) {
+        unsafe {
+            gl.glDisableVertexAttribArray(index)
+        }
+    }
+
+    public fn vertexAttribPointer(_ index: U32, size: Int, type: U32, normalised: Bool, stride: Int, offset: Int) {
+        unsafe {
+            gl.glVertexAttribPointer(index, size as CInt, type, NativeGlApi.boolean(normalised), stride as CInt, RawPtr<Opaque>(address: offset))
+        }
+    }
+
+    public fn vertexAttribIPointer(_ index: U32, size: Int, type: U32, stride: Int, offset: Int) {
+        unsafe {
+            gl.glVertexAttribIPointer(index, size as CInt, type, stride as CInt, RawPtr<Opaque>(address: offset))
+        }
+    }
+
+    public fn vertexAttribDivisor(_ index: U32, _ divisor: U32) {
+        unsafe {
+            gl.glVertexAttribDivisor(index, divisor)
+        }
+    }
+
+    // Programs
+
+    public fn createShader(_ type: U32) -> U32 {
+        unsafe {
+            return gl.glCreateShader(type)
+        }
+    }
+
+    public fn compileShader(_ shader: U32, _ source: String) -> String? {
+        source.withCString { (text: CStr) in
+            unsafe {
+                let sources = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+                defer {
+                    sources.deallocate()
+                }
+
+                sources.initialize(to: text.pointer)
+                gl.glShaderSource(shader, 1, sources, RawPtr<CInt>.null)
+            }
+        }
+
+        unsafe {
+            gl.glCompileShader(shader)
+        }
+
+        if shaderValue(shader, GL_COMPILE_STATUS as U32) != 0 {
+            return none
+        }
+
+        let length = shaderValue(shader, GL_INFO_LOG_LENGTH as U32)
+        return NativeGlApi.log(length) { (room: CInt, written: RawPtr<CChar>) in
+            unsafe {
+                gl.glGetShaderInfoLog(shader, room, RawPtr<CInt>.null, written)
+            }
+        }
+    }
+
+    public fn deleteShader(_ shader: U32) {
+        unsafe {
+            gl.glDeleteShader(shader)
+        }
+    }
+
+    public fn createProgram() -> U32 {
+        unsafe {
+            return gl.glCreateProgram()
+        }
+    }
+
+    public fn attachShader(_ program: U32, _ shader: U32) {
+        unsafe {
+            gl.glAttachShader(program, shader)
+        }
+    }
+
+    public fn linkProgram(_ program: U32) -> String? {
+        unsafe {
+            gl.glLinkProgram(program)
+        }
+
+        if programValue(program, GL_LINK_STATUS as U32) != 0 {
+            return none
+        }
+
+        let length = programValue(program, GL_INFO_LOG_LENGTH as U32)
+        return NativeGlApi.log(length) { (room: CInt, written: RawPtr<CChar>) in
+            unsafe {
+                gl.glGetProgramInfoLog(program, room, RawPtr<CInt>.null, written)
+            }
+        }
+    }
+
+    public fn deleteProgram(_ program: U32) {
+        unsafe {
+            gl.glDeleteProgram(program)
+        }
+    }
+
+    public fn useProgram(_ program: U32) {
+        unsafe {
+            gl.glUseProgram(program)
+        }
+    }
+
+    public fn uniformBlockIndex(_ program: U32, _ name: String) -> U32 {
+        return name.withCString { (text: CStr) -> U32 in
+            unsafe {
+                return gl.glGetUniformBlockIndex(program, text.pointer)
+            }
+        }
+    }
+
+    public fn uniformBlockBinding(_ program: U32, _ blockIndex: U32, _ binding: U32) {
+        unsafe {
+            gl.glUniformBlockBinding(program, blockIndex, binding)
+        }
+    }
+
+    public fn storageBlockIndex(_ program: U32, _ name: String) -> U32 {
+        return name.withCString { (text: CStr) -> U32 in
+            unsafe {
+                return gl.glGetProgramResourceIndex(program, GL_SHADER_STORAGE_BLOCK as U32, text.pointer)
+            }
+        }
+    }
+
+    public fn storageBlockBinding(_ program: U32, _ blockIndex: U32, _ binding: U32) {
+        // GLES has no glShaderStorageBlockBinding, and needs none: every GLES
+        // with storage blocks has layout(binding), which GlslTranslator writes.
+        if profile.isEmbedded {
+            return
+        }
+
+        unsafe {
+            gl.glShaderStorageBlockBinding(program, blockIndex, binding)
+        }
+    }
+
+    public fn uniformLocation(_ program: U32, _ name: String) -> Int {
+        return name.withCString { (text: CStr) -> Int in
+            unsafe {
+                return gl.glGetUniformLocation(program, text.pointer) as Int
+            }
+        }
+    }
+
+    public fn uniform(_ location: Int, _ value: Int) {
+        unsafe {
+            gl.glUniform1i(location as CInt, value as CInt)
+        }
+    }
+
+    public fn uniform4(_ location: Int, _ values: F32[:]) {
+        values.withPointer { (start: RawPtr<F32>) in
+            unsafe {
+                gl.glUniform4fv(location as CInt, (values.count / 4) as CInt, start)
+            }
+        }
+    }
+
+    // Fixed function
+
+    public fn enable(_ capability: U32) {
+        unsafe {
+            gl.glEnable(capability)
+        }
+    }
+
+    public fn disable(_ capability: U32) {
+        unsafe {
+            gl.glDisable(capability)
+        }
+    }
+
+    public fn depthFunc(_ comparison: U32) {
+        unsafe {
+            gl.glDepthFunc(comparison)
+        }
+    }
+
+    public fn depthMask(_ write: Bool) {
+        unsafe {
+            gl.glDepthMask(NativeGlApi.boolean(write))
+        }
+    }
+
+    public fn colourMask(red: Bool, green: Bool, blue: Bool, alpha: Bool) {
+        unsafe {
+            gl.glColorMask(NativeGlApi.boolean(red), NativeGlApi.boolean(green), NativeGlApi.boolean(blue), NativeGlApi.boolean(alpha))
+        }
+    }
+
+    public fn cullFace(_ face: U32) {
+        unsafe {
+            gl.glCullFace(face)
+        }
+    }
+
+    public fn frontFace(_ winding: U32) {
+        unsafe {
+            gl.glFrontFace(winding)
+        }
+    }
+
+    public fn polygonMode(_ face: U32, _ mode: U32) {
+        precondition(profile.hasWireframe, "glPolygonMode was called on \(profile), which has none: GLES has no polygon mode at any version.")
+        unsafe {
+            gl.glPolygonMode(face, mode)
+        }
+    }
+
+    public fn polygonOffset(factor: F32, units: F32) {
+        unsafe {
+            gl.glPolygonOffset(factor, units)
+        }
+    }
+
+    public fn blendEquationSeparate(_ colour: U32, _ alpha: U32) {
+        unsafe {
+            gl.glBlendEquationSeparate(colour, alpha)
+        }
+    }
+
+    public fn blendFuncSeparate(sourceColour: U32, destinationColour: U32, sourceAlpha: U32, destinationAlpha: U32) {
+        unsafe {
+            gl.glBlendFuncSeparate(sourceColour, destinationColour, sourceAlpha, destinationAlpha)
+        }
+    }
+
+    public fn blendColour(red: F32, green: F32, blue: F32, alpha: F32) {
+        unsafe {
+            gl.glBlendColor(red, green, blue, alpha)
+        }
+    }
+
+    public fn stencilFuncSeparate(_ face: U32, _ comparison: U32, reference: Int, mask: U32) {
+        unsafe {
+            gl.glStencilFuncSeparate(face, comparison, reference as CInt, mask)
+        }
+    }
+
+    public fn stencilOpSeparate(_ face: U32, fail: U32, depthFail: U32, pass: U32) {
+        unsafe {
+            gl.glStencilOpSeparate(face, fail, depthFail, pass)
+        }
+    }
+
+    public fn stencilMaskSeparate(_ face: U32, _ mask: U32) {
+        unsafe {
+            gl.glStencilMaskSeparate(face, mask)
+        }
+    }
+
+    public fn viewport(x: Int, y: Int, width: Int, height: Int) {
+        unsafe {
+            gl.glViewport(x as CInt, y as CInt, width as CInt, height as CInt)
+        }
+    }
+
+    public fn depthRange(near: F32, far: F32) {
+        unsafe {
+            gl.glDepthRangef(near, far)
+        }
+    }
+
+    public fn scissor(x: Int, y: Int, width: Int, height: Int) {
+        unsafe {
+            gl.glScissor(x as CInt, y as CInt, width as CInt, height as CInt)
+        }
+    }
+
+    public fn clipControl(origin: U32, depth: U32) {
+        precondition(profile.hasClipControl, "glClipControl was called on \(profile), which has none: it is OpenGL 4.5's.")
+        unsafe {
+            gl.glClipControl(origin, depth)
+        }
+    }
+
+    // Drawing
+
+    public fn drawArraysInstanced(_ topology: U32, first: Int, count: Int, instanceCount: Int) {
+        unsafe {
+            gl.glDrawArraysInstanced(topology, first as CInt, count as CInt, instanceCount as CInt)
+        }
+    }
+
+    public fn drawArraysInstancedBaseInstance(_ topology: U32, first: Int, count: Int, instanceCount: Int, baseInstance: U32) {
+        unsafe {
+            gl.glDrawArraysInstancedBaseInstance(topology, first as CInt, count as CInt, instanceCount as CInt, baseInstance)
+        }
+    }
+
+    public fn drawElementsInstancedBaseVertex(_ topology: U32, count: Int, indexType: U32, offset: Int, instanceCount: Int, baseVertex: Int) {
+        unsafe {
+            gl.glDrawElementsInstancedBaseVertex(topology, count as CInt, indexType, RawPtr<Opaque>(address: offset), instanceCount as CInt, baseVertex as CInt)
+        }
+    }
+
+    public fn drawElementsInstancedBaseVertexBaseInstance(_ topology: U32, count: Int, indexType: U32, offset: Int, instanceCount: Int, baseVertex: Int, baseInstance: U32) {
+        unsafe {
+            gl.glDrawElementsInstancedBaseVertexBaseInstance(topology, count as CInt, indexType, RawPtr<Opaque>(address: offset), instanceCount as CInt, baseVertex as CInt, baseInstance)
+        }
+    }
+
+    public fn multiDrawElementsIndirect(_ topology: U32, indexType: U32, offset: Int, drawCount: Int, stride: Int) {
+        if !profile.isEmbedded {
+            unsafe {
+                gl.glMultiDrawElementsIndirect(topology, indexType, RawPtr<Opaque>(address: offset), drawCount as CInt, stride as CInt)
+            }
+
+            return
+        }
+
+        // GLES has glDrawElementsIndirect for one draw and no multi-draw at
+        // any version: the draws happen, a call each.
+        for draw in 0..<drawCount {
+            unsafe {
+                gl.glDrawElementsIndirect(topology, indexType, RawPtr<Opaque>(address: offset + draw * stride))
+            }
+        }
+    }
+
+    public fn dispatchCompute(_ x: U32, _ y: U32, _ z: U32) {
+        unsafe {
+            gl.glDispatchCompute(x, y, z)
+        }
+    }
+
+    public fn dispatchComputeIndirect(offset: Int) {
+        unsafe {
+            gl.glDispatchComputeIndirect(offset as CLong)
+        }
+    }
+
+    public fn memoryBarrier(_ bits: U32) {
+        unsafe {
+            gl.glMemoryBarrier(bits)
+        }
+    }
+
+    public fn finish() {
+        unsafe {
+            gl.glFinish()
+        }
+    }
+
+    public fn flush() {
+        unsafe {
+            gl.glFlush()
+        }
+    }
+
+    // Debugging
+
+    public fn pushDebugGroup(_ name: String) {
+        name.withCString { (text: CStr) in
+            unsafe {
+                gl.glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION as U32, 0, -1, text.pointer)
+            }
+        }
+    }
+
+    public fn popDebugGroup() {
+        unsafe {
+            gl.glPopDebugGroup()
+        }
+    }
+
+    public fn debugMarker(_ name: String) {
+        name.withCString { (text: CStr) in
+            unsafe {
+                gl.glDebugMessageInsert(GL_DEBUG_SOURCE_APPLICATION as U32, GL_DEBUG_TYPE_MARKER as U32, 0, GL_DEBUG_SEVERITY_NOTIFICATION as U32, -1, text.pointer)
+            }
+        }
+    }
+
+    public fn objectLabel(_ identifier: U32, _ name: U32, _ label: String) {
+        label.withCString { (text: CStr) in
+            unsafe {
+                gl.glObjectLabel(identifier, name, -1, text.pointer)
+            }
+        }
+    }
+
+    public fn getError() -> U32 {
+        unsafe {
+            return gl.glGetError()
+        }
+    }
+
+    /// A string of the context's (`GL_RENDERER`, `GL_VERSION`), or none.
+    public fn string(_ name: U32) -> String? {
+        unsafe {
+            let text = gl.glGetString(name)
+            if text.isNull {
+                return none
+            }
+
+            return CStr.viewing(text.cast(to: CChar.self)).string
+        }
+    }
+
+    fn shaderValue(_ shader: U32, _ parameter: U32) -> Int {
+        var value: CInt = 0
+        Memory.withPointer(to: &value) { (place: RawPtr<CInt>) in
+            unsafe {
+                gl.glGetShaderiv(shader, parameter, place)
+            }
+        }
+
+        return value as Int
+    }
+
+    fn programValue(_ program: U32, _ parameter: U32) -> Int {
+        var value: CInt = 0
+        Memory.withPointer(to: &value) { (place: RawPtr<CInt>) in
+            unsafe {
+                gl.glGetProgramiv(program, parameter, place)
+            }
+        }
+
+        return value as Int
+    }
+
+    // A driver's log, `length` bytes with its NUL, written by `read`.
+    static fn log(_ length: Int, _ read: (CInt, RawPtr<CChar>) -> Void) -> String {
+        let room = length.max(other: 1)
+        unsafe {
+            let text = RawPtr<CChar>.allocate(count: room)
+            defer {
+                text.deallocate()
+            }
+
+            text.initialize(repeating: 0, count: room)
+            read(room as CInt, text)
+            return CStr.viewing(text).string
+        }
+    }
+
+    static fn boolean(_ value: Bool) -> CUnsignedChar => value ? 1 : 0
+}
