@@ -1,0 +1,327 @@
+module Platform.Graphics.Vulkan
+
+import Platform.Graphics
+import Sable.Interop
+import Vulkan
+
+/// A Vulkan instance: the loader's functions for it, its layers, and the
+/// messenger that hears what the validation layer says (`diagnostics`).
+///
+/// The instance asks for the highest version the loader offers, not the 1.1
+/// floor: the instance's version caps what core functionality a device can
+/// reach, so a 1.1 instance on a 1.4 device could not use core dynamic
+/// rendering. Nothing is turned on by asking; device features stay opt-in,
+/// and the floor is `AdapterSelection`'s.
+///
+/// The portability handling is what makes it work on Apple: the loader
+/// lists MoltenVK's device only for an instance made with
+/// VK_KHR_portability_enumeration *and* its create flag, and without them
+/// the symptom is "no Vulkan devices" on a machine that works.
+///
+/// VK_EXT_swapchain_colorspace is turned on wherever it is and VK_KHR_surface
+/// is: without it a surface reports sRGB alone however wide the display.
+/// Only beside VK_KHR_surface, which it needs, or a headless instance would
+/// break the rule that an extension's dependencies are enabled with it.
+///
+/// ```sable
+/// if VulkanLoader.isAvailable {
+///     if let instance = try? VulkanInstance.create() {
+///         assert(instance.apiVersion >= AdapterSelection.minimumApiVersion)
+///         assert(instance.diagnostics.isClean)
+///         instance.dispose()
+///     }
+/// }
+/// ```
+public final class VulkanInstance {
+    static let validationLayer: String = "VK_LAYER_KHRONOS_validation"
+    static let portabilityEnumeration: String = "VK_KHR_portability_enumeration"
+    static let swapchainColorSpace: String = "VK_EXT_swapchain_colorspace"
+    static let surface: String = "VK_KHR_surface"
+    static let debugUtils: String = "VK_EXT_debug_utils"
+
+    let entry: VulkanEntry
+    var messenger: VkDebugUtilsMessengerEXT = VkDebugUtilsMessengerEXT.null
+    var diagnosticsSlot: RawPtr<Opaque> = RawPtr<Opaque>.null
+    var disposed: Bool = false
+
+    /// The instance's functions, loaded from it.
+    public let api: VkInstanceDispatch
+
+    /// The instance.
+    public let handle: VkInstance
+
+    /// Whether the validation layer is on.
+    public let validationEnabled: Bool
+
+    /// Whether the instance was made for a portability driver: MoltenVK.
+    public let portabilityEnabled: Bool
+
+    /// The Vulkan version the instance was made for, packed: the ceiling on
+    /// what core functionality any device of it can reach.
+    public let apiVersion: U32
+
+    /// The instance extensions turned on.
+    public let extensions: String[>..]
+
+    /// What the validation layer has said about this instance and every
+    /// device made on it.
+    public let diagnostics: VulkanDiagnostics
+
+    /// Why validation is off although it was asked for and the layer is
+    /// listed: it would not load, and what to do about it. None otherwise.
+    public var layerLoadFailure: String? = none
+
+    init(entry: VulkanEntry, handle: VkInstance, validation: Bool, portability: Bool, apiVersion: U32, extensions: String[>..], diagnostics: VulkanDiagnostics) {
+        self.entry = entry
+        self.handle = handle
+        self.validationEnabled = validation
+        self.portabilityEnabled = portability
+        self.apiVersion = apiVersion
+        self.extensions = extensions
+        self.diagnostics = diagnostics
+        unsafe {
+            api = VkInstanceDispatch(handle, entry.getInstanceProcAddr)
+        }
+    }
+
+    /// Whether the validation layer is installed: a different question from
+    /// whether it will load, which is how a test tells "no layer here"
+    /// (skip) from "a layer that does not work" (fail).
+    public static var validationLayerInstalled: Bool {
+        get {
+            guard let entry = try? VulkanLoader.entry() else {
+                return false
+            }
+
+            return layers(entry.global).contains(validationLayer)
+        }
+    }
+
+    /// The instance extensions the loader and its drivers offer; none where
+    /// there is no loader.
+    public static var availableExtensions: String[>..] {
+        get {
+            guard let entry = try? VulkanLoader.entry() else {
+                return []
+            }
+
+            return extensionNames(entry.global)
+        }
+    }
+
+    /// Makes an instance; or `GraphicsError.Unsupported` saying why not:
+    /// no loader, a required extension missing, or the driver's refusal.
+    ///
+    /// Where the validation layer is listed and then will not load (on
+    /// macOS, Homebrew's manifest names its library by a bare file name the
+    /// dynamic linker does not find), the instance is made again without
+    /// it rather than not at all, and `validationEnabled` says so.
+    public static fn create(_ options: VulkanInstanceOptions = VulkanInstanceOptions()) throws(GraphicsError) -> VulkanInstance {
+        let entry = try VulkanLoader.entry()
+        let global = entry.global
+        let version = loaderVersion(global)
+        let available = extensionNames(global)
+        var enabled: String[>..] = []
+        for name in options.requiredExtensions {
+            if !enabled.contains(name) {
+                enabled.append(name)
+            }
+        }
+
+        var missing: String[>..] = []
+        for name in options.requiredExtensions where !available.contains(name) {
+            missing.append(name)
+        }
+
+        if !missing.isEmpty {
+            throw .Unsupported("The Vulkan instance is missing required extension(s): \(missing.joined(separator: ", ")). These come from the windowing system, so a mismatch usually means the loader and the window server disagree about which surface extension to use.")
+        }
+
+        // Portability first: on macOS everything else depends on it.
+        let portability = available.contains(portabilityEnumeration)
+        if portability {
+            enabled.append(portabilityEnumeration)
+        }
+
+        if available.contains(swapchainColorSpace) && enabled.contains(surface) {
+            enabled.append(swapchainColorSpace)
+        }
+
+        var validation = options.enableValidation && layers(global).contains(validationLayer) && available.contains(debugUtils)
+        if validation {
+            enabled.append(debugUtils)
+        }
+
+        let diagnostics = VulkanDiagnostics()
+        let user = diagnostics.register()
+        let arena = CArena()
+        let name = options.applicationName.trimmed().isEmpty ? "Platform" : options.applicationName
+        let application = VkApplicationInfo(pApplicationName: arena.text(name), applicationVersion: 1 << 12, pEngineName: arena.text("Sable Platform"), engineVersion: 1 << 12, apiVersion: version)
+        var info = VkInstanceCreateInfo(flags: portability ? [.VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR] : [], pApplicationInfo: arena.put(application),
+            enabledExtensionCount: U32(enabled.count), ppEnabledExtensionNames: arena.texts(enabled))
+        // Chained to the create info, so the layer is heard while the
+        // instance is being made: where a bad extension list fails.
+        let messengerInfo = messengerDescription(user)
+        if validation {
+            info.enabledLayerCount = 1
+            info.ppEnabledLayerNames = arena.texts([validationLayer])
+            info.chain(arena.put(messengerInfo))
+        }
+
+        let made = arena.put(VkInstance.null)
+        var result = VkResult.VK_SUCCESS
+        var layerFailure: String? = none
+        unsafe {
+            result = global.vkCreateInstance(arena.put(info), RawPtr<VkAllocationCallbacks>.null, made)
+            if result == .VK_ERROR_LAYER_NOT_PRESENT && validation {
+                // Listed, and then it would not load. What it said while
+                // failing is about the layer, not about anything this
+                // instance did, and is said once here instead.
+                diagnostics.reset()
+                layerFailure = layerLoadHint()
+                validation = false
+                var without: String[>..] = []
+                for kept in enabled where kept != debugUtils {
+                    without.append(kept)
+                }
+
+                enabled = without
+                info.enabledLayerCount = 0
+                info.ppEnabledLayerNames = RawPtr<RawPtr<CChar>>.null
+                info.pNext = RawPtr<Opaque>.null
+                info.enabledExtensionCount = U32(enabled.count)
+                info.ppEnabledExtensionNames = arena.texts(enabled)
+                result = global.vkCreateInstance(arena.put(info), RawPtr<VkAllocationCallbacks>.null, made)
+            }
+        }
+
+        if result != .VK_SUCCESS {
+            VulkanDiagnostics.unregister(user)
+            #if os(macos)
+            throw .Unsupported("vkCreateInstance failed with \(result.name). On macOS this usually means MoltenVK is not installed, or VK_ICD_FILENAMES does not point at its ICD.")
+            #else
+            throw .Unsupported("vkCreateInstance failed with \(result.name).")
+            #endif
+        }
+
+        var made_ = VkInstance.null
+        unsafe {
+            made_ = made.load()
+        }
+
+        let instance = VulkanInstance(entry: entry, handle: made_, validation: validation, portability: portability, apiVersion: version, extensions: enabled, diagnostics: diagnostics)
+        instance.diagnosticsSlot = user
+        instance.layerLoadFailure = layerFailure
+        if validation {
+            // And a messenger of its own, for all the instance does after.
+            let messengerOut = arena.put(VkDebugUtilsMessengerEXT.null)
+            unsafe {
+                if instance.api.vkCreateDebugUtilsMessengerEXT(made_, arena.put(messengerInfo), RawPtr<VkAllocationCallbacks>.null, messengerOut) == .VK_SUCCESS {
+                    instance.messenger = messengerOut.load()
+                }
+            }
+        }
+
+        return instance
+    }
+
+    /// Destroys the messenger and the instance. Every device made on it must
+    /// have been disposed first. A second call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        unsafe {
+            if !messenger.raw.isNull {
+                api.vkDestroyDebugUtilsMessengerEXT(handle, messenger, RawPtr<VkAllocationCallbacks>.null)
+            }
+
+            api.vkDestroyInstance(handle, RawPtr<VkAllocationCallbacks>.null)
+        }
+
+        // After the instance: destroying it may still be reported.
+        VulkanDiagnostics.unregister(diagnosticsSlot)
+    }
+
+    // What to do about a layer that is listed and will not load.
+    static fn layerLoadHint() -> String {
+        #if os(macos)
+        return "The validation layer is listed and would not load. Homebrew's manifest names its library by bare file name, which the dynamic linker does not look for in /opt/homebrew/lib: point VK_LAYER_PATH at a copy of VkLayer_khronos_validation.json whose library_path is absolute, or install the LunarG SDK."
+        #else
+        return "The validation layer is listed and would not load: check that the library_path of its manifest names a file that is there."
+        #endif
+    }
+
+    /// What the validation layer is to report: warnings and errors, of
+    /// every type. Info and verbose are left off; they are the layer
+    /// narrating itself, and a log that has to be filtered is not read.
+    static fn messengerDescription(_ user: RawPtr<Opaque>) -> VkDebugUtilsMessengerCreateInfoEXT {
+        return VkDebugUtilsMessengerCreateInfoEXT(
+            messageSeverity: [.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, .VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT],
+            messageType: [.VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, .VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, .VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT],
+            pfnUserCallback: cFunction(reportValidation), pUserData: user)
+    }
+
+    // The highest version the loader offers, and never below the floor.
+    static fn loaderVersion(_ global: VkInstanceDispatch) -> U32 {
+        if global.PFN_vkEnumerateInstanceVersion == none {
+            return AdapterSelection.minimumApiVersion
+        }
+
+        let arena = CArena()
+        let version = arena.put(U32(0))
+        unsafe {
+            if global.vkEnumerateInstanceVersion(version) == .VK_SUCCESS {
+                return version.load().max(other: AdapterSelection.minimumApiVersion)
+            }
+        }
+
+        return AdapterSelection.minimumApiVersion
+    }
+
+    static fn extensionNames(_ global: VkInstanceDispatch) -> String[>..] {
+        var names: String[>..] = []
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            if global.vkEnumerateInstanceExtensionProperties(RawPtr<CChar>.null, count, RawPtr<VkExtensionProperties>.null) != .VK_SUCCESS {
+                return names
+            }
+
+            let found = arena.room(Int(count.load()), VkExtensionProperties())
+            if global.vkEnumerateInstanceExtensionProperties(RawPtr<CChar>.null, count, found) != .VK_SUCCESS {
+                return names
+            }
+
+            for i in 0..<Int(count.load()) {
+                names.append(fixedString(found.advanced(by: i)))
+            }
+        }
+
+        return names
+    }
+
+    static fn layers(_ global: VkInstanceDispatch) -> String[>..] {
+        var names: String[>..] = []
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            if global.vkEnumerateInstanceLayerProperties(count, RawPtr<VkLayerProperties>.null) != .VK_SUCCESS {
+                return names
+            }
+
+            let found = arena.room(Int(count.load()), VkLayerProperties())
+            if global.vkEnumerateInstanceLayerProperties(count, found) != .VK_SUCCESS {
+                return names
+            }
+
+            for i in 0..<Int(count.load()) {
+                names.append(fixedString(found.advanced(by: i)))
+            }
+        }
+
+        return names
+    }
+}

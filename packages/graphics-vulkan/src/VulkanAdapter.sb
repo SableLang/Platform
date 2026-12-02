@@ -1,0 +1,346 @@
+module Platform.Graphics.Vulkan
+
+import Platform.Graphics
+import Sable.Interop
+import Vulkan
+
+/// A physical device, as the instance enumerated it: its name and kind,
+/// what it can do, its queue-family plan, and the feature structs a device
+/// made on it turns on.
+///
+/// Every feature struct is asked for only where the version or the
+/// extension that brings it is there: `vkGetPhysicalDeviceFeatures2` with a
+/// struct the device does not know of is a validation error.
+///
+/// ```sable
+/// if let instance = try? VulkanInstance.create() {
+///     for adapter in VulkanAdapter.enumerate(instance) {
+///         assert(!adapter.name.isEmpty)
+///         assert(adapter.features.hasCompute)
+///     }
+///     instance.dispose()
+/// }
+/// ```
+public final class VulkanAdapter: GraphicsAdapter {
+    /// The device's name.
+    public let name: String
+
+    /// Discrete, integrated, software or unknown.
+    public let kind: AdapterKind
+
+    /// The driver's version, as `AdapterSelection.describe` writes it.
+    public let driverVersion: String
+
+    /// Its largest heap of device-local memory, in bytes.
+    public let deviceMemory: U64
+
+    /// What a device made on it can do.
+    public let features: GraphicsDeviceFeatures
+
+    /// The physical device.
+    public let handle: VkPhysicalDevice
+
+    /// What it reports of itself.
+    public let properties: VkPhysicalDeviceProperties
+
+    /// The version usable on it: its own, or the instance's where that is
+    /// lower.
+    public let usableApiVersion: U32
+
+    /// Its device extensions.
+    public let extensions: String[>..]
+
+    /// Which family does what.
+    public let queues: QueueFamilyPlan
+
+    /// Whether any family can present to the surface it was enumerated for.
+    public let canPresent: Bool
+
+    /// Whether any family can draw.
+    public let hasGraphicsQueue: Bool
+
+    let memory: VkPhysicalDeviceMemoryProperties
+    let supported: VkPhysicalDeviceFeatures
+    let acceleration: VkPhysicalDeviceAccelerationStructureFeaturesKHR
+    let rayQuery: VkPhysicalDeviceRayQueryFeaturesKHR
+    let addressing: VkPhysicalDeviceBufferDeviceAddressFeatures
+    let timeline: VkPhysicalDeviceTimelineSemaphoreFeatures
+
+    init(name: String, kind: AdapterKind, driverVersion: String, deviceMemory: U64, features: GraphicsDeviceFeatures, handle: VkPhysicalDevice, properties: VkPhysicalDeviceProperties, usableApiVersion: U32,
+        extensions: String[>..], queues: QueueFamilyPlan, canPresent: Bool, hasGraphicsQueue: Bool, memory: VkPhysicalDeviceMemoryProperties, supported: VkPhysicalDeviceFeatures,
+        acceleration: VkPhysicalDeviceAccelerationStructureFeaturesKHR, rayQuery: VkPhysicalDeviceRayQueryFeaturesKHR, addressing: VkPhysicalDeviceBufferDeviceAddressFeatures, timeline: VkPhysicalDeviceTimelineSemaphoreFeatures) {
+        self.name = name
+        self.kind = kind
+        self.driverVersion = driverVersion
+        self.deviceMemory = deviceMemory
+        self.features = features
+        self.handle = handle
+        self.properties = properties
+        self.usableApiVersion = usableApiVersion
+        self.extensions = extensions
+        self.queues = queues
+        self.canPresent = canPresent
+        self.hasGraphicsQueue = hasGraphicsQueue
+        self.memory = memory
+        self.supported = supported
+        self.acceleration = acceleration
+        self.rayQuery = rayQuery
+        self.addressing = addressing
+        self.timeline = timeline
+    }
+
+    /// What adapter selection is asked about it.
+    public var candidate: AdapterCandidate => AdapterCandidate(name: name, kind: kind, deviceMemory: deviceMemory, apiVersion: properties.apiVersion, hasSwapchain: extensions.contains(VulkanFeatures.swapchain), canPresent: canPresent, hasGraphicsQueue: hasGraphicsQueue, driverVersion: driverVersion)
+
+    /// Every physical device of the instance; with a surface, each family
+    /// is asked whether it can present to it.
+    public static fn enumerate(_ instance: VulkanInstance, surface: VkSurfaceKHR = VkSurfaceKHR.null) -> VulkanAdapter[>..] {
+        var adapters: VulkanAdapter[>..] = []
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            if instance.api.vkEnumeratePhysicalDevices(instance.handle, count, RawPtr<VkPhysicalDevice>.null) != .VK_SUCCESS || count.load() == 0 {
+                return adapters
+            }
+
+            let devices = arena.room(Int(count.load()), VkPhysicalDevice.null)
+            if instance.api.vkEnumeratePhysicalDevices(instance.handle, count, devices) != .VK_SUCCESS {
+                return adapters
+            }
+
+            for i in 0..<Int(count.load()) {
+                adapters.append(describe(instance, devices.load(at: i), surface))
+            }
+        }
+
+        return adapters
+    }
+
+    /// The adapter adapter selection chooses among these; or
+    /// `GraphicsError.Unsupported` saying why each was refused.
+    public static fn select(_ adapters: VulkanAdapter[:], presentRequired: Bool, denied: GpuDenyList) throws(GraphicsError) -> VulkanAdapter {
+        var candidates: AdapterCandidate[>..] = []
+        for adapter in adapters {
+            candidates.append(adapter.candidate)
+        }
+
+        return adapters[try AdapterSelection.select(candidates, presentRequired: presentRequired, denied: denied)]
+    }
+
+    /// The kind of a Vulkan device type: a CPU or a virtual GPU is software.
+    public static fn kind(of type: VkPhysicalDeviceType) -> AdapterKind {
+        if type == .VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+            return .Discrete
+        }
+
+        if type == .VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+            return .Integrated
+        }
+
+        if type == .VK_PHYSICAL_DEVICE_TYPE_CPU || type == .VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU {
+            return .Software
+        }
+
+        return .Unknown
+    }
+
+    static fn describe(_ instance: VulkanInstance, _ device: VkPhysicalDevice, _ surface: VkSurfaceKHR) -> VulkanAdapter {
+        let api = instance.api
+        let arena = CArena()
+        let propertiesOut = arena.put(VkPhysicalDeviceProperties())
+        let memoryOut = arena.put(VkPhysicalDeviceMemoryProperties())
+        let supportedOut = arena.put(VkPhysicalDeviceFeatures())
+        unsafe {
+            api.vkGetPhysicalDeviceProperties(device, propertiesOut)
+            api.vkGetPhysicalDeviceMemoryProperties(device, memoryOut)
+            api.vkGetPhysicalDeviceFeatures(device, supportedOut)
+        }
+
+        var properties = VkPhysicalDeviceProperties()
+        var memory = VkPhysicalDeviceMemoryProperties()
+        var supported = VkPhysicalDeviceFeatures()
+        unsafe {
+            properties = propertiesOut.load()
+            memory = memoryOut.load()
+            supported = supportedOut.load()
+        }
+
+        // The name is the struct's first field after five 32-bit ones.
+        let name = fixedString(propertiesOut.cast(to: U8.self).advanced(by: 20))
+        let extensions = deviceExtensions(api, device)
+        let families = queueFamilies(api, device, surface)
+        var plan = QueueFamilyPlan(graphics: 0, compute: 0, transfer: 0, present: 0)
+        var planned = false
+        if let made = try? QueueFamilySelection.plan(families, presentRequired: !surface.raw.isNull) {
+            plan = made
+            planned = true
+        }
+
+        let kind = kind(of: properties.deviceType)
+        let usable = properties.apiVersion.min(other: instance.apiVersion)
+        let requirementsMet = usable >= AdapterSelection.minimumApiVersion
+        var indexing = VkPhysicalDeviceDescriptorIndexingFeatures()
+        var indexingLimits = VkPhysicalDeviceDescriptorIndexingProperties()
+        if requirementsMet && VulkanFeatures.hasDescriptorIndexing(extensions, usable) {
+            let features = arena.put(VkPhysicalDeviceDescriptorIndexingFeatures())
+            let limits = arena.put(VkPhysicalDeviceDescriptorIndexingProperties())
+            query(api, device, features)
+            queryProperties(api, device, limits)
+            unsafe {
+                indexing = features.load()
+                indexingLimits = limits.load()
+            }
+        }
+
+        var acceleration = VkPhysicalDeviceAccelerationStructureFeaturesKHR()
+        var rayQuery = VkPhysicalDeviceRayQueryFeaturesKHR()
+        var addressing = VkPhysicalDeviceBufferDeviceAddressFeatures()
+        if requirementsMet && VulkanFeatures.hasRayTracingExtensions(extensions, usable) {
+            let a = arena.put(VkPhysicalDeviceAccelerationStructureFeaturesKHR())
+            var r = VkPhysicalDeviceRayQueryFeaturesKHR()
+            r.chain(a)
+            let rp = arena.put(r)
+            var b = VkPhysicalDeviceBufferDeviceAddressFeatures()
+            b.chain(rp)
+            let bp = arena.put(b)
+            query(api, device, bp)
+            unsafe {
+                acceleration = a.load()
+                rayQuery = rp.load()
+                addressing = bp.load()
+            }
+        }
+
+        var atomics = VkPhysicalDeviceShaderAtomicInt64Features()
+        if requirementsMet && VulkanFeatures.hasAtomicInt64(extensions, usable) {
+            let p = arena.put(VkPhysicalDeviceShaderAtomicInt64Features())
+            query(api, device, p)
+            unsafe {
+                atomics = p.load()
+            }
+        }
+
+        var timeline = VkPhysicalDeviceTimelineSemaphoreFeatures()
+        if requirementsMet && VulkanFeatures.hasTimelineSemaphores(extensions, usable) {
+            let p = arena.put(VkPhysicalDeviceTimelineSemaphoreFeatures())
+            query(api, device, p)
+            unsafe {
+                timeline = p.load()
+            }
+        }
+
+        var depthResolve = VkPhysicalDeviceDepthStencilResolveProperties()
+        if requirementsMet && (usable >= VulkanFeatures.version12 || extensions.contains(VulkanFeatures.depthStencilResolve)) {
+            let p = arena.put(VkPhysicalDeviceDepthStencilResolveProperties())
+            queryProperties(api, device, p)
+            unsafe {
+                depthResolve = p.load()
+            }
+        }
+
+        // Clear the chains, which point into the arena.
+        indexing.pNext = RawPtr<Opaque>.null
+        indexingLimits.pNext = RawPtr<Opaque>.null
+        acceleration.pNext = RawPtr<Opaque>.null
+        rayQuery.pNext = RawPtr<Opaque>.null
+        addressing.pNext = RawPtr<Opaque>.null
+        atomics.pNext = RawPtr<Opaque>.null
+        timeline.pNext = RawPtr<Opaque>.null
+        depthResolve.pNext = RawPtr<Opaque>.null
+
+        var hasGraphics = planned
+        var canPresent = false
+        var timestampBits: U32 = 0
+        for family in families {
+            hasGraphics = hasGraphics || family.flags.contains(.VK_QUEUE_GRAPHICS_BIT)
+            canPresent = canPresent || family.canPresent
+            if planned && family.index == plan.graphics {
+                timestampBits = family.timestampValidBits
+            }
+        }
+
+        let features = VulkanFeatures.translate(supported, properties.limits, extensions: extensions, apiVersion: usable, queues: plan, unifiedMemory: VulkanFeatures.hasUnifiedMemory(memory, kind),
+            timestampValidBits: timestampBits, indexing: indexing, indexingLimits: indexingLimits, acceleration: acceleration, rayQuery: rayQuery, addressing: addressing, atomics: atomics, timeline: timeline, depthResolve: depthResolve)
+        return VulkanAdapter(name: name.isEmpty ? "(unnamed device)" : name, kind: kind, driverVersion: AdapterSelection.describe(properties.driverVersion), deviceMemory: localMemory(memory), features: features,
+            handle: device, properties: properties, usableApiVersion: usable, extensions: extensions, queues: plan, canPresent: canPresent, hasGraphicsQueue: hasGraphics, memory: memory, supported: supported,
+            acceleration: acceleration, rayQuery: rayQuery, addressing: addressing, timeline: timeline)
+    }
+
+    // Asks the device to fill a chain of feature structs.
+    static fn query<T: Chainable>(_ api: VkInstanceDispatch, _ device: VkPhysicalDevice, _ chain: RawPtr<T>) {
+        let arena = CArena()
+        var features = VkPhysicalDeviceFeatures2()
+        features.chain(chain)
+        unsafe {
+            api.vkGetPhysicalDeviceFeatures2(device, arena.put(features))
+        }
+    }
+
+    // Asks the device to fill a chain of property structs.
+    static fn queryProperties<T: Chainable>(_ api: VkInstanceDispatch, _ device: VkPhysicalDevice, _ chain: RawPtr<T>) {
+        let arena = CArena()
+        var properties = VkPhysicalDeviceProperties2()
+        properties.chain(chain)
+        unsafe {
+            api.vkGetPhysicalDeviceProperties2(device, arena.put(properties))
+        }
+    }
+
+    static fn localMemory(_ memory: VkPhysicalDeviceMemoryProperties) -> U64 {
+        var largest: U64 = 0
+        for index in 0..<Int(memory.memoryHeapCount) {
+            let heap = memory.memoryHeaps[index]
+            if heap.flags.contains(.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                largest = largest.max(other: U64(heap.size))
+            }
+        }
+
+        return largest
+    }
+
+    static fn deviceExtensions(_ api: VkInstanceDispatch, _ device: VkPhysicalDevice) -> String[>..] {
+        var names: String[>..] = []
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            if api.vkEnumerateDeviceExtensionProperties(device, RawPtr<CChar>.null, count, RawPtr<VkExtensionProperties>.null) != .VK_SUCCESS {
+                return names
+            }
+
+            let found = arena.room(Int(count.load()), VkExtensionProperties())
+            if api.vkEnumerateDeviceExtensionProperties(device, RawPtr<CChar>.null, count, found) != .VK_SUCCESS {
+                return names
+            }
+
+            for i in 0..<Int(count.load()) {
+                names.append(fixedString(found.advanced(by: i)))
+            }
+        }
+
+        return names
+    }
+
+    static fn queueFamilies(_ api: VkInstanceDispatch, _ device: VkPhysicalDevice, _ surface: VkSurfaceKHR) -> QueueFamilyCandidate[>..] {
+        var families: QueueFamilyCandidate[>..] = []
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            api.vkGetPhysicalDeviceQueueFamilyProperties(device, count, RawPtr<VkQueueFamilyProperties>.null)
+            let found = arena.room(Int(count.load()), VkQueueFamilyProperties())
+            api.vkGetPhysicalDeviceQueueFamilyProperties(device, count, found)
+            let supported = arena.put(U32(0))
+            for i in 0..<Int(count.load()) {
+                let family = found.load(at: i)
+                var present = false
+                if !surface.raw.isNull {
+                    supported.store(0)
+                    present = api.vkGetPhysicalDeviceSurfaceSupportKHR(device, U32(i), surface, supported) == .VK_SUCCESS && supported.load() != 0
+                }
+
+                families.append(QueueFamilyCandidate(index: U32(i), flags: family.queueFlags, queueCount: family.queueCount, canPresent: present, timestampValidBits: family.timestampValidBits))
+            }
+        }
+
+        return families
+    }
+}
