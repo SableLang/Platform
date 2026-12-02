@@ -1,0 +1,1240 @@
+module RenderGraphTests
+
+// RenderGraph (Platform.Graphics.RenderGraph), from Vixen.Graphics.RenderGraph.Tests'
+// RenderGraphTests, RenderGraphLintTests and RenderGraphPropertyTests: what
+// the graph culls, which barriers it places, what it stores, what memory it
+// shares, what it refuses and what it warns about. Vixen's
+// RenderGraphException is RenderGraphError.Graph.
+//
+// The property tests drew their graphs with CsCheck's Gen.Sample; here they
+// are drawn from the same generator over a fixed run of seeds, so that a
+// failure names the seed that reproduces it.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Null.Testing
+import Platform.Graphics.RenderGraph
+import Sable.Math.Geometry
+
+final class Frame {
+    let device: NullDevice
+    let pool: TransientResourcePool
+    let graph: RenderGraph
+
+    init() {
+        device = NullDevice(NullDeviceOptions(record: true))
+        pool = TransientResourcePool(device)
+        graph = RenderGraph(device, pool: pool)
+    }
+
+    // A texture made on the device and imported, left in a state at the end
+    // of the frame.
+    fn imported(_ description: TextureDescription, exit: ResourceState) throws -> GraphTexture {
+        let texture = try device.createTexture(description)
+        let view = try device.createTextureView(texture)
+        return try graph.importTexture(texture, view: view, description, exit: exit)
+    }
+}
+
+fn target(_ name: String, _ size: Int = 256) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.ColourTarget, .Sampled], name: name)
+
+fn depth(_ name: String, _ size: Int = 256) -> TextureDescription => TextureDescription(format: .Depth32Float, width: size, height: size, usage: .DepthStencilTarget, name: name)
+
+fn barriers(_ list: TrackingCommandList, of texture: TextureHandle) -> ObservedBarrier[>..] {
+    var found: ObservedBarrier[>..] = []
+    for barrier in list.barriers where barrier.texture == texture {
+        found.append(barrier)
+    }
+
+    return found
+}
+
+// ── Culling ─────────────────────────────────────────────────────────────
+
+@test
+fn aPassNobodyNeedsIsCulled() throws {
+    let f = Frame()
+    let wasted = try f.graph.createTexture(target("wasted"))
+    var ran = false
+    try f.graph.addPass("wasteful") { pass in
+        try pass.writes(wasted, state: .ColourTarget)
+        pass.execute { _ in ran = true }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(!ran, "A pass with no consumer ran anyway.")
+    expect(f.graph.survivingPassCount == 0)
+}
+
+@test
+fn cullingPropagatesBackwardsThroughAChain() throws {
+    let f = Frame()
+    let first = try f.graph.createTexture(target("first"))
+    let second = try f.graph.createTexture(target("second"))
+    let third = try f.graph.createTexture(target("third"))
+    var ran: String[>..] = []
+    try f.graph.addPass("a") { pass in
+        try pass.writes(first, state: .ColourTarget)
+        pass.execute { _ in ran.append("a") }
+    }
+
+    try f.graph.addPass("b") { pass in
+        try pass.reads(first)
+        try pass.writes(second, state: .ColourTarget)
+        pass.execute { _ in ran.append("b") }
+    }
+
+    try f.graph.addPass("c") { pass in
+        try pass.reads(second)
+        try pass.writes(third, state: .ColourTarget)
+        pass.execute { _ in ran.append("c") }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(ran.isEmpty)
+    expect(f.graph.survivingPassCount == 0)
+}
+
+@test
+fn aPassWritingAnImportedResourceSurvives() throws {
+    let f = Frame()
+    let imported = try f.imported(target("backbuffer"), exit: .Present)
+    var ran = false
+    try f.graph.addPass("present") { pass in
+        try pass.colourAttachment(imported)
+        pass.execute { _ in ran = true }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(ran)
+    expect(f.graph.survivingPassCount == 1)
+}
+
+@test
+fn aSideEffectPassSurvivesWithNoConsumer() throws {
+    let f = Frame()
+    let scratch = try f.graph.createTexture(target("scratch"))
+    var ran = false
+    try f.graph.addPass("readback") { pass in
+        try pass.writes(scratch, state: .CopyDestination)
+        pass.sideEffect()
+        pass.execute { _ in ran = true }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(ran)
+}
+
+// Loading is reading, and culling has to see it that way: without the read
+// the clear is culled and the loading pass tests against undefined memory.
+@test
+fn aClearOnlyDepthPassSurvivesWhenALaterPassLoadsIt() throws {
+    let f = Frame()
+    let imported = try f.imported(target("backbuffer"), exit: .CopySource)
+    let depthTarget = try f.graph.createTexture(depth("depth"))
+    var ran: String[>..] = []
+    try f.graph.addPass("clear") { pass in
+        try pass.depthAttachment(depthTarget)
+        pass.execute { _ in ran.append("clear") }
+    }
+
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(imported)
+        try pass.depthAttachment(depthTarget, load: .Load)
+        pass.execute { _ in ran.append("draw") }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(ran == ["clear", "draw"])
+}
+
+@test
+fn aClearOnlyColourPassSurvivesWhenALaterPassLoadsIt() throws {
+    let f = Frame()
+    let imported = try f.imported(target("backbuffer"), exit: .CopySource)
+    let accumulation = try f.graph.createTexture(target("accumulation"))
+    var ran: String[>..] = []
+    try f.graph.addPass("base") { pass in
+        try pass.colourAttachment(accumulation)
+        pass.execute { _ in ran.append("base") }
+    }
+
+    try f.graph.addPass("accumulate") { pass in
+        try pass.colourAttachment(accumulation, load: .Load)
+        pass.execute { _ in ran.append("accumulate") }
+    }
+
+    try f.graph.addPass("resolve") { pass in
+        try pass.reads(accumulation)
+        try pass.colourAttachment(imported)
+        pass.execute { _ in ran.append("resolve") }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(ran == ["base", "accumulate", "resolve"])
+}
+
+@test
+fn loadingADepthTargetNothingWroteIsRefused() throws {
+    let f = Frame()
+    let depthTarget = try f.graph.createTexture(depth("depth"))
+    try f.graph.addPass("draw") { pass in
+        try pass.depthAttachment(depthTarget, load: .Load)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let refused = expectThrows(RenderGraphError.self) { try f.graph.execute(TrackingCommandList()) }
+    expect((refused?.message ?? "").contains("draw"))
+}
+
+@test
+fn aChainThatReachesTheOutputIsKeptWhole() throws {
+    let f = Frame()
+    let backbuffer = try f.imported(target("backbuffer"), exit: .Present)
+    let shadow = try f.graph.createTexture(depth("shadow"))
+    let lit = try f.graph.createTexture(target("lit"))
+    let unused = try f.graph.createTexture(target("unused"))
+    var ran: String[>..] = []
+    try f.graph.addPass("shadow") { pass in
+        try pass.depthAttachment(shadow)
+        pass.execute { _ in ran.append("shadow") }
+    }
+
+    try f.graph.addPass("dead") { pass in
+        try pass.writes(unused, state: .ColourTarget)
+        pass.execute { _ in ran.append("dead") }
+    }
+
+    try f.graph.addPass("lighting") { pass in
+        try pass.reads(shadow)
+        try pass.colourAttachment(lit)
+        pass.execute { _ in ran.append("lighting") }
+    }
+
+    try f.graph.addPass("blit") { pass in
+        try pass.reads(lit)
+        try pass.colourAttachment(backbuffer)
+        pass.execute { _ in ran.append("blit") }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(ran == ["shadow", "lighting", "blit"])
+}
+
+// ── Barriers ────────────────────────────────────────────────────────────
+
+@test
+fn aTransitionIsEmittedWhereTheUseChanges() throws {
+    let f = Frame()
+    let backbuffer = try f.imported(target("backbuffer"), exit: .Present)
+    let scene = try f.graph.createTexture(target("scene"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(scene)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("blit") { pass in
+        try pass.reads(scene)
+        try pass.colourAttachment(backbuffer)
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let sceneBarriers = barriers(list, of: try f.graph.texture(of: scene))
+    require(sceneBarriers.count == 2)
+    expect(sceneBarriers[0].before == .Undefined)
+    expect(sceneBarriers[0].after == .ColourTarget)
+    expect(sceneBarriers[1].before == .ColourTarget)
+    expect(sceneBarriers[1].after == .ShaderRead)
+}
+
+// Re-emitting a no-op transition costs a stall for nothing.
+@test
+fn anUnchangedStateIsNotTransitionedAgain() throws {
+    let f = Frame()
+    let scene = try f.graph.createTexture(target("scene"))
+    let a = try f.graph.createTexture(target("a"))
+    let b = try f.graph.createTexture(target("b"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(scene)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("read once") { pass in
+        try pass.reads(scene)
+        try pass.colourAttachment(a)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("read twice") { pass in
+        try pass.reads(scene)
+        try pass.colourAttachment(b)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    var reads = 0
+    for barrier in barriers(list, of: try f.graph.texture(of: scene)) where barrier.after == .ShaderRead {
+        reads += 1
+    }
+
+    expect(reads == 1)
+}
+
+// Equal states are exactly why "transition only when it changes" gets a
+// write after a write wrong.
+@test
+fn aWriteAfterWriteStillGetsABarrier() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(target("target"))
+    try f.graph.addPass("first") { pass in
+        try pass.colourAttachment(texture)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("second") { pass in
+        try pass.colourAttachment(texture, load: .Load)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    var writes: ObservedBarrier[>..] = []
+    for barrier in list.barriers where barrier.after == .ColourTarget {
+        writes.append(barrier)
+    }
+
+    require(writes.count == 2)
+    expect(writes[1].before == .ColourTarget)
+}
+
+@test
+fn anImportedResourceIsRestoredToItsExitState() throws {
+    let f = Frame()
+    let description = target("backbuffer")
+    let texture = try f.device.createTexture(description)
+    let view = try f.device.createTextureView(texture)
+    let backbuffer = try f.graph.importTexture(texture, view: view, description, exit: .Present)
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(backbuffer)
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    require(!list.barriers.isEmpty)
+    let last = list.barriers[list.barriers.count - 1]
+    expect(last.texture == texture)
+    expect(last.before == .ColourTarget)
+    expect(last.after == .Present)
+}
+
+@test
+fn aPassesTransitionsArriveInOneGroup() throws {
+    let f = Frame()
+    let a = try f.graph.createTexture(target("a"))
+    let b = try f.graph.createTexture(target("b"))
+    let c = try f.graph.createTexture(target("c"))
+    try f.graph.addPass("produce") { pass in
+        try pass.writes(a, state: .ColourTarget)
+        try pass.writes(b, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("consume") { pass in
+        try pass.reads(a)
+        try pass.reads(b)
+        try pass.colourAttachment(c)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    var inFirst = 0
+    var inSecond = 0
+    for barrier in list.barriers {
+        if barrier.group == 0 {
+            inFirst += 1
+        } else if barrier.group == 1 {
+            inSecond += 1
+        }
+    }
+
+    expect(list.barrierGroups == 2)
+    expect(inFirst == 2)
+    expect(inSecond == 3)
+}
+
+// ── Attachments ─────────────────────────────────────────────────────────
+
+// A target nothing reads afterwards never has to reach memory: on tiled
+// hardware, the difference between a bandwidth-bound frame and not.
+@test
+fn anAttachmentNothingReadsIsNotStored() throws {
+    let f = Frame()
+    let scene = try f.graph.createTexture(target("scene"))
+    let depthTarget = try f.graph.createTexture(depth("depth"))
+    let finalTarget = try f.graph.createTexture(target("final"))
+    try f.graph.addPass("scene") { pass in
+        try pass.colourAttachment(scene)
+        try pass.depthAttachment(depthTarget)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("tonemap") { pass in
+        try pass.reads(scene)
+        try pass.colourAttachment(finalTarget)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    require(list.passes.count == 2)
+    let scenePass = list.passes[0]
+    // Colour is read by the tonemap pass, so it has to survive.
+    expect(scenePass.colour[0].store == .Store)
+    // Depth is not read by anything. It never leaves the tile.
+    let depthAttachment = require(scenePass.depth)
+    expect(depthAttachment.depthStore == .DontCare)
+    // The final target is not read either; a caller who wants it kept says so.
+    expect(list.passes[1].colour[0].store == .DontCare)
+}
+
+@test
+fn anImportedAttachmentIsAlwaysStored() throws {
+    let f = Frame()
+    let backbuffer = try f.imported(target("backbuffer"), exit: .Present)
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(backbuffer)
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    expect(list.passes[0].colour[0].store == .Store)
+}
+
+@test
+fn anExplicitStoreActionIsHonoured() throws {
+    let f = Frame()
+    let scene = try f.graph.createTexture(target("scene"))
+    try f.graph.addPass("scene") { pass in
+        try pass.colourAttachment(scene, store: .Store)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    expect(list.passes[0].colour[0].store == .Store)
+}
+
+@test
+fn depthClearsToFarUnderReversedZ() throws {
+    let f = Frame()
+    let depthTarget = try f.graph.createTexture(depth("depth"))
+    try f.graph.addPass("depth only") { pass in
+        try pass.depthAttachment(depthTarget)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let attachment = require(list.passes[0].depth)
+    expect(attachment.clearDepth == 0)
+}
+
+@test
+fn thePassIsToldItsRenderArea() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(target("target", 640))
+    var area = Int2.zero
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(texture)
+        pass.sideEffect()
+        pass.execute { context in area = context.renderArea }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(area == Int2(640, 640))
+}
+
+// ── Aliasing ────────────────────────────────────────────────────────────
+
+// Two targets that never coexist cost one allocation between them.
+@test
+fn resourcesWhoseLifetimesDoNotOverlapShareMemory() throws {
+    let f = Frame()
+    let first = try f.graph.createTexture(target("gbuffer"))
+    let second = try f.graph.createTexture(target("postfx"))
+    let third = try f.graph.createTexture(target("output"))
+    try f.graph.addPass("a") { pass in
+        try pass.colourAttachment(first)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("b") { pass in
+        try pass.reads(first)
+        try pass.colourAttachment(second)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("c") { pass in
+        try pass.reads(second)
+        try pass.colourAttachment(third)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    // 'first' dies at pass b, so 'third', not needed until pass c, takes its memory.
+    expect(try f.graph.texture(of: first) == f.graph.texture(of: third))
+    expect(try f.graph.texture(of: first) != f.graph.texture(of: second))
+    expect(f.pool.count == 2)
+}
+
+// Memory being taken over is transitioned from Undefined, not from what its
+// last occupant left: stating the true state would ask the driver to keep
+// garbage.
+@test
+fn aResourceTakingOverAliasedMemoryDiscardsWhatWasThere() throws {
+    let f = Frame()
+    let first = try f.graph.createTexture(target("first"))
+    let second = try f.graph.createTexture(target("second"))
+    let third = try f.graph.createTexture(target("third"))
+    try f.graph.addPass("a") { pass in
+        try pass.colourAttachment(first)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("b") { pass in
+        try pass.reads(first)
+        try pass.colourAttachment(second)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("c") { pass in
+        try pass.reads(second)
+        try pass.colourAttachment(third)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let shared = try f.graph.texture(of: third)
+    expect(try f.graph.texture(of: first) == shared)
+    let onShared = barriers(list, of: shared)
+    require(!onShared.isEmpty)
+    let handover = onShared[onShared.count - 1]
+    expect(handover.before == .Undefined)
+    expect(handover.after == .ColourTarget)
+}
+
+@test
+fn resourcesThatCoexistNeverShareMemory() throws {
+    let f = Frame()
+    let a = try f.graph.createTexture(target("a"))
+    let b = try f.graph.createTexture(target("b"))
+    let c = try f.graph.createTexture(target("c"))
+    try f.graph.addPass("produce") { pass in
+        try pass.writes(a, state: .ColourTarget)
+        try pass.writes(b, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("consume") { pass in
+        try pass.reads(a)
+        try pass.reads(b)
+        try pass.colourAttachment(c)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(try f.graph.texture(of: a) != f.graph.texture(of: b))
+    expect(try f.graph.texture(of: a) != f.graph.texture(of: c))
+    expect(try f.graph.texture(of: b) != f.graph.texture(of: c))
+}
+
+// A graph that recreated its targets every frame would be a driver
+// allocation per target per frame.
+@test
+fn theSecondFrameReusesEveryResource() throws {
+    let f = Frame()
+    for _ in 0..<3 {
+        let texture = try f.graph.createTexture(target("target"))
+        try f.graph.addPass("draw") { pass in
+            try pass.colourAttachment(texture)
+            pass.sideEffect()
+            pass.execute { _ in }
+        }
+
+        try f.graph.execute(TrackingCommandList())
+        f.graph.reset()
+    }
+
+    expect(f.pool.count == 1)
+    expect(f.pool.reuses == 2)
+}
+
+@test
+fn aCulledPassesResourcesAreNeverAllocated() throws {
+    let f = Frame()
+    let wasted = try f.graph.createTexture(target("wasted"))
+    try f.graph.addPass("wasteful") { pass in
+        try pass.writes(wasted, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(f.pool.count == 0)
+}
+
+// ── Validation ──────────────────────────────────────────────────────────
+
+// Reading a transient nothing wrote reads last frame's memory, which looks
+// almost right.
+@test
+fn readingSomethingNobodyWroteIsRefused() throws {
+    let f = Frame()
+    let never = try f.graph.createTexture(target("never written"))
+    try f.graph.addPass("reader") { pass in
+        try pass.reads(never)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let thrown = expectThrows(RenderGraphError.self) { try f.graph.compile() }
+    expect((thrown?.message ?? "").contains("reader"))
+    expect((thrown?.message ?? "").contains("never written"))
+}
+
+@test
+fn aProducerDeclaredAfterItsConsumerDoesNotCount() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(target("late"))
+    try f.graph.addPass("consumer") { pass in
+        try pass.reads(texture)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("producer") { pass in
+        try pass.writes(texture, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    _ = expectThrows(RenderGraphError.self) { try f.graph.compile() }
+}
+
+// Vixen's message named SideEffect(); Sable's names sideEffect().
+@test
+fn aPassThatDeclaresNothingIsRefused() {
+    let f = Frame()
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("empty") { pass in
+            pass.execute { _ in }
+        }
+    }
+
+    expect((thrown?.message ?? "").contains("sideEffect"))
+}
+
+@test
+fn aPassWithNoWorkIsRefused() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(target("target"))
+    _ = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("no body") { pass in try pass.writes(texture, state: .ColourTarget) }
+    }
+}
+
+// The generation is what makes a handle from a previous frame a readable
+// error rather than a wrong picture. Vixen's message named Reset(); Sable's
+// names reset().
+@test
+fn aHandleFromBeforeAResetIsRefused() throws {
+    let f = Frame()
+    let stale = try f.graph.createTexture(target("stale"))
+    f.graph.reset()
+    let thrown = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("late") { pass in
+            try pass.reads(stale)
+            pass.execute { _ in }
+        }
+    }
+
+    expect((thrown?.message ?? "").contains("reset()"))
+}
+
+@test
+fn declaringIntoACompiledGraphIsRefused() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(target("target"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(texture)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.compile()
+    _ = expectThrows(RenderGraphError.self) { _ = try f.graph.createTexture(target("too late")) }
+}
+
+@test
+fn aHandleOfTheWrongKindIsRefused() throws {
+    let f = Frame()
+    let texture = try f.graph.createTexture(target("texture"))
+    _ = expectThrows(RenderGraphError.self) {
+        try f.graph.addPass("confused") { pass in
+            try pass.reads(GraphBuffer(index: texture.index, generation: texture.generation))
+            pass.execute { _ in }
+        }
+    }
+}
+
+// ── Diagnostics ─────────────────────────────────────────────────────────
+
+// "Why did my pass not run" is what the dump is opened to answer, so a
+// culled pass is drawn dashed rather than left out.
+@test
+fn theGraphvizDumpShowsCulledPassesAsWellAsLiveOnes() throws {
+    let f = Frame()
+    let kept = try f.graph.createTexture(target("kept"))
+    let dropped = try f.graph.createTexture(target("dropped"))
+    try f.graph.addPass("live") { pass in
+        try pass.colourAttachment(kept)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("culled") { pass in
+        try pass.writes(dropped, state: .ColourTarget)
+        pass.execute { _ in }
+    }
+
+    let dot = try f.graph.graphviz()
+    expect(dot.hasPrefix("digraph RenderGraph {"))
+    expect(dot.contains("label=\"live\""))
+    expect(dot.contains("label=\"culled\""))
+    expect(dot.contains("style=dashed"))
+    expect(dot.contains("label=\"kept\""))
+}
+
+@test
+fn theBarrierCountIsReported() throws {
+    let f = Frame()
+    let scene = try f.graph.createTexture(target("scene"))
+    let finalTarget = try f.graph.createTexture(target("final"))
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(scene)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("blit") { pass in
+        try pass.reads(scene)
+        try pass.colourAttachment(finalTarget)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    expect(list.barriers.count == f.graph.barrierCount)
+}
+
+// ── End to end ──────────────────────────────────────────────────────────
+
+// The graph drives a real backend, and the stream it produces is the one a
+// hand-written frame would have.
+@test
+fn theGraphDrivesTheNullBackend() throws {
+    let f = Frame()
+    let backbuffer = try f.imported(target("backbuffer"), exit: .Present)
+    let shadow = try f.graph.createTexture(depth("shadow"))
+    try f.graph.addPass("shadow") { pass in
+        try pass.depthAttachment(shadow)
+        pass.execute { context in context.commandList.draw(3) }
+    }
+
+    try f.graph.addPass("main") { pass in
+        try pass.reads(shadow, state: .DepthStencilRead)
+        try pass.colourAttachment(backbuffer, load: .Clear, clear: Vector4(0.1, 0.2, 0.3, 1))
+        pass.execute { context in context.commandList.draw(6) }
+    }
+
+    f.device.beginFrame()
+    let list = f.device.beginCommandList()
+    try f.graph.execute(list)
+    list.finish()
+    // The Null backend flushes into its recorder at submit.
+    f.device.graphicsQueue.submit([list])
+    list.dispose()
+    let log = try f.device.log()
+    try log.shouldContain(.BeginRenderPass, times: 2)
+    try log.shouldContain(.EndRenderPass, times: 2)
+    // Which draw belongs to which pass, not only that there were two.
+    _ = try log.shouldContainDraw(3).before(.EndRenderPass)
+    _ = try log.shouldContainDraw(6).after(.BeginRenderPass)
+    // The Null backend refuses a barrier inside a pass, so this passing at
+    // all is the assertion that every barrier is outside one.
+    expect(log.countOf(.Barrier) >= 3)
+    f.device.endFrame()
+}
+
+// ── Lint (RenderGraphLintTests) ─────────────────────────────────────────
+
+fn producerAndOverwriter(_ graph: RenderGraph) throws(RenderGraphError) {
+    let shared = try graph.createTexture(target("shared"))
+    try graph.addPass("producer") { pass in
+        try pass.colourAttachment(shared)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("overwriter") { pass in
+        try pass.colourAttachment(shared)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+}
+
+// A stored result cleared by the next pass before anything reads it is work
+// thrown away every frame. It draws, so it warns rather than throws.
+@test
+fn aDiscardedWriteIsWarnedAboutOnce() throws {
+    let f = Frame()
+    try producerAndOverwriter(f.graph)
+    try f.graph.compile()
+    require(f.graph.warnings.count == 1)
+    let warning = f.graph.warnings[0]
+    expect(warning.contains("VX2101"))
+    expect(warning.contains("producer"))
+    expect(warning.contains("overwriter"))
+    expect(warning.contains("shared"))
+}
+
+// A loaded attachment is a read-modify-write, which keeps the lint quiet on
+// every legitimate accumulation chain.
+@test
+fn aLoadedOverwriteIsNotAWarning() throws {
+    let f = Frame()
+    let shared = try f.graph.createTexture(target("shared"))
+    try f.graph.addPass("producer") { pass in
+        try pass.colourAttachment(shared)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("accumulator") { pass in
+        try pass.colourAttachment(shared, load: .Load)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.compile()
+    expect(f.graph.warnings.isEmpty)
+}
+
+@test
+fn aConsumedWriteMayBeCleared() throws {
+    let f = Frame()
+    let shared = try f.graph.createTexture(target("shared"))
+    let derived = try f.graph.createTexture(target("derived"))
+    try f.graph.addPass("producer") { pass in
+        try pass.colourAttachment(shared)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("reader") { pass in
+        try pass.reads(shared)
+        try pass.colourAttachment(derived)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("recycler") { pass in
+        try pass.colourAttachment(shared)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.compile()
+    expect(f.graph.warnings.isEmpty)
+}
+
+// The same finding across frames is one line, or the reader mutes it.
+@test
+fn aFindingIsReportedOnceAcrossRebuilds() throws {
+    let f = Frame()
+    for _ in 0..<3 {
+        f.graph.reset()
+        try producerAndOverwriter(f.graph)
+        try f.graph.compile()
+    }
+
+    expect(f.graph.warnings.count == 1)
+}
+
+// ── Properties (RenderGraphPropertyTests) ───────────────────────────────
+//
+// Random graphs, checked against the command stream the graph emitted
+// rather than against a second planner, which would agree with it for the
+// same reasons it was wrong.
+
+struct UseSpec {
+    let resource: Int
+    let state: ResourceState
+    let isWrite: Bool
+}
+
+struct PassSpec {
+    let name: String
+    let uses: UseSpec[>..]
+    let sideEffect: Bool
+}
+
+struct GraphSpec {
+    let seed: Int
+    let resourceCount: Int
+    let passes: PassSpec[>..]
+}
+
+// Vixen's xorshift, so that a seed reproduces a graph exactly.
+struct XorShift {
+    var state: Int
+
+    mutating fn next() -> Int {
+        state ^= (state << 13) & 0xFFFFFFFF
+        state ^= state >> 17
+        state ^= (state << 5) & 0xFFFFFFFF
+        return state
+    }
+}
+
+fn touches(_ uses: UseSpec[>..], _ resource: Int) -> Bool {
+    for use in uses where use.resource == resource {
+        return true
+    }
+
+    return false
+}
+
+// Legal by construction: a read only names what an earlier pass wrote, so
+// that the planner is exercised rather than the validator.
+fn build(_ resourceCount: Int, _ passCount: Int, _ seed: Int) -> GraphSpec {
+    let writeStates: ResourceState[>..] = [.ColourTarget, .ShaderWrite, .CopyDestination, .DepthStencilWrite]
+    let readStates: ResourceState[>..] = [.ShaderRead, .CopySource, .UniformRead, .VertexInput]
+    var random = XorShift(state: (seed & 0xFFFFFFFF) | 1)
+    var written: Bool[>..] = []
+    for _ in 0..<resourceCount {
+        written.append(false)
+    }
+
+    var passes: PassSpec[>..] = []
+    for index in 0..<passCount {
+        var uses: UseSpec[>..] = []
+        let writes = random.next() % 2 + 1
+        for _ in 0..<writes {
+            let resource = random.next() % resourceCount
+            if touches(uses, resource) {
+                continue
+            }
+
+            uses.append(UseSpec(resource: resource, state: writeStates[random.next() % writeStates.count], isWrite: true))
+            written[resource] = true
+        }
+
+        var available: Int[>..] = []
+        for resource in 0..<resourceCount where written[resource] && !touches(uses, resource) {
+            available.append(resource)
+        }
+
+        if !available.isEmpty {
+            let reads = random.next() % 2
+            for _ in 0..<reads {
+                let resource = available[random.next() % available.count]
+                if !touches(uses, resource) {
+                    uses.append(UseSpec(resource: resource, state: readStates[random.next() % readStates.count], isWrite: false))
+                }
+            }
+        }
+
+        // The last pass always has a side effect, so that the graph is not
+        // culled to nothing: legal, and boring to generate over and over.
+        passes.append(PassSpec(name: "p\(index)", uses: uses, sideEffect: index == passCount - 1))
+    }
+
+    return GraphSpec(seed: seed, resourceCount: resourceCount, passes: passes)
+}
+
+// The graphs the properties are checked over: two to six resources, one to
+// eight passes, from a fixed run of seeds.
+fn graphs(_ count: Int) -> GraphSpec[>..] {
+    var cases: GraphSpec[>..] = []
+    var random = XorShift(state: 0x2545F491)
+    for _ in 0..<count {
+        let resourceCount = random.next() % 5 + 2
+        let passCount = random.next() % 8 + 1
+        cases.append(build(resourceCount, passCount, random.next()))
+    }
+
+    return cases
+}
+
+let propertyCases = 2000
+
+// A pass as it ran: which, and how many barrier groups had been recorded
+// before it.
+struct Step {
+    let pass: Int
+    let groupsBefore: Int
+}
+
+final class Outcome {
+    let list = TrackingCommandList()
+    var steps: Step[>..] = []
+    var textures: [Int: TextureHandle] = [:]
+}
+
+fn run(_ spec: GraphSpec) throws(RenderGraphError) -> Outcome {
+    let device = NullDevice()
+    let pool = TransientResourcePool(device)
+    let graph = RenderGraph(device, pool: pool)
+    let outcome = Outcome()
+    var handles: GraphTexture[>..] = []
+    for index in 0..<spec.resourceCount {
+        handles.append(try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled, .Storage, .CopySource, .CopyDestination], name: "r\(index)")))
+    }
+
+    for index in 0..<spec.passes.count {
+        let declared = spec.passes[index]
+        try graph.addPass(declared.name) { builder in
+            for use in declared.uses {
+                if use.isWrite {
+                    try builder.writes(handles[use.resource], state: use.state)
+                } else {
+                    try builder.reads(handles[use.resource], state: use.state)
+                }
+            }
+
+            if declared.sideEffect {
+                builder.sideEffect()
+            }
+
+            builder.execute { _ in outcome.steps.append(Step(pass: index, groupsBefore: outcome.list.barrierGroups)) }
+        }
+    }
+
+    try graph.execute(outcome.list)
+    for index in 0..<spec.resourceCount {
+        let handle = try graph.texture(of: handles[index])
+        if handle.isValid {
+            outcome.textures[index] = handle
+        }
+    }
+
+    pool.dispose()
+    device.dispose()
+    return outcome
+}
+
+fn seesTheStateItAskedFor(_ spec: GraphSpec) throws(RenderGraphError) -> Bool {
+    let outcome = try run(spec)
+    let observed = outcome.list.barriers
+    var tracked: [TextureHandle: ResourceState] = [:]
+    var next = 0
+    for step in outcome.steps {
+        while next < observed.count && observed[next].group < step.groupsBefore {
+            let barrier = observed[next]
+            let before = tracked[barrier.texture] ?? .Undefined
+            // Undefined as the old state is always legal: it discards, which
+            // is what memory being taken over wants.
+            if barrier.before != .Undefined && before != barrier.before {
+                return false
+            }
+
+            tracked[barrier.texture] = barrier.after
+            next += 1
+        }
+
+        for use in spec.passes[step.pass].uses {
+            guard let texture = outcome.textures[use.resource] else {
+                return false
+            }
+
+            if (tracked[texture] ?? .Undefined) != use.state {
+                return false
+            }
+        }
+    }
+
+    return true
+}
+
+fn aliasesAreDisjoint(_ spec: GraphSpec) throws(RenderGraphError) -> Bool {
+    let outcome = try run(spec)
+    var first: Int[>..] = []
+    var last: Int[>..] = []
+    for _ in 0..<spec.resourceCount {
+        first.append(-1)
+        last.append(-1)
+    }
+
+    var step = 0
+    for ran in outcome.steps {
+        for use in spec.passes[ran.pass].uses {
+            if first[use.resource] < 0 {
+                first[use.resource] = step
+            }
+
+            last[use.resource] = step
+        }
+
+        step += 1
+    }
+
+    for left in 0..<spec.resourceCount {
+        for right in 0..<spec.resourceCount where left < right && first[left] >= 0 && first[right] >= 0 {
+            guard let leftTexture = outcome.textures[left], let rightTexture = outcome.textures[right] else {
+                continue
+            }
+
+            // Touching at a boundary is an overlap too: the pass that ends
+            // one is the pass that starts the other.
+            if leftTexture == rightTexture && last[left] >= first[right] && last[right] >= first[left] {
+                return false
+            }
+        }
+    }
+
+    return true
+}
+
+fn keepsWhatIsReachable(_ spec: GraphSpec) throws(RenderGraphError) -> Bool {
+    let outcome = try run(spec)
+    let count = spec.passes.count
+    var ran: Bool[>..] = []
+    var needed: Bool[>..] = []
+    for index in 0..<count {
+        ran.append(false)
+        needed.append(spec.passes[index].sideEffect)
+    }
+
+    for step in outcome.steps {
+        ran[step.pass] = true
+    }
+
+    // Independently: back from every side-effect pass, keeping whatever
+    // wrote something a kept pass reads.
+    var changed = true
+    while changed {
+        changed = false
+        var index = count - 1
+        while index >= 0 {
+            if !needed[index] {
+                for use in spec.passes[index].uses where use.isWrite && !needed[index] {
+                    var later = index + 1
+                    while later < count {
+                        if needed[later] {
+                            for other in spec.passes[later].uses where !other.isWrite && other.resource == use.resource {
+                                needed[index] = true
+                                changed = true
+                            }
+                        }
+
+                        later += 1
+                    }
+                }
+            }
+
+            index -= 1
+        }
+    }
+
+    return ran == needed
+}
+
+fn statesNoFalseBefore(_ spec: GraphSpec) throws(RenderGraphError) -> Bool {
+    let outcome = try run(spec)
+    var tracked: [TextureHandle: ResourceState] = [:]
+    for barrier in outcome.list.barriers {
+        // Undefined is the discard, legal from any state; anything else is a
+        // claim about the past, and a false one is undefined behaviour.
+        if barrier.before != .Undefined && (tracked[barrier.texture] ?? .Undefined) != barrier.before {
+            return false
+        }
+
+        tracked[barrier.texture] = barrier.after
+    }
+
+    return true
+}
+
+fn holdsForEvery(_ property: (GraphSpec) throws(RenderGraphError) -> Bool) throws {
+    for spec in graphs(propertyCases) {
+        if !(try property(spec)) {
+            expect(false, "fails for \(spec.resourceCount) resources, \(spec.passes.count) passes, seed \(spec.seed)")
+            return
+        }
+    }
+}
+
+@test
+fn everyPassSeesTheStateItAskedFor() throws {
+    try holdsForEvery(seesTheStateItAskedFor)
+}
+
+// An overlap here is memory corruption that produces a plausible picture.
+@test
+fn aliasedResourcesNeverOverlapInTime() throws {
+    try holdsForEvery(aliasesAreDisjoint)
+}
+
+@test
+fn cullingKeepsExactlyWhatIsReachableFromAnOutput() throws {
+    try holdsForEvery(keepsWhatIsReachable)
+}
+
+// A lying before is undefined behaviour on Vulkan and a wrong layout on D3D12.
+@test
+fn noBarrierMisstatesWhatItIsTransitioningFrom() throws {
+    try holdsForEvery(statesNoFalseBefore)
+}
+
+@test
+fn anImportedBufferIsLeftAsItsOwnerExpects() throws {
+    let device = NullDevice()
+    let graph = RenderGraph(device)
+    let description = BufferDescription(size: 64, usage: [.Storage, .Indirect], name: "arguments")
+    let buffer = try device.createBuffer(description)
+    let imported = try graph.importBuffer(buffer, description, entry: .IndirectArgument, exit: .IndirectArgument)
+    try graph.addPass("fill") { pass in
+        pass.kind = .Compute
+        try pass.writes(imported)
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try graph.execute(list)
+    expect(list.barriers[0].buffer == buffer && list.barriers[0].before == .IndirectArgument && list.barriers[0].after == .ShaderWrite)
+    expect(list.barriers[list.barriers.count - 1].after == .IndirectArgument)
+}
+
+@test
+fn aGraphicsErrorIsCarriedWhole() {
+    let error = RenderGraphError.Graphics(.Unsupported("no compute"))
+    expect(error.message == "no compute" && error.description() == "no compute")
+    expect(RenderGraphError.Graph("x").description() == "x")
+}

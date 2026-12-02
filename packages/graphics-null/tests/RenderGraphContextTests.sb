@@ -1,0 +1,278 @@
+module RenderGraphContextTests
+
+// RenderGraphContext and the graph's profiler scopes
+// (Platform.Graphics.RenderGraph), from Vixen.Graphics.RenderGraph.Tests'
+// RenderGraphScopeTests: each surviving pass opened under its own name in
+// the graph's GpuScopeSink, its barriers inside its scope, and a debug group
+// for each pass that has no render pass to be named by.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Null.Testing
+import Platform.Graphics.RenderGraph
+
+final class Frame {
+    let device: NullDevice
+    let pool: TransientResourcePool
+    let graph: RenderGraph
+
+    init() {
+        device = NullDevice(NullDeviceOptions(record: true))
+        pool = TransientResourcePool(device)
+        graph = RenderGraph(device, pool: pool)
+    }
+}
+
+// A sink that writes a marker at each open and close, so that the scopes
+// land on the same trace as the graph's barriers and passes.
+final class RecordingSink: GpuScopeSink {
+    var opened: String[>..] = []
+    var levels: Int[>..] = []
+    var depth: Int = 0
+
+    fn open(_ commands: any CommandList, _ name: String) -> Int? {
+        commands.insertDebugMarker("begin \(name)")
+        opened.append(name)
+        levels.append(depth)
+        depth += 1
+        return opened.count - 1
+    }
+
+    fn close(_ commands: any CommandList, _ token: Int?) {
+        guard let index = token else {
+            return
+        }
+
+        depth -= 1
+        commands.insertDebugMarker("close \(opened[index])")
+    }
+}
+
+fn target(_ name: String) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: name)
+
+@test
+fn everyPassIsScopedUnderItsOwnName() throws {
+    let f = Frame()
+    let sink = RecordingSink()
+    f.graph.profiler = sink
+    let albedo = try f.graph.createTexture(target("albedo"))
+    let lit = try f.graph.createTexture(target("lit"))
+    try f.graph.addPass("gbuffer") { pass in
+        try pass.colourAttachment(albedo)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("cull") { pass in
+        try pass.reads(albedo)
+        try pass.writes(lit)
+        pass.execute { _ in }
+    }
+
+    let backbuffer = try f.graph.createTexture(target("backbuffer"))
+    try f.graph.addPass("present") { pass in
+        try pass.reads(lit)
+        try pass.colourAttachment(backbuffer)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(sink.opened == ["gbuffer", "cull", "present"])
+    expect(sink.depth == 0)
+}
+
+@test
+fn aCulledPassIsNotScoped() throws {
+    let f = Frame()
+    let sink = RecordingSink()
+    f.graph.profiler = sink
+    let wasted = try f.graph.createTexture(target("wasted"))
+    let kept = try f.graph.createTexture(target("kept"))
+    try f.graph.addPass("wasteful") { pass in
+        try pass.colourAttachment(wasted)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("real") { pass in
+        try pass.colourAttachment(kept)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    expect(sink.opened == ["real"])
+}
+
+// A barrier's stall is GPU time the pass about to run caused, so it is
+// inside that pass's scope.
+@test
+fn aScopeContainsTheBarriersItsPassNeeded() throws {
+    let f = Frame()
+    let sink = RecordingSink()
+    f.graph.profiler = sink
+    let albedo = try f.graph.createTexture(target("albedo"))
+    let lit = try f.graph.createTexture(target("lit"))
+    try f.graph.addPass("gbuffer") { pass in
+        try pass.colourAttachment(albedo)
+        pass.execute { _ in }
+    }
+
+    // Reading what the first pass wrote as an attachment is a transition,
+    // so this pass has a barrier of its own.
+    try f.graph.addPass("lighting") { pass in
+        try pass.reads(albedo)
+        try pass.colourAttachment(lit)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    let trace = list.order
+    var opened = -1
+    var closed = -1
+    for index in 0..<trace.count {
+        if trace[index] == "mark begin lighting" && opened < 0 {
+            opened = index
+        }
+
+        if trace[index] == "mark close lighting" && closed < 0 {
+            closed = index
+        }
+    }
+
+    var barrier = -1
+    if opened >= 0 {
+        var index = opened + 1
+        while index < closed {
+            if trace[index].hasPrefix("barrier") {
+                barrier = index
+                break
+            }
+
+            index += 1
+        }
+    }
+
+    var readable = ""
+    for entry in trace {
+        readable += readable.isEmpty ? entry : " | \(entry)"
+    }
+
+    expect(opened >= 0 && closed > opened, readable)
+    expect(barrier > 0, "the pass's barrier fell outside its scope: \(readable)")
+}
+
+@test
+fn onlyPassesWithoutAttachmentsGetADebugGroup() throws {
+    let f = Frame()
+    let albedo = try f.graph.createTexture(target("albedo"))
+    let culled = try f.graph.createBuffer(BufferDescription(size: 1024, usage: .Storage, name: "visible"))
+    try f.graph.addPass("gpu cull") { pass in
+        try pass.writes(culled)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("gbuffer") { pass in
+        try pass.reads(culled)
+        try pass.colourAttachment(albedo)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    expect(list.groups == ["gpu cull"])
+    require(list.passes.count == 1)
+    expect(list.passes[0].name == "gbuffer")
+    // An unbalanced push is a capture whose tree never closes.
+    expect(list.openGroups == 0)
+}
+
+@test
+fn withNoSinkNothingIsRecordedButTheDebugGroups() throws {
+    let f = Frame()
+    let albedo = try f.graph.createTexture(target("albedo"))
+    let culled = try f.graph.createBuffer(BufferDescription(size: 1024, usage: .Storage, name: "visible"))
+    try f.graph.addPass("gpu cull") { pass in
+        try pass.writes(culled)
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("gbuffer") { pass in
+        try pass.reads(culled)
+        try pass.colourAttachment(albedo)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    expect(f.graph.profiler == none)
+    let list = f.device.beginCommandList()
+    f.device.beginFrame()
+    try f.graph.execute(list)
+    list.finish()
+    f.device.graphicsQueue.submit([list])
+    list.dispose()
+    let log = try f.device.log()
+    try log.shouldNotContain(.WriteTimestamp)
+    try log.shouldNotContain(.ResetQueries)
+    f.device.endFrame()
+}
+
+@test
+fn theGraphNestsItsPassesUnderWhateverTheHostHasOpen() throws {
+    let f = Frame()
+    let sink = RecordingSink()
+    f.graph.profiler = sink
+    let albedo = try f.graph.createTexture(target("albedo"))
+    try f.graph.addPass("gbuffer") { pass in
+        try pass.colourAttachment(albedo)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    let frame = sink.open(list, "frame")
+    try f.graph.execute(list)
+    sink.close(list, frame)
+    expect(sink.opened == ["frame", "gbuffer"])
+    expect(sink.levels == [0, 1])
+}
+
+@test
+fn aPassReachesTheObjectsItsResourcesCameToBe() throws {
+    let device = NullDevice()
+    let graph = RenderGraph(device)
+    let colour = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, name: "colour"))
+    let data = try graph.createBuffer(BufferDescription(size: 16, usage: .Storage, name: "data"))
+    var seen: (TextureHandle, TextureViewHandle, BufferHandle, Int?)? = none
+    try graph.addPass("touch") { pass in
+        try pass.writes(colour)
+        try pass.writes(data)
+        pass.sideEffect()
+        pass.execute { context in
+            let token = context.beginScope("no profiler")
+            context.endScope(token)
+            seen = (context.texture(colour), context.view(colour), context.buffer(data), token)
+        }
+    }
+
+    try graph.execute(TrackingCommandList())
+    let found = require(seen)
+    expect(found.0 == (try graph.texture(of: colour)) && found.1 == (try graph.view(of: colour)) && found.2 == (try graph.buffer(of: data)))
+    expect(found.3 == none)
+}
+
+@test(traps: "A buffer handle does not belong to this graph")
+fn aStaleHandleInsideAPassTraps() {
+    let graph = RenderGraph(NullDevice())
+    let data = try! graph.createBuffer(BufferDescription(size: 16, usage: .Storage))
+    try! graph.addPass("stale") { pass in
+        pass.sideEffect()
+        pass.execute { context in _ = context.buffer(GraphBuffer(index: 1, generation: 99)) }
+    }
+
+    _ = data
+    try! graph.execute(TrackingCommandList())
+}

@@ -1,0 +1,169 @@
+module PingPongTexturesTests
+
+// PingPongTextures (Platform.Graphics.RenderGraph), from
+// Vixen.Graphics.RenderGraph.Tests' PingPongTextureTests: two textures a
+// simulation steps between, imported each frame in the state the last one
+// left them. Vixen's Import is importInto; RenderGraphException is
+// RenderGraphError.Graph.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Null.Testing
+import Platform.Graphics.RenderGraph
+
+final class Frame {
+    let device: NullDevice
+    let pool: TransientResourcePool
+    let graph: RenderGraph
+
+    init() {
+        device = NullDevice(NullDeviceOptions(record: true))
+        pool = TransientResourcePool(device)
+        graph = RenderGraph(device, pool: pool)
+    }
+}
+
+fn field(_ name: String = "ripples") -> TextureDescription => TextureDescription(format: .Rgba16Float, width: 64, height: 64, usage: [.Storage, .Sampled, .ColourTarget], name: name)
+
+fn anyBarrier(_ list: TrackingCommandList, _ test: (ObservedBarrier) -> Bool) -> Bool {
+    for barrier in list.barriers where test(barrier) {
+        return true
+    }
+
+    return false
+}
+
+@test
+fn thePairIsTwoDistinctTextures() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, field())
+    expect(pingPong.readTexture != pingPong.writeTexture)
+    let pair = try pingPong.importInto(f.graph)
+    expect(pair.read != pair.write)
+    expect(f.graph.resourceCount == 2)
+    pingPong.dispose()
+}
+
+@test
+fn advancingMakesThisStepsWriteTheNextStepsRead() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, field())
+    let first = pingPong.writeTexture
+    let wasRead = pingPong.readTexture
+    pingPong.advance()
+    expect(pingPong.readTexture == first)
+    expect(pingPong.writeTexture == wasRead)
+    expect(pingPong.stepCount == 1)
+    pingPong.advance()
+    expect(pingPong.readTexture == wasRead)
+    expect(pingPong.writeTexture == first)
+    expect(pingPong.stepCount == 2)
+    pingPong.dispose()
+}
+
+@test
+fn theGraphIsToldAboutTheDependencyAcrossTheSwap() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, field())
+    // Step one: write the half that will be read next time.
+    let written = pingPong.writeTexture
+    let first = try pingPong.importInto(f.graph)
+    try f.graph.addPass("step one") { pass in
+        pass.kind = .Compute
+        try pass.writes(first.write)
+        pass.execute { _ in }
+    }
+
+    let recorded = TrackingCommandList()
+    try f.graph.execute(recorded)
+    // Written as a storage image, and handed back resting so the next frame
+    // knows where it is.
+    expect(anyBarrier(recorded) { $0.texture == written && $0.before == .Undefined && $0.after == .ShaderWrite })
+    expect(anyBarrier(recorded) { $0.texture == written && $0.before == .ShaderWrite && $0.after == PingPongTextures.restingState })
+
+    // Step two: read it.
+    f.graph.reset()
+    pingPong.advance()
+    expect(pingPong.readTexture == written)
+    let second = try pingPong.importInto(f.graph)
+    try f.graph.addPass("step two") { pass in
+        pass.kind = .Compute
+        try pass.reads(second.read)
+        try pass.writes(second.write)
+        pass.execute { _ in }
+    }
+
+    let again = TrackingCommandList()
+    try f.graph.execute(again)
+    // The claim is a negative one: an import that had not kept its state
+    // would enter as Undefined, which tells the driver the contents may be
+    // discarded — the whole ping-pong thrown away.
+    expect(!anyBarrier(again) { $0.texture == written && $0.before == .Undefined })
+    // And the read costs no barrier at all: it was resting in the state the
+    // read wants. The half written this time shows the tracking is doing
+    // something rather than the texture being absent.
+    expect(!anyBarrier(again) { $0.texture == written })
+    let writing = pingPong.writeTexture
+    expect(anyBarrier(again) { $0.texture == writing && $0.before == PingPongTextures.restingState && $0.after == .ShaderWrite })
+    pingPong.dispose()
+}
+
+@test
+fn aFreshPairHasNoHistoryUntilSomethingWritesIt() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, field())
+    expect(!pingPong.hasHistory)
+    expect(pingPong.stepCount == 0)
+    pingPong.advance()
+    expect(pingPong.hasHistory)
+    pingPong.dispose()
+}
+
+@test
+fn clearingPrimesBothHalvesAndIsNotCulled() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, field())
+    try pingPong.clear(in: f.graph)
+    expect(pingPong.hasHistory)
+    expect(f.graph.passCount == 2)
+    let recorded = TrackingCommandList()
+    try f.graph.execute(recorded)
+    expect(f.graph.survivingPassCount == 2)
+    expect(recorded.passes.count == 2)
+    for pass in recorded.passes {
+        require(pass.colour.count == 1)
+        expect(pass.colour[0].load == .Clear)
+    }
+
+    pingPong.dispose()
+}
+
+@test
+fn clearingAStorageOnlyPairSaysWhyItCannot() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, TextureDescription(format: .Rgba16Float, width: 64, height: 64, usage: [.Storage, .Sampled], name: "storage only"))
+    let thrown = expectThrows(RenderGraphError.self) { try pingPong.clear(in: f.graph) }
+    expect((thrown?.message ?? "").contains("ColourTarget"))
+    expect(!pingPong.hasHistory)
+    pingPong.dispose()
+}
+
+// The untouched half is still put in its resting state, which makes the
+// next frame's entry state a fact rather than an assumption.
+@test
+fn bothHalvesAreImportedEvenWhenOnlyOneIsUsed() throws {
+    let f = Frame()
+    let pingPong = try PingPongTextures(f.device, field())
+    let pair = try pingPong.importInto(f.graph)
+    try f.graph.addPass("write only") { pass in
+        try pass.writes(pair.write)
+        pass.execute { _ in }
+    }
+
+    let recorded = TrackingCommandList()
+    try f.graph.execute(recorded)
+    let resting = pingPong.readTexture
+    expect(anyBarrier(recorded) { $0.texture == resting && $0.after == PingPongTextures.restingState })
+    pingPong.dispose()
+}
