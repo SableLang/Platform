@@ -1,0 +1,125 @@
+module VulkanXrImageImporterTests
+
+// VulkanXrImageImporter (Platform.Graphics.Vulkan), from Vixen.Xr.OpenXR's
+// VulkanXrImageImporter: an image the device did not make, as an XR
+// runtime's is, is adopted, cleared through a render pass and read back,
+// and given back without being destroyed — the test destroys it, and the
+// validation layer would say so had the device done it first. No runtime is
+// needed: the image is made here, through the device's own functions.
+
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Xr
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+import Vulkan
+
+let side: Int = 8
+
+// An image as a runtime would allocate one: made and bound outside the
+// device's tables, so destroying its handle cannot reach it.
+fn foreignImage(_ device: VulkanDevice) throws -> (image: VkImage, memory: VulkanAllocation) {
+    let info = VkImageCreateInfo(imageType: .VK_IMAGE_TYPE_2D, format: .VK_FORMAT_R8G8B8A8_UNORM, extent: VkExtent3D(width: U32(side), height: U32(side), depth: 1), mipLevels: 1, arrayLayers: 1,
+        samples: .VK_SAMPLE_COUNT_1_BIT, tiling: .VK_IMAGE_TILING_OPTIMAL, usage: [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_SRC_BIT], sharingMode: .VK_SHARING_MODE_EXCLUSIVE,
+        initialLayout: .VK_IMAGE_LAYOUT_UNDEFINED)
+    unsafe {
+        let infoPointer = RawPtr<VkImageCreateInfo>.allocate(count: 1)
+        let written = RawPtr<VkImage>.allocate(count: 1)
+        let requirements = RawPtr<VkMemoryRequirements>.allocate(count: 1)
+        defer {
+            infoPointer.deallocate()
+            written.deallocate()
+            requirements.deallocate()
+        }
+
+        infoPointer.initialize(to: info)
+        written.initialize(to: VkImage.null)
+        requirements.initialize(to: VkMemoryRequirements())
+        expect(device.api.vkCreateImage(device.handle, infoPointer, RawPtr<VkAllocationCallbacks>.null, written) == .VK_SUCCESS)
+        let image = written.load()
+        device.api.vkGetImageMemoryRequirements(device.handle, image, requirements)
+        let memory = try device.allocator.allocate(requirements.load(), access: .DeviceLocal, linear: false)
+        expect(device.api.vkBindImageMemory(device.handle, image, memory.memory, U64(memory.offset)) == .VK_SUCCESS)
+        return (image: image, memory: memory)
+    }
+}
+
+@test
+fn anAdoptedImageIsRenderedIntoAndLeftToItsOwner() throws {
+    try VulkanTestDevice.run { device in
+        let (image, memory) = try foreignImage(device)
+        let importer: any XrImageImporter = VulkanXrImageImporter(device)
+        let texture = try importer.adopt(image.raw.address, TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "runtime's image"))
+        let view = try importer.createView(texture)
+        let readback = try device.createBuffer(BufferDescription(size: side * side * 4, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "clear an eye")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(1, 0.5, 0, 1))], name: "eye"))
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColourTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var pixels = U8[>..](repeating: 0, count: side * side * 4)
+        try device.read(readback, offset: 0, into: &pixels)
+        expect(pixels[0] == 255 && pixels[1] >= 127 && pixels[1] <= 128 && pixels[2] == 0 && pixels[3] == 255)
+        expect(pixels[(side * side - 1) * 4] == 255)
+        importer.release(view)
+        importer.release(texture)
+        device.destroy(readback)
+        device.waitIdle()
+
+        // Still the runtime's: destroying it here is the first destruction,
+        // which the validation layer checks.
+        unsafe {
+            device.api.vkDestroyImage(device.handle, image, RawPtr<VkAllocationCallbacks>.null)
+        }
+
+        device.allocator.free(memory)
+    }
+}
+
+@test
+fn aNullImageIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        let importer = VulkanXrImageImporter(device)
+        expect(importer.device === device)
+        var refused = ""
+        do {
+            _ = try importer.adopt(0, TextureDescription(format: .Rgba8UNormSrgb, width: 4, height: 4, usage: .ColourTarget, name: "eye"))
+        } catch {
+            refused = error.message
+        }
+
+        expect(refused == "The XR runtime gave a null image for 'eye'.", refused)
+    }
+}
+
+@test
+fn eachImageOfASwapchainIsATextureOfItsOwn() throws {
+    try VulkanTestDevice.run { device in
+        let first = try foreignImage(device)
+        let second = try foreignImage(device)
+        let importer = VulkanXrImageImporter(device)
+        let description = TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: .ColourTarget, name: "eye")
+        let a = try importer.adopt(first.image.raw.address, description)
+        let b = try importer.adopt(second.image.raw.address, description)
+        expect(a != b && a.isValid && b.isValid)
+        let before = device.liveResourceCount
+        importer.release(a)
+        importer.release(b)
+        expect(device.liveResourceCount == before - 2)
+        unsafe {
+            device.api.vkDestroyImage(device.handle, first.image, RawPtr<VkAllocationCallbacks>.null)
+            device.api.vkDestroyImage(device.handle, second.image, RawPtr<VkAllocationCallbacks>.null)
+        }
+
+        device.allocator.free(first.memory)
+        device.allocator.free(second.memory)
+    }
+}
