@@ -1,0 +1,357 @@
+module Platform.Web
+
+import Sable.Math.Geometry
+import Sable.Time
+import Platform
+
+/// A browser tab, as the platform.
+///
+/// **Like the phones, its loop is driven from outside.** A WebAssembly main
+/// that never returned would starve the browser's event loop, so a frame is
+/// a `requestAnimationFrame` callback (`frameLoop`), and `pumpEvents` drains
+/// what the DOM's listeners already queued, as a phone's platform drains
+/// what its callbacks queued.
+///
+/// **Input arrives as one buffer a pump.** The listeners in
+/// `platform-web.js` write fixed-width records (`WebEventRecord`) into a
+/// ring, and a pump copies the ring across in one call rather than paying a
+/// call into the program for every mouse move. Turning the records into
+/// `PlatformEvent`s, the fingers' bookkeeping included, happens here, where
+/// it is tested.
+///
+/// **What a page may not do is absent, not faked.** One canvas, no
+/// `MultiWindow`; a page is not told where it is or what screens there are,
+/// so no `WindowPositioning` or `DisplayEnumeration`; a browser's pickers
+/// return handles and its message box stops the thread, so no
+/// `NativeDialogs`. Each is a capability a caller asks about.
+///
+/// Every call to the page goes through a `WebHost`. In a browser it is the
+/// JavaScript module's; in a test, `Platform.Web.Testing`'s `FakeWebHost`.
+///
+/// ```sable
+/// // The platform over the page's JavaScript, with its window's canvas adopted
+/// // from the page's own `<canvas id="game">`.
+/// fn start(on host: any WebHost) -> WebPlatform {
+///     let platform = WebPlatform(host, WebPlatformOptions(canvasSelector: "#game"))
+///     _ = platform.createWindow(WindowOptions(title: "Game", isVisible: true))
+///     return platform
+/// }
+/// ```
+public final class WebPlatform: Platform {
+    /// Records one drain asks for: a frame's input, with room. A drain that
+    /// comes back full is repeated, so this is a batch, not a limit.
+    public static let drainBatch: Int = 512
+
+    let host: any WebHost
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let clock: WebClock
+    let touches: TouchTracker = TouchTracker()
+    let webLifecycle: MobileLifecycle
+    let selector: String?
+    var drained: F64[>..] = F64[>..](repeating: 0, count: WebPlatform.drainBatch * WebEventRecord.stride)
+    var current: WebWindow? = none
+    var storedScheme: SystemColorScheme
+    var disposed: Bool = false
+
+    /// The input source, as its own type.
+    public let webInput: WebInputSource
+
+    /// The screen.
+    public let displays: any Displays
+
+    /// The clipboard: what the last paste brought.
+    public let clipboard: any Clipboard
+
+    /// No dialogs.
+    public let dialogs: any NativeDialogs = WebDialogs()
+
+    /// Where the engine mounts the page's files.
+    public let fileSystem: any FileSystemHost = WebFileSystemHost()
+
+    /// The battery, where the browser says.
+    public let power: any PowerInfo
+
+    /// Text and the IME.
+    public let textInput: any TextInput
+
+    /// The files dropped since the last pump, in their events' order: their
+    /// names, since a browser gives a dropped file no path (a `DropFile`'s
+    /// text is the name too). Emptied by the next pump.
+    public private(set) var droppedFiles: String[] = []
+
+    /// The platform over a page: attaches the page's listeners and takes its
+    /// colour scheme, and is in the foreground.
+    public init(_ host: any WebHost, _ options: WebPlatformOptions = WebPlatformOptions()) {
+        self.host = host
+        let origin = options.clockOrigin ?? Instant.now()
+        let pageClock = WebClock(host: host, origin: origin)
+        clock = pageClock
+        selector = options.canvasSelector
+        webLifecycle = MobileLifecycle(events: events, clock: { () -> Instant in pageClock.now })
+        webInput = WebInputSource(host: host)
+        displays = WebDisplays(host: host)
+        clipboard = WebClipboard(host: host)
+        power = WebPowerInfo(host: host)
+        textInput = WebTextInput(host: host)
+        host.initialise()
+        webLifecycle.enterForeground()
+        storedScheme = WebPlatform.scheme(host.colorScheme)
+    }
+
+    /// "Web (browser)".
+    public var name: String => "Web (browser)"
+
+    /// Windowing, the cursor, the clipboard, text input, game controllers,
+    /// haptics, power, suspension, and drops.
+    public var capabilities: PlatformCapabilities => [.Windowing, .Cursor, .Clipboard, .TextInput, .GameControllers, .Haptics, .PowerInfo, .Suspension, .DragAndDrop]
+
+    /// The canvas's window, if one was made and is open (or closed since
+    /// the last pump).
+    public var windows: (any Window)[] {
+        get {
+            if let window = current {
+                return [window]
+            }
+
+            return []
+        }
+    }
+
+    /// What the page's media queries say the user prefers, as of the last
+    /// pump. Polled each pump (two cached `matchMedia` reads), and a change
+    /// queues `SystemColorSchemeChanged` in that pump's events.
+    public var colorScheme: SystemColorScheme => storedScheme
+
+    /// Unknown: the media queries would answer (`prefers-reduced-motion`,
+    /// `forced-colors`) and are not asked yet; saying "off" would be making
+    /// a preference up.
+    public var accessibility: SystemAccessibility => SystemAccessibility.unknown
+
+    /// Unknown: a page is not told the system's accent.
+    public var accent: SystemAccent => SystemAccent.unknown
+
+    /// The lifecycle the page's visibility drives.
+    public var lifecycle: any Lifecycle => webLifecycle
+
+    /// The input source.
+    public var input: any InputSource => webInput
+
+    /// The selector the window's canvas is adopted from, or none to make one.
+    public var canvasSelector: String? => selector
+
+    /// How many events the page refused since it loaded because its ring was
+    /// full: input lost, which only a frame of seconds (a debugger's pause)
+    /// can cause.
+    public var droppedEventCount: Int => host.droppedEvents
+
+    /// A frame loop on this platform's clock.
+    public fn frameLoop() -> WebFrameLoop {
+        return WebFrameLoop(host: host, clock: clock)
+    }
+
+    /// Makes the window: adopts the canvas the options' selector names, or
+    /// makes one. A tab has one canvas, so asking for a second while the
+    /// first is open is a mistake, as is a selector that names no canvas.
+    public fn createWindow(_ options: WindowOptions) -> any Window {
+        checkUsable()
+        if let existing = current {
+            precondition(existing.isClosed, "a browser tab has one canvas; this platform has no MultiWindow, which is the question to ask first")
+        }
+
+        let canvas = host.createCanvas(selector: selector)
+        precondition(canvas != 0, selector == none ? "the page has no body to put a canvas in" : "'\(selector!)' names no canvas in the page")
+        let window = WebWindow(host: host, canvas: canvas, events: events, clock: clock, options: options)
+        current = window
+        return window
+    }
+
+    /// The window of an id, closed or not, until the pump after it closed.
+    public fn window(id: U32) -> (any Window)? {
+        if let window = current {
+            if window.id == id {
+                return window
+            }
+        }
+
+        return none
+    }
+
+    /// Drains the page's ring and turns it into events, polls the pads and
+    /// the colour scheme, and folds what was delivered into the input
+    /// source.
+    public fn pumpEvents() -> PlatformEvent[] {
+        checkUsable()
+        if let window = current {
+            if window.isClosed {
+                current = none
+            }
+        }
+
+        // Last pump's files, let go before this pump's are taken: a file
+        // held past the frame that was told of it is one nobody will read.
+        host.clearDroppedFiles(droppedFiles.count)
+        droppedFiles = []
+        var taken = 0
+        repeat {
+            taken = host.drainEvents(into: &drained)
+            for index in 0..<taken {
+                let at = index * WebEventRecord.stride
+                translate(WebEventRecord(drained[at..<(at + WebEventRecord.stride)]))
+            }
+        } while taken == WebPlatform.drainBatch
+
+        takeDroppedFiles()
+        webInput.pollGamepads(events, at: clock.now)
+
+        // Before the drain, so that a change is in this pump's events.
+        let scheme = WebPlatform.scheme(host.colorScheme)
+        if scheme != storedScheme {
+            storedScheme = scheme
+            _ = events.post(PlatformEvent.application(.SystemColorSchemeChanged, at: clock.now))
+        }
+
+        let delivered = events.drain()
+        for event in delivered {
+            webInput.observe(event)
+        }
+
+        return delivered
+    }
+
+    /// Opens a URL in a new tab, `noopener`, so the page opened cannot
+    /// reach back into this one. False where the pop-up blocker refused,
+    /// which outside a user's gesture is the usual answer.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        checkUsable()
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        return host.openUrl(url)
+    }
+
+    /// Queues an event, as the page would: false where the queue was full.
+    @discardable
+    public fn post(_ event: PlatformEvent) -> Bool {
+        return events.post(event)
+    }
+
+    /// Stops the lifecycle, forgets what is held and closes the window.
+    /// Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        webLifecycle.stopping()
+        webInput.clear()
+        if let window = current {
+            window.dispose()
+        }
+
+        current = none
+        events.clear()
+    }
+
+    fn takeDroppedFiles() {
+        let count = host.droppedFileCount
+        if count == 0 {
+            return
+        }
+
+        var names: String[>..] = []
+        for index in 0..<count {
+            names.append(host.droppedFileName(index))
+        }
+
+        droppedFiles = names as String[]
+    }
+
+    fn translate(_ record: WebEventRecord) {
+        let at = clock.instant(record.milliseconds)
+        let window = record.windowId
+        match record.kind {
+            case 200 => {
+                // Hidden is the background and suspended: a hidden tab is
+                // not drawn, its frames stop, and the browser may discard
+                // it without another word.
+                webLifecycle.enterBackground()
+                webLifecycle.suspend()
+            }
+            case 201 => { webLifecycle.enterForeground() }
+            case 202 => { webLifecycle.stopping() }
+            case 203 => { webLifecycle.reportMemoryPressure(record.value >= 2 ? .Critical : .Warning) }
+            case 20, 21 => {
+                // A key the table does not name is dropped, not posted as
+                // Unknown: an unknown press with no release is worse for
+                // whatever tracks keys than one that never came.
+                if record.key != .Unknown {
+                    post(PlatformEvent.keyboard(record.kind == 20 ? .KeyDown : .KeyUp, window: window, at: at, key: record.key, modifiers: record.modifiers, isRepeat: record.isRepeat))
+                }
+            }
+            case 22 => { post(PlatformEvent.textInput(window: window, at: at, text: host.takeString(record.stringHandle))) }
+            case 23 => { post(PlatformEvent.textEditing(window: window, at: at, text: host.takeString(record.stringHandle), selectionStart: record.code, selectionLength: record.device)) }
+            case 30 => { post(PlatformEvent.mouseMoved(window: window, at: at, position: record.first, delta: record.second, modifiers: record.modifiers)) }
+            case 31, 32 => {
+                if record.mouseButton != .None {
+                    post(PlatformEvent.mouseButton(record.kind == 31 ? .MouseButtonDown : .MouseButtonUp, window: window, at: at, button: record.mouseButton, position: record.first, clickCount: record.clickCount, modifiers: record.modifiers))
+                }
+            }
+            case 33 => { post(PlatformEvent.mouseWheel(window: window, at: at, position: record.first, delta: record.second, modifiers: record.modifiers, notched: record.code != 0)) }
+            case 40 => {
+                if let finger = touches.begin(record.touchIdentifier, at: record.first) {
+                    post(PlatformEvent.touch(.TouchDown, window: window, at: at, finger: finger, position: record.first, pressure: record.value))
+                }
+            }
+            case 41 => {
+                if let moved = touches.move(record.touchIdentifier, to: record.first) {
+                    post(PlatformEvent.touch(.TouchMoved, window: window, at: at, finger: moved.finger, position: record.first, delta: moved.delta, pressure: record.value))
+                }
+            }
+            case 42 => {
+                if let finger = touches.end(record.touchIdentifier) {
+                    post(PlatformEvent.touch(.TouchUp, window: window, at: at, finger: finger, position: record.first, pressure: record.value))
+                }
+            }
+            case 4 => {
+                let client = record.first
+                let pixels = record.second
+                post(PlatformEvent.windowResized(window: window, at: at, size: Int2(I32(client.x), I32(client.y)), pixelSize: Int2(I32(pixels.x), I32(pixels.y))))
+            }
+            case 11 => { post(PlatformEvent.windowDpiChanged(window: window, at: at, scale: record.value)) }
+            case 6 => {
+                // Every finger first: a touch the page lost the focus in
+                // never gets its touchend, and an application never told a
+                // finger lifted keeps dragging what it was dragging.
+                for finger in touches.clear() {
+                    post(PlatformEvent.touch(.TouchUp, window: window, at: at, finger: finger, position: Vector2.zero))
+                }
+
+                post(PlatformEvent.window(.WindowFocusLost, window: window, at: at))
+            }
+            case 80, 81 => { post(PlatformEvent.drop(record.kind == 80 ? .DropFile : .DropText, window: window, at: at, text: host.takeString(record.stringHandle), position: record.first)) }
+            case 82, 83 => {
+                // The brackets round a group carry a position and no text.
+                post(PlatformEvent.drop(record.kind == 82 ? .DropBegin : .DropComplete, window: window, at: at, text: "", position: record.first))
+            }
+            case 60 => { post(PlatformEvent.application(.DisplaysChanged, at: at)) }
+            case 1, 2, 5, 10, 12, 13 => {
+                // Shown, hidden, focus gained, close asked, mouse in and out:
+                // who, and nothing else.
+                post(PlatformEvent.window(U8(record.kind) as PlatformEventKind, window: window, at: at))
+            }
+            case _ => { }
+        }
+    }
+
+    static fn scheme(_ value: Int) -> SystemColorScheme {
+        return match value {
+            case 1 => .Light
+            case 2 => .Dark
+            case _ => .Unknown
+        }
+    }
+
+    fn checkUsable() {
+        precondition(!disposed, "the platform has been disposed")
+    }
+}

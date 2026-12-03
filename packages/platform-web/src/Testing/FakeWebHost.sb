@@ -1,0 +1,656 @@
+module Platform.Web.Testing
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Time
+import Platform
+import Platform.Web
+
+/// The JavaScript side, faked: a page with a body, one screen, a clock that
+/// moves only when a test moves it, and a ring a test queues records into.
+///
+/// It answers as `platform-web.js` does where that is arithmetic (a new
+/// canvas is 800 by 600 CSS pixels at a ratio of 2 and queues its size; a
+/// string is held under a handle until taken; a drain keeps what did not
+/// fit), keeps what it was told (the title, each canvas's cursor, what the
+/// clipboard was given), and lets a test say what the browser would have
+/// said (a key, a click, a touch, a pad, a paste, the battery, a frame).
+///
+/// ```sable
+/// let host = FakeWebHost()
+/// let platform = WebPlatform(host, WebPlatformOptions(clockOrigin: Instant.origin))
+/// let window = platform.createWindow(WindowOptions())
+/// host.mouseButton(.MouseButtonDown, canvas: Int(window.id), button: .Primary, at: Vector2(5, 6))
+/// let events = platform.pumpEvents()
+/// assert(events.last!.mouseButton == .Primary && events.last!.position == Vector2(5, 6))
+/// ```
+public final class FakeWebHost: WebHost {
+    var queued: F64[>..] = []
+    var strings: [Int: String] = [:]
+    var nextString: Int = 1
+    var nextCanvas: Int = 1
+    var canvases: [Int: FakeCanvas] = [:]
+    var pads: F64[]?[>..] = F64[]?[>..](repeating: none, count: 4)
+    var padNames: [Int: String] = [:]
+    var frameCallback: ((F64) -> Void)? = none
+    var held: String[>..] = []
+
+    /// A page with nothing in it yet.
+    public init() { }
+
+    // What the page is: set by a test.
+
+    /// `performance.now()`: moved only by a test, and by `frame(at:)`.
+    public var milliseconds: F64 = 0
+
+    /// The colour scheme's number: 2 dark, 1 light, 0 neither.
+    public var colorScheme: Int = 0
+
+    /// `devicePixelRatio`.
+    public var pixelRatio: F64 = 2
+
+    /// The size a canvas is laid out at when made.
+    public var layoutSize: Int2 = Int2(800, 600)
+
+    /// The selectors that name a canvas in the page; any other names
+    /// nothing.
+    public var pageCanvases: String[] = ["#view"]
+
+    /// Whether the page has a body to put a canvas in.
+    public var hasBody: Bool = true
+
+    /// The screen.
+    public var screenSize: Int2 = Int2(1920, 1080)
+
+    /// The screen less the system's bars.
+    public var screenAvailableSize: Int2 = Int2(1920, 1040)
+
+    /// Whether the screen is HDR.
+    public var isHdr: Bool = false
+
+    /// The measured refresh rate, while a loop runs.
+    public var measuredRate: F64 = 0
+
+    /// Whether the browser puts a keyboard on screen.
+    public var hasOnScreenKeyboard: Bool = false
+
+    /// What an on-screen keyboard covers, if anything.
+    public var onScreenKeyboardArea: RectF? = none
+
+    /// Whether the pads can rumble.
+    public var padsRumble: Bool = false
+
+    /// Whether the pop-up blocker lets a URL open.
+    public var opensUrls: Bool = true
+
+    /// Whether the browser can write the clipboard.
+    public var writesClipboard: Bool = true
+
+    /// The events refused for a full ring.
+    public var droppedEvents: Int = 0
+
+    // What the platform did: kept for a test to read.
+
+    /// How many times `initialise` was called.
+    public private(set) var initialiseCount: Int = 0
+
+    /// The document's title.
+    public private(set) var title: String = ""
+
+    /// The URLs asked to open.
+    public private(set) var opened: String[] = []
+
+    /// The area the text field was put over.
+    public private(set) var candidateArea: RectF = RectF.zero
+
+    /// The canvas the text field is over, or 0.
+    public private(set) var textInputCanvas: Int = 0
+
+    /// How many rumbles were asked for.
+    public private(set) var rumbleCount: Int = 0
+
+    /// The last rumble asked for.
+    public private(set) var lastRumble: (port: Int, low: F64, high: F64, milliseconds: F64)? = none
+
+    /// The ports whose rumble was stopped.
+    public private(set) var stoppedRumbles: Int[] = []
+
+    /// How many `drainEvents` calls were made.
+    public private(set) var drainCount: Int = 0
+
+    /// The canvas holding the pointer, or 0.
+    public private(set) var pointerLockCanvas: Int = 0
+
+    /// The canvas filling the screen, or 0.
+    public private(set) var fullscreenCanvas: Int = 0
+
+    /// Whether a full screen request is granted at once (as in a user's
+    /// gesture), or left asked (as anywhere else).
+    public var grantsGestures: Bool = true
+
+    // The clipboard: what the last paste brought.
+
+    /// The pasted text.
+    public private(set) var clipboardText: String = ""
+
+    /// The pasted image's size.
+    public private(set) var clipboardImageSize: Int2 = Int2.zero
+
+    var clipboardPixels: U8[] = []
+    var clipboardFormats: [String: String] = [:]
+
+    // The battery.
+
+    /// Whether the browser says anything of a battery.
+    public private(set) var hasBattery: Bool = false
+
+    /// The battery's charge, or -1.
+    public private(set) var batteryLevel: F64 = -1
+
+    /// Whether it charges.
+    public private(set) var isBatteryCharging: Bool = false
+
+    /// Seconds left, or -1.
+    public private(set) var batteryDischargingTime: F64 = -1
+
+    // The dropped files.
+
+    /// How many dropped files are held.
+    public var droppedFileCount: Int => held.count
+
+    // WebHost.
+
+    /// Counts the call.
+    public fn initialise() {
+        initialiseCount += 1
+    }
+
+    /// Copies whole records out, oldest first, and keeps the rest.
+    public fn drainEvents(into destination: inout F64[:]) -> Int {
+        drainCount += 1
+        let stride = WebEventRecord.stride
+        let capacity = destination.count / stride
+        let waiting = queued.count / stride
+        let taken = capacity < waiting ? capacity : waiting
+        for index in 0..<(taken * stride) {
+            destination[index] = queued[index]
+        }
+
+        var rest: F64[>..] = []
+        for index in (taken * stride)..<queued.count {
+            rest.append(queued[index])
+        }
+
+        queued = rest
+        return taken
+    }
+
+    /// `milliseconds`.
+    public fn now() -> F64 {
+        return milliseconds
+    }
+
+    /// The string a handle holds, let go; empty for one that holds none.
+    public fn takeString(_ handle: Int) -> String {
+        if let text = strings[handle] {
+            strings[handle] = none
+            return text
+        }
+
+        return ""
+    }
+
+    /// A canvas, laid out at `layoutSize`, queuing its size; 0 where the
+    /// selector is not one of `pageCanvases`, or there is no body.
+    public fn createCanvas(selector: String?) -> Int {
+        if let named = selector {
+            if !pageCanvases.contains(named) {
+                return 0
+            }
+        } else if !hasBody {
+            return 0
+        }
+
+        let handle = nextCanvas
+        nextCanvas += 1
+        canvases[handle] = FakeCanvas(clientSize: layoutSize)
+        queueResize(handle)
+        return handle
+    }
+
+    /// Forgets the canvas.
+    public fn destroyCanvas(_ canvas: Int) {
+        canvases[canvas] = none
+        if pointerLockCanvas == canvas {
+            pointerLockCanvas = 0
+        }
+    }
+
+    /// The canvas's layout box, or zero.
+    public fn clientSize(_ canvas: Int) -> Int2 {
+        return canvases[canvas]?.clientSize ?? Int2.zero
+    }
+
+    /// The layout box times the ratio, rounded, or zero.
+    public fn pixelSize(_ canvas: Int) -> Int2 {
+        guard let found = canvases[canvas] else { return Int2.zero }
+        return pixels(found.clientSize)
+    }
+
+    /// `pixelRatio`.
+    public fn dpiScale(_ canvas: Int) -> F64 {
+        return pixelRatio
+    }
+
+    /// Lays the canvas out at that size at once, as a page with no CSS of
+    /// its own would, and queues the resize the observer would.
+    public fn setClientSize(_ canvas: Int, _ size: Int2) {
+        guard var found = canvases[canvas] else { return }
+        found.clientSize = size
+        canvases[canvas] = found
+        queueResize(canvas)
+    }
+
+    /// Shows or hides it, and queues the window's event.
+    public fn setVisible(_ canvas: Int, _ visible: Bool) {
+        guard var found = canvases[canvas] else { return }
+        found.hidden = !visible
+        canvases[canvas] = found
+        queue(visible ? 1 : 2, canvas: canvas)
+    }
+
+    /// Whether it is shown.
+    public fn isVisible(_ canvas: Int) -> Bool {
+        guard let found = canvases[canvas] else { return false }
+        return !found.hidden
+    }
+
+    /// Gives it the keyboard.
+    public fn focus(_ canvas: Int) {
+        if canvases[canvas] != none {
+            focused = canvas
+        }
+    }
+
+    /// The canvas with the keyboard, or 0.
+    public private(set) var focused: Int = 0
+
+    /// Whether it has the keyboard.
+    public fn isFocused(_ canvas: Int) -> Bool {
+        return canvas != 0 && focused == canvas
+    }
+
+    /// Keeps the title.
+    public fn setTitle(_ title: String) {
+        self.title = title
+    }
+
+    /// Fills the screen with it where `grantsGestures`.
+    public fn requestFullscreen(_ canvas: Int) {
+        if grantsGestures && canvases[canvas] != none {
+            fullscreenCanvas = canvas
+        }
+    }
+
+    /// Leaves full screen.
+    public fn exitFullscreen() {
+        fullscreenCanvas = 0
+    }
+
+    /// Whether it fills the screen.
+    public fn isFullscreen(_ canvas: Int) -> Bool {
+        return canvas != 0 && fullscreenCanvas == canvas
+    }
+
+    /// Keeps the cursor.
+    public fn setCursor(_ canvas: Int, _ css: String) {
+        guard var found = canvases[canvas] else { return }
+        found.cursor = css
+        canvases[canvas] = found
+    }
+
+    /// The CSS cursor last set on a canvas, or none for one unknown.
+    public fn cursor(of canvas: U32) -> String? {
+        return canvases[Int(canvas)]?.cursor
+    }
+
+    /// Locks the pointer where `grantsGestures`.
+    public fn requestPointerLock(_ canvas: Int) {
+        if grantsGestures && canvases[canvas] != none {
+            pointerLockCanvas = canvas
+        }
+    }
+
+    /// Lets the pointer go.
+    public fn exitPointerLock() {
+        pointerLockCanvas = 0
+    }
+
+    /// Whether it holds the pointer.
+    public fn isPointerLocked(_ canvas: Int) -> Bool {
+        return canvas != 0 && pointerLockCanvas == canvas
+    }
+
+    /// Keeps the frame, for `frame(at:)` to call; a second start while one
+    /// is kept does nothing.
+    public fn startFrameLoop(_ frame: @escaping (F64) -> Void) {
+        if frameCallback != none {
+            return
+        }
+
+        frameCallback = frame
+    }
+
+    /// Forgets the frame.
+    public fn stopFrameLoop() {
+        frameCallback = none
+    }
+
+    /// Whether a frame is kept.
+    public var isFrameLoopRunning: Bool => frameCallback != none
+
+    /// `measuredRate` while a loop runs, else 0.
+    public var refreshRate: F64 => frameCallback != none ? measuredRate : 0
+
+    /// Keeps the text as though written, where `writesClipboard`.
+    public fn setClipboardText(_ text: String) -> Bool {
+        if !writesClipboard {
+            return false
+        }
+
+        clipboardText = text
+        return true
+    }
+
+    /// Copies the pasted image's pixels, where they fit.
+    public fn readClipboardImage(into destination: inout U8[:]) -> Bool {
+        if clipboardPixels.isEmpty || destination.count < clipboardPixels.count {
+            return false
+        }
+
+        for index in 0..<clipboardPixels.count {
+            destination[index] = clipboardPixels[index]
+        }
+
+        return true
+    }
+
+    /// What the paste brought of a format.
+    public fn clipboardData(format: String) -> String? {
+        return clipboardFormats[format]
+    }
+
+    /// Forgets the paste.
+    public fn clearClipboard() {
+        clipboardText = ""
+        clipboardImageSize = Int2.zero
+        clipboardPixels = []
+        clipboardFormats = [:]
+    }
+
+    /// Puts the field over the canvas and gives it the keyboard.
+    public fn activateTextInput(_ canvas: Int) -> Bool {
+        if canvases[canvas] == none {
+            return false
+        }
+
+        textInputCanvas = canvas
+        focused = 0
+        return true
+    }
+
+    /// Gives the keyboard back to the canvas.
+    public fn deactivateTextInput() {
+        if textInputCanvas != 0 {
+            focused = textInputCanvas
+        }
+
+        textInputCanvas = 0
+    }
+
+    /// Keeps the area.
+    public fn setCandidateArea(_ canvas: Int, _ area: RectF) {
+        if canvases[canvas] != none && textInputCanvas != 0 {
+            candidateArea = area
+        }
+    }
+
+    /// Whether the field has the keyboard.
+    public var isTextInputActive: Bool => textInputCanvas != 0
+
+    /// A record per port, as `platform-web.js` writes them: an empty port
+    /// as its number and zeros.
+    public fn pollGamepads(into destination: inout F64[:]) -> Int {
+        let stride = WebGamepad.recordStride
+        var written = 0
+        for port in 0..<pads.count {
+            if (written + 1) * stride > destination.count {
+                break
+            }
+
+            let at = written * stride
+            for index in 0..<stride {
+                destination[at + index] = 0
+            }
+
+            destination[at] = F64(port)
+            if let record = pads[port] {
+                for index in 1..<stride {
+                    destination[at + index] = record[index]
+                }
+            }
+
+            written += 1
+        }
+
+        return written
+    }
+
+    /// The name a pad was plugged in with.
+    public fn gamepadName(_ index: Int) -> String {
+        return padNames[index] ?? ""
+    }
+
+    /// Keeps the rumble, where `padsRumble`.
+    public fn rumble(_ index: Int, low: F64, high: F64, milliseconds: F64) -> Bool {
+        if !padsRumble {
+            return false
+        }
+
+        rumbleCount += 1
+        lastRumble = (port: index, low: low, high: high, milliseconds: milliseconds)
+        return true
+    }
+
+    /// Keeps the port.
+    public fn stopRumble(_ index: Int) {
+        var kept = stoppedRumbles as Int[>..]
+        kept.append(index)
+        stoppedRumbles = kept as Int[]
+    }
+
+    /// `padsRumble`, for a pad that is plugged in.
+    public fn hasRumble(_ index: Int) -> Bool {
+        return padsRumble && index >= 0 && index < pads.count && pads[index] != none
+    }
+
+    /// Keeps the URL, and says `opensUrls`.
+    public fn openUrl(_ url: String) -> Bool {
+        var kept = opened as String[>..]
+        kept.append(url)
+        opened = kept as String[]
+        return opensUrls
+    }
+
+    /// A held file's name.
+    public fn droppedFileName(_ index: Int) -> String {
+        return index >= 0 && index < held.count ? held[index] : ""
+    }
+
+    /// Lets the first files go.
+    public fn clearDroppedFiles(_ count: Int) {
+        var rest: String[>..] = []
+        for index in 0..<held.count {
+            if index >= count {
+                rest.append(held[index])
+            }
+        }
+
+        held = rest
+    }
+
+    // What a test makes the browser say.
+
+    /// How many records wait in the ring.
+    public var queuedCount: Int => queued.count / WebEventRecord.stride
+
+    /// How many strings are held, untaken.
+    public var heldStrings: Int => strings.count
+
+    /// Queues a record as the listeners would, its slots in
+    /// `WebEventRecord`'s order. The time is `milliseconds` unless given.
+    public fn queue(_ kind: Int, canvas: Int, at time: F64? = none, modifiers: KeyModifiers = .None, first: Vector2 = Vector2.zero, second: Vector2 = Vector2.zero, value: F64 = 0, code: Int = 0, device: Int = 0) {
+        queued.append(F64(kind))
+        queued.append(F64(canvas))
+        queued.append(time ?? milliseconds)
+        queued.append(F64(modifiers as U16))
+        queued.append(F64(first.x))
+        queued.append(F64(first.y))
+        queued.append(F64(second.x))
+        queued.append(F64(second.y))
+        queued.append(value)
+        queued.append(F64(code))
+        queued.append(F64(device))
+        queued.append(0)
+    }
+
+    /// Holds a string and returns its handle, as an event's text is held.
+    public fn hold(_ text: String) -> Int {
+        let handle = nextString
+        nextString += 1
+        strings[handle] = text
+        return handle
+    }
+
+    /// A key going down or up, by its HID usage.
+    public fn key(_ kind: PlatformEventKind, canvas: Int, key: Key, modifiers: KeyModifiers = .None, isRepeat: Bool = false, at time: F64? = none) {
+        queue(Int(kind as U8), canvas: canvas, at: time, modifiers: modifiers, code: Int(key as U16), device: isRepeat ? 1 : 0)
+    }
+
+    /// A mouse button going down or up.
+    public fn mouseButton(_ kind: PlatformEventKind, canvas: Int, button: MouseButton, at position: Vector2, clicks: Int = 1, modifiers: KeyModifiers = .None) {
+        queue(Int(kind as U8), canvas: canvas, modifiers: modifiers, first: position, code: Int(button as U8), device: clicks)
+    }
+
+    /// The mouse moving.
+    public fn mouseMove(canvas: Int, to position: Vector2, by delta: Vector2, modifiers: KeyModifiers = .None) {
+        queue(30, canvas: canvas, modifiers: modifiers, first: position, second: delta)
+    }
+
+    /// A finger, by the browser's identifier.
+    public fn touch(_ kind: PlatformEventKind, canvas: Int, identifier: Int, at position: Vector2, pressure: F64 = 1) {
+        queue(Int(kind as U8), canvas: canvas, first: position, value: pressure, device: identifier)
+    }
+
+    /// Text typed, or a composition's pre-edit text with its caret.
+    public fn text(_ kind: PlatformEventKind, canvas: Int, _ text: String, caret: Int = 0) {
+        queue(Int(kind as U8), canvas: canvas, value: F64(hold(text)), code: caret)
+    }
+
+    /// Files dropped on a canvas, with any text, bracketed as the listener
+    /// brackets them.
+    public fn drop(canvas: Int, files: String[], text: String? = none, at position: Vector2 = Vector2.zero) {
+        queue(82, canvas: canvas, first: position)
+        for name in files {
+            held.append(name)
+            queue(80, canvas: canvas, first: position, value: F64(hold(name)))
+        }
+
+        queue(83, canvas: canvas, first: position)
+        if let dropped = text {
+            queue(81, canvas: canvas, first: position, value: F64(hold(dropped)))
+        }
+    }
+
+    /// The page's own event: hidden, visible, unloading, memory pressure.
+    public fn page(_ kind: WebEventKind, value: F64 = 0) {
+        queue(Int(kind as U8), canvas: 0, value: value)
+    }
+
+    /// A paste, bringing text, other formats as text, and an RGBA8 image.
+    public fn paste(text: String, formats: [String: String] = [:], image: U8[] = [], size: Int2 = Int2.zero) {
+        clipboardText = text
+        clipboardFormats = formats
+        clipboardPixels = image
+        clipboardImageSize = image.isEmpty ? Int2.zero : size
+    }
+
+    /// The browser saying what its battery is.
+    public fn battery(level: F64, charging: Bool, secondsLeft: F64) {
+        hasBattery = true
+        batteryLevel = level
+        isBatteryCharging = charging
+        batteryDischargingTime = secondsLeft
+    }
+
+    /// A pad in a port: its axes and buttons' values, as the Gamepad API
+    /// gives them.
+    public fn plug(port: Int, name: String, axes: F64[] = [], buttons: F64[] = [], standard: Bool = true) {
+        var record: F64[>..] = F64[>..](repeating: 0, count: WebGamepad.recordStride)
+        record[0] = F64(port)
+        record[1] = 1
+        record[2] = standard ? 1 : 0
+        record[3] = F64(buttons.count)
+        for index in 0..<axes.count {
+            if index < WebGamepad.axisCount {
+                record[4 + index] = axes[index]
+            }
+        }
+
+        for index in 0..<buttons.count {
+            if index < WebGamepad.buttonCount {
+                record[4 + WebGamepad.axisCount + index] = buttons[index]
+            }
+        }
+
+        pads[port] = record as F64[]
+        padNames[port] = name
+    }
+
+    /// The pad in a port leaving.
+    public fn unplug(port: Int) {
+        pads[port] = none
+        padNames[port] = none
+    }
+
+    /// A frame, at a time: moves the clock there and calls the frame kept.
+    public fn frame(at time: F64) {
+        milliseconds = time
+        if let current = frameCallback {
+            current(time)
+        }
+    }
+
+    /// The page laying a canvas out anew (its container resized), queuing
+    /// the resize.
+    public fn layOut(_ canvas: Int, at size: Int2) {
+        setClientSize(canvas, size)
+    }
+
+    fn pixels(_ size: Int2) -> Int2 {
+        return Int2(I32((F64(size.x) * pixelRatio).rounded()), I32((F64(size.y) * pixelRatio).rounded()))
+    }
+
+    fn queueResize(_ canvas: Int) {
+        guard let found = canvases[canvas] else { return }
+        let pixelSize = pixels(found.clientSize)
+        queue(4, canvas: canvas, first: Vector2(F32(found.clientSize.x), F32(found.clientSize.y)), second: Vector2(F32(pixelSize.x), F32(pixelSize.y)))
+    }
+}
+
+// What the fake knows of a canvas.
+struct FakeCanvas {
+    var clientSize: Int2
+    var hidden: Bool = false
+    var cursor: String = "default"
+}
