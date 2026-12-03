@@ -1,0 +1,353 @@
+module Platform.Ui
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Platform
+import Platform.Desktop
+import Sable.Concurrency
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A window, an Anbu document in it and the loop that keeps them in step:
+/// for an application whose whole content is a user interface.
+///
+/// Ported from Vixen.Ui.Desktop's `UiApplication`, without its renderer.
+/// Vixen drew through Vulkan, its UI shaders and a render graph, which are
+/// the engine's and go to vixen-engine; this draws the document with Anbu's
+/// software back end (`Anbu.Draw.SoftwareBackEnd`, over `Sable.Drawing`) and
+/// hands the pixels to the window (`PixelPresenter`), so an interface needs
+/// no GPU backend at all. A GPU back end plugs in at the same place later.
+///
+/// ```sable
+/// fn main() -> Int {
+///     var options = UiApplicationOptions()
+///     options.title = "Hello"
+///     options.content = { (document: Document) in
+///         let label = Element("label")
+///         label.text = "Hello, world"
+///         document.root.append(label)
+///     }
+///     options.read(Environment.arguments())
+///     return UiApplication.run(options)
+/// }
+/// ```
+///
+/// **A frame is: the platform's events, the document's passes, the cursor
+/// and text input brought into line, the drawing.** Every event about input
+/// goes to the document (`PlatformInput`), every event about the window to
+/// the window host (`PlatformWindowHost`); a change of the system's
+/// appearance or accessibility settings is told to the document, and so is
+/// what they were before the first frame, which no event says. A quit, or a
+/// close of the window, ends the loop.
+///
+/// **It redraws only what changed.** A frame whose passes drew nothing, in a
+/// window whose size did not change, presents nothing: the window keeps
+/// showing the last picture. A frame that waits out `frameInterval` is what
+/// keeps a still window from drawing as fast as the processor allows, since
+/// software presentation has no display's refresh to wait on.
+///
+/// **What it puts in the document before the content:** the control theme
+/// (unless told not to), a user-agent sheet making the root a column that
+/// fills the window — a window's content stacks, and CSS's initial
+/// `flex-direction` is a row, which lays a menu bar and a body side by side —
+/// the application's sheets and root classes, a system face
+/// (`SystemFonts`), and the platform's clipboard, which the focused text
+/// field is given (`PlatformClipboard`).
+public final class UiApplication {
+    let options: UiApplicationOptions
+    var back: SoftwareBackEnd = SoftwareBackEnd()
+    var running: Bool = true
+    var presentedSize: Int2 = Int2.zero
+    var fittedSize: Int2 = Int2.zero
+    var drawnFonts: Int = -1
+
+    /// The platform the application runs on.
+    public let platform: any Platform
+
+    /// The window it is shown in.
+    public let window: any Window
+
+    /// The document in the window. A test drives it with no window to
+    /// speak of; what an application should not do through it is build its
+    /// interface, which is `UiApplicationOptions.content`.
+    public let document: Document
+
+    /// What lays the document out for the window, and says whose events are
+    /// whose.
+    public let host: PlatformWindowHost
+
+    /// What brings the platform's text input into line with the focus.
+    public let textInput: PlatformTextInput
+
+    /// The platform's clipboard as the document's text fields use it; none
+    /// on a platform without one.
+    public let clipboard: PlatformClipboard?
+
+    /// How many frames have run.
+    public private(set) var frameCount: Int = 0
+
+    /// The last picture drawn, in the window's pixels; none before the
+    /// first.
+    public private(set) var lastFrame: Image<Rgba8>? = none
+
+    /// The user-agent sheet the host gives every document: the root a
+    /// column, its children stretched across it.
+    public static let windowStyle: String = "root { flex-direction: column; align-items: stretch; }"
+
+    /// Builds an application over a platform and a window somebody else
+    /// made, and puts the options' content in its document. `run` runs it.
+    public init(_ options: UiApplicationOptions, platform: any Platform, window: any Window) {
+        self.options = options
+        self.platform = platform
+        self.window = window
+        document = Document()
+        if options.installControlTheme {
+            ControlTheme.install(in: document)
+        }
+
+        _ = document.load(UiApplication.windowStyle, origin: .UserAgent)
+        for sheet in options.styles {
+            _ = document.load(sheet)
+        }
+
+        for name in options.rootClasses {
+            _ = document.root.addClass(name)
+        }
+
+        if options.installSystemFont {
+            _ = SystemFonts.install(in: document)
+        }
+
+        if let configure = options.configure {
+            configure(document)
+        }
+
+        host = PlatformWindowHost(platform: platform, document: document, main: window)
+        textInput = PlatformTextInput(platform.textInput)
+        clipboard = PlatformClipboard.of(platform)
+        if let content = options.content {
+            content(document)
+        }
+    }
+
+    /// Opens the window the options describe on the platform they name (the
+    /// desktop's, unless they name another), runs the application in it until
+    /// it stops, and gives the exit code: 0 for a run that finished, 1 where
+    /// there was no platform or a capture asked for wrote nothing, 2 where
+    /// the options cannot be run (`UiApplicationOptions.problem`).
+    public static fn run(_ options: UiApplicationOptions) -> Int {
+        if let problem = options.problem {
+            Console.writeErrorLine(problem)
+            return 2
+        }
+
+        var made: (any Platform)? = none
+        if let factory = options.platform {
+            made = factory(options)
+        } else {
+            var desktop = DesktopPlatformOptions()
+            desktop.organisation = options.organisation
+            desktop.application = options.application
+            // No GPU surface: the picture is presented through the window's
+            // own (SDL's window surface), and a window made for Metal or
+            // Vulkan would ask for a device nobody makes.
+            desktop.requestGpuSurface = false
+            do {
+                made = try DesktopPlatform(desktop)
+            } catch {
+                Console.writeErrorLine("no desktop to open a window on: \(error.reason)")
+            }
+        }
+
+        guard let platform = made else {
+            return 1
+        }
+
+        defer {
+            platform.dispose()
+        }
+
+        var windowOptions = WindowOptions()
+        windowOptions.title = options.title
+        windowOptions.size = options.size
+        windowOptions.isResizable = options.isResizable
+        windowOptions.isVisible = !options.isOffscreen
+        let window = platform.createWindow(windowOptions)
+        let application = UiApplication(options, platform: platform, window: window)
+        return application.run()
+    }
+
+    /// Stops the loop at the end of this frame.
+    public fn stop() {
+        running = false
+    }
+
+    /// Runs the loop until it is stopped — by `stop`, a quit, the window
+    /// closed, or `UiApplicationOptions.frames` — and gives the exit code.
+    public fn run() -> Int {
+        // Before the first frame: the platform posts no event for the
+        // settings it already had at start.
+        PlatformInput.applyColorScheme(platform.colorScheme, to: document)
+        PlatformInput.applyAccessibility(platform.accessibility, to: document)
+        if let started = options.started {
+            started(self)
+        }
+
+        let origin = Instant.now()
+        var previous = Duration.zero
+        while running && (options.frames == 0 || frameCount < options.frames) {
+            let now = Instant.now() - origin
+            let delta = frameCount == 0 ? Duration.zero : now - previous
+            previous = now
+            pump()
+            if !running {
+                break
+            }
+
+            if let frame = options.frame {
+                frame(self, UiFrame(now: now, delta: delta))
+            }
+
+            step()
+            frameCount += 1
+            if !options.frameInterval.isZero {
+                let spent = Instant.now() - origin - now
+                if spent < options.frameInterval {
+                    Thread.sleep(options.frameInterval - spent)
+                }
+            }
+        }
+
+        // Text input is the process's, not the window's: left on, a second
+        // application in the same process would find the keyboard already
+        // handed to an input method.
+        textInput.deactivate()
+        let captured = capture()
+        if let stopping = options.stopping {
+            stopping(self)
+        }
+
+        if let folder = options.capturePath {
+            if !captured {
+                Console.writeErrorLine("--ui-capture was given and nothing was written to \(folder): the run stopped after \(frameCount) frame(s) with no picture")
+                return 1
+            }
+        }
+
+        return 0
+    }
+
+    /// Hands each of the platform's events to whatever it is about.
+    fn pump() {
+        for event in platform.pumpEvents() {
+            match event.kind {
+                case .Quit => {
+                    running = false
+                }
+
+                case .WindowCloseRequested => {
+                    if event.windowId == window.id {
+                        running = false
+                    }
+                }
+
+                case .WindowResized, .WindowDpiChanged, .WindowMoved => {
+                    host.handle(event)
+                }
+
+                case .SystemColorSchemeChanged => {
+                    PlatformInput.applyColorScheme(platform.colorScheme, to: document)
+                }
+
+                case .SystemAccessibilityChanged => {
+                    PlatformInput.applyAccessibility(platform.accessibility, to: document)
+                }
+
+                case _ => {
+                    if let target = host.resolve(event.windowId) {
+                        _ = PlatformInput.dispatch(event, to: target)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The document's passes, the window brought into line with them, and
+    /// the drawing.
+    fn step() {
+        // ⚠ The document is laid out for the framebuffer the picture is
+        // drawn into, read once here, before the passes: the event that says
+        // the window changed may come a frame later than the change, and a
+        // picture drawn at the new size from the old layout is a frame with a
+        // strip of ground down one side.
+        let size = window.framebufferSize
+        if size != fittedSize {
+            host.fit()
+            fittedSize = size
+        }
+
+        let ran = document.update()
+        PlatformCursor.apply(host)
+        textInput.apply(host)
+        if let board = clipboard {
+            _ = board.apply(to: document)
+        }
+
+        if size.x <= 0 || size.y <= 0 {
+            return
+        }
+
+        if !ran.contains(.Draw) && size == presentedSize && lastFrame != none {
+            return
+        }
+
+        lastFrame = render(size)
+        presentedSize = size
+        if options.isOffscreen {
+            return
+        }
+
+        if let presenter = window as? any PixelPresenter {
+            if let image = lastFrame {
+                _ = presenter.present(image)
+            }
+        }
+    }
+
+    /// The document drawn onto the ground, in the window's pixels.
+    fn render(_ size: Int2) -> Image<Rgba8> {
+        let fonts = document.fonts?.fonts ?? []
+        if fonts.count != drawnFonts {
+            back.fonts = fonts
+            drawnFonts = fonts.count
+        }
+
+        let scale = host.scale
+        var canvas = Canvas(width: size.x as Int, height: size.y as Int, background: options.ground)
+        canvas.transform = Matrix3x2(scale: Vector2(scale, scale))
+        back.replay(document.drawing, into: &canvas)
+        return canvas.image
+    }
+
+    /// Writes the last picture to the capture folder, if one was asked for;
+    /// says whether it did.
+    fn capture() -> Bool {
+        guard let folder = options.capturePath, let image = lastFrame else {
+            return false
+        }
+
+        do {
+            try Directory.create(folder, recursive: true)
+            let path = FilePath(folder).appending("frame.png")
+            try File.writeBytes(path, Png.encode(image))
+            print("captured the last frame to \(path)")
+            return true
+        } catch {
+            Console.writeErrorLine("--ui-capture could not write to \(folder): \(error)")
+            return false
+        }
+    }
+}
