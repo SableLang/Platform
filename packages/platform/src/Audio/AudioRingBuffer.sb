@@ -1,0 +1,118 @@
+module Platform.Audio
+
+import Sable.Interop
+
+/// A fixed-size queue of samples with one writer and one reader, and no
+/// lock between them: the join between a thread that may block (a capture
+/// poll, a decoder) and one that must not (the audio thread, a game frame).
+///
+/// The two cursors only increase, and a sample's place is its cursor modulo
+/// the capacity, so "full" and "empty" differ without giving up a slot. Each
+/// cursor is written by one side alone and published with a release, so a
+/// reader that sees the writer's cursor sees the samples behind it.
+///
+/// **One writer and one reader is a requirement**: two writers race on the
+/// write cursor.
+///
+/// ```sable
+/// let ring = AudioRingBuffer(capacity: 4)
+/// assert(ring.write([1, 2, 3, 4, 5, 6]) == 4)
+/// assert(ring.count == 4 && ring.free == 0)
+///
+/// var taken: F32[>..] = [0, 0, 0]
+/// assert(ring.read(&taken) == 3)
+/// assert(taken == [1, 2, 3])
+/// ```
+public final class AudioRingBuffer {
+    // The samples, in raw memory: written on one thread and read on another,
+    // which an array's copy on write would race.
+    let storage: RawPtr<F32>
+    let readCursor: Atomic<Int> = Atomic<Int>(0)
+    let writeCursor: Atomic<Int> = Atomic<Int>(0)
+
+    /// How many samples it holds: frames × channels, not frames.
+    public let capacity: Int
+
+    /// A ring of `capacity` samples; at least one.
+    public init(capacity: Int) {
+        precondition(capacity > 0, "a ring holds at least one sample")
+        self.capacity = capacity
+        unsafe {
+            storage = RawPtr<F32>.allocate(count: capacity)
+            storage.initialize(repeating: 0, count: capacity)
+        }
+    }
+
+    deinit {
+        unsafe {
+            storage.deallocate()
+        }
+    }
+
+    /// How many samples are waiting to be read.
+    public var count: Int => writeCursor.load(ordering: .Acquire) - readCursor.load(ordering: .Acquire)
+
+    /// How many samples there is room for.
+    public var free: Int => capacity - count
+
+    /// Writes as much of `source` as fits, and says how much that was: fewer
+    /// than offered means it is full. The writer's side alone.
+    @discardable
+    public fn write(_ source: F32[:]) -> Int {
+        let write = writeCursor.load(ordering: .Relaxed)
+        let room = capacity - (write - readCursor.load(ordering: .Acquire))
+        let taken = room.min(other: source.count)
+        if taken <= 0 {
+            return 0
+        }
+
+        var place = write % capacity
+        for i in 0..<taken {
+            unsafe {
+                storage.store(source[i], at: place)
+            }
+
+            place += 1
+            if place == capacity {
+                place = 0
+            }
+        }
+
+        writeCursor.store(write + taken, ordering: .Release)
+        return taken
+    }
+
+    /// Reads as much as is waiting into `destination`, and says how much that
+    /// was: fewer than asked for means it is empty. The reader's side alone.
+    @discardable
+    public fn read(_ destination: inout F32[:]) -> Int {
+        let read = readCursor.load(ordering: .Relaxed)
+        let waiting = writeCursor.load(ordering: .Acquire) - read
+        let taken = waiting.min(other: destination.count)
+        if taken <= 0 {
+            return 0
+        }
+
+        var place = read % capacity
+        for i in 0..<taken {
+            unsafe {
+                destination[i] = storage.load(at: place)
+            }
+
+            place += 1
+            if place == capacity {
+                place = 0
+            }
+        }
+
+        readCursor.store(read + taken, ordering: .Release)
+        return taken
+    }
+
+    /// Throws everything in it away. Safe only while neither side is running:
+    /// before a start, or after a stop.
+    public fn clear() {
+        readCursor.store(0)
+        writeCursor.store(0)
+    }
+}
