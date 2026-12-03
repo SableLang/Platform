@@ -1,0 +1,208 @@
+module PushConstantRingTests
+
+// PushConstantRing (Platform.Graphics.WebGPU), on its own and as replay uses
+// it, from Vixen.Graphics.WebGPU.Tests' WebGpuCommandTests' push-constant
+// tests.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+fn view(_ device: WebGpuDevice) -> TextureViewHandle {
+    return try! device.createTextureView(try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColourTarget, name: "Target")))
+}
+
+fn pass(_ view: TextureViewHandle) -> RenderPassDescription => RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "Pass")
+
+// A pipeline whose layout declares push constants after one set of the
+// caller's, so replay has a group to bind.
+fn pipelineWithPushConstants(_ device: WebGpuDevice, compute: Bool = false) -> PipelineHandle {
+    let frame = try! device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)], name: "Frame"))
+    let layout = try! device.createPipelineLayout(PipelineLayoutDescription(sets: [frame], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 64)], name: "Layout"))
+    if compute {
+        return try! device.createComputePipeline(ComputePipelineDescription(compute: try! device.createShader(.Compute, [1, 2, 3, 4], name: "Compute"), layout: layout, name: "Pipeline"))
+    }
+
+    let vertex = try! device.createShader(.Vertex, [1, 2, 3, 4], name: "Vertex")
+    let fragment = try! device.createShader(.Fragment, [5, 6, 7, 8], name: "Fragment")
+    return try! device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: DepthStencilState.disabled, name: "Pipeline"))
+}
+
+fn block(_ first: U8) -> U8[>..] {
+    var bytes = U8[>..](repeating: 0, count: WebGpuCapabilities.pushConstantSize)
+    bytes[0] = first
+    return bytes
+}
+
+@test
+fn aRingIsABufferALayoutAndAGroup() throws {
+    let binding = FakeWebGpuBinding()
+    let ring = try PushConstantRing(binding, slotsPerFrame: 4, framesInFlight: 2)
+    expect(binding.names() == ["CreateBuffer", "CreateBindGroupLayout", "CreateBindGroup"])
+    // A 128-byte block takes a 256-byte slot: the uniform offset alignment.
+    expect(ring.slotSize == 256 && ring.slotsPerFrame == 4 && ring.framesInFlight == 2)
+    expect(binding.ofName("CreateBuffer")[0].values[0] == 256 * 4 * 2)
+    // One dynamic uniform binding, seen by every stage.
+    let layout = binding.ofName("CreateBindGroupLayout")[0].values
+    expect(layout[0] == 1 && layout[4] == 1)
+    expect(ring.layout.isValid && ring.bindGroup.isValid && ring.buffer.isValid)
+    ring.dispose()
+    expect(binding.liveObjects == 0)
+}
+
+@test
+fn aSmallerAlignmentPacksTighter() throws {
+    var limits = WebGpuLimits.guaranteed
+    limits.minUniformBufferOffsetAlignment = 64
+    let ring = try PushConstantRing(FakeWebGpuBinding(limits: limits), slotsPerFrame: 0, framesInFlight: 0)
+    expect(ring.slotSize == 128 && ring.slotsPerFrame == 1 && ring.framesInFlight == 1)
+}
+
+// Each frame in flight has a slice of its own.
+@test
+fn eachFrameHasASliceOfItsOwn() throws {
+    let binding = FakeWebGpuBinding()
+    let ring = try PushConstantRing(binding, slotsPerFrame: 2, framesInFlight: 2)
+    ring.beginFrame(0)
+    expect(ring.allocate(block(1)) == 0)
+    expect(ring.allocate(block(2)) == 256)
+    ring.beginFrame(1)
+    expect(ring.allocate(block(3)) == 512)
+    ring.beginFrame(2)
+    expect(ring.allocate(block(4)) == 0)
+    expect(binding.lastWrite[0] == 4)
+}
+
+@test(traps: "Raise WebGpuDeviceOptions.pushConstantSlotsPerFrame")
+fn aFullSliceSaysWhatToRaise() throws {
+    let ring = try PushConstantRing(FakeWebGpuBinding(), slotsPerFrame: 1, framesInFlight: 2)
+    ring.beginFrame(0)
+    _ = ring.allocate(block(1))
+    _ = ring.allocate(block(2))
+}
+
+// Each push takes its own slot of the ring and binds it, so two draws in a
+// frame read their own values rather than the last one's.
+@test
+fn eachPushConstantWriteTakesItsOwnSlot() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let target = view(device)
+    let pipeline = pipelineWithPushConstants(device)
+    binding.clear()
+    let commands = device.beginCommandList()
+    commands.beginRenderPass(pass(target))
+    commands.bindPipeline(pipeline)
+    commands.pushConstants(.Vertex, offset: 0, [1, 0, 0, 0])
+    commands.draw(3)
+    commands.pushConstants(.Vertex, offset: 0, [2, 0, 0, 0])
+    commands.draw(3)
+    commands.endRenderPass()
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    let binds = binding.ofName("RenderPassSetBindGroup")
+    require(binds.count == 2)
+    // Group 1: one set of the caller's, then the push-constant group.
+    expect(binds[0].values[0] == 1)
+    expect(binds[1].values[0] == 1)
+    // Different slots of the ring, which is the whole point.
+    expect(binds[0].values[2] != binds[1].values[2])
+    expect(binds[0].values[2] == 0)
+    expect(binds[1].values[2] == WebGpuLimits.guaranteed.minUniformBufferOffsetAlignment)
+}
+
+// A partial write keeps the rest of the block, which is what push constants
+// do on a real API and not what a uniform buffer would do on its own.
+@test
+fn aPartialPushConstantWriteKeepsTheRestOfTheBlock() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let target = view(device)
+    let pipeline = pipelineWithPushConstants(device)
+    let commands = device.beginCommandList()
+    commands.beginRenderPass(pass(target))
+    commands.bindPipeline(pipeline)
+    commands.pushConstants(.Vertex, offset: 0, [1, 2, 3, 4])
+    commands.pushConstants(.Vertex, offset: 4, [5, 6, 7, 8])
+    commands.draw(3)
+    commands.endRenderPass()
+    commands.finish()
+    binding.clear()
+    device.graphicsQueue.submit([commands])
+    expect(binding.lastWrite.count == WebGpuCapabilities.pushConstantSize)
+    expect(binding.lastWrite[0..<8].toArray() == [1, 2, 3, 4, 5, 6, 7, 8])
+}
+
+// Outside a render pass, a push binds in a compute pass.
+@test
+fn aComputePushBindsInAComputePass() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let pipeline = pipelineWithPushConstants(device, compute: true)
+    binding.clear()
+    let commands = device.beginCommandList(.Compute)
+    commands.bindPipeline(pipeline)
+    commands.pushConstants(.Compute, offset: 0, [1, 2, 3, 4])
+    commands.dispatch(1)
+    commands.finish()
+    device.computeQueue.submit([commands])
+    let binds = binding.ofName("ComputePassSetBindGroup")
+    require(binds.count == 1)
+    expect(binds[0].values[0] == 1 && binds[0].values[2] == 0)
+}
+
+// The ring is made by replay where no layout made it, and its slice moves
+// with the frame.
+@test
+fn aPushInALaterFrameTakesThatFramesSlice() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let target = view(device)
+    let pipeline = pipelineWithPushConstants(device)
+    for _ in 0..<2 {
+        device.beginFrame()
+        let commands = device.beginCommandList()
+        commands.beginRenderPass(pass(target))
+        commands.bindPipeline(pipeline)
+        commands.pushConstants(.Vertex, offset: 0, [1])
+        commands.endRenderPass()
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    let binds = binding.ofName("RenderPassSetBindGroup")
+    require(binds.count == 2)
+    expect(binds[0].values[2] == 0)
+    expect(binds[1].values[2] == 1024 * 256)
+}
+
+@test(traps: "no pipeline bound")
+fn pushConstantsWithNoPipelineBoundSayWhy() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let target = view(device)
+    let commands = device.beginCommandList(.Graphics, name: "Main")
+    commands.beginRenderPass(pass(target))
+    commands.pushConstants(.Vertex, offset: 0, [1, 2, 3, 4])
+    commands.endRenderPass()
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+}
+
+@test(traps: "runs past the 128-byte block")
+fn aPushConstantWritePastTheBlockIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    device.beginCommandList().pushConstants(.Vertex, offset: 120, U8[>..](repeating: 0, count: 16))
+}
+
+@test(arguments: [1, 2])
+fn aRingTheBindingRefusesLeavesNothingBehind(_ madeFirst: Int) {
+    // Refused at the layout, after the buffer; or at the group, after both.
+    let binding = FakeWebGpuBinding()
+    binding.refusal = "refused"
+    binding.refusalAfter = madeFirst
+    let error = expectThrows(GraphicsError.self) { _ = try PushConstantRing(binding, slotsPerFrame: 1, framesInFlight: 1) }
+    expect(error == GraphicsError.Invalid("refused"))
+    expect(binding.liveObjects == 0)
+}

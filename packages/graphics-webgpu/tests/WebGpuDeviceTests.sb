@@ -1,0 +1,908 @@
+module WebGpuDeviceTests
+
+// WebGpuDevice (Platform.Graphics.WebGPU), from Vixen.Graphics.WebGPU.Tests'
+// WebGpuDeviceTests, against a binding that only writes down what it was
+// asked. Everything here is code a browser binding would run unchanged, which
+// is the point of WebGpuBinding: on a runner, this is the only coverage that
+// path gets. Vixen's ArgumentException and NotSupportedException are
+// GraphicsError.Invalid and .Unsupported; the swapchain's tests are in
+// WebGpuSwapChainTests.
+
+import Sable.Testing
+import Sable.Diagnostics
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+fn device(_ binding: FakeWebGpuBinding, framesInFlight: Int = 2) -> WebGpuDevice {
+    var options = WebGpuDeviceOptions()
+    options.framesInFlight = framesInFlight
+    return WebGpuDevice(binding, options)
+}
+
+// A GraphicsError whose message says the text: expectThrows(saying:) wants
+// the whole message.
+fn refused(saying text: String, file: String = #file, line: Int = #line, _ body: () throws -> Void) {
+    if let thrown = expectThrows(GraphicsError.self, file: file, line: line, body) {
+        expect(thrown.message.contains(text), "'\(thrown.message)' does not say '\(text)'", file: file, line: line)
+    }
+}
+
+fn isUnsupported(_ error: GraphicsError?) -> Bool {
+    guard let thrown = error else {
+        return false
+    }
+
+    return thrown == GraphicsError.Unsupported(thrown.message)
+}
+
+fn isInvalid(_ error: GraphicsError?) -> Bool {
+    guard let thrown = error else {
+        return false
+    }
+
+    return thrown == GraphicsError.Invalid(thrown.message)
+}
+
+// WGSL source, as the bytes createShader takes.
+fn wgsl(_ source: String) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for byte in source.utf8 {
+        bytes.append(byte)
+    }
+
+    return bytes
+}
+
+fn shadowMap(_ device: WebGpuDevice) -> TextureHandle {
+    return try! device.createTexture(TextureDescription(format: .Depth32Float, width: 512, height: 512, usage: [.DepthStencilTarget, .Sampled], name: "Map"))
+}
+
+fn uniformLayout(_ device: WebGpuDevice, _ slot: DescriptorSetSlot, _ name: String) -> DescriptorSetLayoutHandle {
+    return try! device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: slot, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)], name: name))
+}
+
+@test
+fn aDeviceReportsWhatTheBindingSaid() {
+    var limits = WebGpuLimits.guaranteed
+    limits.maxTextureDimension2D = 16384
+    let gpu = device(FakeWebGpuBinding(limits: limits))
+    expect(gpu.features.maxTextureSize == 16384)
+    expect(gpu.adapter.kind == .Discrete)
+    expect(gpu.adapter.name == "Fake")
+    expect(gpu.adapter.deviceMemory == 0)
+    expect(gpu.limits.maxTextureDimension2D == 16384)
+}
+
+// WebGPU has one queue, and all three of the interface's submitters are it.
+@test
+fn everyQueueIsTheSameQueue() {
+    let gpu = device(FakeWebGpuBinding())
+    let graphics = require(gpu.graphicsQueue as? WebGpuQueue)
+    expect(require(gpu.computeQueue as? WebGpuQueue) === graphics)
+    expect(require(gpu.transferQueue as? WebGpuQueue) === graphics)
+    expect(gpu.computeQueue.kind == .Graphics && gpu.transferQueue.kind == .Graphics)
+    expect(!gpu.features.hasAsyncCompute && !gpu.features.hasAsyncTransfer)
+    expect(!gpu.graphicsQueue.hasTimeline && !gpu.supportsDispatchBase)
+}
+
+@test
+fn creatingABufferAsksForOne() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    _ = try gpu.createBuffer(BufferDescription(size: 256, usage: [.Vertex, .CopyDestination], name: "Mesh"))
+    let calls = binding.ofName("CreateBuffer")
+    require(calls.count == 1)
+    expect(calls[0].text == "Mesh")
+    expect(calls[0].values[0] == 256)
+    let usage: WgpuBufferUsage = [.Vertex, .CopyDst]
+    expect(calls[0].values[1] == Int(usage as U64))
+}
+
+// WebGPU wants a multiple of four; the device's own checks keep the size
+// asked for.
+@test
+fn aBufferIsAskedForRoundedUpToFour() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 6, usage: .Uniform, access: .HostUpload, name: "Odd"))
+    expect(binding.ofName("CreateBuffer")[0].values[0] == 8)
+    refused(saying: "which is 6 bytes") { try gpu.write(buffer, offset: 4, [1, 2, 3, 4]) }
+}
+
+@test
+fn aBufferLargerThanTheDeviceAllowsIsRefused() {
+    var limits = WebGpuLimits.guaranteed
+    limits.maxBufferSize = 1 << 30
+    let gpu = device(FakeWebGpuBinding(limits: limits))
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createBuffer(BufferDescription(size: (1 << 30) + 4, usage: .Storage, name: "Huge")) }
+    expect(isInvalid(error) && error!.message.contains("1073741824-byte limit"))
+}
+
+@test
+fn aTextureLargerThanTheDeviceAllowsIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 32768, height: 32768, usage: .Sampled, name: "Huge")) }
+    expect(isInvalid(error) && error!.message.contains("Huge"))
+}
+
+// WebGPU fixes the sample counts at one and four; there is nothing to query.
+@test
+fn eightSamplesIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColourTarget, sampleCount: 8, name: "Msaa")) }
+    expect(isInvalid(error))
+    _ = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColourTarget, sampleCount: 4, name: "Msaa"))
+}
+
+@test
+fn aFormatWebGpuLacksIsRefusedByName() {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createTexture(TextureDescription(format: .Rgba16UNorm, width: 8, height: 8, usage: .Sampled, name: "Wide")) }
+    expect(isUnsupported(error) && error!.message.contains("Wide"))
+}
+
+@test
+fn aViewIsOfTheWholeTextureUnlessToldOtherwise() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .Sampled, mipLevels: 4, arrayLayers: 6, name: "Atlas"))
+    _ = try gpu.createTextureView(texture)
+    _ = try gpu.createTextureView(texture, format: .Rgba8UNormSrgb, baseMipLevel: 1, mipLevelCount: 2, baseArrayLayer: 2, arrayLayerCount: 1)
+    let views = binding.ofName("CreateTextureView")
+    require(views.count == 2)
+    // texture, format, dimension, base level, levels, base layer, layers, aspect
+    expect(views[0].values[3] == 0 && views[0].values[4] == 4 && views[0].values[5] == 0 && views[0].values[6] == 6)
+    expect(views[0].values[2] == Int(WgpuTextureViewDimension.Dimension2DArray as U32))
+    expect(views[1].values[1] == Int(WgpuTextureFormat.Rgba8UnormSrgb as U32))
+    expect(views[1].values[3] == 1 && views[1].values[4] == 2 && views[1].values[5] == 2 && views[1].values[6] == 1)
+    expect(views[1].values[2] == Int(WgpuTextureViewDimension.Dimension2D as U32))
+}
+
+@test
+fn aViewOutsideItsTextureIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "Small"))
+    refused(saying: "mip level") { _ = try gpu.createTextureView(texture, format: .Undefined, baseMipLevel: 1, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0) }
+    refused(saying: "array layer") { _ = try gpu.createTextureView(texture, format: .Undefined, baseMipLevel: 0, mipLevelCount: 0, baseArrayLayer: 1, arrayLayerCount: 0) }
+    gpu.destroy(texture)
+    refused(saying: "does not exist") { _ = try gpu.createTextureView(texture) }
+}
+
+// A view of a combined depth-stencil format is sampled as depth.
+@test
+fn aDepthStencilViewReadsItsDepth() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let texture = try gpu.createTexture(TextureDescription(format: .Depth32FloatStencil8, width: 8, height: 8, usage: .DepthStencilTarget, name: "Depth"))
+    _ = try gpu.createTextureView(texture)
+    expect(binding.ofName("CreateTextureView")[0].values[7] == Int(WgpuTextureAspect.DepthOnly as U32))
+}
+
+@test
+fn aSamplerKeepsAnisotropyOnlyWhereItCan() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    _ = try gpu.createSampler(SamplerDescription(anisotropy: 8, name: "Sharp"))
+    _ = try gpu.createSampler(SamplerDescription(minFilter: .Nearest, anisotropy: 8, name: "Point"))
+    let samplers = binding.ofName("CreateSampler")
+    expect(samplers[0].values[7] == 8 && samplers[0].text == "Sharp")
+    expect(samplers[1].values[7] == 1)
+}
+
+// WebGPU has no binding arrays, so an array binding is refused rather than
+// cut down to one.
+@test
+fn aBindingArrayIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) {
+        _ = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 16)], name: "Textures"))
+    }
+
+    expect(isUnsupported(error) && error!.message.contains("hasBindless"))
+}
+
+@test
+fn anAccelerationStructureBindingIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) {
+        _ = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .AccelerationStructure, stages: .Fragment)], name: "Scene"))
+    }
+
+    expect(isUnsupported(error))
+}
+
+// A SPIR-V module is told apart from WGSL by its magic number, because
+// createShader takes bytecode and a stage and nothing else.
+@test
+fn spirVIsToldApartFromWgslByItsHeader() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    _ = try gpu.createShader(.Vertex, [0x03, 0x02, 0x23, 0x07, 0, 0, 0, 0], name: "Spirv")
+    expect(binding.lastShaderSource == .SpirV)
+    _ = try gpu.createShader(.Vertex, wgsl("@vertex fn main() {}"), name: "Wgsl")
+    expect(binding.lastShaderSource == .Wgsl)
+    _ = try gpu.createShader(.Vertex, [0x07, 0x23, 0x02, 0x03], name: "BigEndian")
+    expect(binding.lastShaderSource == .SpirV)
+    _ = try gpu.createShader(.Vertex, [0x03, 0x02], name: "Short")
+    expect(binding.lastShaderSource == .Wgsl)
+}
+
+@test
+fn aShaderWithNoBytecodeIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    refused(saying: "no bytecode") { _ = try gpu.createShader(.Fragment, [], name: "Empty") }
+}
+
+// Push constants become the bind group after the caller's own, and the
+// layout says so.
+@test
+fn pushConstantsBecomeOneMoreBindGroup() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let setLayout = uniformLayout(gpu, .PerFrame, "Frame")
+    _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 64)], name: "Layout"))
+    let calls = binding.ofName("CreatePipelineLayout")
+    require(calls.count == 1)
+    // One set of the caller's, then the emulated push-constant group.
+    expect(calls[0].values[0] == 2)
+    // The ring is made once, on the first layout that wants it.
+    _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "Again"))
+    expect(binding.ofName("CreateBindGroup").count == 1)
+}
+
+@test
+fn aLayoutWithoutPushConstantsMakesNoRing() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [uniformLayout(gpu, .PerFrame, "Frame")], name: "Plain"))
+    expect(binding.ofName("CreatePipelineLayout")[0].values[0] == 1)
+    expect(binding.ofName("CreateBindGroup").isEmpty)
+}
+
+// A layout that uses every bind group the device has and wants push
+// constants too is refused: WebGPU has nowhere left to put them.
+@test
+fn pushConstantsWithNoBindGroupLeftAreRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let slots: DescriptorSetSlot[] = [.PerFrame, .PerView, .PerMaterial, .PerDraw]
+    var layouts: DescriptorSetLayoutHandle[>..] = []
+    for slot in slots {
+        layouts.append(uniformLayout(gpu, slot, "Set\(slot)"))
+    }
+
+    let error = expectThrows(GraphicsError.self) {
+        _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: layouts as DescriptorSetLayoutHandle[], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 64)], name: "Full"))
+    }
+
+    expect(isUnsupported(error) && error!.message.contains("dynamic uniform offset"))
+}
+
+@test
+fn moreThanTheEmulatedBlockIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) {
+        _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 512)], name: "Big"))
+    }
+
+    expect(isUnsupported(error))
+}
+
+@test
+fn aDestroyedSetLayoutCannotMakeAPipelineLayout() {
+    let gpu = device(FakeWebGpuBinding())
+    let setLayout = uniformLayout(gpu, .PerFrame, "Frame")
+    gpu.destroy(setLayout)
+    refused(saying: "Set layout 0 of 'Stale'") { _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Stale")) }
+    refused(saying: "does not exist") { _ = try gpu.createDescriptorSet(setLayout) }
+}
+
+// Descriptor sets
+
+// A bind group is made whole or not at all, so an incomplete set has none.
+@test
+fn aBindGroupAppearsOnlyWhenEveryBindingIsFilled() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Fragment), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment)], name: "Material"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Material")
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    let sampler = try gpu.createSampler(SamplerDescription.linearRepeat)
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer)])
+    expect(binding.ofName("CreateBindGroup").isEmpty)
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(1, sampler)])
+    expect(binding.ofName("CreateBindGroup").count == 1)
+}
+
+// WebGPU bind groups cannot change, so an update makes a new one and retires
+// the old, which is released once its frame is done.
+@test
+fn updatingARealisedSetRebuildsIt() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding, framesInFlight: 1)
+    let layout = uniformLayout(gpu, .PerDraw, "Draw")
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Draw")
+    let first = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "A"))
+    let second = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "B"))
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, first)])
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, second, offset: 16, size: 32)])
+    expect(binding.ofName("CreateBindGroup").count == 2)
+    expect(binding.ofName("Release").isEmpty)
+    gpu.beginFrame()
+    gpu.endFrame()
+    gpu.beginFrame()
+    expect(binding.ofName("Release").count == 1)
+}
+
+// A shadow map: a depth texture and a comparison sampler, declared as such,
+// which is the whole of what WebGPU asks for.
+@test
+fn aDepthTextureAndAComparisonSamplerBindWhenDeclared() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, sampleType: .Depth), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment, sampleType: .Depth)], name: "Shadow"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Shadow")
+    let view = try gpu.createTextureView(shadowMap(gpu))
+    let sampler = try gpu.createSampler(SamplerDescription.shadow)
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, view), DescriptorWrite.samplerAt(1, sampler)])
+    expect(binding.ofName("CreateBindGroup").count == 1)
+}
+
+// And the same map through a layout that never said so: the refusal names
+// the declaration to change, not a browser console a frame later.
+@test
+fn aDepthViewInAFloatBindingSaysWhichDeclarationIsWrong() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "Shadow"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Shadow")
+    let view = try gpu.createTextureView(shadowMap(gpu))
+    let error = expectThrows(GraphicsError.self) { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, view)]) }
+    expect(isInvalid(error))
+    expect(error!.message.contains("sampleType"))
+    expect(error!.message.contains("Depth"))
+}
+
+// A comparison sampler in an ordinary sampler binding is the other half of
+// the same mismatch.
+@test
+fn aComparisonSamplerInAFilteringBindingIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment)], name: "Shadow"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Shadow")
+    let sampler = try gpu.createSampler(SamplerDescription.shadow)
+    refused(saying: "compares") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, sampler)]) }
+}
+
+@test
+fn anOrdinarySamplerInAComparisonBindingIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment, sampleType: .Depth)], name: "Shadow"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Shadow")
+    let sampler = try gpu.createSampler(SamplerDescription.linearClamp)
+    refused(saying: "does not compare") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, sampler)]) }
+}
+
+// A binding that may not filter is given the sampler everything defaults to,
+// which WebGPU refuses, so this does, by name.
+@test
+fn aFilteringSamplerInANonFilteringBindingIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment, sampleType: .UInt)], name: "Ids"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Ids")
+    let sampler = try gpu.createSampler(SamplerDescription.linearClamp)
+    refused(saying: "may not filter") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, sampler)]) }
+    let point = try gpu.createSampler(SamplerDescription.pointClamp)
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, point)])
+}
+
+@test
+fn aStorageImageAndAStorageBufferBind() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Compute), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute)], name: "Compute"))
+    let descriptors = try gpu.createDescriptorSet(layout)
+    let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, name: "Image"))
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Storage, name: "Particles"))
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(0, try gpu.createTextureView(texture)), DescriptorWrite.storage(1, buffer)])
+    expect(binding.ofName("CreateBindGroup").count == 1)
+}
+
+@test
+fn aWriteToNoSuchBindingNamesTheOnesThereAre() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex), DescriptorBinding(binding: 2, kind: .UniformBuffer, stages: .Vertex)], name: "Draw"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Draw")
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "Constants"))
+    refused(saying: "declares 0, 2") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(1, buffer)]) }
+}
+
+@test
+fn aWriteIntoAnArrayIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "Draw"))
+    let descriptors = try gpu.createDescriptorSet(layout)
+    let view = try gpu.createTextureView(try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled)))
+    let error = expectThrows(GraphicsError.self) { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, view, arrayIndex: 1)]) }
+    expect(isUnsupported(error) && error!.message.contains("no binding arrays"))
+}
+
+@test
+fn aWriteOfSomethingDestroyedIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex), DescriptorBinding(binding: 1, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 2, kind: .Sampler, stages: .Fragment)], name: "Draw"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Draw")
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "Constants"))
+    let view = try gpu.createTextureView(try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled)))
+    let sampler = try gpu.createSampler(SamplerDescription.linearClamp)
+    gpu.destroy(buffer)
+    gpu.destroy(view)
+    gpu.destroy(sampler)
+    refused(saying: "buffer written to binding 0") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer)]) }
+    refused(saying: "view written to binding 1") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.texture(1, view)]) }
+    refused(saying: "sampler written to binding 2") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(2, sampler)]) }
+    gpu.destroy(descriptors)
+    refused(saying: "does not exist") { try gpu.updateDescriptorSet(descriptors, []) }
+}
+
+@test
+fn anAccelerationStructureWriteIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let layout = uniformLayout(gpu, .PerDraw, "Draw")
+    let descriptors = try gpu.createDescriptorSet(layout)
+    let error = expectThrows(GraphicsError.self) { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.acceleration(0, .null)]) }
+    expect(isUnsupported(error))
+}
+
+// Pipelines
+
+fn shaders(_ gpu: WebGpuDevice) -> (vertex: ShaderHandle, fragment: ShaderHandle, layout: PipelineLayoutHandle) {
+    let vertex = try! gpu.createShader(.Vertex, wgsl("@vertex fn main() {}"), name: "Vertex")
+    let fragment = try! gpu.createShader(.Fragment, wgsl("@fragment fn main() {}"), name: "Fragment")
+    let layout = try! gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Layout"))
+    return (vertex: vertex, fragment: fragment, layout: layout)
+}
+
+@test
+fn aGraphicsPipelineCarriesWhatItWasDescribedAs() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let (vertex, fragment, layout) = shaders(gpu)
+    let buffers = [VertexBufferLayout(stride: 20, attributes: [VertexElement(location: 0, format: .Float32X3, offset: 0), VertexElement(location: 1, format: .Float32X2, offset: 12)]), VertexBufferLayout(stride: 16, attributes: [VertexElement(location: 2, format: .Float32X4, offset: 0)], stepMode: .Instance)]
+    _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], vertexBuffers: buffers,
+        topology: .TriangleStrip, depthFormat: .Depth32Float, sampleCount: 4, name: "Strip"))
+    let calls = binding.ofName("CreateRenderPipeline")
+    require(calls.count == 1)
+    // layout, vertex, fragment, topology, strip format, front face, cull, unclipped, samples, buffers, targets, depth
+    expect(calls[0].values[4] == Int(WgpuIndexFormat.Uint16 as U32))
+    expect(calls[0].values[8] == 4 && calls[0].values[9] == 2 && calls[0].values[10] == 1 && calls[0].values[11] == 1)
+    expect(calls[0].text == "Strip")
+}
+
+@test
+fn aListPipelineWithNoFragmentStageHasNoStripFormat() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let (vertex, _, layout) = shaders(gpu)
+    _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: .null, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: DepthStencilState.disabled, name: "ColourOnly"))
+    let call = binding.ofName("CreateRenderPipeline")[0]
+    expect(call.values[2] == 0 && call.values[4] == Int(WgpuIndexFormat.Undefined as U32) && call.values[11] == 0)
+}
+
+@test
+fn wireframeIsRefusedByName() {
+    let gpu = device(FakeWebGpuBinding())
+    let (vertex, fragment, layout) = shaders(gpu)
+    let error = expectThrows(GraphicsError.self) {
+        _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: RasterizerState(fill: .Wireframe), depthStencil: DepthStencilState.disabled, name: "Lines"))
+    }
+
+    expect(isUnsupported(error) && error!.message.contains("hasWireframe"))
+}
+
+@test
+fn depthClampNeedsDepthClipControl() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let (vertex, fragment, layout) = shaders(gpu)
+    let clamped = GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: RasterizerState(depthClamp: true), depthStencil: DepthStencilState.disabled, name: "Shadow")
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createGraphicsPipeline(clamped) }
+    expect(isUnsupported(error) && error!.message.contains("hasDepthClamp"))
+    let able = device(FakeWebGpuBinding(features: [.DepthClipControl]))
+    let ableShaders = shaders(able)
+    var described = clamped
+    described.vertex = ableShaders.vertex
+    described.fragment = ableShaders.fragment
+    described.layout = ableShaders.layout
+    _ = try able.createGraphicsPipeline(described)
+}
+
+@test
+fn aPipelineOfTwoSamplesIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let (vertex, fragment, layout) = shaders(gpu)
+    let error = expectThrows(GraphicsError.self) {
+        _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: DepthStencilState.disabled, sampleCount: 2, name: "Two"))
+    }
+
+    expect(isInvalid(error))
+}
+
+@test
+fn aPipelineOfDestroyedPartsIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let (vertex, fragment, layout) = shaders(gpu)
+    gpu.destroy(fragment)
+    refused(saying: "fragment shader of pipeline 'Gone'") {
+        _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: DepthStencilState.disabled, name: "Gone"))
+    }
+
+    gpu.destroy(layout)
+    refused(saying: "layout of pipeline 'Gone'") { _ = try gpu.createComputePipeline(ComputePipelineDescription(compute: vertex, layout: layout, name: "Gone")) }
+}
+
+@test
+fn aComputePipelineIsMadeWithItsEntryPoint() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let compute = try gpu.createShader(.Compute, wgsl("@compute @workgroup_size(1) fn main() {}"), name: "Cull")
+    let layout = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Layout"))
+    _ = try gpu.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "Cull"))
+    let call = binding.ofName("CreateComputePipeline")
+    require(call.count == 1)
+    expect(call[0].text == "Cull")
+    expect(WebGpuDevice.entryPoint == "main")
+}
+
+@test
+fn aDispatchBasePipelineIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let compute = try gpu.createShader(.Compute, wgsl("@compute @workgroup_size(1) fn main() {}"), name: "Cull")
+    let layout = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Layout"))
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "Based", dispatchBase: true)) }
+    expect(isUnsupported(error) && error!.message.contains("supportsDispatchBase"))
+}
+
+// What WebGPU does not have is refused by name, and reported absent.
+
+@test
+fn queriesAreRefusedAndReportedAbsent() {
+    let gpu = device(FakeWebGpuBinding(features: [.TimestampQuery]))
+    expect(!gpu.features.hasTimestampQueries)
+    let made = expectThrows(GraphicsError.self) { _ = try gpu.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 4, name: "Frame")) }
+    expect(isUnsupported(made) && made!.message.contains("hasTimestampQueries"))
+    var results = U64[>..](repeating: 7, count: 2)
+    let resolved = expectThrows(GraphicsError.self) { _ = try gpu.resolveQueries(.null, first: 0, into: &results) }
+    expect(isUnsupported(resolved))
+    expect(results[0] == 7)
+    gpu.destroy(QueryPoolHandle.null)
+}
+
+@test
+fn rayTracingIsRefusedAndReportedAbsent() {
+    let gpu = device(FakeWebGpuBinding())
+    expect(!gpu.features.hasRayTracing)
+    let input = AccelerationStructureBuildInput(kind: .TopLevel)
+    expect(isUnsupported(expectThrows(GraphicsError.self) { _ = try gpu.accelerationStructureSizes(input) }))
+    expect(isUnsupported(expectThrows(GraphicsError.self) { _ = try gpu.createAccelerationStructure(AccelerationStructureDescription(kind: .TopLevel, size: 256, name: "Scene")) }))
+    expect(isUnsupported(expectThrows(GraphicsError.self) { _ = try gpu.accelerationStructureAddress(.null) }))
+    gpu.destroy(AccelerationStructureHandle.null)
+}
+
+// Lifetime
+
+// A destroyed handle is invalid at once and its object released later,
+// which is what lets a renderer replace a buffer mid-frame without waiting.
+@test
+fn destroyingIsDeferredByTheFramesInFlight() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, name: "Mesh"))
+    binding.clear()
+    gpu.destroy(buffer)
+    expect(binding.ofName("Release").isEmpty)
+    // Two whole frames, as framesInFlight means: beginning frame N says frame
+    // N - 2 is done, and until frame 2 begins there is no such frame.
+    gpu.beginFrame()
+    gpu.endFrame()
+    expect(binding.ofName("Release").isEmpty)
+    gpu.beginFrame()
+    gpu.endFrame()
+    expect(binding.ofName("Release").isEmpty)
+    gpu.beginFrame()
+    expect(binding.ofName("Release").count == 1)
+}
+
+@test
+fn aDestroyedHandleIsInvalidStraightAway() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "Mesh"))
+    gpu.destroy(buffer)
+    refused(saying: "does not exist") { try gpu.write(buffer, offset: 0, [1, 2, 3, 4]) }
+    // And a second destroy is nothing.
+    gpu.destroy(buffer)
+}
+
+@test
+fn everythingCreatedIsReleasedWhenTheDeviceIs() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    _ = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, name: "Mesh"))
+    let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "Albedo"))
+    _ = try gpu.createTextureView(texture)
+    _ = try gpu.createSampler(SamplerDescription.linearClamp)
+    expect(gpu.liveResourceCount == 4)
+    gpu.dispose()
+    expect(binding.liveObjects == 0)
+    expect(gpu.liveResourceCount == 0)
+    expect(binding.names().last == "Dispose")
+}
+
+// Every kind of object, made, destroyed and stepped past, comes back; and
+// what is left at dispose is released with the ring.
+@test
+fn everyKindOfObjectComesBack() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding, framesInFlight: 1)
+    for _ in 0..<3 {
+        let shader = try gpu.createShader(.Compute, wgsl("@compute @workgroup_size(1) fn main() {}"), name: "S")
+        let setLayout = uniformLayout(gpu, .PerDraw, "Draw")
+        let pipelineLayout = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 16)], name: "L"))
+        let pipeline = try gpu.createComputePipeline(ComputePipelineDescription(compute: shader, layout: pipelineLayout, name: "P"))
+        let descriptors = try gpu.createDescriptorSet(setLayout)
+        let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "U"))
+        try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer)])
+        let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled))
+        let view = try gpu.createTextureView(texture)
+        let sampler = try gpu.createSampler(SamplerDescription.pointClamp)
+        expect(gpu.liveResourceCount == 9)
+        gpu.destroy(pipeline)
+        gpu.destroy(descriptors)
+        gpu.destroy(pipelineLayout)
+        gpu.destroy(setLayout)
+        gpu.destroy(shader)
+        gpu.destroy(view)
+        gpu.destroy(texture)
+        gpu.destroy(sampler)
+        gpu.destroy(buffer)
+        expect(gpu.liveResourceCount == 0)
+        gpu.beginFrame()
+        gpu.endFrame()
+    }
+
+    gpu.beginFrame()
+    // The ring's buffer, layout and group are all that is left.
+    expect(binding.liveObjects == 3)
+    gpu.endFrame()
+    let left = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "Left"))
+    gpu.destroy(left)
+    gpu.dispose()
+    expect(binding.liveObjects == 0)
+}
+
+@test
+fn disposingTwiceDoesNothing() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let pipeline = try gpu.createComputePipeline(ComputePipelineDescription(compute: try gpu.createShader(.Compute, [1, 2, 3, 4], name: "C"), layout: try gpu.createPipelineLayout(PipelineLayoutDescription(sets: []))))
+    _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try gpu.createShader(.Vertex, [1, 2, 3, 4]), fragment: .null, layout: try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [])), colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: DepthStencilState.disabled))
+    _ = try gpu.createDescriptorSet(uniformLayout(gpu, .PerDraw, "Empty"))
+    _ = pipeline
+    gpu.dispose()
+    let calls = binding.calls.count
+    gpu.dispose()
+    gpu.waitIdle()
+    expect(binding.calls.count == calls)
+    expect(binding.liveObjects == 0)
+}
+
+@test(traps: "used after it was disposed")
+fn aFrameAfterDisposeTraps() {
+    let gpu = device(FakeWebGpuBinding())
+    gpu.dispose()
+    gpu.beginFrame()
+}
+
+@test(traps: "used after it was disposed")
+fn aListAfterDisposeTraps() {
+    let gpu = device(FakeWebGpuBinding())
+    gpu.dispose()
+    _ = gpu.beginCommandList()
+}
+
+@test(traps: "used after it was disposed")
+fn endingAFrameAfterDisposeTraps() {
+    let gpu = device(FakeWebGpuBinding())
+    gpu.dispose()
+    gpu.endFrame()
+}
+
+// Frames
+
+@test
+fn aFrameIsOpenBetweenItsBeginAndItsEnd() {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding, framesInFlight: 0)
+    expect(gpu.framesInFlight == 1)
+    expect(!gpu.isFrameOpen && gpu.frameCount == 0)
+    gpu.beginFrame()
+    expect(gpu.isFrameOpen && gpu.frameCount == 0)
+    gpu.endFrame()
+    expect(!gpu.isFrameOpen && gpu.frameCount == 1)
+    // Each frame lets the implementation run its callbacks.
+    expect(binding.ofName("Tick").count == 1)
+}
+
+// A binding that cannot wait says so to the log, rather than throwing.
+@test
+fn aWaitThatCannotWaitIsLogged() {
+    let binding = FakeWebGpuBinding()
+    binding.canWait = false
+    let log = FakeLogger()
+    log.threshold = Level.Debug
+    var options = WebGpuDeviceOptions()
+    options.logger = log
+    let gpu = WebGpuDevice(binding, options)
+    expect(log.messages(at: Level.Info).count == 1)
+    expect(log.messages(at: Level.Info)[0].contains("'Fake'") && log.messages(at: Level.Info)[0].contains("offscreen"))
+    gpu.waitIdle()
+    gpu.graphicsQueue.waitIdle()
+    expect(log.messages(at: Level.Debug).count == 2)
+    expect(binding.ofName("WaitIdle").count == 2)
+    binding.canWait = true
+    gpu.waitIdle()
+    expect(log.messages(at: Level.Debug).count == 2)
+}
+
+@test
+fn withNoLoggerNothingIsLogged() {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    binding.canWait = false
+    let gpu = WebGpuDevice(binding)
+    gpu.waitIdle()
+    expect(binding.ofName("WaitIdle").count == 1)
+}
+
+// Host access
+
+@test
+fn aDeviceLocalBufferCannotBeWrittenByTheHost() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, name: "Mesh"))
+    refused(saying: "device-local") { try gpu.write(buffer, offset: 0, [1, 2, 3, 4]) }
+}
+
+@test
+fn aWritePastTheEndIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let buffer = try gpu.createBuffer(BufferDescription(size: 8, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    refused(saying: "runs off the end") { try gpu.write(buffer, offset: 6, [1, 2, 3, 4]) }
+    refused(saying: "runs off the end") { try gpu.write(buffer, offset: -1, [1]) }
+}
+
+// writeBuffer wants a multiple of four at a multiple of four, and callers do
+// not know that: an unaligned write is widened, and the widening is zeros,
+// not whatever followed the caller's bytes.
+@test
+fn anUnalignedWriteIsWidenedAndZeroPadded() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    try gpu.write(buffer, offset: 5, [0xAA, 0xBB, 0xCC])
+    let calls = binding.ofName("WriteBuffer")
+    require(calls.count == 1)
+    // Widened to the four-byte word around it: offset 4, four bytes.
+    expect(calls[0].values[1] == 4)
+    expect(calls[0].values[2] == 4)
+    expect(binding.lastWrite == [0, 0xAA, 0xBB, 0xCC])
+}
+
+@test
+fn anAlignedWriteIsPassedStraightThrough() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    try gpu.write(buffer, offset: 8, [1, 2, 3, 4])
+    let calls = binding.ofName("WriteBuffer")
+    require(calls.count == 1)
+    expect(calls[0].values[1] == 8)
+    expect(calls[0].values[2] == 4)
+    try gpu.write(buffer, offset: 0, [])
+    expect(binding.ofName("WriteBuffer").count == 1)
+}
+
+// A browser cannot block on a map, and the refusal says what to do instead
+// rather than handing back zeros that look like data.
+@test
+fn aReadbackThatCannotCompleteSaysSo() throws {
+    let binding = FakeWebGpuBinding()
+    binding.canWait = false
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    var bytes = U8[>..](repeating: 9, count: 4)
+    let error = expectThrows(GraphicsError.self) { try gpu.read(buffer, offset: 0, into: &bytes) }
+    expect(isUnsupported(error) && error!.message.contains("a frame early"))
+}
+
+@test
+fn aReadbackReadsThroughTheBinding() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    var bytes = U8[>..](repeating: 9, count: 4)
+    try gpu.read(buffer, offset: 8, into: &bytes)
+    expect(bytes == [0, 0, 0, 0])
+    expect(binding.ofName("ReadBuffer")[0].values[1] == 8)
+    refused(saying: "runs off the end") { try gpu.read(buffer, offset: 62, into: &bytes) }
+}
+
+@test
+fn readingANonReadbackBufferIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "Constants"))
+    var bytes = U8[>..](repeating: 0, count: 4)
+    refused(saying: "not a readback buffer") { try gpu.read(buffer, offset: 0, into: &bytes) }
+}
+
+// It is a GraphicsDevice: what the interface's own extension gives is there.
+@test
+fn itIsAGraphicsDevice() throws {
+    let gpu: any GraphicsDevice = device(FakeWebGpuBinding())
+    let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled))
+    expect(try gpu.createTextureView(texture).isValid)
+    expect(gpu.beginCommandList().kind == .Graphics)
+    gpu.dispose()
+}
+
+// What the binding refuses, the device throws, and records nothing for.
+@test
+fn whatTheBindingRefusesIsThrownAndNotKept() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    binding.refusal = "Validation: the shader does not compile"
+    refused(saying: "does not compile") { _ = try gpu.createShader(.Fragment, [1, 2, 3, 4], name: "Broken") }
+    binding.refusal = "Validation: too big"
+    refused(saying: "too big") { _ = try gpu.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "Big")) }
+    expect(gpu.liveResourceCount == 0)
+    gpu.dispose()
+}
+
+// A push-constant ring the binding refuses refuses the layout that wanted it,
+// and the next such layout makes one.
+@test
+fn aRefusedRingRefusesItsLayoutAndIsMadeLater() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    binding.refusal = "Validation: no ring"
+    refused(saying: "no ring") { _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "Pushed")) }
+    expect(try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "Pushed")).isValid)
+    gpu.dispose()
+    expect(binding.liveObjects == 0)
+}
+
+// Over wgpu-native, where it is installed: what tryCreate makes, and what it
+// tells the logger.
+@test
+fn tryCreateMakesADeviceOnWgpuNativeAndSaysSo() throws {
+    try WebGpuRequirement.available(WebGpuLoader.isAvailable, WebGpuLoader.failure ?? "no wgpu-native")
+    let log = FakeLogger()
+    var made: WebGpuDevice? = none
+    var reason = ""
+    do {
+        made = try WebGpuDevice.tryCreate(NativeWebGpuOptions(framesInFlight: 3, logger: log))
+    } catch {
+        reason = error.message
+    }
+
+    try WebGpuRequirement.available(made != none, reason)
+    let gpu = made!
+    expect(gpu.framesInFlight == 3)
+    expect(log.messages(at: Level.Info).contains { $0.contains("WebGPU device created on") && $0.contains("offscreen") })
+    gpu.dispose()
+}
+
+@test
+fn tryCreateSaysWhyThereIsNoDevice() {
+    let log = FakeLogger()
+    let error = expectThrows(GraphicsError.self) { _ = try WebGpuDevice.tryCreate(NativeWebGpuOptions(surface: .windowless, logger: log)) }
+    expect(error == GraphicsError.Unsupported(NativeWebGpuSurfaces.refusal(.Headless)!))
+    expect(log.messages(at: Level.Info).contains { $0.contains("No WebGPU device") && $0.contains("headless") })
+}

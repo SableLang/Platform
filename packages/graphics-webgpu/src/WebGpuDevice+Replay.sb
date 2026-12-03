@@ -1,0 +1,177 @@
+module Platform.Graphics.WebGPU
+
+extension WebGpuDevice {
+    // Turns recorded streams back into WebGPU calls, through one encoder, and
+    // submits it. Under the lock: two threads may not replay at once, and
+    // the push-constant ring is the device's.
+    fn replay(_ lists: WebGpuCommandList[:]) {
+        let label = lists.count == 1 && !lists[0].name.isEmpty ? lists[0].name : "Platform"
+        state.withLock { (s: inout WebGpuDeviceState) in
+            precondition(!s.disposed, "The WebGPU device was used after it was disposed.")
+            var replay = ReplayState(encoder: binding.createCommandEncoder(label: label))
+            for list in lists {
+                list.submitted = true
+                play(list, &replay, &s)
+            }
+
+            // A compute pass left open at the end of a batch is this replay's,
+            // not the caller's, so it is closed rather than complained about.
+            closeComputePass(&replay)
+            let buffer = binding.finishCommandEncoder(replay.encoder, label: "Platform")
+            binding.submit([buffer])
+            binding.release(.CommandBuffer, buffer)
+        }
+    }
+
+    fn play(_ list: WebGpuCommandList, _ replay: inout ReplayState, _ s: inout WebGpuDeviceState) {
+        for command in list.commands {
+            match command.kind {
+                case .BeginRenderPass => {
+                    closeComputePass(&replay)
+                    var attachments: WgpuColourAttachment[>..] = []
+                    for index in 0..<command.b {
+                        attachments.append(list.colourAttachments[command.a + index])
+                    }
+
+                    let depth: WgpuDepthStencilAttachment? = command.c >= 0 ? list.depthAttachments[command.c] : none
+                    replay.renderPass = binding.beginRenderPass(replay.encoder, WgpuRenderPassDescriptor(colourAttachments: attachments as WgpuColourAttachment[], colourAttachmentCount: command.b, depthStencil: depth, label: list.labels[command.d]))
+                }
+                case .EndRenderPass => {
+                    binding.endRenderPass(replay.renderPass)
+                    replay.renderPass = WebGpuObject.null
+                }
+                case .SetViewport => {
+                    let f = list.floats
+                    let at = command.a
+                    binding.renderPassSetViewport(replay.renderPass, x: f[at], y: f[at + 1], width: f[at + 2], height: f[at + 3], minDepth: f[at + 4], maxDepth: f[at + 5])
+                }
+                case .SetScissor => binding.renderPassSetScissorRect(replay.renderPass, x: U32(command.a), y: U32(command.b), width: U32(command.c), height: U32(command.d))
+                case .SetBlendConstant => {
+                    let f = list.floats
+                    let at = command.a
+                    binding.renderPassSetBlendConstant(replay.renderPass, r: F64(f[at]), g: F64(f[at + 1]), b: F64(f[at + 2]), a: F64(f[at + 3]))
+                }
+                case .SetStencilReference => binding.renderPassSetStencilReference(replay.renderPass, U32(command.a))
+                case .BindPipeline => {
+                    replay.pushConstantGroup = command.b
+                    if command.a == 1 {
+                        openComputePass(&replay)
+                        binding.computePassSetPipeline(replay.computePass, command.object0)
+                    } else {
+                        binding.renderPassSetPipeline(replay.renderPass, command.object0)
+                    }
+                }
+                case .BindDescriptorSet => {
+                    let offsets = list.dynamicOffsets[command.b..<(command.b + command.c)]
+                    if replay.renderPass.isValid {
+                        binding.renderPassSetBindGroup(replay.renderPass, group: U32(command.a), command.object0, dynamicOffsets: offsets)
+                    } else {
+                        openComputePass(&replay)
+                        binding.computePassSetBindGroup(replay.computePass, group: U32(command.a), command.object0, dynamicOffsets: offsets)
+                    }
+                }
+                case .PushConstants => {
+                    precondition(replay.pushConstantGroup >= 0, "Push constants were recorded in '\(list.name)' with no pipeline bound, or with one whose layout declares no push-constant range. WebGPU emulates them through a bind group whose index comes from the pipeline layout, so there is nowhere to put the block until a pipeline says where.")
+                    // Made by the pipeline layout that declared the range, which a
+                    // pipeline with a push-constant group was made with.
+                    let ring = s.pushConstants!
+                    let size = WebGpuCapabilities.pushConstantSize
+                    let start = command.a * size
+                    let offset = ring.allocate(list.pushConstantBlocks[start..<(start + size)])
+                    let group = U32(replay.pushConstantGroup)
+                    if replay.renderPass.isValid {
+                        binding.renderPassSetBindGroup(replay.renderPass, group: group, ring.bindGroup, dynamicOffsets: [offset])
+                    } else {
+                        openComputePass(&replay)
+                        binding.computePassSetBindGroup(replay.computePass, group: group, ring.bindGroup, dynamicOffsets: [offset])
+                    }
+                }
+                case .BindVertexBuffer    => binding.renderPassSetVertexBuffer(replay.renderPass, slot: U32(command.a), command.object0, offset: command.e, size: command.f)
+                case .BindIndexBuffer     => binding.renderPassSetIndexBuffer(replay.renderPass, command.object0, format: U32(command.a) as WgpuIndexFormat, offset: command.e, size: command.f)
+                case .Draw                => binding.renderPassDraw(replay.renderPass, vertexCount: U32(command.a), instanceCount: U32(command.b), firstVertex: U32(command.c), firstInstance: U32(command.d))
+                case .DrawIndexed         => binding.renderPassDrawIndexed(replay.renderPass, indexCount: U32(command.a), instanceCount: U32(command.b), firstIndex: U32(command.c), baseVertex: I32(command.e), firstInstance: U32(command.d))
+                case .DrawIndexedIndirect => binding.renderPassDrawIndexedIndirect(replay.renderPass, command.object0, offset: command.e)
+                case .Dispatch => {
+                    openComputePass(&replay)
+                    binding.computePassDispatch(replay.computePass, groupsX: U32(command.a), groupsY: U32(command.b), groupsZ: U32(command.c))
+                }
+                case .DispatchIndirect => {
+                    openComputePass(&replay)
+                    binding.computePassDispatchIndirect(replay.computePass, command.object0, offset: command.e)
+                }
+                case .CopyBuffer => {
+                    closeComputePass(&replay)
+                    binding.copyBufferToBuffer(replay.encoder, source: command.object0, sourceOffset: command.e, destination: command.object1, destinationOffset: command.f, size: command.g)
+                }
+                case .CopyBufferToTexture => {
+                    closeComputePass(&replay)
+                    binding.copyBufferToTexture(replay.encoder, source: list.bufferCopies[command.a], destination: list.textureCopies[command.b], width: command.e, height: command.f, depthOrLayers: command.g)
+                }
+                case .CopyTextureToBuffer => {
+                    closeComputePass(&replay)
+                    binding.copyTextureToBuffer(replay.encoder, source: list.textureCopies[command.a], destination: list.bufferCopies[command.b], width: command.e, height: command.f, depthOrLayers: command.g)
+                }
+                case .CopyTexture => {
+                    closeComputePass(&replay)
+                    binding.copyTextureToTexture(replay.encoder, source: list.textureCopies[command.a], destination: list.textureCopies[command.b], width: command.e, height: command.f, depthOrLayers: command.g)
+                }
+                case .PushDebugGroup => {
+                    let name = list.labels[command.a]
+                    if replay.renderPass.isValid {
+                        binding.renderPassPushDebugGroup(replay.renderPass, name)
+                    } else if replay.computePass.isValid {
+                        binding.computePassPushDebugGroup(replay.computePass, name)
+                    } else {
+                        binding.encoderPushDebugGroup(replay.encoder, name)
+                    }
+                }
+                case .PopDebugGroup => {
+                    if replay.renderPass.isValid {
+                        binding.renderPassPopDebugGroup(replay.renderPass)
+                    } else if replay.computePass.isValid {
+                        binding.computePassPopDebugGroup(replay.computePass)
+                    } else {
+                        binding.encoderPopDebugGroup(replay.encoder)
+                    }
+                }
+                case .InsertDebugMarker => {
+                    let name = list.labels[command.a]
+                    if replay.renderPass.isValid {
+                        binding.renderPassInsertDebugMarker(replay.renderPass, name)
+                    } else if replay.computePass.isValid {
+                        binding.computePassInsertDebugMarker(replay.computePass, name)
+                    } else {
+                        binding.encoderInsertDebugMarker(replay.encoder, name)
+                    }
+                }
+            }
+        }
+    }
+
+    // Opens a compute pass if none is open. The interface has render passes
+    // and no compute passes: a dispatch happens between them. WebGPU has no
+    // dispatch outside a compute pass, so one is opened on demand and closed
+    // the moment anything that cannot be inside one arrives.
+    fn openComputePass(_ replay: inout ReplayState) {
+        if !replay.computePass.isValid {
+            replay.computePass = binding.beginComputePass(replay.encoder, label: "Compute")
+        }
+    }
+
+    fn closeComputePass(_ replay: inout ReplayState) {
+        if replay.computePass.isValid {
+            binding.endComputePass(replay.computePass)
+            replay.computePass = WebGpuObject.null
+        }
+    }
+}
+
+// What a replay is in the middle of: a value passed along rather than fields
+// of the device, so that a pass left over from one replay can never be used
+// by the next.
+struct ReplayState {
+    let encoder: WebGpuObject
+    var renderPass: WebGpuObject = WebGpuObject.null
+    var computePass: WebGpuObject = WebGpuObject.null
+    var pushConstantGroup: Int = -1
+}

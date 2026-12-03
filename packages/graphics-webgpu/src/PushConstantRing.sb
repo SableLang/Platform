@@ -1,0 +1,124 @@
+module Platform.Graphics.WebGPU
+
+import Platform.Graphics
+
+/// Push constants, on an API that has none.
+///
+/// WebGPU has no push constants and no plan for them: the specification's
+/// answer is a uniform buffer. So the backend keeps one, and every push takes
+/// a fresh aligned slot of it, writes the whole block there, and binds it with
+/// a dynamic offset. That is what a draw's constants have to be, a range no
+/// other draw is also writing, and it is why a ring rather than one buffer:
+/// overwriting one buffer per draw would have every draw in the frame read
+/// the last draw's values.
+///
+/// Where the block is bound is what a shader has to agree with: bind group
+/// `PipelineLayoutDescription.sets.count`, straight after the caller's own
+/// sets, binding 0. That is where SPIRV-Cross puts a Vulkan push-constant
+/// block when it emits WGSL. A pipeline layout that uses every bind group the
+/// device has and also wants push constants is refused when it is made,
+/// since there is nowhere left to put them.
+///
+/// The device makes one lazily, on the first pipeline layout that declares
+/// push constants, so a renderer that uses none pays nothing. Each frame in
+/// flight has a slice of its own, which `beginFrame` empties once the frame
+/// that last used it is done.
+///
+/// ```sable
+/// // Two pushes in a frame, each in a slot of its own.
+/// fn pushTwice(through binding: any WebGpuBinding) -> (first: U32, second: U32) {
+///     let ring = try! PushConstantRing(binding, slotsPerFrame: 16, framesInFlight: 2)
+///     ring.beginFrame(0)
+///     let block = U8[>..](repeating: 0, count: WebGpuCapabilities.pushConstantSize)
+///     let first = ring.allocate(block)
+///     return (first: first, second: ring.allocate(block))
+/// }
+/// ```
+public final class PushConstantRing {
+    let binding: any WebGpuBinding
+    var cursor: Int = 0
+    var frameBase: Int = 0
+
+    /// The bytes each push takes: the block, rounded up to the device's
+    /// uniform-buffer offset alignment.
+    public let slotSize: Int
+
+    /// How many pushes one frame may make.
+    public let slotsPerFrame: Int
+
+    /// How many frames have a slice of their own.
+    public let framesInFlight: Int
+
+    /// The bind group layout every pipeline layout with push constants ends
+    /// with.
+    public let layout: WebGpuObject
+
+    /// The bind group a push is bound through.
+    public let bindGroup: WebGpuObject
+
+    /// The buffer behind it.
+    public let buffer: WebGpuObject
+
+    /// A ring on a binding: a uniform buffer of `slotsPerFrame` slots for
+    /// each of `framesInFlight` frames (at least one of each), its layout,
+    /// and a bind group over one block of it; or what the binding refused
+    /// them with.
+    public init(_ binding: any WebGpuBinding, slotsPerFrame: Int, framesInFlight: Int) throws(GraphicsError) {
+        self.binding = binding
+        self.slotsPerFrame = slotsPerFrame.max(other: 1)
+        self.framesInFlight = framesInFlight.max(other: 1)
+        // A dynamic offset has to be a multiple of
+        // minUniformBufferOffsetAlignment, 256 on every implementation that
+        // has reported one, so a 128-byte block takes a 256-byte slot.
+        let alignment = binding.limits.orGuaranteed().minUniformBufferOffsetAlignment.max(other: 1)
+        let size = WebGpuCapabilities.pushConstantSize
+        slotSize = (size + alignment - 1) / alignment * alignment
+        // What was made before a refusal is released, so a ring that could
+        // not be made leaves nothing behind.
+        let madeBuffer = try binding.createBuffer(WgpuBufferDescriptor(size: slotSize * self.slotsPerFrame * self.framesInFlight, usage: [.Uniform, .CopyDst], label: "PushConstants"))
+        var madeLayout = WebGpuObject.null
+        do {
+            madeLayout = try binding.createBindGroupLayout(WgpuBindGroupLayoutDescriptor(entries: [WgpuBindGroupLayoutEntry(binding: 0, visibility: [.Vertex, .Fragment, .Compute], bufferType: .Uniform, hasDynamicOffset: true)], label: "PushConstants"))
+            bindGroup = try binding.createBindGroup(WgpuBindGroupDescriptor(layout: madeLayout, entries: [WgpuBindGroupEntry(binding: 0, buffer: madeBuffer, offset: 0, size: size)], label: "PushConstants"))
+        } catch {
+            if madeLayout.isValid {
+                binding.release(.BindGroupLayout, madeLayout)
+            }
+
+            binding.release(.Buffer, madeBuffer)
+            throw error
+        }
+
+        buffer = madeBuffer
+        layout = madeLayout
+    }
+
+    /// Points the ring at a frame's slice and empties it. Called as the frame
+    /// begins, once the frame that last used the slice is done, so no
+    /// submitted work still reads the slots handed out again.
+    public fn beginFrame(_ frameSlot: Int) {
+        frameBase = frameSlot % framesInFlight * slotsPerFrame * slotSize
+        cursor = frameBase
+    }
+
+    /// Takes a slot, writes a block into it, and gives the offset to bind it
+    /// with. Traps when the frame's slice is full, saying what to raise.
+    public fn allocate(_ block: U8[:]) -> U32 {
+        let end = frameBase + slotsPerFrame * slotSize
+        if cursor + slotSize > end {
+            fatalError("More than \(slotsPerFrame) push-constant writes in one frame. WebGPU has no push constants, so each takes a slot of an aligned ring buffer, sized when the device is made, since growing it mid-frame means allocating while the GPU is busy. Raise WebGpuDeviceOptions.pushConstantSlotsPerFrame.")
+        }
+
+        let offset = cursor
+        cursor += slotSize
+        binding.writeBuffer(buffer, offset: offset, block)
+        return U32(offset)
+    }
+
+    /// Releases the bind group, its layout and the buffer.
+    public fn dispose() {
+        binding.release(.BindGroup, bindGroup)
+        binding.release(.BindGroupLayout, layout)
+        binding.release(.Buffer, buffer)
+    }
+}

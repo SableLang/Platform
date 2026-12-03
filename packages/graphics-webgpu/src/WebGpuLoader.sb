@@ -1,0 +1,171 @@
+module Platform.Graphics.WebGPU
+
+import Platform.Graphics
+import Platform.Native
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import WebGPU
+
+/// Finds wgpu-native, wherever it was installed, and fills the dispatch
+/// table every WebGPU call goes through.
+///
+/// The search is `Platform.Native`'s, so the program's own
+/// `runtimes/<rid>/native/` answers before the machine, and Homebrew's
+/// `/opt/homebrew/lib`, which macOS's dynamic linker does not search, is
+/// looked in. `PLATFORM_WEBGPU_PATH`, a directory, is looked in first where
+/// it is set: a developer who set it meant it.
+///
+/// Unlike Vulkan, no desktop system ships a WebGPU implementation, so on a
+/// fresh machine the ordinary answer is that none opens, and that is not an
+/// error: a caller choosing a backend moves on, as it would without a GPU.
+/// So the failure is reported (`failure`, with what to install) rather than
+/// thrown at whoever merely asked. The binding is written to wgpu-native
+/// v29's webgpu.h, whose struct layouts moved between majors, so a library
+/// that says it is of another major is refused by name rather than called.
+///
+/// The first answer is kept, whichever it was, for the life of the process.
+///
+/// ```sable
+/// if WebGpuLoader.isAvailable {
+///     assert(WebGpuLoader.resolvedPath != none)
+///     assert(WebGpuLoader.version!.hasPrefix("29.") || WebGpuLoader.version == "unknown")
+/// } else {
+///     assert(WebGpuLoader.failure != none)
+/// }
+/// ```
+public struct WebGpuLoader {
+    /// The environment variable naming a directory to look in first.
+    public static let variable: String = "PLATFORM_WEBGPU_PATH"
+
+    /// The major version of wgpu-native the binding is generated from.
+    public static let major: Int = 29
+
+    /// Whether wgpu-native opened here.
+    public static var isAvailable: Bool => (try? entry()) != none
+
+    /// The file it was opened from, once it has been; none where none
+    /// opened.
+    public static var resolvedPath: String? => (try? entry())?.path
+
+    /// Its version, `29.0.1.1`, or `unknown` for a build that does not say
+    /// (Homebrew's); none where none opened.
+    public static var version: String? => (try? entry())?.version
+
+    /// Why it did not open, and what to install; none where it did.
+    public static var failure: String? {
+        get {
+            do {
+                _ = try entry()
+                return none
+            } catch {
+                return error.message
+            }
+        }
+    }
+
+    /// The library to look for on this system: wgpu-native, in
+    /// `PLATFORM_WEBGPU_PATH` first where it is set.
+    ///
+    /// ```sable
+    /// assert(WebGpuLoader.spec().name == "wgpu-native")
+    /// ```
+    public static fn spec() -> NativeLibrarySpec {
+        let base = NativeLibrarySpec.wgpu()
+        var directories: FilePath[>..] = []
+        if let explicit = Environment.variable(variable) {
+            if !explicit.isEmpty {
+                directories.append(FilePath(explicit))
+            }
+        }
+
+        directories.append(contentsOf: base.directories)
+        return NativeLibrarySpec(base.library, name: base.name, versions: base.versions, otherNames: base.otherNames, directories: directories, install: base.install)
+    }
+
+    /// The version a `wgpuGetVersion` number says: `0x1D000101` is
+    /// `29.0.1.1`.
+    ///
+    /// ```sable
+    /// assert(WebGpuLoader.describe(version: 0x1D00_0101) == "29.0.1.1")
+    /// ```
+    public static fn describe(version: U32) -> String {
+        return "\(version >> 24).\((version >> 16) & 0xFF).\((version >> 8) & 0xFF).\(version & 0xFF)"
+    }
+
+    // The library, opened once, and its table.
+    static fn entry() throws(GraphicsError) -> WebGpuEntry {
+        return try loadedLibrary.withLock { (state: inout WebGpuLoaderState) throws(GraphicsError) -> WebGpuEntry in
+            if let found = state.entry {
+                return found
+            }
+
+            if let reason = state.failure {
+                throw .Unsupported(reason)
+            }
+
+            let spec = WebGpuLoader.spec()
+            for candidate in NativeLibraries.candidates(spec) {
+                // A path that is not there is passed over rather than opened:
+                // macOS's loader answers one with a library of the same name
+                // from somewhere else, and the path reported would be wrong.
+                if candidate.isAbsolute && !File.exists(candidate) {
+                    continue
+                }
+
+                unsafe {
+                    if let library = try? DynamicLibrary.open(candidate) {
+                        let api = WebGpuLoader.dispatch(library)
+                        // Opened, and either not wgpu-native or of another
+                        // major: found, and not callable, which is a
+                        // different message from not found.
+                        guard let getVersion = api.PFN_wgpuGetVersion else {
+                            let reason = "'\(candidate)' opened but has no wgpuGetVersion, so it is not wgpu-native: this binding is generated from wgpu-native's headers and calls its extensions. To install it: \(spec.install)."
+                            state.failure = reason
+                            throw .Unsupported(reason)
+                        }
+
+                        // Zero where the build did not say: Homebrew's
+                        // does not, and is v29 all the same.
+                        let number = getVersion()
+                        let version = number == 0 ? "unknown" : WebGpuLoader.describe(version: number)
+                        if number != 0 && Int(number >> 24) != WebGpuLoader.major {
+                            let reason = "'\(candidate)' is wgpu-native \(version), and this binding is generated from v\(WebGpuLoader.major)'s webgpu.h, whose structs another major lays out differently. Install wgpu-native \(WebGpuLoader.major) (\(spec.install)), or point \(WebGpuLoader.variable) at a directory holding it."
+                            state.failure = reason
+                            throw .Unsupported(reason)
+                        }
+
+                        let opened = WebGpuEntry(library: library, api: api, path: "\(candidate)", version: version)
+                        state.entry = opened
+                        return opened
+                    }
+                }
+            }
+
+            let reason = "wgpu-native could not be loaded: \(spec.fileNames().joined(separator: ", ")) did not open from the program's directory, \(spec.directories.map { "\($0)" }.joined(separator: ", ")) or where the system looks. No desktop system ships a WebGPU implementation, so one has to be provided. To install it: \(spec.install); or set \(WebGpuLoader.variable) to the directory holding it."
+            state.failure = reason
+            throw .Unsupported(reason)
+        }
+    }
+
+    // Every function of the table, looked up in the library by name.
+    static fn dispatch(_ library: DynamicLibrary) -> WGPULibraryDispatch {
+        unsafe {
+            return WGPULibraryDispatch(WGPULibrary.null) { (_: WGPULibrary, name: RawPtr<CChar>) -> PFN_WGPULibraryFunction in
+                if let found = library.variable(CStr.viewing(name).string, as: U8.self) {
+                    return PFN_WGPULibraryFunction(pointer: RawPtr<Opaque>(address: found.pointer.address))
+                }
+
+                return PFN_WGPULibraryFunction.null
+            }
+        }
+    }
+}
+
+// The library, once opened, or why it was not.
+struct WebGpuLoaderState {
+    var entry: WebGpuEntry? = none
+    var failure: String? = none
+}
+
+let loadedLibrary = Mutex<WebGpuLoaderState>(WebGpuLoaderState())

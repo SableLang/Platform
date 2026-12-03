@@ -1,0 +1,212 @@
+module Platform.Graphics.WebGPU
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+/// The images a window is presented from, over a configured WebGPU surface.
+///
+/// WebGPU has no swapchain object. A surface is configured (format, size,
+/// usage, present mode) and then hands out one texture at a time, and how
+/// many it cycles through is its own business. So `imageCount` is what was
+/// asked for, not what was granted, the only honest answer there is: nothing
+/// should keep an array per image on it. Frame pacing goes by the device's
+/// `framesInFlight`.
+///
+/// A surface's texture is the surface's, taken back at the next present
+/// whether anyone let go of it or not. So each acquire wraps it in a fresh
+/// texture and view handle, which the present after it destroys: a renderer
+/// that kept one across a frame would be keeping a texture the
+/// implementation has taken back.
+///
+/// ```sable
+/// // A frame presented to the device's surface, which it was made with.
+/// fn present(on device: WebGpuDevice) throws(GraphicsError) {
+///     let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(1280, 720)))
+///     let (status, view) = chain.acquireNextImage()
+///     if status == .Ready {
+///         assert(view.isValid && chain.currentTexture.isValid)
+///         _ = chain.present()
+///     }
+///
+///     chain.dispose()
+/// }
+/// ```
+public final class WebGpuSwapChain: SwapChain {
+    let device: WebGpuDevice
+    let configuredUsage: WgpuTextureUsage
+    var currentView: TextureViewHandle = .null
+    var disposed: Bool = false
+
+    /// The images' format: the one asked for where WebGPU has it, and the
+    /// surface's preference where it does not, read back rather than
+    /// assumed.
+    public let format: PixelFormat
+
+    /// The format the surface is configured with.
+    public let surfaceFormat: WgpuTextureFormat
+
+    /// The images' size, in pixels: at least one each way.
+    public private(set) var size: Int2
+
+    /// How presenting waits for the display: the mode asked for.
+    public let presentMode: PresentMode
+
+    /// What was asked for, at least one: WebGPU does not say what it
+    /// granted.
+    public let imageCount: Int
+
+    /// What the images may be used for: a colour target always, a copy
+    /// source unless the surface says it is not one, and sampled exactly where the binding's
+    /// `WebGpuBinding.surfaceUsages` lists `TextureBinding`
+    /// (`negotiate(_:)`).
+    public let usage: TextureUsage
+
+    /// The image acquired last; `TextureHandle.null` before the first
+    /// acquire and after each present.
+    public private(set) var currentTexture: TextureHandle = .null
+
+    init(_ device: WebGpuDevice, _ description: SwapChainDescription) throws(GraphicsError) {
+        self.device = device
+        let binding = device.binding
+        // The surface's preference wins where what was asked for is not a
+        // WebGPU format. In a browser it is bgra8unorm or rgba8unorm by
+        // platform, and choosing the other costs a swizzle every frame.
+        let wanted = WebGpuFormats.toWebGpu(description.format)
+        let chosen = wanted == .Undefined ? binding.preferredSurfaceFormat : wanted
+        let engine = WebGpuFormats.fromWebGpu(chosen)
+        if engine == .Undefined {
+            throw .Unsupported("The swapchain asked for \(description.format), which WebGPU does not have, and the surface prefers \(chosen), which the interface does not name.")
+        }
+
+        format = engine
+        surfaceFormat = chosen
+        size = Int2(description.size.x.max(other: 1), description.size.y.max(other: 1))
+        presentMode = description.presentMode
+        imageCount = description.imageCount.max(other: 1)
+        let negotiated = WebGpuSwapChain.negotiate(binding.surfaceUsages)
+        configuredUsage = negotiated.configured
+        usage = negotiated.reported
+        configure()
+    }
+
+    /// What a surface is configured with, and what the swapchain reports,
+    /// for the usages the surface says it takes.
+    ///
+    /// `RenderAttachment` is configured always. `CopySrc` is configured where
+    /// the surface lists it, or where the binding cannot ask (it reports no
+    /// usages at all), since that is what this backend has always configured;
+    /// listing a usage the surface does not take is a validation error at
+    /// configure. `TextureBinding` is added only where it is listed, the rule
+    /// the Vulkan backend's windowed chain applies to `supportedUsageFlags`.
+    /// What is reported follows what was configured, since a host declares
+    /// the window's image with what this says.
+    ///
+    /// ```sable
+    /// let plain = WebGpuSwapChain.negotiate([.RenderAttachment, .CopySrc])
+    /// assert(plain.configured == [.RenderAttachment, .CopySrc] && plain.reported == [.ColourTarget, .CopySource])
+    /// let bare = WebGpuSwapChain.negotiate([.RenderAttachment])
+    /// assert(bare.configured == [.RenderAttachment] && bare.reported == [.ColourTarget])
+    /// let sampled = WebGpuSwapChain.negotiate([.RenderAttachment, .CopySrc, .TextureBinding])
+    /// assert(sampled.reported.contains(.Sampled))
+    /// ```
+    public static fn negotiate(_ allowed: WgpuTextureUsage) -> (configured: WgpuTextureUsage, reported: TextureUsage) {
+        let unasked = allowed == WgpuTextureUsage.None
+        let copies = unasked || allowed.contains(.CopySrc)
+        let samples = allowed.contains(.TextureBinding)
+        if copies && samples {
+            return (configured: [.RenderAttachment, .CopySrc, .TextureBinding], reported: [.ColourTarget, .CopySource, .Sampled])
+        }
+
+        if copies {
+            return (configured: [.RenderAttachment, .CopySrc], reported: [.ColourTarget, .CopySource])
+        }
+
+        if samples {
+            return (configured: [.RenderAttachment, .TextureBinding], reported: [.ColourTarget, .Sampled])
+        }
+
+        return (configured: [.RenderAttachment], reported: [.ColourTarget])
+    }
+
+    /// Takes the surface's next texture, with a view of it. An image acquired
+    /// and never presented is let go of first, so that a resize loop does
+    /// not grow the device's tables by a pair each frame the edge is held.
+    /// A surface that is out of date, timed out, lost or failed is reported,
+    /// not thrown (`WebGpuConversions.fromWebGpu`), with no view.
+    public fn acquireNextImage() -> (status: SwapChainStatus, view: TextureViewHandle) {
+        checkNotDisposed()
+        releaseCurrent()
+        let (status, texture) = device.binding.acquireSurfaceTexture()
+        let reported = WebGpuConversions.fromWebGpu(status)
+        if reported != .Ready && reported != .Suboptimal {
+            return (status: reported, view: .null)
+        }
+
+        // Success with no texture is not a frame: try again, as for an out of
+        // date surface.
+        if !texture.isValid {
+            return (status: .OutOfDate, view: .null)
+        }
+
+        // A view the implementation refused is a frame that cannot be drawn
+        // to: rebuilt, as for an out of date surface.
+        guard let adopted = device.adoptSurfaceTexture(texture, format: format, surfaceFormat: surfaceFormat, size: size) else {
+            return (status: .OutOfDate, view: .null)
+        }
+
+        currentTexture = adopted.texture
+        currentView = adopted.view
+        return (status: reported, view: adopted.view)
+    }
+
+    /// Shows the image acquired last, and lets go of it. Traps without one:
+    /// WebGPU's present takes no argument, since the surface knows which.
+    public fn present() -> SwapChainStatus {
+        checkNotDisposed()
+        precondition(currentView.isValid, "present() without a successful acquireNextImage(). There is no surface texture to show, and WebGPU's present takes no argument to say which: the surface knows.")
+        device.binding.presentSurface()
+        releaseCurrent()
+        return .Ready
+    }
+
+    /// Lets go of the image, and configures the surface at the new size, at
+    /// least one pixel each way, with the usages negotiated before.
+    public fn resize(_ size: Int2) {
+        checkNotDisposed()
+        releaseCurrent()
+        self.size = Int2(size.x.max(other: 1), size.y.max(other: 1))
+        configure()
+    }
+
+    /// Lets go of the image. A second call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        releaseCurrent()
+    }
+
+    // Opaque rather than automatic: a canvas configured premultiplied
+    // composites with the page behind it, so whatever the renderer leaves
+    // with alpha below one shows the document through, which is a surprise
+    // on the web and impossible anywhere else.
+    fn configure() {
+        device.binding.configureSurface(WgpuSurfaceConfiguration(format: surfaceFormat, usage: configuredUsage, width: Int(size.x), height: Int(size.y), presentMode: WebGpuConversions.toWebGpu(presentMode), alphaMode: .Opaque))
+    }
+
+    fn releaseCurrent() {
+        if currentView.isValid {
+            device.destroy(currentView)
+            device.destroy(currentTexture)
+        }
+
+        currentView = .null
+        currentTexture = .null
+    }
+
+    fn checkNotDisposed() {
+        precondition(!disposed, "The WebGPU swapchain was used after it was disposed.")
+    }
+}

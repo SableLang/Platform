@@ -1,0 +1,432 @@
+module WebGpuCommandListTests
+
+// WebGpuCommandList (Platform.Graphics.WebGPU), from Vixen.Graphics.WebGPU.
+// Tests' WebGpuCommandTests: did the list refuse what WebGPU would have
+// refused, and record what it should have? A call out of order traps where
+// Vixen threw, so each refusal is a test of its own, '@test(traps:)' with the
+// reason. What replay makes of a list is in WebGpuQueueTests, and push
+// constants are in PushConstantRingTests.
+
+import Sable.Testing
+import Sable.Math.Geometry
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+fn view(_ device: WebGpuDevice, _ format: PixelFormat = .Rgba8UNorm) -> TextureViewHandle {
+    let usage: TextureUsage = format.hasDepth ? .DepthStencilTarget : .ColourTarget
+    return try! device.createTextureView(try! device.createTexture(TextureDescription(format: format, width: 64, height: 64, usage: usage, name: "Target")))
+}
+
+fn pass(_ view: TextureViewHandle, _ name: String = "Pass") -> RenderPassDescription => RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: name)
+
+fn list(_ device: WebGpuDevice) -> WebGpuCommandList => require(device.beginCommandList(.Graphics, name: "Main") as? WebGpuCommandList)
+
+fn inPass(_ device: WebGpuDevice) -> WebGpuCommandList {
+    let commands = list(device)
+    commands.beginRenderPass(pass(view(device)))
+    return commands
+}
+
+fn buffer(_ device: WebGpuDevice, _ size: Int, _ usage: BufferUsage, _ name: String) -> BufferHandle {
+    return try! device.createBuffer(BufferDescription(size: size, usage: usage, name: name))
+}
+
+fn submitted(_ binding: FakeWebGpuBinding, _ device: WebGpuDevice, _ commands: WebGpuCommandList) {
+    commands.finish()
+    binding.clear()
+    device.graphicsQueue.submit([commands])
+}
+
+@test(traps: "draw outside a render pass")
+fn aDrawOutsideAPassIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).draw(3)
+}
+
+@test(traps: "Passes do not nest")
+fn passesDoNotNest() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    inPass(device).beginRenderPass(pass(view(device), "Second"))
+}
+
+@test(traps: "A copy inside a render pass")
+fn aCopyInsideAPassIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let source = buffer(device, 64, .CopySource, "From")
+    let destination = buffer(device, 64, .CopyDestination, "To")
+    inPass(device).copyBuffer(source, sourceOffset: 0, to: destination, destinationOffset: 0, size: 64)
+}
+
+@test(traps: "A dispatch inside a render pass")
+fn aDispatchInsideAPassIsRefused() {
+    inPass(WebGpuDevice(FakeWebGpuBinding())).dispatch(1)
+}
+
+@test(traps: "'Main' was finished inside a render pass")
+fn aListFinishedInsideAPassIsRefused() {
+    inPass(WebGpuDevice(FakeWebGpuBinding())).finish()
+}
+
+// A debug group may not straddle a pass: WebGPU pushes onto the pass
+// encoder while a pass is open and onto the command encoder otherwise, and
+// the two are separate stacks.
+@test(traps: "closed in the pass that opened it")
+fn aDebugGroupMayNotStraddleAPassBoundary() {
+    let commands = inPass(WebGpuDevice(FakeWebGpuBinding()))
+    commands.pushDebugGroup("Inside")
+    commands.endRenderPass()
+}
+
+@test(traps: "copied onto itself")
+fn aBufferCopiedOntoItselfIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let both = buffer(device, 64, [.CopySource, .CopyDestination], "Self")
+    list(device).copyBuffer(both, sourceOffset: 0, to: both, destinationOffset: 0, size: 8)
+}
+
+@test(traps: "runs off the end of 'From'")
+fn aCopyPastTheEndOfABufferIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let source = buffer(device, 16, .CopySource, "From")
+    let destination = buffer(device, 64, .CopyDestination, "To")
+    list(device).copyBuffer(source, sourceOffset: 0, to: destination, destinationOffset: 0, size: 32)
+}
+
+@test(traps: "runs off the end of 'To'")
+fn aCopyPastTheEndOfItsDestinationIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let source = buffer(device, 64, .CopySource, "From")
+    let destination = buffer(device, 16, .CopyDestination, "To")
+    list(device).copyBuffer(source, sourceOffset: 0, to: destination, destinationOffset: 8, size: 16)
+}
+
+// WebGPU has no multi-draw indirect. The refusal names the capability rather
+// than looping, so the cost shows where the call is.
+@test(traps: "hasMultiDrawIndirect")
+fn multiDrawIndirectIsRefusedByName() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let arguments = buffer(device, 256, .Indirect, "Args")
+    inPass(device).drawIndexedIndirect(arguments, offset: 0, drawCount: 8)
+}
+
+@test
+fn oneIndirectDrawIsRecorded() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let arguments = buffer(device, 256, .Indirect, "Args")
+    let commands = inPass(device)
+    commands.drawIndexedIndirect(arguments, offset: 20)
+    commands.endRenderPass()
+    submitted(binding, device, commands)
+    let calls = binding.ofName("RenderPassDrawIndexedIndirect")
+    require(calls.count == 1)
+    expect(calls[0].values[1] == 20)
+}
+
+// A handle destroyed before the list is submitted is still the object that
+// was drawn with, because a recorded command names the object, not the
+// handle.
+@test
+fn handlesAreResolvedWhenTheyAreRecorded() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let mesh = buffer(device, 64, .Vertex, "Mesh")
+    let commands = inPass(device)
+    commands.bindVertexBuffer(0, mesh)
+    commands.draw(3)
+    commands.endRenderPass()
+    commands.finish()
+    device.destroy(mesh)
+    device.graphicsQueue.submit([commands])
+    let calls = binding.ofName("RenderPassSetVertexBuffer")
+    require(calls.count == 1)
+    // slot, buffer, offset, size
+    expect(calls[0].values[0] == 0 && calls[0].values[2] == 0 && calls[0].values[3] == 64)
+}
+
+@test(traps: "does not exist, or has been destroyed")
+fn aStaleHandleIsCaughtWhereItWasUsed() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let mesh = buffer(device, 64, .Vertex, "Mesh")
+    device.destroy(mesh)
+    inPass(device).bindVertexBuffer(0, mesh)
+}
+
+// Copies
+
+// bytesPerRow is a multiple of 256 on every implementation, and callers do
+// not know that: getting it wrong shears the image diagonally.
+@test
+fn aTextureUploadPadsItsRowsTo256() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let source = try device.createBuffer(BufferDescription(size: 65536, usage: .CopySource, access: .HostUpload, name: "Staging"))
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 17, height: 5, usage: .CopyDestination, name: "Odd"))
+    let commands = list(device)
+    commands.copyBufferToTexture(source, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(17, 5, 1))
+    submitted(binding, device, commands)
+    let calls = binding.ofName("CopyBufferToTexture")
+    require(calls.count == 1)
+    // 17 texels of 4 bytes is 68, rounded up to 256.
+    expect(calls[0].values[2] == 256)
+    expect(calls[0].values[3] == 5)
+}
+
+@test
+fn aCompressedTextureCountsBlocksAndNotPixels() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let source = try device.createBuffer(BufferDescription(size: 65536, usage: .CopySource, access: .HostUpload, name: "Staging"))
+    let texture = try device.createTexture(TextureDescription(format: .Bc7RgbaUNorm, width: 64, height: 64, usage: .CopyDestination, name: "Albedo"))
+    let commands = list(device)
+    commands.copyBufferToTexture(source, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(64, 64, 1))
+    submitted(binding, device, commands)
+    let calls = binding.ofName("CopyBufferToTexture")
+    require(calls.count == 1)
+    // 16 blocks of 16 bytes is 256, which needs no padding; and 16 rows of
+    // blocks, not 64.
+    expect(calls[0].values[2] == 256)
+    expect(calls[0].values[3] == 16)
+}
+
+// depth24plus has no defined byte layout, so a copy of one is refused with
+// the reason.
+@test(traps: "Depth32Float")
+fn copyingDepth24PlusIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let destination = try! device.createBuffer(BufferDescription(size: 65536, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let texture = try! device.createTexture(TextureDescription(format: .Depth24UNormStencil8, width: 64, height: 64, usage: .CopySource, name: "Depth"))
+    list(device).copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(64, 64, 1), to: destination, destinationOffset: 0)
+}
+
+// A readback of a combined format copies its depth; an array's layer and a
+// 3D texture's slice are both WebGPU's z origin.
+@test
+fn aCopyNamesThePlaneAndTheLayer() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let readback = try device.createBuffer(BufferDescription(size: 65536, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let depth = try device.createTexture(TextureDescription(format: .Depth32FloatStencil8, width: 8, height: 8, usage: .CopySource, arrayLayers: 4, name: "Depth"))
+    let volume = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], depth: 8, dimension: .Texture3D, name: "Volume"))
+    let commands = list(device)
+    commands.copyTextureToBuffer(TextureRegion(texture: depth, mipLevel: 0, arrayLayer: 3), size: Int3(8, 8, 1), to: readback, destinationOffset: 256)
+    commands.copyTexture(TextureRegion(texture: volume, origin: Int3(0, 0, 5)), to: TextureRegion(texture: volume, mipLevel: 1, origin: Int3(1, 1, 2)), size: Int3(2, 2, 2))
+    submitted(binding, device, commands)
+    let toBuffer = binding.ofName("CopyTextureToBuffer")
+    require(toBuffer.count == 1)
+    // texture, mip, buffer, offset, bytesPerRow, width, height, depth
+    expect(toBuffer[0].values[3] == 256 && toBuffer[0].values[4] == 256 && toBuffer[0].values[7] == 1)
+    let between = binding.ofName("CopyTextureToTexture")
+    require(between.count == 1)
+    expect(between[0].values[3] == 1 && between[0].values[6] == 2)
+    let commandsRecorded = commands.commands
+    expect(commandsRecorded[0].kind == .CopyTextureToBuffer && commandsRecorded[1].kind == .CopyTexture)
+    expect(commands.textureCopies[0].originZ == 3 && commands.textureCopies[0].aspect == WgpuTextureAspect.DepthOnly)
+    expect(commands.textureCopies[1].originZ == 5 && commands.textureCopies[2].originZ == 2 && commands.textureCopies[2].aspect == WgpuTextureAspect.All)
+}
+
+// What each call records
+
+@test
+fn eachCallIsWrittenDownWithItsArguments() throws {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let mesh = buffer(device, 64, [.Vertex, .Index, .Indirect], "Mesh")
+    let commands = inPass(device)
+    commands.setViewport(Viewport(x: 1, y: 2, width: 30, height: 40))
+    commands.setScissor(ScissorRect(x: 1, y: 2, width: 3, height: 4))
+    commands.setBlendConstant(Vector4(0.25, 0.5, 0.75, 1))
+    commands.setStencilReference(7)
+    commands.bindIndexBuffer(mesh, format: .UInt32, offset: 8)
+    commands.drawIndexed(6, instanceCount: 2, firstIndex: 3, vertexOffset: -4, firstInstance: 1)
+    commands.insertDebugMarker("Here")
+    commands.endRenderPass()
+    let recorded = commands.commands
+    expect(recorded.count == 9)
+    expect(recorded[0].kind == .BeginRenderPass && recorded[0].b == 1 && recorded[0].c == -1)
+    expect(recorded[1].kind == .SetViewport && commands.floats[recorded[1].a + 2] == 30)
+    expect(recorded[2].kind == .SetScissor && recorded[2].c == 3 && recorded[2].d == 4)
+    expect(recorded[3].kind == .SetBlendConstant && commands.floats[recorded[3].a + 1] == 0.5)
+    expect(recorded[4].kind == .SetStencilReference && recorded[4].a == 7)
+    expect(recorded[5].kind == .BindIndexBuffer && recorded[5].a == Int(WgpuIndexFormat.Uint32 as U32) && recorded[5].e == 8 && recorded[5].f == 56)
+    expect(recorded[6].kind == .DrawIndexed && recorded[6].a == 6 && recorded[6].d == 1 && recorded[6].e == -4)
+    expect(recorded[7].kind == .InsertDebugMarker && commands.labels[recorded[7].a] == "Here")
+    expect(recorded[8].kind == .EndRenderPass)
+}
+
+// A pass with depth, a clear colour and a resolve target, as WebGPU spells
+// them: the resolve is on the colour attachment, and its store discards.
+@test
+fn aPassCarriesItsAttachments() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let samples = try! device.createTextureView(try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColourTarget, sampleCount: 4, name: "Msaa")))
+    let resolved = view(device)
+    let depth = view(device, .Depth32Float)
+    let commands = list(device)
+    commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: samples, load: .Clear, store: .Resolve, clearColour: Vector4(1, 0, 0, 1), resolveView: resolved)], depthStencil: DepthStencilAttachment(view: depth, clearDepth: 1, clearStencil: 3, isReadOnly: true), name: "Lit"))
+    commands.endRenderPass()
+    expect(commands.colourAttachments[0].clearR == 1 && commands.colourAttachments[0].storeOp == WgpuStoreOp.Discard && commands.colourAttachments[0].resolveTarget.isValid)
+    expect(commands.depthAttachments[0].depthClearValue == 1 && commands.depthAttachments[0].stencilClearValue == 3 && commands.depthAttachments[0].depthReadOnly)
+    submitted(binding, device, commands)
+    let begun = binding.ofName("BeginRenderPass")
+    require(begun.count == 1)
+    // colour count, has depth, then view, load, store, resolve target
+    expect(begun[0].values[0] == 1 && begun[0].values[1] == 1)
+    expect(begun[0].values[3] == Int(WgpuLoadOp.Clear as U32) && begun[0].values[5] != 0)
+    expect(begun[0].text == "Lit")
+}
+
+@test
+fn aDepthOnlyPassIsAPass() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let commands = list(device)
+    commands.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: view(device, .Depth32Float)), name: "Shadow"))
+    commands.endRenderPass()
+    submitted(binding, device, commands)
+    expect(binding.ofName("BeginRenderPass")[0].values[0] == 0 && binding.ofName("BeginRenderPass")[0].values[1] == 1)
+}
+
+@test(traps: "resolves its depth attachment")
+fn aDepthResolveIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let depth = view(device, .Depth32Float)
+    list(device).beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: depth, depthStore: .Resolve, resolveView: view(device, .Depth32Float)), name: "Resolved"))
+}
+
+@test(traps: "has no attachments")
+fn aPassWithNoAttachmentsIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).beginRenderPass(RenderPassDescription(name: "Empty"))
+}
+
+@test(traps: "which cannot draw")
+fn aComputeListCannotBeginAPass() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    device.beginCommandList(.Compute, name: "Cull").beginRenderPass(pass(view(device)))
+}
+
+@test(traps: "endRenderPass without a matching beginRenderPass")
+fn endingAPassThatWasNotBegunIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).endRenderPass()
+}
+
+@test(traps: "negative component")
+fn aNegativeScissorIsRefused() {
+    inPass(WebGpuDevice(FakeWebGpuBinding())).setScissor(ScissorRect(x: -1, y: 0, width: 8, height: 8))
+}
+
+@test(traps: "is outside 'Mesh'")
+fn aVertexBufferBoundPastItsEndIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    inPass(device).bindVertexBuffer(0, buffer(device, 64, .Vertex, "Mesh"), offset: 64)
+}
+
+@test(traps: "at slot -1")
+fn aNegativeVertexSlotIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    inPass(device).bindVertexBuffer(-1, buffer(device, 64, .Vertex, "Mesh"))
+}
+
+@test(traps: "hasDrawIndirectCount")
+fn aCountBufferDrawIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let arguments = buffer(device, 64, .Indirect, "Args")
+    inPass(device).drawIndexedIndirectCount(arguments, count: arguments, maxDrawCount: 2)
+}
+
+@test(traps: "hasRayTracing")
+fn anAccelerationStructureBuildIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).buildAccelerationStructure(.null, AccelerationStructureBuildInput(kind: .TopLevel), scratch: .null)
+}
+
+@test(traps: "no query pools")
+fn resettingQueriesIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).resetQueries(.null, first: 0, count: 2)
+}
+
+@test(traps: "no query pools")
+fn writingATimestampIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).writeTimestamp(.null, 0)
+}
+
+@test(traps: "cannot start a dispatch anywhere but zero")
+fn aDispatchFromABaseIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).dispatchBase(baseX: 1, baseY: 1, groupsX: 2, groupsY: 2)
+}
+
+@test(traps: "An indirect dispatch inside a render pass")
+fn anIndirectDispatchInsideAPassIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let arguments = buffer(device, 64, .Indirect, "Args")
+    inPass(device).dispatchIndirect(arguments)
+}
+
+@test(traps: "A barrier inside a render pass")
+fn aBarrierInsideAPassIsRefused() {
+    inPass(WebGpuDevice(FakeWebGpuBinding())).barrier(BarrierGroup())
+}
+
+@test(traps: "recorded into after finish()")
+fn recordingAfterFinishIsRefused() {
+    let commands = list(WebGpuDevice(FakeWebGpuBinding()))
+    commands.finish()
+    // A second finish is nothing.
+    commands.finish()
+    commands.pushDebugGroup("Late")
+}
+
+@test(traps: "used after it was disposed")
+fn aDisposedListIsRefused() {
+    let commands = list(WebGpuDevice(FakeWebGpuBinding()))
+    commands.dispose()
+    commands.finish()
+}
+
+@test(traps: "popDebugGroup without a matching pushDebugGroup")
+fn poppingAGroupThatWasNotPushedIsRefused() {
+    list(WebGpuDevice(FakeWebGpuBinding())).popDebugGroup()
+}
+
+@test(traps: "1 debug group(s) still open")
+fn finishingWithAGroupOpenIsRefused() {
+    let commands = list(WebGpuDevice(FakeWebGpuBinding()))
+    commands.pushDebugGroup("Open")
+    expect(commands.debugGroupDepth == 1)
+    commands.finish()
+}
+
+@test(traps: "was bound inside a render pass")
+fn aComputePipelineInsideAPassIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let pipeline = try! device.createComputePipeline(ComputePipelineDescription(compute: try! device.createShader(.Compute, [1, 2, 3, 4], name: "C"), layout: try! device.createPipelineLayout(PipelineLayoutDescription(sets: [])), name: "Cull"))
+    inPass(device).bindPipeline(pipeline)
+}
+
+@test(traps: "was bound outside a render pass")
+fn aGraphicsPipelineOutsideAPassIsRefused() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let pipeline = try! device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try! device.createShader(.Vertex, [1, 2, 3, 4]), fragment: .null, layout: try! device.createPipelineLayout(PipelineLayoutDescription(sets: [])),
+        colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: DepthStencilState.disabled, name: "Opaque"))
+    list(device).bindPipeline(pipeline)
+}
+
+// A WebGPU bind group is made whole or not at all.
+@test(traps: "before every one of its 2 bindings had a resource")
+fn anIncompleteSetCannotBeBound() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let layout = try! device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex), DescriptorBinding(binding: 1, kind: .UniformBuffer, stages: .Vertex)], name: "Draw"))
+    let descriptors = try! device.createDescriptorSet(layout, name: "Draw")
+    try! device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer(device, 64, .Uniform, "A"))])
+    inPass(device).bindDescriptorSet(.PerDraw, descriptors)
+}
+
+// A barrier outside a pass is checked and dropped; see WebGpuQueueTests for
+// what replay makes of it.
+@test
+fn aBarrierRecordsNothing() {
+    let device = WebGpuDevice(FakeWebGpuBinding())
+    let commands = list(device)
+    commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer(device, 64, .Storage, "Particles"), before: .ShaderWrite, after: .VertexInput)]))
+    expect(commands.commands.isEmpty)
+    expect(commands.kind == .Graphics && commands.name == "Main" && !commands.isRecorded)
+}

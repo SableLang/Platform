@@ -1,0 +1,501 @@
+module Platform.Graphics.WebGPU
+
+import Platform
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+import WebGPU
+
+/// WebGPU through wgpu-native: `WebGpuBinding` over webgpu.h, called
+/// through the generated binding in packages/webgpu.
+///
+/// It decides nothing. It marshals what it is given into webgpu.h's structs,
+/// built in memory that lives as long as the call (`CArena`), and returns
+/// what the implementation returned; every choice about what to make was
+/// made above the seam, in code a browser binding would run unchanged.
+///
+/// Made by `create`, which reports failure (no library, no adapter, a
+/// window it cannot present to) as `GraphicsError.Unsupported` with the
+/// reason. The adapter is asked for normally, and where none answers, asked
+/// again for the fallback one (`NativeWebGpuOptions.allowFallbackAdapter`),
+/// which is how a runner with only a CPU implementation (wgpu's Vulkan
+/// backend over lavapipe) gets one. The device is asked for the adapter's
+/// own limits, whole, and for every optional feature the backend uses that
+/// the adapter has (`WebGpuCapabilities.wanted`).
+///
+/// WebGPU's calls are asynchronous where they wait on the GPU: the adapter
+/// and device requests, a buffer's map, the error scopes. Their callbacks
+/// are asked for in `AllowProcessEvents` mode and run on the calling thread,
+/// by `wgpuInstanceProcessEvents` and wgpu-native's `wgpuDevicePoll`, which
+/// with `wait` blocks until the queue is empty: that is `waitIdle`, and what
+/// `readBuffer` turns until its map has answered.
+///
+/// Each `create...` call is made inside a validation and an out-of-memory
+/// error scope, so what the implementation refuses is thrown as
+/// `GraphicsError.Invalid` with its message (a shader that does not compile,
+/// a pipeline that does not match its layout) rather than handed back as an
+/// invalid object. Everything else it says unasked is kept in `errors` and
+/// logged.
+///
+/// ```sable
+/// // A device over wgpu-native, where it is installed.
+/// if let binding = try? NativeWebGpuBinding.create(NativeWebGpuOptions()) {
+///     assert(!binding.adapterInfo.name.isEmpty && !binding.hasSurface)
+///     assert(binding.limits.maxTextureDimension2D >= 8192)
+///     binding.dispose()
+/// }
+/// ```
+public final class NativeWebGpuBinding: WebGpuBinding {
+    let api: WGPULibraryDispatch
+    let instance: WGPUInstance
+    let adapter: WGPUAdapter
+    let device: WGPUDevice
+    let queue: WGPUQueue
+    let surface: WGPUSurface
+    let enabled: WgpuFeatureName[>..]
+    let logger: Logger?
+    let errorsSlot: RawPtr<Opaque>
+    let scopes: Mutex<Int> = Mutex<Int>(0)
+    var acquired: WGPUTexture = WGPUTexture.null
+    var logged: Int = 0
+    var disposed: Bool = false
+
+    /// What the implementation said of the adapter.
+    public let adapterInfo: WebGpuAdapterInfo
+
+    /// The device's limits: the adapter's, which it was asked for.
+    public let limits: WebGpuLimits
+
+    /// The format the surface lists first that the backend names, or
+    /// `Undefined` where there is no surface.
+    public let preferredSurfaceFormat: WgpuTextureFormat
+
+    /// The usages the surface says its textures take, of those the backend
+    /// names (`WGPUSurfaceCapabilities.usages`); `None` where there is no
+    /// surface.
+    public let surfaceUsages: WgpuTextureUsage
+
+    /// What the implementation said unasked: uncaptured errors and the
+    /// device's loss.
+    public let errors: NativeWebGpuErrors
+
+    /// The file wgpu-native was opened from, for a log at boot; none where it
+    /// did not open.
+    public static var libraryPath: String? => WebGpuLoader.resolvedPath
+
+    /// Whether there is a surface to present to.
+    public var hasSurface: Bool => !surface.isNull
+
+    init(api: WGPULibraryDispatch, instance: WGPUInstance, adapter: WGPUAdapter, device: WGPUDevice, surface: WGPUSurface, enabled: WgpuFeatureName[>..], limits: WebGpuLimits, info: WebGpuAdapterInfo,
+        errors: NativeWebGpuErrors, errorsSlot: RawPtr<Opaque>, logger: Logger?) {
+        self.api = api
+        self.instance = instance
+        self.adapter = adapter
+        self.device = device
+        self.surface = surface
+        self.enabled = enabled
+        self.limits = limits
+        self.errors = errors
+        self.errorsSlot = errorsSlot
+        self.logger = logger
+        adapterInfo = info
+        var preferred = WgpuTextureFormat.Undefined
+        var usages: WgpuTextureUsage = .None
+        var madeQueue = WGPUQueue.null
+        unsafe {
+            madeQueue = api.wgpuDeviceGetQueue(device)
+            if !surface.isNull {
+                let arena = CArena()
+                let capabilities = arena.put(WGPUSurfaceCapabilities())
+                if api.wgpuSurfaceGetCapabilities(surface, adapter, capabilities) == .WGPUStatus_Success {
+                    let found = capabilities.load()
+                    usages = NativeWebGpuBinding.textureUsages(U64(found.usages))
+                    for i in 0..<Int(found.formatCount) {
+                        let format = NativeWebGpuBinding.surfaceFormat(found.formats.load(at: i))
+                        if preferred == .Undefined && format != .Undefined {
+                            preferred = format
+                        }
+                    }
+
+                    api.wgpuSurfaceCapabilitiesFreeMembers(found)
+                }
+            }
+        }
+
+        queue = madeQueue
+        preferredSurfaceFormat = preferred
+        surfaceUsages = usages
+    }
+
+    /// Opens wgpu-native, and makes an instance, the window's surface where
+    /// the options name one, an adapter, and a device on it; or
+    /// `GraphicsError.Unsupported` saying which of those there is not.
+    public static fn create(_ options: NativeWebGpuOptions) throws(GraphicsError) -> NativeWebGpuBinding {
+        // A window webgpu.h cannot present to is refused before anything is
+        // opened: it is refused the same with or without a library.
+        if options.surface.canPresent {
+            if let reason = NativeWebGpuSurfaces.refusal(options.surface.kind) {
+                throw .Unsupported(reason)
+            }
+        }
+
+        let api = try WebGpuLoader.entry().api
+
+        var instance = WGPUInstance.null
+        unsafe {
+            instance = api.wgpuCreateInstance(RawPtr<WGPUInstanceDescriptor>.null)
+        }
+
+        if instance.isNull {
+            throw .Unsupported("wgpuCreateInstance made nothing. The library loaded and would not start, which usually means it has no graphics backend under it (no Metal, Vulkan, D3D12 or GL driver).")
+        }
+
+        let errors = NativeWebGpuErrors()
+        let slot = errors.register()
+        var surface = WGPUSurface.null
+        var adapter = WGPUAdapter.null
+        do {
+            if options.surface.canPresent {
+                surface = try NativeWebGpuSurfaces.create(api, instance, options.surface)
+            }
+
+            adapter = try requestAdapter(api, instance, surface, options, errors, slot)
+            var supported = WGPULimits()
+            unsafe {
+                let arena = CArena()
+                let read = arena.put(WGPULimits())
+                if api.wgpuAdapterGetLimits(adapter, read) == .WGPUStatus_Success {
+                    supported = read.load()
+                } else {
+                    supported = guaranteedLimits()
+                }
+            }
+
+            let wanted = WebGpuCapabilities.wanted { (feature: WgpuFeatureName) -> Bool in
+                unsafe {
+                    return api.wgpuAdapterHasFeature(adapter, WGPUFeatureName(rawValue: CInt(feature as U32))) != 0
+                }
+            }
+
+            let device = try requestDevice(api, instance, adapter, supported, wanted, errors, slot)
+            let info = readInfo(api, adapter)
+            return NativeWebGpuBinding(api: api, instance: instance, adapter: adapter, device: device, surface: surface, enabled: wanted, limits: describe(supported), info: info, errors: errors,
+                errorsSlot: slot, logger: options.logger)
+        } catch {
+            unsafe {
+                if !adapter.isNull {
+                    api.wgpuAdapterRelease(adapter)
+                }
+
+                if !surface.isNull {
+                    api.wgpuSurfaceRelease(surface)
+                }
+
+                api.wgpuInstanceRelease(instance)
+            }
+
+            NativeWebGpuErrors.unregister(slot)
+            throw error
+        }
+    }
+
+    /// Whether the device was made with an optional feature enabled.
+    public fn hasFeature(_ feature: WgpuFeatureName) -> Bool {
+        return enabled.contains(feature)
+    }
+
+    /// Releases an object this binding made; a null one is nothing.
+    public fn release(_ kind: WebGpuObjectKind, _ handle: WebGpuObject) {
+        if !handle.isValid {
+            return
+        }
+
+        let raw = NativeWebGpuBinding.raw(handle)
+        unsafe {
+            match kind {
+                case .Buffer          => api.wgpuBufferRelease(WGPUBuffer(raw: raw))
+                case .Texture         => api.wgpuTextureRelease(WGPUTexture(raw: raw))
+                case .TextureView     => api.wgpuTextureViewRelease(WGPUTextureView(raw: raw))
+                case .Sampler         => api.wgpuSamplerRelease(WGPUSampler(raw: raw))
+                case .ShaderModule    => api.wgpuShaderModuleRelease(WGPUShaderModule(raw: raw))
+                case .BindGroupLayout => api.wgpuBindGroupLayoutRelease(WGPUBindGroupLayout(raw: raw))
+                case .PipelineLayout  => api.wgpuPipelineLayoutRelease(WGPUPipelineLayout(raw: raw))
+                case .BindGroup       => api.wgpuBindGroupRelease(WGPUBindGroup(raw: raw))
+                case .RenderPipeline  => api.wgpuRenderPipelineRelease(WGPURenderPipeline(raw: raw))
+                case .ComputePipeline => api.wgpuComputePipelineRelease(WGPUComputePipeline(raw: raw))
+                case .CommandBuffer   => api.wgpuCommandBufferRelease(WGPUCommandBuffer(raw: raw))
+            }
+        }
+    }
+
+    // The queue
+
+    /// Writes bytes into a buffer through the queue.
+    public fn writeBuffer(_ buffer: WebGpuObject, offset: Int, _ data: U8[:]) {
+        let arena = CArena()
+        unsafe {
+            api.wgpuQueueWriteBuffer(queue, WGPUBuffer(raw: NativeWebGpuBinding.raw(buffer)), U64(offset), arena.array(data).cast(to: Opaque.self), CSize(data.count))
+        }
+    }
+
+    /// Maps the buffer, copies out of it, and unmaps it, blocking until the
+    /// map has answered. The range mapped is widened to WebGPU's alignment
+    /// (an offset of a multiple of 8, a size of a multiple of 4) within the
+    /// buffer, so any range of a map-readable buffer can be read.
+    public fn readBuffer(_ buffer: WebGpuObject, offset: Int, into destination: inout U8[:]) -> Bool {
+        let target = WGPUBuffer(raw: NativeWebGpuBinding.raw(buffer))
+        let arena = CArena()
+        let status = arena.put(WGPUMapAsyncStatus(rawValue: 0))
+        var size = 0
+        unsafe {
+            size = Int(api.wgpuBufferGetSize(target))
+        }
+
+        let start = offset / 8 * 8
+        let end = ((offset + destination.count + 3) / 4 * 4).min(other: size)
+        if destination.isEmpty || start < 0 || end <= start {
+            return destination.isEmpty
+        }
+
+        let callback = WGPUBufferMapCallbackInfo(mode: .WGPUCallbackMode_AllowProcessEvents, callback: cFunction(reportMapped), userdata1: errorsSlot, userdata2: status.cast(to: Opaque.self))
+        unsafe {
+            _ = api.wgpuBufferMapAsync(target, CUnsignedLongLong(WGPUMapMode_Read), CSize(start), CSize(end - start), callback)
+            // Bounded: a map that has not answered after this many waits on
+            // the queue is a bug somewhere, not a slow GPU, and a hang says
+            // nothing about which.
+            var turn = 0
+            while turn < 1024 && status.load().rawValue == 0 {
+                _ = api.wgpuDevicePoll(device, 1, RawPtr<CUnsignedLongLong>.null)
+                api.wgpuInstanceProcessEvents(instance)
+                turn += 1
+            }
+
+            if status.load() != .WGPUMapAsyncStatus_Success {
+                return false
+            }
+
+            let mapped = api.wgpuBufferGetConstMappedRange(target, CSize(start), CSize(end - start))
+            if mapped.isNull {
+                api.wgpuBufferUnmap(target)
+                return false
+            }
+
+            let bytes = mapped.cast(to: U8.self).advanced(by: offset - start)
+            for i in 0..<destination.count {
+                destination[i] = bytes.load(at: i)
+            }
+
+            api.wgpuBufferUnmap(target)
+        }
+
+        return true
+    }
+
+    /// Submits finished command buffers, in order.
+    public fn submit(_ commands: WebGpuObject[:]) {
+        var buffers: WGPUCommandBuffer[>..] = []
+        for command in commands {
+            buffers.append(WGPUCommandBuffer(raw: NativeWebGpuBinding.raw(command)))
+        }
+
+        let arena = CArena()
+        unsafe {
+            api.wgpuQueueSubmit(queue, CSize(buffers.count), arena.array(buffers))
+        }
+    }
+
+    /// Blocks until the queue is empty: wgpu-native's `wgpuDevicePoll`, told
+    /// to wait.
+    public fn waitIdle() -> Bool {
+        unsafe {
+            _ = api.wgpuDevicePoll(device, 1, RawPtr<CUnsignedLongLong>.null)
+            api.wgpuInstanceProcessEvents(instance)
+        }
+
+        logUnlogged()
+        return true
+    }
+
+    /// Lets the implementation finish what it can without waiting and run
+    /// its callbacks, and logs what it said since the last tick.
+    public fn tick() {
+        unsafe {
+            _ = api.wgpuDevicePoll(device, 0, RawPtr<CUnsignedLongLong>.null)
+            api.wgpuInstanceProcessEvents(instance)
+        }
+
+        logUnlogged()
+    }
+
+    // The surface
+
+    /// Configures the surface; nothing where there is none.
+    public fn configureSurface(_ configuration: WgpuSurfaceConfiguration) {
+        if surface.isNull {
+            return
+        }
+
+        let native = WGPUSurfaceConfiguration(device: device, format: NativeWebGpuBinding.format(configuration.format), usage: CUnsignedLongLong(configuration.usage as U64),
+            width: U32(configuration.width.max(other: 1)), height: U32(configuration.height.max(other: 1)), alphaMode: WGPUCompositeAlphaMode(rawValue: CInt(configuration.alphaMode as U32)),
+            presentMode: WGPUPresentMode(rawValue: CInt(configuration.presentMode as U32)))
+        let arena = CArena()
+        unsafe {
+            api.wgpuSurfaceConfigure(surface, arena.put(native))
+        }
+    }
+
+    /// Takes the surface's next texture. One acquired and never presented
+    /// is let go of first: its reference is this binding's, and a frame
+    /// skipped for a resize would otherwise leak one each time.
+    public fn acquireSurfaceTexture() -> (status: WgpuSurfaceStatus, texture: WebGpuObject) {
+        if surface.isNull {
+            return (status: .Lost, texture: WebGpuObject.null)
+        }
+
+        releaseAcquired()
+        let arena = CArena()
+        let result = arena.put(WGPUSurfaceTexture())
+        var found = WGPUSurfaceTexture()
+        unsafe {
+            api.wgpuSurfaceGetCurrentTexture(surface, result)
+            found = result.load()
+        }
+
+        let status = NativeWebGpuBinding.surfaceStatus(found.status)
+        if (status != .SuccessOptimal && status != .SuccessSuboptimal) || found.texture.isNull {
+            if !found.texture.isNull {
+                unsafe {
+                    api.wgpuTextureRelease(found.texture)
+                }
+            }
+
+            return (status: status, texture: WebGpuObject.null)
+        }
+
+        acquired = found.texture
+        return (status: status, texture: WebGpuObject(value: U64(found.texture.raw.address)))
+    }
+
+    /// Presents the acquired texture, and lets go of it: the surface's
+    /// texture is invalid after the present, and its reference is this
+    /// binding's to drop.
+    public fn presentSurface() {
+        if surface.isNull {
+            return
+        }
+
+        unsafe {
+            _ = api.wgpuSurfacePresent(surface)
+        }
+
+        releaseAcquired()
+    }
+
+    /// Releases the queue, the device, the adapter, the surface and the
+    /// instance. A second call does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        releaseAcquired()
+        unsafe {
+            if !surface.isNull {
+                api.wgpuSurfaceUnconfigure(surface)
+            }
+
+            api.wgpuQueueRelease(queue)
+            api.wgpuDeviceRelease(device)
+            api.wgpuAdapterRelease(adapter)
+            if !surface.isNull {
+                api.wgpuSurfaceRelease(surface)
+            }
+
+            api.wgpuInstanceRelease(instance)
+        }
+
+        logUnlogged()
+        // After the device: releasing it may still be reported.
+        NativeWebGpuErrors.unregister(errorsSlot)
+    }
+
+    fn releaseAcquired() {
+        if acquired.isNull {
+            return
+        }
+
+        unsafe {
+            api.wgpuTextureRelease(acquired)
+        }
+
+        acquired = WGPUTexture.null
+    }
+
+    // Logs what the implementation said since it was last asked, where there
+    // is a logger.
+    fn logUnlogged() {
+        let (fresh, total) = errors.since(logged)
+        logged = total
+        if let log = logger {
+            for message in fresh {
+                log.error("WebGPU: \(message)")
+            }
+        }
+    }
+
+    // An object as the address webgpu.h knows it by.
+    static fn raw(_ handle: WebGpuObject) -> RawPtr<Opaque> {
+        return RawPtr<Opaque>(address: Int(handle.value))
+    }
+
+    // An object webgpu.h made, as the backend names it.
+    static fn object(_ raw: RawPtr<Opaque>) -> WebGpuObject {
+        return WebGpuObject(value: U64(raw.address))
+    }
+
+    // A format as webgpu.h numbers it, which is the backend's numbering.
+    static fn format(_ format: WgpuTextureFormat) -> WGPUTextureFormat {
+        return WGPUTextureFormat(rawValue: CInt(format as U32))
+    }
+
+    // The usages of a surface, of those the backend names: wgpu-native's
+    // own bits beyond them are dropped, not trapped on.
+    static fn textureUsages(_ bits: U64) -> WgpuTextureUsage {
+        let known: WgpuTextureUsage = [.CopySrc, .CopyDst, .TextureBinding, .StorageBinding, .RenderAttachment]
+        return (bits & (known as U64)) as WgpuTextureUsage
+    }
+
+    // A format a surface lists, where it is one a swapchain is made of;
+    // `Undefined` for any other, including formats the backend does not
+    // name at all.
+    static fn surfaceFormat(_ format: WGPUTextureFormat) -> WgpuTextureFormat {
+        for candidate in [WgpuTextureFormat.Bgra8Unorm, .Bgra8UnormSrgb, .Rgba8Unorm, .Rgba8UnormSrgb, .Rgba16Float, .Rgb10A2Unorm] where CInt(candidate as U32) == format.rawValue {
+            return candidate
+        }
+
+        return .Undefined
+    }
+
+    // What a surface said of its texture, as the backend names it: anything
+    // it does not name (wgpu-native's own Occluded among them) is an error.
+    static fn surfaceStatus(_ status: WGPUSurfaceGetCurrentTextureStatus) -> WgpuSurfaceStatus {
+        let raw = status.rawValue
+        if raw >= 1 && raw <= 6 {
+            return U32(raw) as WgpuSurfaceStatus
+        }
+
+        return .Error
+    }
+
+    // An adapter type as the backend names it; Unknown for any it does not.
+    static fn adapterType(_ type: WGPUAdapterType) -> WgpuAdapterType {
+        let raw = type.rawValue
+        if raw >= 1 && raw <= 4 {
+            return U32(raw) as WgpuAdapterType
+        }
+
+        return .Unknown
+    }
+}

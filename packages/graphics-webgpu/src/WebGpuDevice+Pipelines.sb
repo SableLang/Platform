@@ -1,0 +1,163 @@
+module Platform.Graphics.WebGPU
+
+import Platform.Graphics
+
+extension WebGpuDevice {
+    /// Makes a render pipeline, with each module's `entryPoint`.
+    ///
+    /// Refused: wireframe, which WebGPU has no fill mode for
+    /// (`features.hasWireframe`); depth clamping without WebGPU's
+    /// `depth-clip-control` (`features.hasDepthClamp`); and a sample count
+    /// other than one or four. A strip pipeline is made with 16-bit strip
+    /// indices, since WebGPU wants the strip's index format when the
+    /// pipeline is made and the interface says it when the buffer is bound.
+    public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        if description.rasterizer.fill == .Wireframe {
+            throw .Unsupported("Pipeline '\(description.name)' asks for wireframe. WebGPU has no polygon fill mode, which is what features.hasWireframe reports, so a wireframe view on WebGPU draws line lists.")
+        }
+
+        if description.rasterizer.depthClamp && !features.hasDepthClamp {
+            throw .Unsupported("Pipeline '\(description.name)' asks for depth clamping on a device without WebGPU's depth-clip-control feature. Ask features.hasDepthClamp; a shadow pass without it pushes its near plane out instead.")
+        }
+
+        if !features.supportsSampleCount(description.sampleCount) {
+            throw .Invalid("Pipeline '\(description.name)' asks for \(description.sampleCount) samples. WebGPU fixes the set at one and four.")
+        }
+
+        let layout = try resolvePipelineLayout(description.layout, description.name)
+        let vertex = try resolveShader(description.vertex, description.name, "vertex")
+        var fragment = WebGpuObject.null
+        if description.fragment.isValid {
+            fragment = (try resolveShader(description.fragment, description.name, "fragment")).handle
+        }
+
+        var targets: WgpuColourTargetState[>..] = []
+        for target in description.colourTargets {
+            targets.append(try WebGpuConversions.toWebGpu(target))
+        }
+
+        var depth: WgpuDepthStencilState? = none
+        if description.depthFormat != .Undefined {
+            depth = try WebGpuConversions.toWebGpu(description.depthStencil, format: description.depthFormat, rasterizer: description.rasterizer)
+        }
+
+        let rasterizer = description.rasterizer
+        let stripFormat: WgpuIndexFormat = WebGpuConversions.isStrip(description.topology) ? .Uint16 : .Undefined
+        let descriptor = WgpuRenderPipelineDescriptor(layout: layout.handle, vertexModule: vertex.handle, vertexEntryPoint: WebGpuDevice.entryPoint, vertexBuffers: WebGpuDevice.vertexLayouts(description) as WgpuVertexBufferLayout[],
+            fragmentModule: fragment, fragmentEntryPoint: WebGpuDevice.entryPoint, colourTargets: targets as WgpuColourTargetState[], topology: WebGpuConversions.toWebGpu(description.topology),
+            stripIndexFormat: stripFormat, frontFace: WebGpuConversions.toWebGpu(rasterizer.frontFace),
+            cullMode: WebGpuConversions.toWebGpu(rasterizer.cull), unclippedDepth: rasterizer.depthClamp, depthStencil: depth, sampleCount: description.sampleCount, label: description.name)
+        let handle = try binding.createRenderPipeline(descriptor)
+        let record = WebGpuPipeline(handle: handle, isCompute: false, pushConstantGroup: layout.pushConstantGroup, name: description.name)
+        return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
+    }
+
+    /// Makes a compute pipeline, with the module's `entryPoint`. One made for
+    /// `CommandList.dispatchBase` is refused: WebGPU numbers workgroups from
+    /// zero, and `supportsDispatchBase` is false.
+    public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        if description.dispatchBase {
+            throw .Unsupported("Compute pipeline '\(description.name)' was made for dispatchBase. WebGPU numbers workgroups from zero and has nothing to start them elsewhere, which is what supportsDispatchBase reports; pass the base in a push constant instead.")
+        }
+
+        let layout = try resolvePipelineLayout(description.layout, description.name)
+        let compute = try resolveShader(description.compute, description.name, "compute")
+        let handle = try binding.createComputePipeline(WgpuComputePipelineDescriptor(layout: layout.handle, computeModule: compute.handle, entryPoint: WebGpuDevice.entryPoint, label: description.name))
+        let record = WebGpuPipeline(handle: handle, isCompute: true, pushConstantGroup: layout.pushConstantGroup, name: description.name)
+        return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
+    }
+
+    /// Makes the swapchain of the binding's surface; or
+    /// `GraphicsError.Unsupported` for a device made with none. WebGPU
+    /// chooses the surface when the adapter is asked for, since which adapter
+    /// can present is a property of the surface, so a device meant for a
+    /// window is made knowing about the window, and the description's
+    /// surface is not read.
+    public fn createSwapChain(_ description: SwapChainDescription) throws(GraphicsError) -> any SwapChain {
+        precondition(!state.withLock { $0.disposed }, "The WebGPU device was used after it was disposed.")
+        if !binding.hasSurface {
+            throw .Unsupported("A swapchain was asked for on a WebGPU device with no surface. WebGPU's surface is chosen when the adapter is asked for, because which adapter can present is a property of the surface, so a device meant for a window has to be made knowing about the window.")
+        }
+
+        return try WebGpuSwapChain(self, description)
+    }
+
+    /// Refused with `GraphicsError.Unsupported`: the backend has no query
+    /// sets yet, and `features.hasTimestampQueries` is false. wgpu-native's
+    /// `timestamp-query` feature is asked for where the adapter offers it
+    /// (`WebGpuCapabilities.wanted`), but nothing makes, writes or resolves a
+    /// query set.
+    public fn createQueryPool(_ description: QueryPoolDescription) throws(GraphicsError) -> QueryPoolHandle {
+        throw .Unsupported("Query pool '\(description.name)' was asked for on the WebGPU backend, which has no query sets yet: timestamp-query is asked for where it is offered, and nothing writes or resolves it. Ask features.hasTimestampQueries first, which is false here.")
+    }
+
+    /// Refused with `GraphicsError.Unsupported`: there are no query pools.
+    public fn resolveQueries(_ pool: QueryPoolHandle, first: Int, into results: inout U64[:]) throws(GraphicsError) -> Bool {
+        throw .Unsupported("The WebGPU backend has no query sets, so there is no pool to resolve. Ask features.hasTimestampQueries first, which is false here.")
+    }
+
+    /// Refused with `GraphicsError.Unsupported`: ray tracing is not in the
+    /// WebGPU specification (`features.hasRayTracing`).
+    public fn accelerationStructureSizes(_ input: AccelerationStructureBuildInput) throws(GraphicsError) -> AccelerationStructureSizes {
+        throw .Unsupported("Acceleration-structure sizes were asked for on the WebGPU backend, and ray tracing is not in the WebGPU specification. Ask features.hasRayTracing and take the path without it.")
+    }
+
+    /// Refused with `GraphicsError.Unsupported`: ray tracing is not in the
+    /// WebGPU specification.
+    public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
+        throw .Unsupported("Acceleration structure '\(description.name)' was asked for on the WebGPU backend, and ray tracing is not in the WebGPU specification. Ask features.hasRayTracing and take the path without it.")
+    }
+
+    /// Refused with `GraphicsError.Unsupported`: there are no acceleration
+    /// structures.
+    public fn accelerationStructureAddress(_ structure: AccelerationStructureHandle) throws(GraphicsError) -> U64 {
+        throw .Unsupported("The WebGPU backend has no ray tracing, so there is no acceleration structure to address.")
+    }
+
+    /// Does nothing: no query pool was made, and a destroy that trapped would
+    /// turn a clean-up path into a second failure.
+    public fn destroy(_ handle: QueryPoolHandle) { }
+
+    /// Does nothing: no acceleration structure was made.
+    public fn destroy(_ handle: AccelerationStructureHandle) { }
+
+    // A pipeline's vertex buffers, in WebGPU's terms.
+    static fn vertexLayouts(_ description: GraphicsPipelineDescription) -> WgpuVertexBufferLayout[>..] {
+        var layouts: WgpuVertexBufferLayout[>..] = []
+        for source in description.vertexBuffers {
+            var attributes: WgpuVertexElement[>..] = []
+            for attribute in source.attributes {
+                attributes.append(WgpuVertexElement(format: WebGpuFormats.toWebGpu(attribute.format), offset: attribute.offset, shaderLocation: attribute.location))
+            }
+
+            let stepMode: WgpuVertexStepMode = source.stepMode == .Instance ? .Instance : .Vertex
+            layouts.append(WgpuVertexBufferLayout(arrayStride: source.stride, stepMode: stepMode, attributes: attributes as WgpuVertexElement[]))
+        }
+
+        return layouts
+    }
+
+    fn resolvePipelineLayout(_ handle: PipelineLayoutHandle, _ pipeline: String) throws(GraphicsError) -> WebGpuPipelineLayout {
+        return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) -> WebGpuPipelineLayout in
+            let slot = handle.slot(of: WebGpuPipelineLayout.self)
+            if !s.pipelineLayouts.contains(slot) {
+                throw .Invalid("The layout of pipeline '\(pipeline)' does not exist, or has been destroyed.")
+            }
+
+            return s.pipelineLayouts[slot]
+        }
+    }
+
+    fn resolveShader(_ handle: ShaderHandle, _ pipeline: String, _ stage: String) throws(GraphicsError) -> WebGpuShader {
+        return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) -> WebGpuShader in
+            let slot = handle.slot(of: WebGpuShader.self)
+            if !s.shaders.contains(slot) {
+                throw .Invalid("The \(stage) shader of pipeline '\(pipeline)' does not exist, or has been destroyed.")
+            }
+
+            return s.shaders[slot]
+        }
+    }
+}
