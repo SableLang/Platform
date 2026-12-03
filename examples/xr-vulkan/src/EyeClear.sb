@@ -1,0 +1,238 @@
+module XrVulkanExample
+
+import Platform.Graphics
+import Platform.Graphics.Vulkan
+import Platform.Xr
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Runs an XR session on a Vulkan device and clears each eye: the smallest
+/// program that draws into a headset.
+///
+/// The order is the runtime's (`XR_KHR_vulkan_enable`): the device is made
+/// for the backend, with the extensions and on the physical device it names
+/// (`VulkanDevice.create(for:)`); the session is made against the device's
+/// `xrBinding`, with a `VulkanXrImageImporter`, so each swapchain's images
+/// are textures of the device. Each frame the runtime wants rendered, every
+/// eye's image is acquired, cleared to the eye's colour through a render
+/// pass, copied out, left as a colour target and released, and the frame is
+/// submitted with one view per eye. Afterwards the copies are read: what the
+/// runtime got is what was cleared, or `verified` says not.
+///
+/// The loop counts polls, not seconds: once the session runs, the runtime
+/// paces it in `beginFrame`.
+///
+/// ```sable
+/// let clear = EyeClear()
+/// assert(clear.framesSubmitted == 0 && EyeClear.colour(ofEye: 0) == Vector4(1, 0, 0, 1))
+/// ```
+public final class EyeClear {
+    /// The frames submitted with every eye drawn.
+    public private(set) var framesSubmitted: Int = 0
+
+    /// The frames the runtime said not to render, submitted empty.
+    public private(set) var framesSkipped: Int = 0
+
+    /// The eye images cleared, over every frame.
+    public private(set) var eyesCleared: Int = 0
+
+    /// The eyes whose last image read back as its colour.
+    public private(set) var eyesVerified: Int = 0
+
+    /// How many views the session has.
+    public private(set) var viewCount: Int = 0
+
+    /// The format the runtime granted.
+    public private(set) var format: PixelFormat = .Undefined
+
+    /// How many images each swapchain cycles through.
+    public private(set) var imageCount: Int = 0
+
+    /// The GPU the device was made on.
+    public private(set) var adapterName: String = ""
+
+    /// The states the session went through, in order.
+    public private(set) var states: XrSessionState[>..] = []
+
+    /// What the validation layer said about the device; empty where it said
+    /// nothing, or was not installed.
+    public private(set) var validationReport: String = ""
+
+    /// Whether the validation layer was on.
+    public private(set) var validated: Bool = false
+
+    /// Nothing run yet.
+    public init() { }
+
+    /// Whether every eye of every frame drawn read back as its colour.
+    public var verified: Bool => framesSubmitted > 0 && eyesVerified == viewCount
+
+    /// The colour an eye is cleared to: red, blue, then green. Each channel
+    /// is 0 or 1, which is the same number in an sRGB format as in a linear
+    /// one.
+    public static fn colour(ofEye eye: Int) -> Vector4 => match eye % 3 {
+        case 0 => Vector4(1, 0, 0, 1)
+        case 1 => Vector4(0, 0, 1, 1)
+        case _ => Vector4(0, 1, 0, 1)
+    }
+
+    /// The bytes a pixel of the colour is in an 8-bit format; none for a
+    /// format this cannot read.
+    ///
+    /// ```sable
+    /// assert(EyeClear.bytes(Vector4(1, 0, 0, 1), in: .Bgra8UNormSrgb)! == [0, 0, 255, 255])
+    /// assert(EyeClear.bytes(Vector4(1, 0, 0, 1), in: .Rgba16Float) == none)
+    /// ```
+    public static fn bytes(_ colour: Vector4, in format: PixelFormat) -> U8[>..]? {
+        let r = U8((colour.x * 255).rounded())
+        let g = U8((colour.y * 255).rounded())
+        let b = U8((colour.z * 255).rounded())
+        let a = U8((colour.w * 255).rounded())
+        return match format {
+            case .Rgba8UNorm, .Rgba8UNormSrgb => [r, g, b, a]
+            case .Bgra8UNorm, .Bgra8UNormSrgb => [b, g, r, a]
+            case _                            => none
+        }
+    }
+
+    /// Runs `frames` drawn frames on the backend, at most `polls` polls of
+    /// its events, then asks the session to exit. Throws what the runtime or
+    /// the device refused; a backend with no runtime is
+    /// `XrError.Unavailable`.
+    public fn run(on xr: any XrBackend, frames: Int, polls: Int = 100_000, options: VulkanDeviceOptions = VulkanDeviceOptions()) throws {
+        if !xr.isAvailable {
+            throw XrError.Unavailable(xr.unavailableReason)
+        }
+
+        let device = try VulkanDevice.create(for: xr, options)
+        adapterName = device.adapter.name
+        validated = device.validationEnabled
+        var session: (any XrSession)? = none
+        var chains: (any XrSwapchain)[>..] = []
+        var readbacks: BufferHandle[>..] = []
+        do {
+            let opened = try xr.createSession(device.xrBinding, options: XrSessionOptions(referenceSpace: .Local), importer: VulkanXrImageImporter(device))
+            session = opened
+            viewCount = opened.viewCount
+            let recommended = opened.system.recommendedImageSize
+            let size = Int2(recommended.x.min(other: 512).max(other: 16), recommended.y.min(other: 512).max(other: 16))
+            for eye in 0..<viewCount {
+                let chain = try opened.createSwapchain(XrSwapchainDescription(size: size, usage: [.ColourTarget, .CopySource], name: "eye \(eye)"))
+                chains.append(chain)
+                readbacks.append(try device.createBuffer(BufferDescription(size: Int(size.x) * Int(size.y) * 4, usage: .CopyDestination, access: .HostReadback, name: "eye \(eye) readback")))
+            }
+
+            format = chains[0].format
+            imageCount = chains[0].imageCount
+            states.append(opened.state)
+            try loop(opened, device, chains, readbacks, frames: frames, polls: polls)
+            device.waitIdle()
+            try verify(device, chains, readbacks)
+            try opened.requestExit()
+            try loop(opened, device, chains, readbacks, frames: 0, polls: polls)
+        } catch {
+            finish(device, session, readbacks)
+            throw error
+        }
+
+        finish(device, session, readbacks)
+    }
+
+    // Polls and runs frames until `frames` are drawn, the session stops
+    // being usable, or the polls run out. With no frames to draw, frames
+    // the runtime begins are submitted empty, as an exiting session's are.
+    fn loop(_ session: any XrSession, _ device: VulkanDevice, _ chains: (any XrSwapchain)[:], _ readbacks: BufferHandle[:], frames: Int, polls: Int) throws {
+        let goal = framesSubmitted + frames
+        for _ in 0..<polls {
+            let usable = try session.pollEvents()
+            if states[states.count - 1] != session.state {
+                states.append(session.state)
+            }
+
+            if !usable || (frames > 0 && framesSubmitted >= goal) {
+                return
+            }
+
+            guard let frame = try session.beginFrame() else {
+                continue
+            }
+
+            let views = try session.locateViews(frame)
+            if frames == 0 || !frame.shouldRender {
+                try session.endFrame(frame, [])
+                framesSkipped += frames == 0 ? 0 : 1
+                continue
+            }
+
+            device.beginFrame()
+            var composed: XrCompositionView[>..] = []
+            for eye in 0..<chains.count {
+                try draw(eye, chains[eye], readbacks[eye], device)
+                composed.append(XrCompositionView(swapchain: chains[eye], view: views[eye]))
+            }
+
+            device.endFrame()
+            try session.endFrame(frame, composed)
+            framesSubmitted += 1
+        }
+    }
+
+    // Clears the eye's next image, copies it out, and gives it back as a
+    // colour target, which is the layout the runtime takes it back in. The
+    // work is submitted before the image is released: the runtime orders
+    // its own reading after what the queue was given.
+    fn draw(_ eye: Int, _ chain: any XrSwapchain, _ readback: BufferHandle, _ device: VulkanDevice) throws {
+        let index = try chain.acquireImage()
+        let image = chain.image(index)
+        let list = device.beginCommandList(.Graphics, name: "eye \(eye)")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: image, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: chain.view(index), load: .Clear, store: .Store, clearColour: EyeClear.colour(ofEye: eye))], name: "clear eye \(eye)"))
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: image, before: .ColourTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: image), size: Int3(chain.size.x, chain.size.y, 1), to: readback, destinationOffset: 0)
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: image, before: .CopySource, after: .ColourTarget)]))
+        list.finish()
+        device.graphicsQueue.submit([list])
+        try chain.releaseImage()
+        eyesCleared += 1
+    }
+
+    // Reads each eye's last copy: its first and last pixels are its colour.
+    fn verify(_ device: VulkanDevice, _ chains: (any XrSwapchain)[:], _ readbacks: BufferHandle[:]) throws {
+        if framesSubmitted == 0 {
+            return
+        }
+
+        for eye in 0..<chains.count {
+            guard let wanted = EyeClear.bytes(EyeClear.colour(ofEye: eye), in: chains[eye].format) else {
+                return
+            }
+
+            let pixels = Int(chains[eye].size.x) * Int(chains[eye].size.y)
+            var read = U8[>..](repeating: 0, count: pixels * 4)
+            try device.read(readbacks[eye], offset: 0, into: &read)
+            let last = (pixels - 1) * 4
+            if read[0..<4] == wanted[0..<4] && read[last..<(last + 4)] == wanted[0..<4] {
+                eyesVerified += 1
+            }
+        }
+    }
+
+    // Lets go of the session (and with it the swapchains, whose images go
+    // back through the importer), then of the device.
+    fn finish(_ device: VulkanDevice, _ session: (any XrSession)?, _ readbacks: BufferHandle[:]) {
+        device.waitIdle()
+        for buffer in readbacks {
+            device.destroy(buffer)
+        }
+
+        if let opened = session {
+            opened.dispose()
+        }
+
+        device.waitIdle()
+        let diagnostics = device.diagnostics
+        validationReport = diagnostics.isClean ? "" : diagnostics.report
+        device.dispose()
+    }
+}
