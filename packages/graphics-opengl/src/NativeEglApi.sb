@@ -1,0 +1,345 @@
+module Platform.Graphics.OpenGL
+
+import OpenGL.EGL
+import Platform
+import Platform.Graphics
+import Platform.Native
+import Sable.Concurrency
+import Sable.Interop
+
+/// The EGL entry points, out of the platform's libEGL, through the
+/// generated binding.
+///
+/// libEGL is found as every library here is (`Platform.Native`): the
+/// program's own `runtimes/<rid>/native/` first, then the versioned name a
+/// runtime install has (`libEGL.so.1`), then where the system looks. Each
+/// function is looked up in it by name as it opens, so nothing links with
+/// EGL and a machine without it builds and runs everything else. The client
+/// libraries (libGLESv2 for GLES, libGL for desktop GL) are opened the
+/// first time one is asked for a symbol, for `clientProcAddress`.
+///
+/// What opened, or why nothing did, is kept for the life of the process.
+///
+/// ```sable
+/// if let egl = try? NativeEglApi.open() {
+///     assert(egl.display(0) != 0 || egl.getError() != 0x3000)
+/// } else {
+///     assert(NativeEglApi.failure!.contains("EGL"))
+/// }
+/// ```
+public final class NativeEglApi: EglApi {
+    let library: DynamicLibrary
+    let egl: EGLLibraryDispatch
+    let clients: Mutex<NativeEglClients> = Mutex<NativeEglClients>(NativeEglClients())
+
+    init(library: DynamicLibrary, egl: EGLLibraryDispatch) {
+        self.library = library
+        self.egl = egl
+    }
+
+    /// libEGL, opened the first time and kept; or `GraphicsError.Unsupported`
+    /// saying what was looked for and what to install.
+    public static fn open() throws(GraphicsError) -> NativeEglApi {
+        return try opened.withLock { (state: inout NativeEglState) throws(GraphicsError) -> NativeEglApi in
+            if let found = state.api {
+                return found
+            }
+
+            if let reason = state.failure {
+                throw .Unsupported(reason)
+            }
+
+            do {
+                unsafe {
+                    let library = try NativeLibraries.open(NativeLibrarySpec.egl())
+                    let dispatch = EGLLibraryDispatch(EGLLibrary.null) { (_: EGLLibrary, name: RawPtr<CChar>) -> PFN_EGLLibraryFunction in
+                        return PFN_EGLLibraryFunction(pointer: RawPtr<Opaque>(address: NativeEglApi.address(library, CStr.viewing(name).string)))
+                    }
+
+                    let api = NativeEglApi(library: library, egl: dispatch)
+                    state.api = api
+                    return api
+                }
+            } catch {
+                let reason = "EGL could not be opened: \(error.description())"
+                state.failure = reason
+                throw .Unsupported(reason)
+            }
+        }
+    }
+
+    /// Whether libEGL opened here.
+    public static var isAvailable: Bool => (try? NativeEglApi.open()) != none
+
+    /// Why libEGL did not open, and what to install; none where it did.
+    public static var failure: String? {
+        get {
+            do {
+                _ = try NativeEglApi.open()
+                return none
+            } catch {
+                return error.message
+            }
+        }
+    }
+
+    public fn display(_ native: Int) -> Int {
+        unsafe {
+            return egl.eglGetDisplay(RawPtr<Opaque>(address: native)).address
+        }
+    }
+
+    public fn platformDisplay(_ platform: Int, native: Int) -> Int {
+        unsafe {
+            if egl.PFN_eglGetPlatformDisplay == none {
+                return 0
+            }
+
+            return egl.eglGetPlatformDisplay(platform as CUnsignedInt, RawPtr<Opaque>(address: native), RawPtr<CLong>.null).address
+        }
+    }
+
+    public fn initialise(_ display: Int) -> (major: Int, minor: Int)? {
+        var major: CInt = 0
+        var minor: CInt = 0
+        let done = Memory.withPointer(to: &major) { (majorPlace: RawPtr<CInt>) -> Bool in
+            return Memory.withPointer(to: &minor) { (minorPlace: RawPtr<CInt>) -> Bool in
+                unsafe {
+                    return egl.eglInitialize(RawPtr<Opaque>(address: display), majorPlace, minorPlace) != 0
+                }
+            }
+        }
+
+        return done ? (major: major as Int, minor: minor as Int) : none
+    }
+
+    public fn terminate(_ display: Int) -> Bool {
+        unsafe {
+            return egl.eglTerminate(RawPtr<Opaque>(address: display)) != 0
+        }
+    }
+
+    public fn bindApi(_ api: Int) -> Bool {
+        unsafe {
+            return egl.eglBindAPI(api as CUnsignedInt) != 0
+        }
+    }
+
+    public fn queryString(_ display: Int, _ name: Int) -> String? {
+        unsafe {
+            let text = egl.eglQueryString(RawPtr<Opaque>(address: display), name as CInt)
+            return text.isNull ? none : CStr.viewing(text).string
+        }
+    }
+
+    public fn chooseConfig(_ display: Int, _ attributes: Int[:], room: Int) -> Int[>..]? {
+        let list = NativeEglApi.integers(attributes)
+        var found: CInt = 0
+        let space = room.max(other: 1)
+        unsafe {
+            let configs = RawPtr<RawPtr<Opaque>>.allocate(count: space)
+            defer {
+                configs.deallocate()
+            }
+
+            configs.initialize(repeating: RawPtr<Opaque>.null, count: space)
+            let done = list.withPointer { (start: RawPtr<CInt>) -> Bool in
+                return Memory.withPointer(to: &found) { (count: RawPtr<CInt>) -> Bool in
+                    unsafe {
+                        return egl.eglChooseConfig(RawPtr<Opaque>(address: display), start, configs, space as CInt, count) != 0
+                    }
+                }
+            }
+
+            if !done {
+                return none
+            }
+
+            var chosen: Int[>..] = []
+            for i in 0..<(found as Int) {
+                chosen.append(configs.load(at: i).address)
+            }
+
+            return chosen
+        }
+    }
+
+    public fn configAttribute(_ display: Int, _ config: Int, _ attribute: Int) -> Int? {
+        var value: CInt = 0
+        let done = Memory.withPointer(to: &value) { (place: RawPtr<CInt>) -> Bool in
+            unsafe {
+                return egl.eglGetConfigAttrib(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: config), attribute as CInt, place) != 0
+            }
+        }
+
+        return done ? value as Int : none
+    }
+
+    public fn createContext(_ display: Int, _ config: Int, share: Int, _ attributes: Int[:]) -> Int {
+        let list = NativeEglApi.integers(attributes)
+        return list.withPointer { (start: RawPtr<CInt>) -> Int in
+            unsafe {
+                return egl.eglCreateContext(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: config), RawPtr<Opaque>(address: share), start).address
+            }
+        }
+    }
+
+    public fn createWindowSurface(_ display: Int, _ config: Int, window: Int, _ attributes: Int[:]) -> Int {
+        let list = NativeEglApi.integers(attributes)
+        return list.withPointer { (start: RawPtr<CInt>) -> Int in
+            unsafe {
+                return egl.eglCreateWindowSurface(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: config), RawPtr<Opaque>(address: window), start).address
+            }
+        }
+    }
+
+    public fn createPbufferSurface(_ display: Int, _ config: Int, _ attributes: Int[:]) -> Int {
+        let list = NativeEglApi.integers(attributes)
+        return list.withPointer { (start: RawPtr<CInt>) -> Int in
+            unsafe {
+                return egl.eglCreatePbufferSurface(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: config), start).address
+            }
+        }
+    }
+
+    public fn destroySurface(_ display: Int, _ surface: Int) -> Bool {
+        unsafe {
+            return egl.eglDestroySurface(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: surface)) != 0
+        }
+    }
+
+    public fn destroyContext(_ display: Int, _ context: Int) -> Bool {
+        unsafe {
+            return egl.eglDestroyContext(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: context)) != 0
+        }
+    }
+
+    public fn querySurface(_ display: Int, _ surface: Int, _ attribute: Int) -> Int? {
+        var value: CInt = 0
+        let done = Memory.withPointer(to: &value) { (place: RawPtr<CInt>) -> Bool in
+            unsafe {
+                return egl.eglQuerySurface(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: surface), attribute as CInt, place) != 0
+            }
+        }
+
+        return done ? value as Int : none
+    }
+
+    public fn makeCurrent(_ display: Int, draw: Int, read: Int, context: Int) -> Bool {
+        unsafe {
+            return egl.eglMakeCurrent(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: draw), RawPtr<Opaque>(address: read), RawPtr<Opaque>(address: context)) != 0
+        }
+    }
+
+    public fn currentContext() -> Int {
+        unsafe {
+            return egl.eglGetCurrentContext().address
+        }
+    }
+
+    public fn swapBuffers(_ display: Int, _ surface: Int) -> Bool {
+        unsafe {
+            return egl.eglSwapBuffers(RawPtr<Opaque>(address: display), RawPtr<Opaque>(address: surface)) != 0
+        }
+    }
+
+    public fn swapInterval(_ display: Int, _ interval: Int) -> Bool {
+        unsafe {
+            return egl.eglSwapInterval(RawPtr<Opaque>(address: display), interval as CInt) != 0
+        }
+    }
+
+    public fn releaseThread() -> Bool {
+        unsafe {
+            return egl.eglReleaseThread() != 0
+        }
+    }
+
+    public fn procAddress(_ name: String) -> Int {
+        return name.withCString { (text: CStr) -> Int in
+            unsafe {
+                return egl.eglGetProcAddress(text.pointer).pointer.address
+            }
+        }
+    }
+
+    public fn clientProcAddress(_ name: String, embedded: Bool) -> Int {
+        let client = clients.withLock { (c: inout NativeEglClients) -> DynamicLibrary? in
+            return embedded ? c.gles() : c.desktop()
+        }
+
+        guard let library = client else {
+            return 0
+        }
+
+        return NativeEglApi.address(library, name)
+    }
+
+    public fn getError() -> Int {
+        unsafe {
+            return egl.eglGetError() as Int
+        }
+    }
+
+    // A function's address in a library, by the one lookup DynamicLibrary
+    // makes public (a variable's: SableLang/Platform#35); 0 where it has none.
+    static fn address(_ library: DynamicLibrary, _ name: String) -> Int {
+        unsafe {
+            if let found = library.variable(name, as: U8.self) {
+                return found.pointer.address
+            }
+        }
+
+        return 0
+    }
+
+    // An attribute list as EGL's integers.
+    static fn integers(_ values: Int[:]) -> CInt[>..] {
+        var list: CInt[>..] = []
+        for value in values {
+            list.append(value as CInt)
+        }
+
+        return list
+    }
+}
+
+// libEGL, once opened, or why it was not.
+struct NativeEglState {
+    var api: NativeEglApi? = none
+    var failure: String? = none
+}
+
+let opened = Mutex<NativeEglState>(NativeEglState())
+
+// The client libraries, opened the first time a symbol is asked of each:
+// libGLESv2 for GLES, libGL (or GLVND's libOpenGL) for desktop GL. A failure
+// is remembered as none, and eglGetProcAddress answers instead.
+struct NativeEglClients {
+    var embedded: DynamicLibrary? = none
+    var embeddedTried: Bool = false
+    var full: DynamicLibrary? = none
+    var fullTried: Bool = false
+
+    mutating fn gles() -> DynamicLibrary? {
+        if !embeddedTried {
+            embeddedTried = true
+            unsafe {
+                embedded = try? NativeLibraries.open(NativeLibrarySpec.gles())
+            }
+        }
+
+        return embedded
+    }
+
+    mutating fn desktop() -> DynamicLibrary? {
+        if !fullTried {
+            fullTried = true
+            unsafe {
+                full = try? NativeLibraries.open(NativeLibrarySpec.openGL())
+            }
+        }
+
+        return full
+    }
+}

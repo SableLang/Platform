@@ -1,0 +1,264 @@
+module Platform.Graphics.OpenGL
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+// A command list that records into memory and is replayed on the context's
+// thread when it is submitted.
+//
+// A GL context is current on one thread and its state is that thread's:
+// there is no recording four command buffers on four cores. The interface
+// says a list may be recorded on any thread, and that is worth more than
+// the cost of keeping it, so recording here makes no GL call and touches no
+// GL object (`GlDevice` replays it at submit). A renderer has no GL-shaped
+// branch anywhere for it.
+//
+// What needs no device is checked here, as it is recorded, so that a call
+// out of order traps where the caller made it rather than at the submit.
+final class GlCommandList: CommandList {
+    let device: GlDevice
+    var queue: QueueKind
+    var name: String
+    var commands: GlCommand[>..] = []
+    var inPass: Bool = false
+    var finished: Bool = false
+    var submitted: Bool = false
+    var disposed: Bool = false
+
+    init(device: GlDevice, kind: QueueKind, name: String) {
+        self.device = device
+        queue = kind
+        self.name = name
+    }
+
+    var kind: QueueKind => queue
+
+    var isRecorded: Bool => finished
+
+    fn finish() {
+        recording()
+        precondition(!inPass, "Command list '\(name)' was finished inside a render pass. Every backend leaves the attachments undefined when this happens; it is caught here, in the frame that opened the pass.")
+        finished = true
+    }
+
+    fn beginRenderPass(_ description: RenderPassDescription) {
+        recording()
+        precondition(queue.canDraw, "A render pass was recorded on the \(queue) queue, which cannot draw.")
+        precondition(!inPass, "Render passes do not nest. Vulkan and D3D12 forbid it and GL has no way to say it, so a nested pass would be three different wrong things.")
+        precondition(!description.colourAttachments.isEmpty || description.depthStencil != none, "Render pass '\(description.name)' has no attachments, so it renders to nothing.")
+        var attachments: GlAttachment[>..] = []
+        for colour in description.colourAttachments {
+            attachments.append(GlAttachment(view: colour.view, load: colour.load, store: colour.store, clearColour: colour.clearColour, resolveView: colour.resolveView))
+        }
+
+        if let depth = description.depthStencil {
+            attachments.append(GlAttachment(view: depth.view, load: depth.depthLoad, store: depth.depthStore, clearDepth: depth.clearDepth, clearStencil: depth.clearStencil, isDepth: true, isReadOnly: depth.isReadOnly, resolveView: depth.resolveView))
+        }
+
+        commands.append(.BeginRenderPass(attachments: attachments, name: description.name, area: description.renderArea))
+        inPass = true
+    }
+
+    fn endRenderPass() {
+        recording()
+        precondition(inPass, "endRenderPass was recorded with no render pass begun.")
+        commands.append(.EndRenderPass)
+        inPass = false
+    }
+
+    fn setViewport(_ viewport: Viewport) {
+        recording()
+        commands.append(.SetViewport(viewport))
+    }
+
+    fn setScissor(_ scissor: ScissorRect) {
+        recording()
+        commands.append(.SetScissor(scissor))
+    }
+
+    fn setBlendConstant(_ colour: Vector4) {
+        recording()
+        commands.append(.SetBlendConstant(colour))
+    }
+
+    fn setStencilReference(_ reference: U32) {
+        recording()
+        commands.append(.SetStencilReference(reference))
+    }
+
+    fn bindPipeline(_ pipeline: PipelineHandle) {
+        recording()
+        commands.append(.BindPipeline(pipeline))
+    }
+
+    fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets: U32[:]) {
+        recording()
+        precondition(slot != .Bindless, "A descriptor set was bound at the bindless slot, and the OpenGL backend has no bindless descriptors: features.hasBindless is false at every profile.")
+        var offsets: U32[>..] = []
+        offsets.append(contentsOf: dynamicOffsets)
+        commands.append(.BindDescriptorSet(slot: slot, set: descriptors, dynamicOffsets: offsets))
+    }
+
+    fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
+        recording()
+        precondition(offset >= 0, "Push constants were written at offset \(offset), which is before the block.")
+        precondition(offset % 4 == 0 && data.count % 4 == 0, "Push constants are uploaded as floats through glUniform4fv, so an offset and a size are whole 4-byte words; this wrote \(data.count) bytes at \(offset).")
+        var bytes: U8[>..] = []
+        bytes.append(contentsOf: data)
+        commands.append(.PushConstants(offset: offset, data: bytes))
+    }
+
+    fn bindVertexBuffer(_ slot: Int, _ buffer: BufferHandle, offset: Int) {
+        recording()
+        precondition(slot >= 0 && slot < GlDevice.vertexSlots, "Vertex buffer slot \(slot) is outside the \(GlDevice.vertexSlots) this backend has.")
+        commands.append(.BindVertexBuffer(slot: slot, buffer: buffer, offset: offset))
+    }
+
+    fn bindIndexBuffer(_ buffer: BufferHandle, format: IndexFormat, offset: Int) {
+        recording()
+        commands.append(.BindIndexBuffer(buffer: buffer, format: format, offset: offset))
+    }
+
+    fn draw(vertexCount: Int, instanceCount: Int, firstVertex: Int, firstInstance: Int) {
+        recording()
+        drawing("draw")
+        commands.append(.Draw(vertexCount: vertexCount, instanceCount: instanceCount, firstVertex: firstVertex, firstInstance: firstInstance))
+    }
+
+    fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
+        recording()
+        drawing("drawIndexed")
+        commands.append(.DrawIndexed(indexCount: indexCount, instanceCount: instanceCount, firstIndex: firstIndex, vertexOffset: vertexOffset, firstInstance: firstInstance))
+    }
+
+    fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
+        recording()
+        drawing("drawIndexedIndirect")
+        commands.append(.DrawIndexedIndirect(arguments: arguments, offset: offset, drawCount: drawCount, stride: stride))
+    }
+
+    // Refused rather than emulated: reading the count back and drawing that
+    // many is a pipeline stall mid-frame, the round trip the path exists to
+    // avoid. The padded form, the run at its maximum length with the culled
+    // arguments zeroed, is the fallback.
+    fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
+        fatalError("A draw whose count comes from a buffer needs glMultiDrawElementsIndirectCount, which is OpenGL 4.6's and past this backend: features.hasDrawIndirectCount is false at every profile. Draw the run with drawIndexedIndirect at its maximum length, with the culled arguments zeroed.")
+    }
+
+    fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
+        recording()
+        dispatching("dispatch")
+        commands.append(.Dispatch(x: groupsX, y: groupsY, z: groupsZ))
+    }
+
+    fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
+        recording()
+        dispatching("dispatchIndirect")
+        commands.append(.DispatchIndirect(arguments: arguments, offset: offset))
+    }
+
+    fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
+        fatalError("An acceleration-structure build was recorded on the OpenGL backend, which has no ray tracing: GL never had acceleration structures. Ask features.hasRayTracing and take the distance-field tracer.")
+    }
+
+    fn barrier(_ barriers: BarrierGroup) {
+        recording()
+        if barriers.isEmpty {
+            return
+        }
+
+        commands.append(.Barrier(barriers))
+    }
+
+    fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
+        recording()
+        outsidePass("copyBuffer")
+        commands.append(.CopyBuffer(source: source, sourceOffset: sourceOffset, destination: destination, destinationOffset: destinationOffset, size: size))
+    }
+
+    fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
+        recording()
+        outsidePass("copyBufferToTexture")
+        commands.append(.CopyBufferToTexture(source: source, sourceOffset: sourceOffset, destination: destination, size: size))
+    }
+
+    fn copyTextureToBuffer(_ source: TextureRegion, size: Int3, to destination: BufferHandle, destinationOffset: Int) {
+        recording()
+        outsidePass("copyTextureToBuffer")
+        commands.append(.CopyTextureToBuffer(source: source, size: size, destination: destination, destinationOffset: destinationOffset))
+    }
+
+    fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
+        recording()
+        outsidePass("copyTexture")
+        commands.append(.CopyTexture(source: source, destination: destination, size: size))
+    }
+
+    fn resetQueries(_ pool: QueryPoolHandle, first: Int, count: Int) {
+        fatalError("The OpenGL backend has no timestamp queries: GL_TIMESTAMP is desktop GL's alone, and this backend's profiles are GLES and WebGL2 too. Ask features.hasTimestampQueries first.")
+    }
+
+    fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
+        fatalError("The OpenGL backend has no timestamp queries: GL_TIMESTAMP is desktop GL's alone, and this backend's profiles are GLES and WebGL2 too. Ask features.hasTimestampQueries first.")
+    }
+
+    fn pushDebugGroup(_ name: String) {
+        recording()
+        commands.append(.PushDebugGroup(name))
+    }
+
+    fn popDebugGroup() {
+        recording()
+        commands.append(.PopDebugGroup)
+    }
+
+    fn insertDebugMarker(_ name: String) {
+        recording()
+        commands.append(.InsertDebugMarker(name))
+    }
+
+    // Lets go of the list, which the device may hand out again.
+    fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        device.recycle(self)
+    }
+
+    // Makes the list recordable again, for the device's pool. The commands'
+    // room is kept: a frame is about the size of the last one.
+    fn rearm(kind: QueueKind, name: String) {
+        commands.removeAll(keepingCapacity: true)
+        inPass = false
+        finished = false
+        submitted = false
+        disposed = false
+        self.name = name
+        queue = kind
+    }
+
+    fn recording() {
+        precondition(!disposed, "Command list '\(name)' was used after it was disposed.")
+        precondition(!finished, "Command list '\(name)' was recorded into after finish().")
+    }
+
+    // A draw outside a render pass would draw into whichever framebuffer
+    // happened to be bound: the last pass's target, which looks like a
+    // barrier problem.
+    fn drawing(_ what: String) {
+        precondition(inPass, "\(what) was recorded outside a render pass. GL would draw into whichever framebuffer happened to be bound.")
+    }
+
+    // GL has no compute inside a framebuffer's scope, so the interface takes
+    // the stricter rule of the two.
+    fn dispatching(_ what: String) {
+        precondition(queue.canDispatch, "\(what) was recorded on the \(queue) queue, which cannot dispatch.")
+        precondition(!inPass, "\(what) was recorded inside a render pass. Vulkan allows it and GL does not, so the interface takes the stricter rule, everywhere.")
+    }
+
+    fn outsidePass(_ what: String) {
+        precondition(!inPass, "\(what) was recorded inside a render pass; copies happen outside one.")
+    }
+}

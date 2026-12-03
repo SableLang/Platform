@@ -1,0 +1,206 @@
+module Platform.Graphics.OpenGL
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+/// Which dialect of GL a device drives, and what each one has.
+///
+/// One backend, four profiles. They share the state shadowing, the pipeline
+/// emulation and the barrier elision, and differ in extension availability
+/// and shader dialect: a difference of a few decisions rather than of a code
+/// path, which is why a profile is a value and not a subclass.
+///
+/// **A profile is a floor.** The order is load-bearing: what a profile has is
+/// asked as "at least this one" (`atLeast`), never as a match over every
+/// case, so a profile added later cannot silently report a capability as
+/// absent, or as whatever a default arm said.
+///
+/// ```sable
+/// assert(GlProfile.Core45.hasClipControl && !GlProfile.Es32.hasClipControl)
+/// assert(GlProfile.Es32.hasCompute && !GlProfile.Es30.hasCompute)
+/// assert(GlProfile.Es30.shaderVersion == "#version 300 es")
+/// assert(GlProfile.Core45.features.hasMultiDrawIndirect)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum GlProfile: U8, Sendable {
+    /// WebGL2: GLES 3.0 without buffer mapping, in a browser. The floor,
+    /// and the one that decides the shape of everything above it: no
+    /// compute, no storage buffers, no `glMapBufferRange`, no
+    /// `layout(binding = …)` on uniform blocks or samplers, no clip control.
+    WebGl2 = 0
+
+    /// GLES 3.0: the Android floor. Buffer mapping over WebGL2, and nothing
+    /// else that matters here.
+    Es30 = 1
+
+    /// GLES 3.2: compute, storage buffers, `layout(binding)`, geometry,
+    /// debug output.
+    Es32 = 2
+
+    /// OpenGL 4.5 core: the desktop profile, and the only one with
+    /// `glClipControl`, which makes GL's clip space Vulkan's exactly and
+    /// the vertex-shader fixup every other profile needs nothing at all
+    /// (see `GlslTranslator`).
+    Core45 = 3
+
+    /// Whether this profile is at least another.
+    public fn atLeast(_ other: GlProfile) -> Bool => (self as Int) >= (other as Int)
+
+    /// Whether this is an OpenGL ES dialect (WebGL2's included).
+    public var isEmbedded: Bool => !atLeast(.Core45)
+
+    /// Whether the profile has compute shaders and dispatches. False on
+    /// WebGL2 and GLES 3.0, and the absence cascades: every effect needs
+    /// its fullscreen-fragment fallback there.
+    public var hasCompute: Bool => atLeast(.Es32)
+
+    /// Whether the profile has shader storage buffers.
+    public var hasStorageBuffers: Bool => atLeast(.Es32)
+
+    /// Whether the profile has storage (image load/store) textures.
+    public var hasStorageTextures: Bool => atLeast(.Es32)
+
+    /// Whether `glClipControl` is there: GL 4.5 only. Everywhere else the
+    /// vertex shader flips `y` and remaps `z` from `[0, 1]` to `[-1, 1]`
+    /// itself, which is the largest semantic difference between this
+    /// backend and the reference one.
+    public var hasClipControl: Bool => atLeast(.Core45)
+
+    /// Whether `layout(binding = …)` may appear on uniform blocks and
+    /// samplers (GL 4.2, GLES 3.1). Below that a binding is assigned after
+    /// the link, by name, which is why `GlslTranslator` keeps the names it
+    /// strips.
+    public var hasExplicitBindings: Bool => atLeast(.Es32)
+
+    /// Whether buffers may be mapped. WebGL2 has no `glMapBufferRange`.
+    public var hasBufferMapping: Bool => atLeast(.Es30)
+
+    /// Whether indirect draws and dispatches are there.
+    public var hasIndirect: Bool => atLeast(.Es32)
+
+    /// Whether a varying may be qualified `noperspective`: desktop only.
+    /// It is a reserved word in GLSL ES at every version (3.00, 3.10 and
+    /// 3.20 alike), so `GlslTranslator` drops it there, as SPIRV-Cross drops
+    /// the NoPerspective decoration for an ES target.
+    public var hasNoPerspective: Bool => atLeast(.Core45)
+
+    /// Whether `KHR_debug` groups and object labels are there.
+    public var hasDebugOutput: Bool => atLeast(.Es32)
+
+    /// Whether a draw may start at an instance other than zero. GLES has no
+    /// `glDrawElementsInstancedBaseVertexBaseInstance` at any version, and
+    /// this is one of the places the backend refuses rather than emulates:
+    /// silently drawing instance zero would put a mesh in the wrong place.
+    public var hasBaseInstance: Bool => atLeast(.Core45)
+
+    /// Whether anisotropic sampling is core.
+    public var hasAnisotropy: Bool => atLeast(.Core45)
+
+    /// Whether sRGB encoding on write can be switched. `GL_FRAMEBUFFER_SRGB`
+    /// is desktop GL's, and enabling it on GLES is `GL_INVALID_ENUM` rather
+    /// than a no-op. Its absence costs nothing: GLES encodes for an sRGB
+    /// attachment and not for another, which is what a format means here.
+    public var hasFramebufferSrgbControl: Bool => atLeast(.Core45)
+
+    /// Whether wireframe fill is there: `glPolygonMode` is in no GLES.
+    public var hasWireframe: Bool => atLeast(.Core45)
+
+    /// Whether a sampler may clamp to a border colour: core in GL 4.5, an
+    /// extension in GLES. A shadow sampler that fell back to the edge would
+    /// shadow everything outside its map with the edge texel.
+    public var hasBorderClamp: Bool => atLeast(.Core45)
+
+    /// The GLSL version directive the profile wants.
+    public var shaderVersion: String => match self {
+        case .Core45 => "#version 450 core"
+        case .Es32   => "#version 320 es"
+        case _       => "#version 300 es"
+    }
+
+    /// What a device on this profile reports it can do: built up from
+    /// `GraphicsDeviceFeatures.minimum`, so a capability nobody remembered
+    /// to set comes back absent and the fallback path runs, rather than the
+    /// device lying.
+    public var features: GraphicsDeviceFeatures {
+        get {
+            var reported = GraphicsDeviceFeatures.minimum
+            reported.hasCompute = hasCompute
+            reported.hasGeometryShaders = atLeast(.Es32)
+            reported.hasTessellation = atLeast(.Es32)
+            // Never: mesh shaders are a vendor extension on GL, and bindless
+            // textures (ARB_bindless_texture) are in no core profile and on no
+            // GLES driver, so the non-bindless path is the path here.
+            reported.hasMeshShaders = false
+            reported.hasBindless = false
+            reported.hasMultiDrawIndirect = atLeast(.Core45)
+            // baseInstance is GL 4.2's, and an extension no GLES core has: an
+            // indirect command's firstInstance must be zero on ES.
+            reported.hasDrawIndirectFirstInstance = atLeast(.Core45)
+            // glMultiDrawElementsIndirectCount is GL 4.6, past this backend's
+            // ceiling: a compacted run is drawn at its maximum length with the
+            // culled arguments zeroed.
+            reported.hasDrawIndirectCount = false
+            // GL has one implicit, ordered stream and no semaphores, which is
+            // why barriers are elided rather than translated.
+            reported.hasTimelineSemaphores = false
+            reported.hasAsyncCompute = false
+            reported.hasAsyncTransfer = false
+            reported.hasSparseResources = false
+            // Hardware ray tracing never came to GL.
+            reported.hasRayTracing = false
+            reported.hasFloat64 = atLeast(.Core45)
+            reported.hasSubgroupOperations = false
+            // A framebuffer object is an attachment set made at bind time:
+            // there is no render-pass object to be without.
+            reported.hasDynamicRendering = true
+            reported.hasDepthClamp = atLeast(.Core45)
+            reported.hasWireframe = hasWireframe
+            reported.hasAnisotropicFiltering = hasAnisotropy
+            reported.hasIndependentBlend = atLeast(.Es32)
+            reported.hasPipelineStatistics = false
+            // GL_TIMESTAMP is desktop GL's and in no GLES or WebGL2, which is
+            // what this backend is for: a timeline on one profile only is one
+            // nothing could rely on.
+            reported.hasTimestampQueries = false
+            // A GLES or WebGL2 context is on a phone or in a browser, both of
+            // which share memory with the host.
+            reported.hasUnifiedMemory = !atLeast(.Core45)
+            reported.maxTextureSize = atLeast(.Core45) ? 16384 : 4096
+            reported.maxTextureArrayLayers = 256
+            reported.maxColourAttachments = 4
+            reported.maxVertexBuffers = 4
+            reported.maxDescriptorSets = 4
+            // No push constants in GL: they are a uniform array (see
+            // GlBindingPlan.pushConstantVectors), and 128 bytes is the
+            // interface's floor.
+            reported.maxPushConstantSize = 128
+            reported.maxAnisotropy = hasAnisotropy ? 16 : 1
+            reported.maxComputeWorkgroupSize = Int3(128, 128, 64)
+            reported.supportedSampleCounts = atLeast(.Es32) ? 0b101 : 0b1
+            return reported
+        }
+    }
+
+    /// The profile a context of a version is: 4.5 core or later is
+    /// `Core45`, ES 3.2 or later `Es32`, ES 3.0 and 3.1 `Es30`; none for
+    /// anything older, and for desktop GL below 4.5, which has no
+    /// `glClipControl` (macOS stops at 4.1).
+    ///
+    /// ```sable
+    /// assert(GlProfile.of(embedded: false, major: 4, minor: 6) == .Core45)
+    /// assert(GlProfile.of(embedded: true, major: 3, minor: 1) == .Es30)
+    /// assert(GlProfile.of(embedded: false, major: 4, minor: 1) == none)
+    /// ```
+    public static fn of(embedded: Bool, major: Int, minor: Int) -> GlProfile? {
+        let version = major * 10 + minor
+        if embedded {
+            if version >= 32 {
+                return .Es32
+            }
+
+            return version >= 30 ? .Es30 : none
+        }
+
+        return version >= 45 ? .Core45 : none
+    }
+}
