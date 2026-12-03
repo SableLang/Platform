@@ -1,0 +1,260 @@
+module GlslTranslatorTests
+
+// GlslTranslator (Platform.Graphics.OpenGL), from Vixen.Graphics.OpenGL.Tests'
+// GlslTranslatorTests and GlslTranslatorEsslTests: Vulkan-style bindings
+// folded into GL's, Vulkan's clip space where glClipControl is missing,
+// noperspective dropped for ES; and the ES output checked by a real GLSL
+// front end (EsslFrontEnd), which skips with how to install it where it is
+// missing, and is required on the CI job that demands GL.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.OpenGL
+import Platform.Graphics.OpenGL.Testing
+
+let fragment = """
+    #version 450 core
+    layout(std140, set = 2, binding = 0) uniform Material { vec4 tint; } material;
+    layout(set = 2, binding = 1) uniform sampler2D albedo;
+    layout(location = 0) out vec4 colour;
+    void main() { colour = texture(albedo, vec2(0.0)) * material.tint; }
+    """
+
+let esFragment = """
+    #version 450 core
+    layout(std140, set = 2, binding = 0) uniform Material { vec4 tint; } material;
+    layout(set = 2, binding = 1) uniform sampler2D albedo;
+    layout(location = 0) in vec2 in_uv;
+    layout(location = 0) out vec4 out_result;
+    void main() { out_result = texture(albedo, in_uv) * material.tint; }
+    """
+
+let esVertex = """
+    #version 450 core
+    layout(std140, set = 2, binding = 0) uniform Material { vec4 tint; } material;
+    layout(location = 0) in vec3 in_position;
+    layout(location = 0) out vec2 out_uv;
+    void main() {
+        out_uv = in_position.xy;
+        gl_Position = vec4(in_position, 1.0) * material.tint;
+    }
+    """
+
+let noPerspectiveFragment = """
+    #version 450 core
+    layout(location = 0) noperspective in vec2 in_screenUv;
+    layout(location = 0) out vec4 out_result;
+    void main() { out_result = vec4(in_screenUv, 0.0, 1.0); }
+    """
+
+fn plan(pushConstantBytes: Int = 0) -> GlBindingPlan {
+    let material = DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Fragment), DescriptorBinding(binding: 1, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 2, kind: .Sampler, stages: .Fragment)], name: "material")
+    return try! GlBindingPlan.build([material], pushConstantBytes: pushConstantBytes)
+}
+
+fn translate(_ source: String, _ stage: ShaderStage, _ profile: GlProfile, pushConstantBytes: Int = 0) -> TranslatedShader {
+    return try! GlslTranslator.translate(source, stage: stage, profile: profile, plan: plan(pushConstantBytes: pushConstantBytes))
+}
+
+// What follows the first line.
+fn body(_ source: String) -> String {
+    return "\(source.split(separator: '\n').dropFirst(1).joined(separator: "\n"))"
+}
+
+@test
+fn replacesTheVersionDirective() {
+    let result = translate(fragment, .Fragment, .Es32)
+    expect(result.source.hasPrefix("#version 320 es"))
+    expect(result.source.split(separator: '\n').filter { $0.contains("#version") }.count == 1)
+    expect(GlslTranslator.hasVersion(fragment) && !GlslTranslator.hasVersion(body(fragment)))
+}
+
+@test
+fn foldsSetAndBindingIntoOneIndex() {
+    let result = translate(fragment, .Fragment, .Core45)
+    expect(result.source.contains("layout(std140, binding = 0) uniform Material"))
+    expect(result.source.contains("layout(binding = 0) uniform sampler2D albedo"))
+    expect(result.bindings.isEmpty)
+    expect(!result.source.contains("set = "))
+}
+
+@test
+fn leavesALayoutWithNoBindingAlone() {
+    expect(translate(fragment, .Fragment, .Core45).source.contains("layout(location = 0) out vec4 colour;"))
+}
+
+@test
+fn keepsThePackingQualifierWhenTheBindingCannotStay() {
+    let result = translate(fragment, .Fragment, .Es30)
+    expect(result.source.contains("layout(std140) uniform Material"))
+    expect(!result.source.contains("binding"))
+}
+
+@test(arguments: [GlProfile.WebGl2, GlProfile.Es30, GlProfile.Es32])
+fn declaresADefaultPrecisionOnEveryEsProfile(_ profile: GlProfile) {
+    let source = translate(fragment, .Fragment, profile).source
+    expect(source.contains("precision highp float;") && source.contains("precision highp int;"))
+    let precision = source.firstRange(of: "precision highp float;")!.lowerBound
+    let uniform = source.firstRange(of: "uniform")!.lowerBound
+    expect(precision < uniform, "The precision line is below the first declaration:\n\(source)")
+}
+
+@test
+fn declaresNoPrecisionOnDesktop() {
+    expect(!translate(fragment, .Fragment, .Core45).source.contains("precision "))
+}
+
+@test
+fn refusesASeparateTextureAndSampler() {
+    let source = """
+        #version 450
+        layout(set = 2, binding = 1) uniform texture2D albedo;
+        layout(set = 2, binding = 2) uniform sampler albedoSampler;
+        layout(location = 0) out vec4 out_result;
+        void main() { out_result = texture(sampler2D(albedo, albedoSampler), vec2(0.0)); }
+        """
+    let error = expectThrows(GraphicsError.self) {
+        _ = try GlslTranslator.translate(source, stage: .Fragment, profile: .Core45, plan: plan())
+    }
+
+    expect((error?.message ?? "").contains("uniform texture2D albedo;"))
+    expect((error?.message ?? "").contains("combined"))
+}
+
+@test
+fn acceptsTheCombinedSamplerACrossCompilerWrites() {
+    expect(translate(fragment, .Fragment, .Es30).source.contains("uniform sampler2D albedo;"))
+}
+
+@test
+fn keepsNamesWhereBindingsCannotBeDeclared() {
+    let result = translate(fragment, .Fragment, .Es30)
+    expect(!result.source.contains("layout(binding") && !result.source.contains("set = 2"))
+    expect(result.bindings == [GlNamedBinding(name: "Material", kind: .UniformBuffer, index: 0), GlNamedBinding(name: "albedo", kind: .SampledTexture, index: 0)])
+}
+
+@test
+fn wrapsTheVertexEntryPointWhereThereIsNoClipControl() {
+    let source = translate("#version 450 core\nvoid main() { gl_Position = vec4(0.0); }", .Vertex, .Es30).source
+    expect(source.contains("#define main \(GlslTranslator.wrappedEntryPoint)"))
+    expect(source.contains("#undef main"))
+    expect(source.contains("gl_Position.y = -gl_Position.y;"))
+    expect(source.contains("gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;"))
+}
+
+@test
+fn leavesTheVertexEntryPointAloneOnDesktop() {
+    let source = translate("#version 450 core\nvoid main() { gl_Position = vec4(0.0); }", .Vertex, .Core45).source
+    expect(!source.contains("#define main") && !source.contains("gl_Position.y = -"))
+}
+
+@test
+fn neverWrapsAFragmentShader() {
+    expect(!translate(fragment, .Fragment, .WebGl2).source.contains("#define main"))
+}
+
+@test
+fn declaresThePushConstantArray() {
+    expect(translate(fragment, .Fragment, .Core45, pushConstantBytes: 36).source.contains("uniform vec4 \(GlslTranslator.pushConstantUniform)[3];"))
+}
+
+@test
+fn declaresNothingWhenThereAreNoPushConstants() {
+    expect(!translate(fragment, .Fragment, .Core45).source.contains(GlslTranslator.pushConstantUniform))
+}
+
+@test
+fn refusesABindingTheLayoutDoesNotHave() {
+    let error = expectThrows(GraphicsError.self) {
+        _ = try GlslTranslator.translate("#version 450 core\nlayout(set = 3, binding = 7) uniform sampler2D stray;\nvoid main() { }\n", stage: .Fragment, profile: .Core45, plan: plan())
+    }
+
+    expect((error?.message ?? "").contains("set = 3"))
+}
+
+@test
+fn refusesASetOutsideTheFiveSlots() {
+    let error = expectThrows(GraphicsError.self) {
+        _ = try GlslTranslator.translate("#version 450 core\nlayout(set = 9, binding = 0) uniform sampler2D stray;\nvoid main() { }\n", stage: .Fragment, profile: .Core45, plan: plan())
+    }
+
+    expect((error?.message ?? "").contains("set = 9"))
+}
+
+@test
+fn refusesADeclarationWhoseNameCannotBeRead() {
+    let error = expectThrows(GraphicsError.self) {
+        _ = try GlslTranslator.translate("#version 450 core\nlayout(set = 2, binding = 1) uniform;\nvoid main() { }\n", stage: .Fragment, profile: .Es30, plan: plan())
+    }
+
+    expect((error?.message ?? "").contains("identifier"))
+}
+
+@test
+fn treatsAnUnmarkedBindingAsPerMaterial() {
+    expect(translate("#version 450 core\nlayout(binding = 1) uniform sampler2D albedo;\nvoid main() { }\n", .Fragment, .Core45).source.contains("layout(binding = 0) uniform sampler2D albedo"))
+}
+
+@test
+fn leavesTheBodyAlone() {
+    expect(translate(fragment, .Fragment, .Core45).source.contains("colour = texture(albedo, vec2(0.0)) * material.tint;"))
+}
+
+@test
+fn noPerspectiveSurvivesTheDesktopProfile() {
+    expect(translate(noPerspectiveFragment, .Fragment, .Core45).source.contains("noperspective in vec2 in_screenUv;"))
+}
+
+// Checked by a real GLSL ES front end.
+
+@test
+fn theFrontEndIsInstalledSoTheseMeanSomething() throws {
+    try EsslFrontEnd.require()
+    expect(EsslFrontEnd.validator != none)
+}
+
+@test
+fn aTranslatedFragmentShaderCompilesAsGlslEs() async throws {
+    let result = translate(esFragment, .Fragment, .Es32)
+    let checked = try await EsslFrontEnd.validate(result.source, stage: .Fragment)
+    expect(checked.accepted, "The translated fragment shader was refused:\n\(checked.log)\n\n\(result.source)")
+}
+
+@test
+fn aWrappedVertexShaderCompilesAsGlslEs() async throws {
+    let result = translate(esVertex, .Vertex, .Es32, pushConstantBytes: 64)
+    expect(result.source.contains("#define main \(GlslTranslator.wrappedEntryPoint)"))
+    let checked = try await EsslFrontEnd.validate(result.source, stage: .Vertex)
+    expect(checked.accepted, "The wrapped vertex shader was refused:\n\(checked.log)\n\n\(result.source)")
+}
+
+// What the GLES 3.0 profile is not yet: a varying with a location is ES
+// 3.10's, and the translator leaves it. If a front end ever accepts it, this
+// test says so, and the GLES 3.0 head is finished.
+@test(arguments: [GlProfile.WebGl2, GlProfile.Es30])
+fn aVaryingsLocationIsStillIllegalBelowEs31(_ profile: GlProfile) async throws {
+    let result = translate(esFragment, .Fragment, profile)
+    let checked = try await EsslFrontEnd.validate(result.source, stage: .Fragment)
+    expect(!checked.accepted, "\(profile) now accepts a fragment input with layout(location = …):\n\(result.source)")
+    expect(checked.log.contains("location qualifier on input"), checked.log)
+}
+
+@test
+fn theSameSourceWithOnlyItsVersionChangedIsRefused() async throws {
+    let reheadered = "#version 300 es\n" + body(esFragment)
+    let checked = try await EsslFrontEnd.validate(reheadered, stage: .Fragment)
+    expect(!checked.accepted, "Changing the version line alone made it GLSL ES, so the translator would have nothing to do:\n\(reheadered)")
+    expect(!checked.log.trimmed().isEmpty, "The front end refused it and said nothing.")
+}
+
+@test
+fn noPerspectiveIsDroppedForAnEsProfile() async throws {
+    let translated = translate(noPerspectiveFragment, .Fragment, .Es32)
+    expect(!translated.source.contains("noperspective"))
+    let checked = try await EsslFrontEnd.validate(translated.source, stage: .Fragment)
+    expect(checked.accepted, "The translated fragment shader was refused:\n\(checked.log)\n\n\(translated.source)")
+    let reheadered = "#version 320 es\nprecision highp float;\n" + body(noPerspectiveFragment)
+    let refused = try await EsslFrontEnd.validate(reheadered, stage: .Fragment)
+    expect(!refused.accepted, "An ES front end now accepts 'noperspective':\n\(reheadered)")
+    expect(refused.log.contains("noperspective"), refused.log)
+}

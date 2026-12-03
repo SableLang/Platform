@@ -1,0 +1,251 @@
+module Platform.Graphics.OpenGL
+
+import Platform.Graphics
+import Sable.Text
+
+/// Turns Vulkan-style GLSL into what a GL profile accepts.
+///
+/// **What this is not.** It is not a compiler and does not parse GLSL: it
+/// rewrites declaration qualifiers and wraps `main`, and passes everything
+/// between through untouched. A shader compiler produces the source; this
+/// makes the profiles agree where things bind and which way up the world
+/// is.
+///
+/// **What it therefore cannot take.** A texture and a sampler declared apart
+/// and combined at each use, `texture(sampler2D(albedo, albedoSampler), uv)`,
+/// is Vulkan GLSL, and combining them is a rewrite of every use site, and a
+/// question about the module (one texture read through two samplers is two
+/// combined uniforms), which belongs to an offline cross-compiler. Such a
+/// source is refused by name rather than handed to a driver as a syntax
+/// error several declarations from the cause.
+///
+/// **Three jobs**, each a place the interface's Vulkan shape shows through:
+///
+/// - *Bindings.* Resources are declared as Vulkan declares them,
+///   `layout(set = 2, binding = 1)`. GL has no sets. Where the profile has
+///   `layout(binding = …)` the pair is folded into the flat index
+///   `GlBindingPlan` gave it; where it has not (GLES 3.0, WebGL2), the
+///   binding is removed and the declaration's name kept, to be bound after
+///   the link. Every other qualifier in the list (`std140` above all) is
+///   kept, in its place: without it a block falls back to GLSL's `shared`
+///   layout, which the host's std140 upload does not match.
+/// - *Clip space.* Vulkan's is `y` down with depth in `[0, 1]`; GL's is `y`
+///   up with depth in `[-1, 1]`. On GL 4.5 both are one call,
+///   `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`. Everywhere else the
+///   vertex shader does it: `main` is renamed `vixen_main` and a new `main`
+///   calls it and flips `y` and remaps `z`, in clip space, against `w`.
+///   Flipping `y` reverses winding, which is why `GlEnums.winding` inverts
+///   the front face: they are one change, and wrong apart.
+/// - *Interpolation.* `noperspective` is legal in Vulkan GLSL and a reserved
+///   word in GLSL ES at every version, so for an ES profile it is dropped,
+///   as SPIRV-Cross drops the NoPerspective decoration. For the screen-space
+///   values it is asked for, every `w` is one and the two agree.
+///
+/// GLSL ES has no default float precision in a fragment or compute stage,
+/// so `highp` is declared for `float` and `int` there: the engine's world is
+/// metres in a float, and `mediump` is ten bits of mantissa on a phone.
+///
+/// ```sable
+/// let material = DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 1, kind: .UniformBuffer, stages: .Vertex)])
+/// let plan = try! GlBindingPlan.build([material], pushConstantBytes: 0)
+/// let source = "#version 450\nlayout(std140, set = 2, binding = 1) uniform Material { vec4 tint; };\nvoid main() { gl_Position = tint; }\n"
+/// let desktop = try! GlslTranslator.translate(source, stage: .Vertex, profile: .Core45, plan: plan)
+/// assert(desktop.source.contains("layout(std140, binding = 0) uniform Material"))
+/// let phone = try! GlslTranslator.translate(source, stage: .Vertex, profile: .Es30, plan: plan)
+/// assert(phone.bindings[0].name == "Material")
+/// assert(phone.source.contains("gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;"))
+/// ```
+public struct GlslTranslator {
+    /// The uniform array push constants arrive in: one `glUniform4fv` a
+    /// change, no buffer, and the interface's 128-byte floor.
+    public static let pushConstantUniform: String = "vixen_PushConstants"
+
+    /// What `main` is renamed when the clip-space fixup wraps it.
+    public static let wrappedEntryPoint: String = "vixen_main"
+
+    /// Translates one shader for a profile, against the plan of the
+    /// pipeline layout it is linked with. A declaration that names no set,
+    /// `layout(binding = n)`, is in `slotOf`'s.
+    ///
+    /// Throws `GraphicsError.Unsupported` for a texture and a sampler
+    /// declared apart, and `GraphicsError.Invalid` for a binding the layout
+    /// does not declare (the layout and the shader have drifted apart), or
+    /// a declaration whose name cannot be read where the profile binds by
+    /// name.
+    public static fn translate(_ source: String, stage: ShaderStage, profile: GlProfile, plan: GlBindingPlan, slotOf: DescriptorSetSlot = .PerMaterial) throws(GraphicsError) -> TranslatedShader {
+        var named: GlNamedBinding[>..] = []
+        var body = source.replacing(GlslTranslator.pattern(#"(?m)^[ \t]*#version[^\r\n]*\r?\n?"#), with: "", maxCount: 1)
+        try GlslTranslator.refuseSeparateTextureAndSampler(body)
+
+        // Each layout(...) list and the declaration after it, up to its brace
+        // or semicolon, rewritten; everything between passed through.
+        let qualifierPattern = GlslTranslator.pattern(#"layout\s*\(\s*(?<qualifiers>[^)]*)\)\s*(?<declaration>[^;{]*[;{])"#)
+        var rewritten = ""
+        var copied = body.startIndex
+        for captures in qualifierPattern.allCaptures(in: body) {
+            rewritten += "\(body[copied..<captures.range.lowerBound])"
+            rewritten += try GlslTranslator.rewrite(captures, profile: profile, plan: plan, fallback: slotOf, named: &named)
+            copied = captures.range.upperBound
+        }
+
+        rewritten += "\(body[copied..<body.endIndex])"
+        body = rewritten
+
+        // An interpolation qualifier is outside the layout's parentheses, so
+        // nothing above reaches it.
+        if !profile.hasNoPerspective {
+            let pattern = GlslTranslator.pattern(#"\bnoperspective\s+(?=(?:(?:centroid|sample|flat|smooth|invariant|highp|mediump|lowp)\s+)*(?:in|out)\b)"#, options: .Backtracking)
+            body = body.replacing(pattern, with: "")
+        }
+
+        var text = profile.shaderVersion + "\n"
+        if !profile.atLeast(.Core45) {
+            text += "precision highp float;\n"
+            text += "precision highp int;\n"
+        }
+
+        if plan.pushConstantVectors > 0 {
+            text += "uniform vec4 \(GlslTranslator.pushConstantUniform)[\(plan.pushConstantVectors)];\n"
+        }
+
+        let wraps = stage == .Vertex && !profile.hasClipControl
+        if wraps {
+            text += "#define main \(GlslTranslator.wrappedEntryPoint)\n"
+        }
+
+        text += body.trimmedEnd() + "\n"
+        if wraps {
+            text += "#undef main\n"
+            text += "void main() {\n"
+            text += "    \(GlslTranslator.wrappedEntryPoint)();\n"
+            // The axis change glClipControl(GL_UPPER_LEFT, ...) makes on the
+            // desktop, so clip y = +1 reaches texel row zero on both.
+            text += "    gl_Position.y = -gl_Position.y;\n"
+            // Depth [0, 1] to [-1, 1], in clip space before the divide, so
+            // against w: after the divide it is right only where w is one.
+            text += "    gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n"
+            text += "}\n"
+        }
+
+        return TranslatedShader(source: text, bindings: named)
+    }
+
+    /// Whether a source carries a version directive, which the translation
+    /// replaces rather than adds to: two are a compile error everywhere.
+    ///
+    /// ```sable
+    /// assert(GlslTranslator.hasVersion("  #version 310 es\nvoid main() { }"))
+    /// assert(!GlslTranslator.hasVersion("void main() { }"))
+    /// ```
+    public static fn hasVersion(_ source: String) -> Bool {
+        return GlslTranslator.pattern(#"(?m)^[ \t]*#version"#).isMatch(source)
+    }
+
+    // One layout(...) list and its declaration, as the profile wants them.
+    static fn rewrite(_ captures: RegexCaptures, profile: GlProfile, plan: GlBindingPlan, fallback: DescriptorSetSlot, named: inout GlNamedBinding[>..]) throws(GraphicsError) -> String {
+        let declaration = "\(captures["declaration"]!)"
+        var declaredSet: Int? = none
+        var binding: Int? = none
+        var kept: String[>..] = []
+        let keyValue = GlslTranslator.pattern(#"^(?<key>[A-Za-z_]\w*)\s*=\s*(?<value>\d+)$"#)
+        // The list is read, not matched in an order: `layout(std140, set = 2,
+        // binding = 0)` is what a compiler writes, and a pattern that wanted
+        // `set` first matched none of it.
+        for raw in "\(captures["qualifiers"]!)".split(separator: ',') {
+            let qualifier = raw.trimmed()
+            if qualifier.isEmpty {
+                continue
+            }
+
+            if let pair = keyValue.captures(in: qualifier) {
+                let key = "\(pair["key"]!)"
+                if key == "set" {
+                    declaredSet = try? Int.parse("\(pair["value"]!)")
+                    continue
+                }
+
+                if key == "binding" {
+                    binding = try? Int.parse("\(pair["value"]!)")
+                    continue
+                }
+            }
+
+            kept.append(qualifier)
+        }
+
+        // A list with no binding, `layout(location = 0) in vec3 normal;`, is
+        // none of this rewriter's business.
+        guard let index = binding else {
+            return "\(captures.text)"
+        }
+
+        var slot = fallback
+        if let declared = declaredSet {
+            if declared < 0 || declared > 4 {
+                throw .Invalid("A shader declares (set = \(declared), binding = \(index)), and there are five descriptor-set slots, 0 to 4.")
+            }
+
+            slot = declared as DescriptorSetSlot
+        }
+
+        guard let resolved = plan.resolve(slot, index as U32) else {
+            throw .Invalid("A shader declares (set = \(slot as Int), binding = \(index)), and the pipeline layout it is linked with does not. The layout and the shader have drifted apart.")
+        }
+
+        if profile.hasExplicitBindings {
+            kept.append("binding = \(resolved.index)")
+            return "layout(\(kept.joined(separator: ", "))) \(declaration)"
+        }
+
+        // No explicit bindings: the binding goes, the name is kept to bind
+        // after the link, and the packing stays. A declaration whose name
+        // cannot be read would link and sample unit zero forever.
+        guard let name = GlslTranslator.nameOf(declaration) else {
+            throw .Invalid("Could not find the identifier to bind in '\(declaration.trimmed())'. On \(profile) a binding is assigned by name after the link, so a declaration this translator cannot read is one nothing could bind.")
+        }
+
+        named.append(GlNamedBinding(name: name, kind: resolved.kind, index: resolved.index))
+        if kept.isEmpty {
+            return declaration
+        }
+
+        return "layout(\(kept.joined(separator: ", "))) \(declaration)"
+    }
+
+    // Refuses a texture and a sampler declared apart: `sampler` and
+    // `samplerShadow` alone, or a `texture…` type, since `sampler2D` is GL's
+    // combined object and exactly what is wanted.
+    static fn refuseSeparateTextureAndSampler(_ body: String) throws(GraphicsError) {
+        let opaque = GlslTranslator.pattern(#"\buniform\s+(?:(?:high|medium|low)p\s+)?(?:[iu]?texture(?:1D|2D|3D|Cube|Buffer|2DMS)(?:Array)?|sampler(?:Shadow)?\b)\s+[A-Za-z_]\w*\s*(?:\[[^\]]*\])?\s*;"#)
+        guard let found = opaque.firstMatch(in: body) else {
+            return
+        }
+
+        throw .Unsupported("'\("\(found.text)".trimmed())' is Vulkan GLSL: a texture and a sampler declared apart. GL has no such type at any profile, and combining the pair is a rewrite of every use site rather than of the declaration, so this translator does not do it. Cross-compile the shader for GLSL (SPIRV-Cross's combined image samplers) and hand this backend the combined source.")
+    }
+
+    // The identifier a declaration binds by: a block's name, `uniform
+    // Material { … }`, or an opaque uniform's, `uniform sampler2D albedo;`.
+    // Two entry points want the two, and confusing them gives
+    // GL_INVALID_INDEX from one and -1 from the other, both ignored.
+    static fn nameOf(_ declaration: String) -> String? {
+        let block = GlslTranslator.pattern(#"\b(?:uniform|buffer|readonly\s+buffer|writeonly\s+buffer)\s+(?<name>[A-Za-z_]\w*)\s*\{"#)
+        if let found = block.captures(in: declaration) {
+            return "\(found["name"]!)"
+        }
+
+        let variable = GlslTranslator.pattern(#"\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?[A-Za-z_]\w*\s+(?<name>[A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;"#)
+        if let found = variable.captures(in: declaration) {
+            return "\(found["name"]!)"
+        }
+
+        return none
+    }
+
+    // A pattern of this file's, which is known to compile. Made per use
+    // rather than kept: a Regex keeps its engines as it matches, and a
+    // device may translate on more than one thread.
+    static fn pattern(_ text: String, options: RegexOptions = .None) -> Regex {
+        return try! Regex(text, options: options)
+    }
+}

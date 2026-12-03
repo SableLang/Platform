@@ -1,0 +1,1341 @@
+module GlDeviceTests
+
+// GlDevice (Platform.Graphics.OpenGL), from Vixen.Graphics.OpenGL.Tests'
+// GlDeviceTests and GlReplayTests, against a recorder of the GL calls: what
+// a device sets up, what it makes and refuses, and what a submitted command
+// list becomes. What Vixen threw at a submit traps here, a test each.
+
+import Sable.Testing
+import Sable.Math.Geometry
+import OpenGL
+import Platform.Graphics
+import Platform.Graphics.OpenGL
+import Platform.Graphics.OpenGL.Testing
+
+fn device(_ gl: RecordingGlApi) -> GlDevice => GlDevice(GlDeviceOptions(api: gl))
+
+fn colour(_ device: GlDevice) -> TextureViewHandle {
+    return try! device.createTextureView(try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .CopySource], name: "colour")))
+}
+
+fn depth(_ device: GlDevice, _ format: PixelFormat = .Depth32Float) -> TextureViewHandle {
+    return try! device.createTextureView(try! device.createTexture(TextureDescription(format: format, width: 64, height: 64, usage: .DepthStencilTarget, name: "depth")))
+}
+
+fn submit(_ device: GlDevice, _ record: (any CommandList) -> Void) {
+    let commands = device.beginCommandList()
+    record(commands)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+}
+
+fn bytes(_ text: String) -> U8[>..] => TestPipelines.bytes(text)
+
+fn floats(_ values: F32[:]) -> U8[>..] {
+    var all: U8[>..] = []
+    for value in values {
+        let bits = value.bits
+        all.append(contentsOf: [(bits & 0xFF) as U8, ((bits >> 8) & 0xFF) as U8, ((bits >> 16) & 0xFF) as U8, (bits >> 24) as U8])
+    }
+
+    return all
+}
+
+// A pipeline over a per-draw buffer and a per-material set of bindings.
+fn materialPipeline(_ device: GlDevice, _ material: DescriptorBinding[]) -> (pipeline: PipelineHandle, material: DescriptorSetLayoutHandle) {
+    let perDraw = try! device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .DynamicUniformBuffer, stages: .Vertex)], name: "draw"))
+    let perMaterial = try! device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: material, name: "material"))
+    let layout = try! device.createPipelineLayout(PipelineLayoutDescription(sets: [perDraw, perMaterial], name: "material layout"))
+    return (pipeline: TestPipelines(device).handle(blend: .opaque, depth: .disabled, layout: layout), material: perMaterial)
+}
+
+fn drawOnce(_ device: GlDevice, _ view: TextureViewHandle, _ pipeline: PipelineHandle, _ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, offsets: U32[] = []) {
+    submit(device) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.bindDescriptorSet(slot, descriptors, dynamicOffsets: offsets)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+}
+
+// What a device sets up.
+
+@test
+fn setsClipControlOnTheDesktop() {
+    let gl = RecordingGlApi()
+    _ = device(gl)
+    expect(gl.single("ClipControl").arguments == ["\(GL_UPPER_LEFT)", "\(GL_ZERO_TO_ONE)"])
+}
+
+@test(arguments: [GlProfile.WebGl2, GlProfile.Es30, GlProfile.Es32])
+fn doesNotSetClipControlWhereThereIsNone(_ profile: GlProfile) {
+    let gl = RecordingGlApi(profile: profile)
+    _ = device(gl)
+    expect(gl.count("ClipControl") == 0)
+}
+
+@test(arguments: [(GlProfile.WebGl2, 0), (GlProfile.Es30, 0), (GlProfile.Es32, 0), (GlProfile.Core45, 1)])
+fn enablesFramebufferSrgbOnlyWhereItIs(_ profile: GlProfile, _ expected: Int) {
+    let gl = RecordingGlApi(profile: profile)
+    _ = device(gl)
+    expect(gl.named("Enable").filter { $0.u32(0) == GL_FRAMEBUFFER_SRGB as U32 }.count == expected)
+    // The one every profile enables, so the above is a gate rather than a
+    // device that set nothing.
+    expect(gl.named("Enable").filter { $0.u32(0) == GL_PRIMITIVE_RESTART_FIXED_INDEX as U32 }.count == 1)
+}
+
+@test(arguments: [(GlProfile.WebGl2, false), (GlProfile.Es30, false), (GlProfile.Es32, true), (GlProfile.Core45, true)])
+fn reportsWhatTheProfileHas(_ profile: GlProfile, _ compute: Bool) {
+    let made = device(RecordingGlApi(profile: profile))
+    expect(made.features.hasCompute == compute && profile.hasStorageBuffers == compute)
+    // Never, at any profile: GL has no core bindless and no semaphores.
+    expect(!made.features.hasBindless && !made.features.hasTimelineSemaphores && !made.features.hasAsyncCompute)
+    expect(made.adapter.name == "OpenGL (\(profile))" && made.adapter.kind == .Unknown && made.adapter.deviceMemory == 0)
+}
+
+@test
+fn reportsOneQueueUnderThreeNames() {
+    let made = device(RecordingGlApi())
+    expect(made.computeQueue.kind == .Graphics && made.transferQueue.kind == .Graphics)
+    expect(!made.features.hasAsyncCompute && !made.features.hasAsyncTransfer)
+    let commands = made.beginCommandList(.Transfer, name: "copies")
+    commands.finish()
+    made.transferQueue.submit([commands])
+}
+
+// Buffers and textures.
+
+@test
+fn allocatesABufferWithTheHintItsAccessSays() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    gl.clear()
+    _ = try made.createBuffer(BufferDescription(size: 256, usage: .Vertex, access: .HostUpload, name: "vertices"))
+    let call = gl.single("BufferData")
+    expect(call.u32(0) == GL_ARRAY_BUFFER as U32 && call.int(1) == 256 && call.u32(2) == GL_STREAM_DRAW as U32)
+    expect(gl.single("ObjectLabel").arguments[2] == "vertices")
+}
+
+@test
+fn writesThroughTheCopyTarget() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let buffer = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "vertices"))
+    gl.clear()
+    try made.write(buffer, offset: 0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    expect(gl.single("BufferSubData").u32(0) == GL_COPY_WRITE_BUFFER as U32)
+}
+
+@test
+fn refusesAHostWriteToDeviceMemory() throws {
+    let made = device(RecordingGlApi())
+    let buffer = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .DeviceLocal, name: "mesh"))
+    let error = expectThrows(GraphicsError.self) {
+        try made.write(buffer, offset: 0, [1, 2, 3, 4])
+    }
+
+    expect((error?.message ?? "").contains("device-local"))
+}
+
+@test
+fn refusesAWriteOffTheEnd() throws {
+    let made = device(RecordingGlApi())
+    let buffer = try made.createBuffer(BufferDescription(size: 4, usage: .Vertex, access: .HostUpload, name: "small"))
+    expectThrows(GraphicsError.self) {
+        try made.write(buffer, offset: 2, [1, 2, 3, 4])
+    }
+}
+
+@test
+fn readsThroughTheCopyTargetFromAReadbackBuffer() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let readback = try made.createBuffer(BufferDescription(size: 16, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+    let upload = try made.createBuffer(BufferDescription(size: 16, usage: .CopySource, access: .HostUpload, name: "upload"))
+    var into: U8[>..] = [0, 0, 0, 0]
+    try made.read(readback, offset: 4, into: &into)
+    expect(gl.single("GetBufferSubData").arguments == ["\(GL_COPY_READ_BUFFER)", "4", "4"])
+    expectThrows(GraphicsError.self) {
+        var other: U8[>..] = [0]
+        try made.read(upload, offset: 0, into: &other)
+    }
+}
+
+@test
+fn capsTheMipRangeItAllocated() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    gl.clear()
+    _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .Sampled, mipLevels: 3, name: "albedo"))
+    expect(gl.single("TexStorage2D").int(1) == 3)
+    let levels = gl.named("TexParameter").filter { $0.u32(1) == GL_TEXTURE_MAX_LEVEL as U32 }
+    expect(levels.count == 1 && levels[0].int(2) == 2)
+}
+
+@test
+fn makesArraysVolumesAndMultisampledTexturesWithTheirOwnStorage() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    gl.clear()
+    _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, arrayLayers: 4, name: "array"))
+    _ = try made.createTexture(TextureDescription(format: .R32Float, width: 8, height: 8, usage: .Sampled, depth: 2, dimension: .Texture3D, name: "volume"))
+    _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .ColourTarget, sampleCount: 4, name: "msaa"))
+    let storage = gl.named("TexStorage3D")
+    expect(storage.count == 2 && storage[0].u32(0) == GL_TEXTURE_2D_ARRAY as U32 && storage[0].int(5) == 4 && storage[1].int(5) == 2)
+    expect(gl.single("TexStorage2DMultisample").int(1) == 4)
+}
+
+@test
+fn refusesATextureLargerThanTheProfileAllows() {
+    let made = device(RecordingGlApi(profile: .Es30))
+    expectThrows(GraphicsError.self) {
+        _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8192, height: 8, usage: .Sampled, name: "wide"))
+    }
+}
+
+@test
+fn refusesAStorageBufferOnGles30() {
+    let made = device(RecordingGlApi(profile: .Es30))
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createBuffer(BufferDescription(size: 64, usage: .Storage, access: .DeviceLocal, name: "particles"))
+    }
+
+    expect((error?.message ?? "").contains("hasCompute"))
+}
+
+@test
+fn refusesAStorageImageOnGles30() {
+    let made = device(RecordingGlApi(profile: .Es30))
+    expectThrows(GraphicsError.self) {
+        _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, name: "image"))
+    }
+}
+
+@test(arguments: [(PixelFormat.Bgra8UNorm, GlProfile.Es32), (PixelFormat.Bc7RgbaUNorm, GlProfile.Es30), (PixelFormat.Astc4X4UNorm, GlProfile.Core45)])
+fn refusesAFormatTheProfileHasNot(_ format: PixelFormat, _ profile: GlProfile) {
+    let made = device(RecordingGlApi(profile: profile))
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createTexture(TextureDescription(format: format, width: 8, height: 8, usage: .Sampled, name: "t"))
+    }
+
+    expect((error?.message ?? "").contains("\(format)"))
+}
+
+@test
+fn refusesAFormatReinterpretingView() throws {
+    let made = device(RecordingGlApi())
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "t"))
+    expectThrows(GraphicsError.self) {
+        _ = try made.createTextureView(texture, format: .Rgba8UNormSrgb, baseMipLevel: 0, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0)
+    }
+
+    expectThrows(GraphicsError.self) {
+        _ = try made.createTextureView(texture, format: .Undefined, baseMipLevel: 1, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0)
+    }
+}
+
+// Samplers.
+
+@test
+fn setsASamplersStateWhereTheProfileHasIt() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    gl.clear()
+    var description = SamplerDescription.shadow
+    description.anisotropy = 8
+    description.lodBias = 0.5
+    _ = try made.createSampler(description)
+    expect(gl.count("SamplerParameterV") == 1)
+    expect(gl.named("SamplerParameterF").filter { $0.u32(1) == GL_TEXTURE_MAX_ANISOTROPY as U32 }.count == 1)
+    expect(gl.named("SamplerParameterF").filter { $0.u32(1) == GL_TEXTURE_LOD_BIAS as U32 }.count == 1)
+    expect(gl.named("SamplerParameterI").filter { $0.u32(1) == GL_TEXTURE_COMPARE_FUNC as U32 }[0].u32(2) == GL_GEQUAL as U32)
+}
+
+@test
+fn refusesABorderClampOnGles() {
+    let made = device(RecordingGlApi(profile: .Es32))
+    expectThrows(GraphicsError.self) {
+        _ = try made.createSampler(SamplerDescription.shadow)
+    }
+}
+
+@test(arguments: [(FilterMode.Nearest, FilterMode.Nearest, GL_NEAREST_MIPMAP_NEAREST), (FilterMode.Nearest, FilterMode.Linear, GL_NEAREST_MIPMAP_LINEAR), (FilterMode.Linear, FilterMode.Nearest, GL_LINEAR_MIPMAP_NEAREST), (FilterMode.Linear, FilterMode.Linear, GL_LINEAR_MIPMAP_LINEAR)])
+fn mapsTheMinificationAndMipFilters(_ minification: FilterMode, _ mip: FilterMode, _ expected: Int) throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    _ = try made.createSampler(SamplerDescription(minFilter: minification, mipFilter: mip))
+    expect(gl.named("SamplerParameterI").filter { $0.u32(1) == GL_TEXTURE_MIN_FILTER as U32 }[0].int(2) == expected)
+}
+
+// Shaders, layouts and pipelines.
+
+@test
+fn refusesSpirv() {
+    let made = device(RecordingGlApi())
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createShader(.Vertex, [0x03, 0x02, 0x23, 0x07, 0, 0, 0, 0], name: "mesh.vert")
+    }
+
+    expect((error?.message ?? "").contains("SPIR-V"))
+    expectThrows(GraphicsError.self) {
+        _ = try made.createShader(.Vertex, [], name: "empty")
+    }
+}
+
+@test
+fn refusesAnUnboundedBinding() {
+    let made = device(RecordingGlApi())
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 0)], name: "bindless"))
+    }
+
+    expect((error?.message ?? "").contains("hasBindless"))
+}
+
+@test
+fn refusesTooManyPushConstants() {
+    let made = device(RecordingGlApi())
+    expectThrows(GraphicsError.self) {
+        _ = try made.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 64, size: 128)], name: "large"))
+    }
+}
+
+@test
+fn refusesTwoStandaloneSamplers() throws {
+    let made = device(RecordingGlApi())
+    let layout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment)], name: "samplers"))
+    let descriptors = try made.createDescriptorSet(layout, name: "samplers")
+    let point = try made.createSampler(SamplerDescription.pointClamp)
+    let linear = try made.createSampler(SamplerDescription.linearRepeat)
+    let error = expectThrows(GraphicsError.self) {
+        try made.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, point), DescriptorWrite.samplerAt(1, linear)])
+    }
+
+    expect((error?.message ?? "").contains("DescriptorWrite has a sampler field"))
+}
+
+@test
+fn refusesWireframeOnGles() throws {
+    let made = device(RecordingGlApi(profile: .Es32))
+    var description = TestPipelines(made).description(blend: .opaque, depth: .disabled)
+    description.rasterizer.fill = .Wireframe
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createGraphicsPipeline(description)
+    }
+
+    expect((error?.message ?? "").contains("hasWireframe"))
+}
+
+@test
+fn refusesTargetsBlendingApartOnGles30() throws {
+    let gl = RecordingGlApi(profile: .Es30)
+    let made = device(gl)
+    var description = TestPipelines(made).description(blend: .opaque, depth: .disabled)
+    description.colourTargets = [ColourTargetState(format: .Rgba8UNorm, blend: .opaque), ColourTargetState(format: .Rgba8UNorm, blend: .additive)]
+    expectThrows(GraphicsError.self) {
+        _ = try made.createGraphicsPipeline(description)
+    }
+
+    expect(gl.count("DeleteVertexArray") == 1)
+}
+
+@test
+fn refusesAComputePipelineOnWebGl2() throws {
+    let made = device(RecordingGlApi(profile: .WebGl2))
+    let compute = try made.createShader(.Compute, bytes(TestPipelines.computeSource), name: "c")
+    let layout = try made.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "empty"))
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "simulate"))
+    }
+
+    expect((error?.message ?? "").contains("fullscreen-fragment"))
+}
+
+@test
+fn makesAComputePipelineWhereThereIsCompute() throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    let made = device(gl)
+    let compute = try made.createShader(.Compute, bytes(TestPipelines.computeSource), name: "c")
+    let particles = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "particles"))
+    let layout = try made.createPipelineLayout(PipelineLayoutDescription(sets: [particles], name: "compute"))
+    let pipeline = try made.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "simulate"))
+    expect(try made.glPipeline(pipeline).isCompute)
+    expect(gl.single("CreateShader").u32(0) == GL_COMPUTE_SHADER as U32)
+}
+
+@test
+fn sharesOneProgramAcrossStateOnlyPermutations() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let pipelines = TestPipelines(made)
+    let layout = pipelines.layout()
+    _ = pipelines.handle(blend: .opaque, depth: .standard, layout: layout)
+    _ = pipelines.handle(blend: .alphaBlend, depth: .disabled, layout: layout)
+    _ = pipelines.handle(blend: .additive, depth: .testOnly, layout: layout)
+    expect(made.programCount == 1 && gl.count("LinkProgram") == 1)
+}
+
+@test
+fn doesNotShareAProgramAcrossLayouts() {
+    let made = device(RecordingGlApi())
+    let pipelines = TestPipelines(made)
+    _ = pipelines.handle(blend: .opaque, depth: .standard, layout: pipelines.layout())
+    _ = pipelines.handle(blend: .opaque, depth: .standard, layout: pipelines.layout())
+    expect(made.programCount == 2)
+}
+
+@test
+fn reportsTheTranslatedSourceOnACompileFailure() {
+    let gl = RecordingGlApi()
+    gl.compileLog = "0:12(3): error: no matching function"
+    let made = device(gl)
+    let pipelines = TestPipelines(made)
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createGraphicsPipeline(pipelines.description(blend: .opaque, depth: .disabled))
+    }
+
+    let message = error?.message ?? ""
+    expect(message.contains("no matching function") && message.contains("translated source"))
+    expect(message.contains("   1| #version 450 core"), message)
+}
+
+@test
+fn cleansUpAfterAFailedLink() {
+    let gl = RecordingGlApi()
+    gl.linkLog = "vertex output not consumed"
+    let made = device(gl)
+    let pipelines = TestPipelines(made)
+    expectThrows(GraphicsError.self) {
+        _ = try made.createGraphicsPipeline(pipelines.description(blend: .opaque, depth: .disabled))
+    }
+
+    expect(gl.count("CreateShader") == gl.count("DeleteShader"))
+    expect(gl.count("CreateProgram") == gl.count("DeleteProgram"))
+}
+
+@test
+fn bindsByNameAfterTheLinkWhereTheProfileHasNoExplicitBindings() {
+    let gl = RecordingGlApi(profile: .Es30)
+    let made = device(gl)
+    gl.missing["missing"] = true
+    _ = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    expect(gl.single("UniformBlockBinding").int(2) == 0)
+    expect(gl.single("Uniform1i").int(1) == 0)
+    expect(gl.precedes("LinkProgram", "UniformBlockBinding"))
+}
+
+@test
+fn refusesQueriesAndRayTracing() {
+    let made = device(RecordingGlApi())
+    expectThrows(GraphicsError.self) {
+        _ = try made.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 4))
+    }
+
+    expectThrows(GraphicsError.self) {
+        var results: U64[>..] = [0]
+        _ = try made.resolveQueries(.null, first: 0, into: &results)
+    }
+
+    expectThrows(GraphicsError.self) {
+        _ = try made.accelerationStructureSizes(AccelerationStructureBuildInput(kind: .TopLevel))
+    }
+
+    expectThrows(GraphicsError.self) {
+        _ = try made.createAccelerationStructure(AccelerationStructureDescription(kind: .TopLevel, size: 64))
+    }
+
+    expectThrows(GraphicsError.self) {
+        _ = try made.accelerationStructureAddress(.null)
+    }
+
+    // Destroying what could not have been made is quiet.
+    made.destroy(QueryPoolHandle.null)
+    made.destroy(AccelerationStructureHandle.null)
+}
+
+// Destruction and frames.
+
+@test
+fn returnsEverythingOnDispose() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    _ = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "a"))
+    _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "b"))
+    _ = try made.createSampler(SamplerDescription.linearClamp)
+    _ = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    expect(made.liveResourceCount == 9)
+    made.dispose()
+    made.dispose()
+    expect(made.liveResourceCount == 0)
+    expect(gl.count("DeleteBuffer") == 1 && gl.count("DeleteTexture") == 1 && gl.count("DeleteSampler") == 1)
+    expect(gl.count("DeleteProgram") == 1 && gl.count("DeleteVertexArray") == 1 && gl.count("Finish") == 1)
+}
+
+@test
+fn destroysEachKindOfObject() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let buffer = try made.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "a"))
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "b"))
+    let view = try made.createTextureView(texture)
+    let sampler = try made.createSampler(SamplerDescription.linearClamp)
+    let pipelines = TestPipelines(made)
+    let layout = pipelines.layout()
+    let pipeline = pipelines.handle(blend: .opaque, depth: .disabled, layout: layout)
+    let setLayout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)], name: "frame"))
+    let descriptors = try made.createDescriptorSet(setLayout)
+    made.destroy(descriptors)
+    made.destroy(setLayout)
+    made.destroy(pipeline)
+    made.destroy(layout)
+    made.destroy(pipelines.vertexAndFragment.vertex)
+    made.destroy(pipelines.vertexAndFragment.fragment)
+    made.destroy(sampler)
+    made.destroy(view)
+    made.destroy(texture)
+    made.destroy(buffer)
+    // Two set layouts of the test layout are left.
+    expect(made.liveResourceCount == 2)
+    expect(gl.count("DeleteBuffer") == 1 && gl.count("DeleteTexture") == 1 && gl.count("DeleteSampler") == 1 && gl.count("DeleteVertexArray") == 1)
+    // A handle that names nothing any more is let go of quietly.
+    made.destroy(buffer)
+    made.destroy(texture)
+    expectThrows(GraphicsError.self) {
+        try made.write(buffer, offset: 0, [1])
+    }
+}
+
+@test
+fn countsItsFrames() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    made.beginFrame()
+    expect(made.isFrameOpen && made.frameCount == 1)
+    made.endFrame()
+    made.beginFrame()
+    made.endFrame()
+    expect(!made.isFrameOpen && made.frameCount == 2 && made.framesInFlight == 2)
+    made.waitIdle()
+    made.graphicsQueue.waitIdle()
+    expect(gl.count("Finish") == 1 && gl.count("Flush") == 1)
+}
+
+// What a submitted list becomes.
+
+@test
+fn turnsAPassIntoAFramebufferAndAClear() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(0.25, 0.5, 0.75, 1))]))
+        commands.endRenderPass()
+    }
+
+    expect(gl.count("GenFramebuffer") == 1 && gl.count("FramebufferTexture2D") == 1)
+    expect(gl.single("DrawBuffers").arguments == ["\(GL_COLOR_ATTACHMENT0)"])
+    expect(gl.single("ClearBufferF").arguments == ["\(GL_COLOR)", "0", "0.25", "0.5", "0.75", "1.0"] || gl.single("ClearBufferF").float(2) == 0.25)
+    expect(gl.single("ClearBufferF").float(5) == 1)
+}
+
+@test
+fn reusesAFramebufferForTheSameAttachments() {
+    let made = device(RecordingGlApi())
+    let view = colour(made)
+    for _ in 0..<4 {
+        submit(made) { (commands: any CommandList) in
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+            commands.endRenderPass()
+        }
+    }
+
+    expect(made.framebufferCount == 1)
+}
+
+@test
+fn forgetsAFramebufferWhoseAttachmentIsDestroyed() {
+    let made = device(RecordingGlApi())
+    let view = colour(made)
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.endRenderPass()
+    }
+
+    expect(made.framebufferCount == 1)
+    made.destroy(view)
+    expect(made.framebufferCount == 0)
+}
+
+@test(traps: "not a complete framebuffer")
+fn refusesAnIncompleteFramebuffer() {
+    let gl = RecordingGlApi()
+    gl.framebufferStatus = 0x8CD6
+    let made = device(gl)
+    let view = colour(made)
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.endRenderPass()
+    }
+}
+
+@test
+fn invalidatesOnDontCare() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .DontCare, store: .DontCare)]))
+        commands.endRenderPass()
+    }
+
+    expect(gl.count("ClearBufferF") == 0 && gl.count("InvalidateFramebuffer") == 2)
+}
+
+@test
+fn keepsTheContentsOnLoad() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Load)]))
+        commands.endRenderPass()
+    }
+
+    expect(gl.count("ClearBufferF") == 0 && gl.count("InvalidateFramebuffer") == 0)
+}
+
+@test
+fn clearsDepthToFar() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let target = colour(made)
+    let depthView = depth(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: target)], depthStencil: DepthStencilAttachment(view: depthView)))
+        commands.endRenderPass()
+    }
+
+    let clears = gl.named("ClearBufferF").filter { $0.u32(0) == GL_DEPTH as U32 }
+    expect(clears.count == 1 && clears[0].float(2) == 0)
+    expect(gl.named("FramebufferTexture2D")[1].u32(1) == GL_DEPTH_ATTACHMENT as U32)
+}
+
+@test
+fn clearsPackedDepthAndStencilTogetherAndIntegerTargetsAsIntegers() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let ids = try made.createTextureView(try made.createTexture(TextureDescription(format: .R32UInt, width: 64, height: 64, usage: .ColourTarget, name: "ids")))
+    let depthView = depth(made, .Depth24UNormStencil8)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: ids, clearColour: Vector4(7, 0, 0, 0))], depthStencil: DepthStencilAttachment(view: depthView, clearDepth: 1, clearStencil: 3)))
+        commands.endRenderPass()
+    }
+
+    expect(gl.single("ClearBufferI").arguments == ["\(GL_COLOR)", "0", "7", "0", "0", "0"])
+    expect(gl.single("ClearBufferDepthStencil").float(1) == 1 && gl.single("ClearBufferDepthStencil").int(2) == 3)
+    expect(gl.named("FramebufferTexture2D")[1].u32(1) == GL_DEPTH_STENCIL_ATTACHMENT as U32)
+}
+
+@test
+fn confinesAClearToTheRenderArea() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], renderArea: ScissorRect(x: 0, y: 0, width: 32, height: 16)))
+        commands.endRenderPass()
+    }
+
+    expect(gl.single("Scissor").arguments == ["0", "48", "32", "16"])
+    expect(gl.precedes("Scissor", "ClearBufferF"))
+}
+
+@test
+fn resolvesAMultisampledTargetByABlit() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let msaa = try made.createTextureView(try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColourTarget, sampleCount: 4, name: "msaa")))
+    let resolved = colour(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: msaa, store: .Resolve, resolveView: resolved)]))
+        commands.endRenderPass()
+    }
+
+    let blit = gl.single("BlitFramebuffer")
+    expect(blit.int(2) == 64 && blit.int(3) == 64 && blit.u32(8) == GL_COLOR_BUFFER_BIT as U32)
+}
+
+@test
+fn bindsAUniformBufferAtThePlannedIndex() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let pipeline = pipelines.handle(blend: .opaque, depth: .disabled, layout: pipelines.layout())
+    let setLayout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .DynamicUniformBuffer, stages: .Vertex)], name: "draw"))
+    let descriptors = try made.createDescriptorSet(setLayout, name: "draw")
+    let buffer = try made.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "draw"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer, offset: 0, size: 64)])
+    gl.clear()
+    drawOnce(made, view, pipeline, .PerDraw, descriptors, offsets: [256])
+    let bind = gl.single("BindBufferRange")
+    expect(bind.u32(0) == GL_UNIFORM_BUFFER as U32 && bind.int(1) == 0 && bind.int(3) == 256 && bind.int(4) == 64)
+}
+
+@test
+fn bindsATextureAndItsSamplerToOneUnit() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let pipeline = pipelines.handle(blend: .opaque, depth: .disabled, layout: pipelines.layout())
+    let setLayout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "material"))
+    let descriptors = try made.createDescriptorSet(setLayout, name: "material")
+    let albedo = try made.createTextureView(try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "albedo")))
+    let sampler = try made.createSampler(SamplerDescription.linearRepeat)
+    var write = DescriptorWrite.texture(0, albedo)
+    write.sampler = sampler
+    try made.updateDescriptorSet(descriptors, [write])
+    gl.clear()
+    drawOnce(made, view, pipeline, .PerMaterial, descriptors)
+    let units = gl.named("ActiveTexture")
+    expect(units[units.count - 1].int(0) == 0)
+    let textures = gl.named("BindTexture")
+    expect(textures[textures.count - 1].u32(0) == GL_TEXTURE_2D as U32)
+    expect(gl.single("BindSampler").int(0) == 0)
+}
+
+@test
+fn fallsBackToTheSetsStandaloneSampler() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let pipeline = pipelines.handle(blend: .opaque, depth: .disabled, layout: pipelines.layout())
+    let setLayout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment)], name: "material"))
+    let descriptors = try made.createDescriptorSet(setLayout, name: "material")
+    let albedo = try made.createTextureView(try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "albedo")))
+    let sampler = try made.createSampler(SamplerDescription.pointClamp)
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, albedo), DescriptorWrite.samplerAt(1, sampler)])
+    gl.clear()
+    drawOnce(made, view, pipeline, .PerMaterial, descriptors)
+    let bind = gl.single("BindSampler")
+    expect(bind.int(0) == 0 && bind.int(1) != 0)
+}
+
+@test
+fn uploadsPushConstantsAsAUniformArray() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let pipeline = pipelines.handle(blend: .opaque, depth: .disabled, layout: pipelines.layout(pushConstantBytes: 16))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.pushConstants(.Vertex, offset: 0, floats([1, 2, 3, 4]))
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    let upload = gl.single("Uniform4fv")
+    expect(upload.float(1) == 1 && upload.float(2) == 2 && upload.float(3) == 3 && upload.float(4) == 4)
+}
+
+@test
+fn convertsAFirstIndexIntoAByteOffset() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled, vertices: TestPipelines.vertexLayout)
+    let indices = try made.createBuffer(BufferDescription(size: 512, usage: .Index, access: .HostUpload, name: "indices"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.bindIndexBuffer(indices, format: .UInt32, offset: 8)
+        commands.drawIndexed(6, instanceCount: 1, firstIndex: 3, vertexOffset: 2)
+        commands.endRenderPass()
+    }
+
+    let draw = gl.single("DrawElementsInstancedBaseVertex")
+    expect(draw.int(1) == 6 && draw.u32(2) == GL_UNSIGNED_INT as U32 && draw.int(3) == 20 && draw.int(5) == 2)
+}
+
+@test
+fn appliesAttributeFormatsWhenTheBufferIsBound() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled, vertices: TestPipelines.vertexLayout)
+    let vertices = try made.createBuffer(BufferDescription(size: 512, usage: .Vertex, access: .HostUpload, name: "vertices"))
+    expect(gl.count("EnableVertexAttribArray") == 2 && gl.count("VertexAttribPointer") == 0)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.bindVertexBuffer(0, vertices, offset: 128)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    let pointers = gl.named("VertexAttribPointer")
+    expect(pointers.count == 2)
+    expect(pointers[0].arguments == ["0", "3", "\(GL_FLOAT)", "false", "28", "128"])
+    expect(pointers[1].arguments == ["1", "4", "\(GL_FLOAT)", "false", "28", "140"])
+}
+
+@test
+fn readsAnIntegerAttributeAsIntegers() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let layout = VertexBufferLayout(stride: 8, attributes: [VertexElement(location: 0, format: .UInt32, offset: 0), VertexElement(location: 1, format: .UNorm8X4, offset: 4)], stepMode: .Instance)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled, vertices: [layout])
+    let vertices = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "instances"))
+    expect(gl.named("VertexAttribDivisor")[0].int(1) == 1)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.bindVertexBuffer(0, vertices)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    expect(gl.single("VertexAttribIPointer").u32(2) == GL_UNSIGNED_INT as U32)
+    expect(gl.single("VertexAttribPointer").bool(3))
+}
+
+@test
+fn sendsPushConstantsAgainAfterAPipelineChange() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let layout = pipelines.layout(pushConstantBytes: 16)
+    let first = pipelines.handle(blend: .opaque, depth: .disabled, layout: layout)
+    let second = pipelines.handle(blend: .alphaBlend, depth: .disabled, layout: layout)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(first)
+        commands.pushConstants(.Vertex, offset: 0, floats([1, 2, 3, 4]))
+        commands.draw(3)
+        commands.bindPipeline(second)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    expect(gl.count("Uniform4fv") == 2)
+}
+
+@test
+fn resolvesASetAgainAgainstTheNewLayout() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let perDraw = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .DynamicUniformBuffer, stages: .Vertex)], name: "draw"))
+    let perMaterial = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "material"))
+    let perFrame = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)], name: "frame"))
+    let narrow = try made.createPipelineLayout(PipelineLayoutDescription(sets: [perDraw, perMaterial], name: "narrow"))
+    let wide = try made.createPipelineLayout(PipelineLayoutDescription(sets: [perFrame, perDraw, perMaterial], name: "wide"))
+    let pipelines = TestPipelines(made)
+    let first = pipelines.handle(blend: .opaque, depth: .disabled, layout: narrow)
+    let second = pipelines.handle(blend: .opaque, depth: .disabled, layout: wide)
+    let descriptors = try made.createDescriptorSet(perDraw, name: "draw")
+    let buffer = try made.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "draw"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer)])
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(first)
+        commands.bindDescriptorSet(.PerDraw, descriptors)
+        commands.draw(3)
+        commands.bindPipeline(second)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    let binds = gl.named("BindBufferRange")
+    expect(binds.count == 2 && binds[0].int(1) == 0 && binds[1].int(1) == 1)
+}
+
+@test
+fn takesTheDynamicKindFromTheLayout() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let pipeline = pipelines.handle(blend: .opaque, depth: .disabled, layout: pipelines.layout())
+    let setLayout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .DynamicUniformBuffer, stages: .Vertex)], name: "draw"))
+    let descriptors = try made.createDescriptorSet(setLayout, name: "draw")
+    let buffer = try made.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "draw"))
+    // Written as a plain uniform buffer; the layout says it is dynamic.
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, buffer, offset: 0, size: 64)])
+    gl.clear()
+    drawOnce(made, view, pipeline, .PerDraw, descriptors, offsets: [256])
+    expect(gl.single("BindBufferRange").int(3) == 256)
+}
+
+@test
+fn elidesABarrierWithNoIncoherentWrite() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.ColourTarget, .Sampled], name: "target"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColourTarget, after: .ShaderRead)]))
+        commands.barrier(BarrierGroup())
+    }
+
+    expect(gl.count("MemoryBarrier") == 0)
+}
+
+@test
+fn emitsAMemoryBarrierAfterAShaderWrite() throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    let made = device(gl)
+    let buffer = try made.createBuffer(BufferDescription(size: 256, usage: .Storage, access: .DeviceLocal, name: "particles"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .ShaderWrite, after: .VertexInput)]))
+    }
+
+    let bits = gl.single("MemoryBarrier").u32(0)
+    expect((bits & GL_SHADER_STORAGE_BARRIER_BIT as U32) != 0 && (bits & GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT as U32) != 0)
+}
+
+@test
+fn emitsTheBitsAStorageImagesReaderNeeds() throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    let made = device(gl)
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Storage, .Sampled], name: "image"))
+    let buffer = try made.createBuffer(BufferDescription(size: 256, usage: [.Storage, .Indirect, .Uniform], access: .DeviceLocal, name: "arguments"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .ShaderWrite, after: [.IndirectArgument, .UniformRead])], textures: [TextureBarrier(texture: texture, before: .ShaderWrite, after: [.ShaderRead, .ColourTarget])]))
+    }
+
+    let bits = gl.single("MemoryBarrier").u32(0)
+    for bit in [GL_COMMAND_BARRIER_BIT, GL_UNIFORM_BARRIER_BIT, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT, GL_TEXTURE_FETCH_BARRIER_BIT, GL_FRAMEBUFFER_BARRIER_BIT] {
+        expect((bits & bit as U32) != 0, "bit \(bit) of \(bits)")
+    }
+}
+
+@test(traps: "dynamic uniform offset")
+fn refusesABaseInstanceOnGles() {
+    let gl = RecordingGlApi(profile: .Es32)
+    let made = device(gl)
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.draw(3, instanceCount: 1, firstVertex: 0, firstInstance: 4)
+        commands.endRenderPass()
+    }
+}
+
+@test
+fn drawsFromABaseInstanceOnTheDesktop() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    let indices = try made.createBuffer(BufferDescription(size: 64, usage: .Index, access: .HostUpload, name: "indices"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.draw(3, instanceCount: 2, firstVertex: 0, firstInstance: 4)
+        commands.bindIndexBuffer(indices)
+        commands.drawIndexed(3, instanceCount: 2, firstInstance: 5)
+        commands.endRenderPass()
+    }
+
+    expect(gl.single("DrawArraysInstancedBaseInstance").int(4) == 4)
+    expect(gl.single("DrawElementsInstancedBaseVertexBaseInstance").int(6) == 5)
+}
+
+@test(traps: "no pipeline bound")
+fn refusesADrawWithNoPipeline() {
+    let made = device(RecordingGlApi())
+    let view = colour(made)
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+}
+
+@test(traps: "no glDrawElementsIndirect")
+fn refusesAnIndirectDrawBelowGles32() throws {
+    let made = device(RecordingGlApi(profile: .Es30))
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.drawIndexedIndirect(.null)
+        commands.endRenderPass()
+    }
+}
+
+@test
+fn drawsIndirectlyFromTheIndirectBuffer() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    let arguments = try made.createBuffer(BufferDescription(size: 64, usage: .Indirect, access: .HostUpload, name: "arguments"))
+    let other = try made.createBuffer(BufferDescription(size: 64, usage: .Indirect, access: .HostUpload, name: "other"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        // The second buffer made is the one bound now; drawing from the first
+        // binds it again.
+        _ = other
+        commands.drawIndexedIndirect(arguments, offset: 20, drawCount: 2)
+        commands.endRenderPass()
+    }
+
+    expect(gl.named("BindBuffer").filter { $0.u32(0) == GL_DRAW_INDIRECT_BUFFER as U32 }.count == 1)
+    expect(gl.single("MultiDrawElementsIndirect").arguments == ["\(GL_TRIANGLES)", "\(GL_UNSIGNED_SHORT)", "20", "2", "20"])
+}
+
+@test
+fn dispatchesAComputePipelineAndItsIndirectForm() throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    let made = device(gl)
+    let compute = try made.createShader(.Compute, bytes(TestPipelines.computeSource), name: "c")
+    let particles = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "particles"))
+    let layout = try made.createPipelineLayout(PipelineLayoutDescription(sets: [particles], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 16)], name: "compute"))
+    let pipeline = try made.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "simulate"))
+    let descriptors = try made.createDescriptorSet(particles)
+    let buffer = try made.createBuffer(BufferDescription(size: 256, usage: [.Storage, .Indirect], access: .DeviceLocal, name: "particles"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, buffer)])
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.bindPipeline(pipeline)
+        commands.bindDescriptorSet(.PerMaterial, descriptors)
+        commands.pushConstants(.Compute, offset: 0, floats([1, 0, 0, 0]))
+        commands.dispatch(4, 2, 1)
+        commands.dispatchIndirect(buffer, offset: 16)
+    }
+
+    expect(gl.single("DispatchCompute").arguments == ["4", "2", "1"])
+    expect(gl.single("DispatchComputeIndirect").int(0) == 16)
+    expect(gl.single("BindBufferRange").u32(0) == GL_SHADER_STORAGE_BUFFER as U32 && gl.single("BindBufferRange").int(4) == 256)
+    expect(gl.count("Uniform4fv") == 1)
+}
+
+@test(traps: "is a graphics pipeline")
+fn refusesADispatchAgainstAGraphicsPipeline() {
+    let made = device(RecordingGlApi())
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled)
+    submit(made) { (commands: any CommandList) in
+        commands.bindPipeline(pipeline)
+        commands.dispatch(1)
+    }
+}
+
+@test
+fn transfersWholeTexturesInOneCall() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.CopySource, .CopyDestination, .ColourTarget], name: "square"))
+    let staging = try made.createBuffer(BufferDescription(size: 64, usage: [.CopySource, .CopyDestination], access: .HostUpload, name: "staging"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(4, 4, 1))
+        commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(4, 4, 1), to: staging, destinationOffset: 0)
+        commands.copyBuffer(staging, sourceOffset: 0, to: staging, destinationOffset: 32, size: 16)
+    }
+
+    let upload = gl.single("TexSubImage2D")
+    expect(upload.int(2) == 0 && upload.int(3) == 0 && upload.int(4) == 4 && upload.int(5) == 4)
+    let read = gl.single("ReadPixels")
+    expect(read.int(0) == 0 && read.int(1) == 0 && read.int(2) == 4 && read.int(3) == 4)
+    expect(gl.single("CopyBufferSubData").arguments == ["\(GL_COPY_READ_BUFFER)", "\(GL_COPY_WRITE_BUFFER)", "0", "32", "16"])
+}
+
+@test
+fn uploadsAndReadsALayerOfAnArray() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.CopySource, .CopyDestination], arrayLayers: 3, name: "layers"))
+    let staging = try made.createBuffer(BufferDescription(size: 64, usage: [.CopySource, .CopyDestination], access: .HostUpload, name: "staging"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture, arrayLayer: 2), size: Int3(4, 4, 1))
+        commands.copyTextureToBuffer(TextureRegion(texture: texture, arrayLayer: 1), size: Int3(4, 4, 1), to: staging, destinationOffset: 0)
+    }
+
+    expect(gl.single("TexSubImage3D").int(4) == 2)
+    expect(gl.single("FramebufferTextureLayer").int(4) == 1)
+}
+
+@test(traps: "glCompressedTexSubImage")
+fn refusesACompressedUpload() throws {
+    let made = device(RecordingGlApi())
+    let texture = try made.createTexture(TextureDescription(format: .Bc7RgbaUNorm, width: 4, height: 4, usage: .CopyDestination, name: "blocks"))
+    let staging = try made.createBuffer(BufferDescription(size: 64, usage: .CopySource, access: .HostUpload, name: "staging"))
+    submit(made) { (commands: any CommandList) in
+        commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(4, 4, 1))
+    }
+}
+
+@test(traps: "no glCopyImageSubData")
+fn refusesATextureCopyBelowGles32() throws {
+    let made = device(RecordingGlApi(profile: .Es30))
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.CopySource, .CopyDestination], name: "t"))
+    submit(made) { (commands: any CommandList) in
+        commands.copyTexture(TextureRegion(texture: texture), to: TextureRegion(texture: texture), size: Int3(1, 1, 1))
+    }
+}
+
+@test(arguments: [(GlProfile.Core45, 1), (GlProfile.Es30, 0)])
+fn emitsDebugGroupsWhereTheyExist(_ profile: GlProfile, _ expected: Int) {
+    let gl = RecordingGlApi(profile: profile)
+    let made = device(gl)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.pushDebugGroup("shadows")
+        commands.insertDebugMarker("cascade 0")
+        commands.popDebugGroup()
+    }
+
+    expect(gl.count("PushDebugGroup") == expected && gl.count("DebugMarker") == expected && gl.count("PopDebugGroup") == expected)
+}
+
+@test
+fn setsTheDynamicState() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.setViewport(Viewport(x: 0, y: 0, width: 32, height: 32))
+        commands.setScissor(ScissorRect(x: 0, y: 0, width: 16, height: 16))
+        commands.setBlendConstant(Vector4(1, 0, 0, 1))
+        commands.setStencilReference(2)
+        commands.endRenderPass()
+    }
+
+    let viewports = gl.named("Viewport")
+    expect(viewports[viewports.count - 1].arguments == ["0", "32", "32", "32"])
+    expect(gl.single("Scissor").arguments == ["0", "48", "16", "16"])
+    expect(gl.single("BlendColor").float(0) == 1)
+}
+
+@test
+fn bindsAStorageImageToAnImageUnit() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let material = materialPipeline(made, [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Fragment)])
+    let descriptors = try made.createDescriptorSet(material.material, name: "material")
+    let target = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, name: "storage"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(0, try made.createTextureView(target))])
+    gl.clear()
+    drawOnce(made, view, material.pipeline, .PerMaterial, descriptors)
+    expect(gl.single("BindImageTexture").arguments == ["0", "1", "0", "false", "0", "\(GL_READ_WRITE)", "\(GL_RGBA8)"] || gl.single("BindImageTexture").u32(6) == GL_RGBA8 as U32)
+    let bind = gl.single("BindImageTexture")
+    expect(bind.int(0) == 0 && bind.int(2) == 0 && !bind.bool(3) && bind.int(4) == 0 && bind.u32(5) == GL_READ_WRITE as U32 && bind.u32(6) == 0x8058)
+}
+
+@test
+fn bindsAVolumeAndAnArrayLayeredAndOneLayerOfAnArrayAlone() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let material = materialPipeline(made, [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Fragment), DescriptorBinding(binding: 1, kind: .StorageTexture, stages: .Fragment), DescriptorBinding(binding: 2, kind: .StorageTexture, stages: .Fragment)])
+    let descriptors = try made.createDescriptorSet(material.material, name: "material")
+    let volume = try made.createTexture(TextureDescription(format: .R32Float, width: 8, height: 8, usage: .Storage, depth: 4, dimension: .Texture3D, name: "volume"))
+    let array = try made.createTexture(TextureDescription(format: .R32Float, width: 8, height: 8, usage: .Storage, arrayLayers: 4, name: "array"))
+    let whole = try made.createTextureView(array)
+    let cascade = try made.createTextureView(array, format: .Undefined, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 2, arrayLayerCount: 1)
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(0, try made.createTextureView(volume)), DescriptorWrite.storageImage(1, whole), DescriptorWrite.storageImage(2, cascade)])
+    gl.clear()
+    drawOnce(made, view, material.pipeline, .PerMaterial, descriptors)
+    let binds = gl.named("BindImageTexture")
+    expect(binds.count == 3)
+    expect(binds[0].bool(3) && binds[1].bool(3))
+    expect(!binds[2].bool(3) && binds[2].int(4) == 2)
+}
+
+@test
+fn aStorageImageAndASampledTextureBothTakeUnitZeroOfTheirOwnKind() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let material = materialPipeline(made, [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 1, kind: .StorageTexture, stages: .Fragment)])
+    let descriptors = try made.createDescriptorSet(material.material, name: "material")
+    let sampled = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, name: "albedo"))
+    let stored = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, name: "stored"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, try made.createTextureView(sampled)), DescriptorWrite.storageImage(1, try made.createTextureView(stored))])
+    gl.clear()
+    drawOnce(made, view, material.pipeline, .PerMaterial, descriptors)
+    expect(gl.single("BindImageTexture").int(0) == 0)
+    let units = gl.named("ActiveTexture")
+    expect(units[units.count - 1].int(0) == 0)
+}
+
+@test
+fn successiveMipLevelsOfOneTextureAreEachBound() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let material = materialPipeline(made, [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Fragment)])
+    let pyramid = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, mipLevels: 4, name: "pyramid"))
+    var sets: DescriptorSetHandle[>..] = []
+    for level in 0..<3 {
+        let descriptors = try made.createDescriptorSet(material.material, name: "level \(level)")
+        try made.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(0, try made.createTextureView(pyramid, format: .Undefined, baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 0))])
+        sets.append(descriptors)
+    }
+
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(material.pipeline)
+        for each in sets {
+            commands.bindDescriptorSet(.PerMaterial, each)
+            commands.draw(3)
+        }
+
+        commands.endRenderPass()
+    }
+
+    let binds = gl.named("BindImageTexture")
+    expect(binds.count == 3 && binds[0].int(2) == 0 && binds[1].int(2) == 1 && binds[2].int(2) == 2)
+}
+
+@test
+fn rebindingTheSameStorageImageCostsNothing() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let material = materialPipeline(made, [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Fragment)])
+    let descriptors = try made.createDescriptorSet(material.material, name: "material")
+    let stored = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Storage, name: "stored"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(0, try made.createTextureView(stored))])
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(material.pipeline)
+        commands.bindDescriptorSet(.PerMaterial, descriptors)
+        commands.draw(3)
+        commands.bindDescriptorSet(.PerMaterial, descriptors)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    expect(gl.count("BindImageTexture") == 1)
+}
+
+let allFormats: PixelFormat[>..] = [.R8UNorm, .R8SNorm, .R8UInt, .R8SInt, .Rg8UNorm, .Rg8SNorm, .R16Float, .R16UInt, .R16UNorm, .Rgba8UNorm, .Rgba8UNormSrgb, .Bgra8UNorm, .Bgra8UNormSrgb, .Rgba8SNorm, .Rg16Float, .R32Float, .R32UInt, .Rgb10A2UNorm, .Rg11B10Float, .Rg16UNorm, .Rgba16Float, .Rg32Float, .Rgba16UNorm, .Rgba32Float, .Rgba32UInt, .Depth16UNorm, .Depth32Float, .Depth24UNormStencil8, .Depth32FloatStencil8, .Bc1RgbaUNorm, .Bc1RgbaUNormSrgb, .Bc3RgbaUNorm, .Bc3RgbaUNormSrgb, .Bc4RUNorm, .Bc5RgUNorm, .Bc6HRgbUFloat, .Bc7RgbaUNorm, .Bc7RgbaUNormSrgb, .Bc6HRgbSFloat, .Etc2Rgb8A1UNorm, .Etc2Rgba8UNorm, .Astc4X4UNorm, .Astc4X4UNormSrgb, .Astc8X8UNorm, .Astc8X8UNormSrgb]
+
+// Every format is either made, with storage of a sized format, or refused
+// by name: BGRA and BC on the desktop alone, ETC2 and ASTC on GLES alone.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32])
+fn makesEveryFormatTheProfileHasAndRefusesTheRest(_ profile: GlProfile) throws {
+    let gl = RecordingGlApi(profile: profile)
+    let made = device(gl)
+    var refused: PixelFormat[>..] = []
+    for format in allFormats {
+        let usage: TextureUsage = format.isDepthStencil ? .DepthStencilTarget : .Sampled
+        do {
+            _ = try made.createTexture(TextureDescription(format: format, width: 8, height: 8, usage: usage, name: "\(format)"))
+        } catch {
+            refused.append(format)
+        }
+    }
+
+    expect(gl.count("TexStorage2D") + refused.count == allFormats.count)
+    if profile == .Core45 {
+        expect(refused == [.Etc2Rgb8A1UNorm, .Etc2Rgba8UNorm, .Astc4X4UNorm, .Astc4X4UNormSrgb, .Astc8X8UNorm, .Astc8X8UNormSrgb], "\(refused)")
+    } else {
+        expect(refused == [.Bgra8UNorm, .Bgra8UNormSrgb, .Bc1RgbaUNorm, .Bc1RgbaUNormSrgb, .Bc3RgbaUNorm, .Bc3RgbaUNormSrgb, .Bc4RUNorm, .Bc5RgUNorm, .Bc6HRgbUFloat, .Bc7RgbaUNorm, .Bc7RgbaUNormSrgb, .Bc6HRgbSFloat], "\(refused)")
+    }
+}
+
+@test(arguments: [(VertexFormat.Float32, 1, GL_FLOAT, false, false), (VertexFormat.Float32X2, 2, GL_FLOAT, false, false), (VertexFormat.Float32X3, 3, GL_FLOAT, false, false), (VertexFormat.Float32X4, 4, GL_FLOAT, false, false), (VertexFormat.Float16X2, 2, GL_HALF_FLOAT, false, false), (VertexFormat.Float16X4, 4, GL_HALF_FLOAT, false, false), (VertexFormat.UNorm8X4, 4, GL_UNSIGNED_BYTE, true, false), (VertexFormat.SNorm8X4, 4, GL_BYTE, true, false), (VertexFormat.UInt8X4, 4, GL_UNSIGNED_BYTE, false, true), (VertexFormat.UInt32, 1, GL_UNSIGNED_INT, false, true), (VertexFormat.UNorm16X2, 2, GL_UNSIGNED_SHORT, true, false), (VertexFormat.SNorm16X4, 4, GL_SHORT, true, false)])
+fn pointsEachVertexFormatAtItsGlType(_ format: VertexFormat, _ size: Int, _ type: Int, _ normalised: Bool, _ integer: Bool) throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled, vertices: [VertexBufferLayout(stride: 16, attributes: [VertexElement(location: 0, format: format, offset: 0)])])
+    let vertices = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "vertices"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.bindVertexBuffer(0, vertices)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    let call = gl.single(integer ? "VertexAttribIPointer" : "VertexAttribPointer")
+    expect(call.int(1) == size && call.int(2) == type)
+    if !integer {
+        expect(call.bool(3) == normalised)
+    }
+}
+
+@test(arguments: [(PrimitiveTopology.PointList, GL_POINTS), (PrimitiveTopology.LineList, GL_LINES), (PrimitiveTopology.LineStrip, GL_LINE_STRIP), (PrimitiveTopology.TriangleList, GL_TRIANGLES), (PrimitiveTopology.TriangleStrip, GL_TRIANGLE_STRIP)])
+fn drawsEachTopologyAsItsGlMode(_ topology: PrimitiveTopology, _ mode: Int) throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    var description = TestPipelines(made).description(blend: .opaque, depth: .disabled)
+    description.topology = topology
+    let pipeline = try made.createGraphicsPipeline(description)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    expect(gl.single("DrawArraysInstanced").int(0) == mode)
+}
+
+@test(arguments: [(AddressMode.Repeat, GL_REPEAT), (AddressMode.MirrorRepeat, GL_MIRRORED_REPEAT), (AddressMode.ClampToEdge, GL_CLAMP_TO_EDGE), (AddressMode.ClampToBorder, GL_CLAMP_TO_BORDER)])
+fn wrapsEachAddressModeAsGlDoes(_ mode: AddressMode, _ wrap: Int) throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    _ = try made.createSampler(SamplerDescription(minFilter: .Nearest, magFilter: .Nearest, addressU: mode, maxLod: 0))
+    expect(gl.named("SamplerParameterI").filter { $0.u32(1) == GL_TEXTURE_WRAP_S as U32 }[0].int(2) == wrap)
+    expect(gl.named("SamplerParameterI").filter { $0.u32(1) == GL_TEXTURE_MIN_FILTER as U32 }[0].int(2) == GL_NEAREST)
+}
+
+@test
+fn refusesAShaderOfAnotherStage() throws {
+    let made = device(RecordingGlApi())
+    let mesh = try made.createShader(.Mesh, bytes("#version 450 core\nvoid main() { }\n"), name: "mesh")
+    let vertex = try made.createShader(.Vertex, bytes(TestPipelines.vertexSource), name: "vertex")
+    var description = TestPipelines(made).description(blend: .opaque, depth: .disabled)
+    description.vertex = vertex
+    description.fragment = mesh
+    let error = expectThrows(GraphicsError.self) {
+        _ = try made.createGraphicsPipeline(description)
+    }
+
+    expect((error?.message ?? "").contains("a Mesh shader"), error?.message ?? "")
+    let compute = try made.createComputePipeline(ComputePipelineDescription(compute: vertex, layout: TestPipelines(made).layout(), name: "wrong")) catch { PipelineHandle.null }
+    expect(!compute.isValid)
+}

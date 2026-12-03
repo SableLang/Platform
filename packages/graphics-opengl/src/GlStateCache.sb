@@ -1,0 +1,437 @@
+module Platform.Graphics.OpenGL
+
+import OpenGL
+import Platform.Graphics
+
+/// What GL is set to, so that setting it again costs nothing.
+///
+/// **Half of what makes a GL backend viable.** A pipeline carries its whole
+/// state, and binding one applies all of it; GL is two dozen independent
+/// setters, each a driver call, several of which flush state internally. A
+/// renderer binding the same pipeline for four hundred draws would make a
+/// dozen redundant calls a draw without this.
+///
+/// **The shadow is never optimistic.** Everything starts at a value GL
+/// cannot be in, so the first apply after `invalidate` always writes: a
+/// cache that guessed GL's defaults works until a driver disagrees, and the
+/// call that would have fixed the picture is the one it elided.
+///
+/// The viewport and scissor are flipped here too: the interface's are
+/// measured from the top left, as Vulkan's are, and GL's from the bottom
+/// left whatever `glClipControl` says (it changes how clip space maps into
+/// the rectangle, not where the rectangle is measured from).
+///
+/// ```sable
+/// fn bindTwice(over gl: any GlApi) {
+///     let cache = GlStateCache(gl)
+///     cache.useProgram(7)
+///     cache.useProgram(7) // no second glUseProgram
+///     cache.targetHeight = 256
+///     cache.setScissor(x: 16, y: 32, width: 64, height: 64) // glScissor(16, 160, 64, 64)
+/// }
+/// ```
+public final class GlStateCache {
+    // An impossible value: 0 is a valid name and enum, so "unset" has to be
+    // something GL is never in, not something it usually is not.
+    static let unset: U32 = 0xFFFFFFFF
+
+    let gl: any GlApi
+    var program: U32 = GlStateCache.unset
+    var vertexArray: U32 = GlStateCache.unset
+    var drawFramebuffer: U32 = GlStateCache.unset
+    var readFramebuffer: U32 = GlStateCache.unset
+    var indexBuffer: U32 = GlStateCache.unset
+    var activeUnit: U32 = GlStateCache.unset
+    var boundBuffers: [U32: U32] = [:]
+    var boundTextures: [U32: U32] = [:]
+    var boundSamplers: [U32: U32] = [:]
+    var boundImages: [U32: GlImageBinding] = [:]
+    var boundRanges: [U32: GlRangeBinding] = [:]
+    var enabled: [U32: Bool] = [:]
+    var viewport: Int[>..] = [-1, -1, -1, -1]
+    var depthRange: F32[>..] = [-1, -1]
+    var scissor: Int[>..] = [-1, -1, -1, -1]
+    var blendConstant: F32[>..] = [-1, -1, -1, -1]
+    var rasterizer: RasterizerState? = none
+    var depthStencil: DepthStencilState? = none
+    var blend: BlendState? = none
+    var stencilReference: U32 = GlStateCache.unset
+    var stencilReadMask: U32 = GlStateCache.unset
+
+    /// The height of the framebuffer bound for drawing, which the viewport
+    /// and the scissor are flipped against.
+    public var targetHeight: Int = 0
+
+    /// A cache in front of a context's entry points, knowing nothing yet.
+    public init(_ gl: any GlApi) {
+        self.gl = gl
+    }
+
+    /// Forgets everything, so the next of each call is sent: after
+    /// something outside this cache could have changed GL's state. Cheap,
+    /// and always safe; the opposite is neither.
+    public fn invalidate() {
+        program = GlStateCache.unset
+        vertexArray = GlStateCache.unset
+        drawFramebuffer = GlStateCache.unset
+        readFramebuffer = GlStateCache.unset
+        indexBuffer = GlStateCache.unset
+        activeUnit = GlStateCache.unset
+        boundBuffers = [:]
+        boundTextures = [:]
+        boundSamplers = [:]
+        boundImages = [:]
+        boundRanges = [:]
+        enabled = [:]
+        viewport = [-1, -1, -1, -1]
+        depthRange = [-1, -1]
+        scissor = [-1, -1, -1, -1]
+        blendConstant = [-1, -1, -1, -1]
+        rasterizer = none
+        depthStencil = none
+        blend = none
+        stencilReference = GlStateCache.unset
+        stencilReadMask = GlStateCache.unset
+    }
+
+    /// Uses a program, unless it is in use.
+    public fn useProgram(_ value: U32) {
+        if program == value {
+            return
+        }
+
+        program = value
+        gl.useProgram(value)
+    }
+
+    /// Binds a vertex array, unless it is bound.
+    public fn bindVertexArray(_ value: U32) {
+        if vertexArray == value {
+            return
+        }
+
+        vertexArray = value
+        gl.bindVertexArray(value)
+    }
+
+    /// Binds a framebuffer to draw into, unless it is bound.
+    public fn bindDrawFramebuffer(_ value: U32) {
+        if drawFramebuffer == value {
+            return
+        }
+
+        drawFramebuffer = value
+        gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER as U32, value)
+    }
+
+    /// Binds a framebuffer to read from, unless it is bound.
+    public fn bindReadFramebuffer(_ value: U32) {
+        if readFramebuffer == value {
+            return
+        }
+
+        readFramebuffer = value
+        gl.bindFramebuffer(GL_READ_FRAMEBUFFER as U32, value)
+    }
+
+    /// Binds a buffer to a target, unless it is bound there.
+    ///
+    /// `GL_ELEMENT_ARRAY_BUFFER` is shadowed apart (`bindIndexBuffer`),
+    /// because it is the vertex array's state, not the context's.
+    public fn bindBuffer(_ target: U32, _ value: U32) {
+        if target == GL_ELEMENT_ARRAY_BUFFER as U32 {
+            bindIndexBuffer(value)
+            return
+        }
+
+        if boundBuffers[target] == value {
+            return
+        }
+
+        boundBuffers[target] = value
+        gl.bindBuffer(target, value)
+    }
+
+    /// Binds the index buffer into the bound vertex array.
+    public fn bindIndexBuffer(_ value: U32) {
+        if indexBuffer == value {
+            return
+        }
+
+        indexBuffer = value
+        gl.bindBuffer(GL_ELEMENT_ARRAY_BUFFER as U32, value)
+    }
+
+    /// Binds a range of a buffer to an indexed target, unless it is bound
+    /// there. The indexed binding sets the general one too on every driver,
+    /// so the general target's shadow is dropped.
+    public fn bindBufferRange(_ target: U32, _ index: U32, _ buffer: U32, offset: Int, size: Int) {
+        let key = (target << 8) | index
+        let wanted = GlRangeBinding(buffer: buffer, offset: offset, size: size)
+        if boundRanges[key] == wanted {
+            return
+        }
+
+        boundRanges[key] = wanted
+        _ = boundBuffers.remove(target)
+        gl.bindBufferRange(target, index, buffer, offset: offset, size: size)
+    }
+
+    /// Binds a texture and a sampler to a unit, each unless it is there.
+    public fn bindTextureUnit(_ unit: U32, target: U32, texture: U32, sampler: U32) {
+        let key = (unit << 16) | (target & 0xFFFF)
+        if boundTextures[key] != texture {
+            activeTexture(unit)
+            boundTextures[key] = texture
+            gl.bindTexture(target, texture)
+        }
+
+        if boundSamplers[unit] == sampler {
+            return
+        }
+
+        boundSamplers[unit] = sampler
+        gl.bindSampler(unit, sampler)
+    }
+
+    /// Binds a storage image to an image unit (its own namespace, not a
+    /// texture unit), with `GL_READ_WRITE` access, unless it is there.
+    ///
+    /// Every argument is the key, not the texture alone: a compute chain
+    /// writing a mip pyramid binds one texture at successive levels, and a
+    /// cache that missed the level would write level 0 every time.
+    public fn bindImageTexture(_ unit: U32, texture: U32, level: Int, layered: Bool, layer: Int, format: U32) {
+        let wanted = GlImageBinding(texture: texture, level: level, layered: layered, layer: layer, format: format)
+        if boundImages[unit] == wanted {
+            return
+        }
+
+        boundImages[unit] = wanted
+        gl.bindImageTexture(unit, texture, level: level, layered: layered, layer: layer, access: GL_READ_WRITE as U32, format: format)
+    }
+
+    /// Makes a texture unit the active one, unless it is.
+    public fn activeTexture(_ unit: U32) {
+        if activeUnit == unit {
+            return
+        }
+
+        activeUnit = unit
+        gl.activeTexture(unit)
+    }
+
+    /// Enables a capability, or disables it, unless it is so.
+    public fn toggle(_ capability: U32, _ on: Bool) {
+        if enabled[capability] == on {
+            return
+        }
+
+        enabled[capability] = on
+        if on {
+            gl.enable(capability)
+        } else {
+            gl.disable(capability)
+        }
+    }
+
+    /// Sets the viewport, from the interface's top-left origin, and the
+    /// depth range.
+    public fn setViewport(x: F32, y: F32, width: F32, height: F32, near: F32, far: F32) {
+        let flipped = targetHeight - (y + height) as Int
+        let value: Int[>..] = [x as Int, flipped, width as Int, height as Int]
+        if viewport != value {
+            viewport = value
+            gl.viewport(x: value[0], y: value[1], width: value[2], height: value[3])
+        }
+
+        let range: F32[>..] = [near, far]
+        if depthRange == range {
+            return
+        }
+
+        depthRange = range
+        gl.depthRange(near: near, far: far)
+    }
+
+    /// Sets the scissor, from the interface's top-left origin.
+    public fn setScissor(x: Int, y: Int, width: Int, height: Int) {
+        let value: Int[>..] = [x, targetHeight - (y + height), width, height]
+        if scissor == value {
+            return
+        }
+
+        scissor = value
+        gl.scissor(x: value[0], y: value[1], width: width, height: height)
+    }
+
+    /// Sets the blend constant.
+    public fn setBlendConstant(red: F32, green: F32, blue: F32, alpha: F32) {
+        let value: F32[>..] = [red, green, blue, alpha]
+        if blendConstant == value {
+            return
+        }
+
+        blendConstant = value
+        gl.blendColour(red: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    /// Sets the stencil reference, sending again the comparison the
+    /// pipeline chose: GL sets the reference, the comparison and the read
+    /// mask in one call, so a reference alone has to carry the other two.
+    public fn setStencilReference(_ reference: U32) {
+        if stencilReference == reference {
+            return
+        }
+
+        stencilReference = reference
+        guard let state = depthStencil else {
+            return
+        }
+
+        if !state.stencilTest {
+            return
+        }
+
+        gl.stencilFuncSeparate(GL_FRONT as U32, GlEnums.compare(state.front.compare), reference: reference as Int, mask: stencilReadMask)
+        gl.stencilFuncSeparate(GL_BACK as U32, GlEnums.compare(state.back.compare), reference: reference as Int, mask: stencilReadMask)
+    }
+
+    /// Opens every write mask so that a clear clears everything, and
+    /// forgets the pipeline's depth, stencil and blend state, so the next
+    /// apply sends it again.
+    ///
+    /// A GL clear obeys the write masks and the scissor as a draw does: a
+    /// clear under the last pipeline's closed depth mask clears no depth,
+    /// and one under a colour mask without alpha keeps the last frame's
+    /// alpha, with no error either way.
+    public fn prepareClear() {
+        gl.depthMask(true)
+        gl.colourMask(red: true, green: true, blue: true, alpha: true)
+        gl.stencilMaskSeparate(GL_FRONT_AND_BACK as U32, 0xFF)
+        depthStencil = none
+        blend = none
+    }
+
+    /// Applies a pipeline's state, sending only what differs from what is
+    /// set.
+    public fn applyPipeline(_ pipeline: GlPipeline) {
+        useProgram(pipeline.program)
+        if pipeline.isCompute {
+            return
+        }
+
+        bindVertexArray(pipeline.vertexArray)
+        applyRasterizer(pipeline.rasterizer)
+        applyDepthStencil(pipeline.depthStencil)
+        applyBlend(pipeline.blend)
+    }
+
+    fn applyRasterizer(_ state: RasterizerState) {
+        if rasterizer == state {
+            return
+        }
+
+        let previous = rasterizer
+        rasterizer = state
+        if previous?.cull != state.cull {
+            let face = GlEnums.cull(state.cull)
+            toggle(GL_CULL_FACE as U32, face != 0)
+            if face != 0 {
+                gl.cullFace(face)
+            }
+        }
+
+        if previous?.frontFace != state.frontFace {
+            gl.frontFace(GlEnums.winding(state.frontFace))
+        }
+
+        if previous?.fill != state.fill && gl.profile.hasWireframe {
+            gl.polygonMode(GL_FRONT_AND_BACK as U32, GlEnums.fill(state.fill))
+        }
+
+        if previous?.depthClamp != state.depthClamp && gl.profile.atLeast(.Core45) {
+            toggle(GL_DEPTH_CLAMP as U32, state.depthClamp)
+        }
+
+        if previous?.depthBias == state.depthBias && previous?.depthBiasSlope == state.depthBiasSlope {
+            return
+        }
+
+        let biased = state.depthBias != 0 || state.depthBiasSlope != 0
+        toggle(GL_POLYGON_OFFSET_FILL as U32, biased)
+        if biased {
+            gl.polygonOffset(factor: state.depthBiasSlope, units: state.depthBias)
+        }
+    }
+
+    fn applyDepthStencil(_ state: DepthStencilState) {
+        if depthStencil == state {
+            return
+        }
+
+        let previous = depthStencil
+        depthStencil = state
+        toggle(GL_DEPTH_TEST as U32, state.depthTest)
+        if state.depthTest && previous?.depthCompare != state.depthCompare {
+            gl.depthFunc(GlEnums.compare(state.depthCompare))
+        }
+
+        if previous?.depthWrite != state.depthWrite {
+            gl.depthMask(state.depthWrite)
+        }
+
+        toggle(GL_STENCIL_TEST as U32, state.stencilTest)
+        if !state.stencilTest {
+            return
+        }
+
+        stencilReadMask = state.stencilReadMask as U32
+        let reference = stencilReference == GlStateCache.unset ? 0 : stencilReference as Int
+        gl.stencilFuncSeparate(GL_FRONT as U32, GlEnums.compare(state.front.compare), reference: reference, mask: stencilReadMask)
+        gl.stencilFuncSeparate(GL_BACK as U32, GlEnums.compare(state.back.compare), reference: reference, mask: stencilReadMask)
+        gl.stencilOpSeparate(GL_FRONT as U32, fail: GlEnums.stencil(state.front.fail), depthFail: GlEnums.stencil(state.front.depthFail), pass: GlEnums.stencil(state.front.pass))
+        gl.stencilOpSeparate(GL_BACK as U32, fail: GlEnums.stencil(state.back.fail), depthFail: GlEnums.stencil(state.back.depthFail), pass: GlEnums.stencil(state.back.pass))
+        gl.stencilMaskSeparate(GL_FRONT_AND_BACK as U32, state.stencilWriteMask as U32)
+    }
+
+    fn applyBlend(_ state: BlendState) {
+        if blend == state {
+            return
+        }
+
+        let previous = blend
+        blend = state
+        toggle(GL_BLEND as U32, state.enabled)
+        if state.enabled && (previous?.sourceColour != state.sourceColour || previous?.destinationColour != state.destinationColour || previous?.sourceAlpha != state.sourceAlpha || previous?.destinationAlpha != state.destinationAlpha) {
+            gl.blendFuncSeparate(sourceColour: GlEnums.blend(state.sourceColour), destinationColour: GlEnums.blend(state.destinationColour), sourceAlpha: GlEnums.blend(state.sourceAlpha), destinationAlpha: GlEnums.blend(state.destinationAlpha))
+        }
+
+        if state.enabled && (previous?.colourOperation != state.colourOperation || previous?.alphaOperation != state.alphaOperation) {
+            gl.blendEquationSeparate(GlEnums.blendOperation(state.colourOperation), GlEnums.blendOperation(state.alphaOperation))
+        }
+
+        if previous?.writeMask == state.writeMask {
+            return
+        }
+
+        gl.colourMask(red: state.writeMask.contains(.Red), green: state.writeMask.contains(.Green), blue: state.writeMask.contains(.Blue), alpha: state.writeMask.contains(.Alpha))
+    }
+}
+
+// A storage image as an image unit holds it.
+@derive(Equatable, Hashable)
+struct GlImageBinding {
+    var texture: U32
+    var level: Int
+    var layered: Bool
+    var layer: Int
+    var format: U32
+}
+
+// A buffer range as an indexed target holds it.
+@derive(Equatable, Hashable)
+struct GlRangeBinding {
+    var buffer: U32
+    var offset: Int
+    var size: Int
+}

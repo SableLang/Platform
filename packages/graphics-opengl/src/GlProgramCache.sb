@@ -1,0 +1,143 @@
+module Platform.Graphics.OpenGL
+
+import Platform.Graphics
+
+// Programs, one per set of shaders and layout, shared by every pipeline
+// made of them.
+//
+// GL compiles a shader against the bindings the layout gives it
+// (GlslTranslator), so a program is keyed on the layout as well as the
+// shaders, and on nothing else: pipelines differing only in state share one,
+// which is the common case and the cheap one, since a link is the dearest
+// call GL has.
+//
+// A shader object is deleted as soon as the link succeeds: GL keeps it
+// alive while a program holds it, and a backend that kept it would hold
+// every shader's source and IR in the driver for the life of the process.
+final class GlProgramCache {
+    let gl: any GlApi
+    var programs: [GlProgramKey: GlLinkedProgram] = [:]
+
+    init(_ gl: any GlApi) {
+        self.gl = gl
+    }
+
+    var count: Int => programs.count
+
+    // The program of a key, made the first time: each stage translated for
+    // the profile against the layout's plan, compiled, attached and
+    // linked, and what the profile binds by name bound after the link.
+    // A compile or link failure throws `GraphicsError.Invalid` with the
+    // driver's log, and the translated source, numbered, which is what the
+    // log's line numbers count.
+    fn get(_ key: GlProgramKey, _ stages: GlProgramStage[:], _ layout: GlPipelineLayout) throws(GraphicsError) -> GlLinkedProgram {
+        if let found = programs[key] {
+            return found
+        }
+
+        let program = gl.createProgram()
+        var compiled: U32[>..] = []
+        var named: GlNamedBinding[>..] = []
+        do {
+            for stage in stages {
+                let translated = try GlslTranslator.translate(stage.source, stage: stage.stage, profile: gl.profile, plan: layout.plan)
+                named.append(contentsOf: translated.bindings)
+                let shader = gl.createShader(GlEnums.stage(stage.stage))
+                compiled.append(shader)
+                if let log = gl.compileShader(shader, translated.source) {
+                    throw GraphicsError.Invalid("'\(stage.name)' (\(stage.stage)) failed to compile on \(gl.profile):\n\(log)\n--- translated source ---\n\(GlProgramCache.numbered(translated.source))")
+                }
+
+                gl.attachShader(program, shader)
+            }
+
+            if let log = gl.linkProgram(program) {
+                throw GraphicsError.Invalid("A program failed to link on \(gl.profile):\n\(log)")
+            }
+        } catch {
+            for shader in compiled {
+                gl.deleteShader(shader)
+            }
+
+            gl.deleteProgram(program)
+            throw error
+        }
+
+        for shader in compiled {
+            gl.deleteShader(shader)
+        }
+
+        bind(program, named)
+        let linked = GlLinkedProgram(program: program, pushConstantLocation: gl.uniformLocation(program, GlslTranslator.pushConstantUniform))
+        programs[key] = linked
+        return linked
+    }
+
+    fn dispose() {
+        for (_, linked) in programs {
+            gl.deleteProgram(linked.program)
+        }
+
+        programs = [:]
+    }
+
+    // Binds by name what the profile could not bind in the source: a block
+    // to its binding point, an opaque uniform to its unit (which needs the
+    // program in use, since glUniform1i is the program's state).
+    fn bind(_ program: U32, _ bindings: GlNamedBinding[:]) {
+        if bindings.isEmpty {
+            return
+        }
+
+        var usesUniforms = false
+        for binding in bindings {
+            if binding.kind == .SampledTexture || binding.kind == .StorageTexture {
+                usesUniforms = true
+            }
+        }
+
+        if usesUniforms {
+            gl.useProgram(program)
+        }
+
+        for binding in bindings {
+            match binding.kind {
+                case .UniformBuffer, .DynamicUniformBuffer => {
+                    let index = gl.uniformBlockIndex(program, binding.name)
+                    if index != 0xFFFFFFFF {
+                        gl.uniformBlockBinding(program, index, binding.index)
+                    }
+                }
+                case .StorageBuffer, .DynamicStorageBuffer => {
+                    let index = gl.storageBlockIndex(program, binding.name)
+                    if index != 0xFFFFFFFF {
+                        gl.storageBlockBinding(program, index, binding.index)
+                    }
+                }
+                case .SampledTexture, .StorageTexture => {
+                    let location = gl.uniformLocation(program, binding.name)
+                    if location >= 0 {
+                        gl.uniform(location, binding.index as Int)
+                    }
+                }
+                // A standalone sampler has no declaration of its own in GLSL;
+                // GlDescriptorSet's default sampler is where it goes. And an
+                // acceleration structure never gets here: GlBindingPlan refuses
+                // a layout with one.
+                case .Sampler, .AccelerationStructure => { }
+            }
+        }
+    }
+
+    // The source with each line numbered, as a driver's log counts them.
+    static fn numbered(_ source: String) -> String {
+        var lines: String[>..] = []
+        var number = 1
+        for line in source.split(separator: '\n') {
+            lines.append("\(number:>4)| \(line.trimmedEnd())")
+            number += 1
+        }
+
+        return lines.joined(separator: "\n")
+    }
+}
