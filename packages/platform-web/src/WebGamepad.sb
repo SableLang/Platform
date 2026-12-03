@@ -1,0 +1,225 @@
+module Platform.Web
+
+import Sable.Time
+import Platform
+
+/// A pad the Gamepad API reports, by its port.
+///
+/// The Gamepad API is polled, not evented: `navigator.getGamepads()` is a
+/// snapshot, and nothing says a button changed. So the snapshot crosses once
+/// a pump, a record a port, and this diffs it into events, where that is
+/// tested without a browser or a pad.
+///
+/// A record is `recordStride` doubles: the port, whether a pad is in it,
+/// whether it has the standard mapping, how many buttons it has, then
+/// `axisCount` axes and `buttonCount` buttons' values. Under the standard
+/// mapping axes 0 to 3 are the sticks (down is positive) and buttons 6 and 7
+/// the triggers, whose values are 0 to 1.
+///
+/// ```sable
+/// assert(WebGamepad.recordStride == 4 + WebGamepad.axisCount + WebGamepad.buttonCount)
+/// assert(WebGamepad.kind(of: "Xbox Wireless Controller (STANDARD GAMEPAD)") == .Xbox)
+/// assert(WebGamepad.kind(of: "054c-0ce6-DualSense Wireless Controller") == .PlayStation)
+/// assert(WebGamepad.button(ofSlot: 0) == .South && WebGamepad.slot(of: .Start) == 9)
+/// ```
+public final class WebGamepad: Gamepad, Haptics {
+    /// Axes a record carries.
+    public static let axisCount: Int = 8
+
+    /// Buttons a record carries: the standard mapping's 17, with room.
+    public static let buttonCount: Int = 24
+
+    /// Doubles a record takes.
+    public static let recordStride: Int = 4 + axisCount + buttonCount
+
+    /// How far a button's value goes before it counts as down: a trigger
+    /// pulled half way.
+    public static let pressThreshold: F32 = 0.5
+
+    // How far an axis moves before it is news: below a stick's noise, above
+    // a double's.
+    static let axisEpsilon: F32 = 1.0 / 512.0
+
+    let host: any WebHost
+    var axes: F32[>..] = F32[>..](repeating: 0, count: WebGamepad.axisCount)
+    var buttons: F32[>..] = F32[>..](repeating: 0, count: WebGamepad.buttonCount)
+
+    /// The port, which is the device id events carry.
+    public let deviceId: Int
+
+    /// What the browser calls it: its `id`, which names the vendor and
+    /// product.
+    public let name: String
+
+    /// Whose pad it is, guessed from its name.
+    public let kind: GamepadKind
+
+    /// Whether it is still in its port.
+    public private(set) var isConnected: Bool = true
+
+    /// Whether the browser maps it to the standard layout; where it does
+    /// not, which button is which is the pad's own say.
+    public private(set) var hasStandardMapping: Bool = false
+
+    init(host: any WebHost, port: Int, name: String) {
+        self.host = host
+        deviceId = port
+        self.name = name
+        kind = WebGamepad.kind(of: name)
+    }
+
+    /// The port: the browser numbers players by port.
+    public var playerIndex: Int => deviceId
+
+    /// Itself, where the pad and the browser can rumble.
+    public var haptics: (any Haptics)? => supportsRumble ? self : none
+
+    /// Whether the pad and the browser can rumble (Chromium's
+    /// `vibrationActuator`).
+    public var supportsRumble: Bool => isConnected && host.hasRumble(deviceId)
+
+    /// False: the browser does not expose trigger motors.
+    public var supportsTriggerRumble: Bool => false
+
+    /// An axis: the sticks from 0 to 3, the triggers from buttons 6 and 7.
+    public fn axis(_ axis: GamepadAxis) -> F32 {
+        return match axis {
+            case .LeftStickX   => axes[0]
+            case .LeftStickY   => axes[1]
+            case .RightStickX  => axes[2]
+            case .RightStickY  => axes[3]
+            case .LeftTrigger  => buttons[6]
+            case .RightTrigger => buttons[7]
+            case _             => 0
+        }
+    }
+
+    /// Whether a button's value is at least `pressThreshold`.
+    public fn isButtonDown(_ button: GamepadButton) -> Bool {
+        let slot = WebGamepad.slot(of: button)
+        return slot >= 0 && buttons[slot] >= WebGamepad.pressThreshold
+    }
+
+    /// A dual rumble: `low` is the strong (low-frequency) motor, `high` the
+    /// weak one, each clamped to 0 to 1.
+    public fn rumble(low: F32, high: F32, duration: Duration) {
+        let milliseconds = duration.inMilliseconds
+        _ = host.rumble(deviceId, low: F64(WebGamepad.unit(low)), high: F64(WebGamepad.unit(high)), milliseconds: milliseconds > 0 ? milliseconds : 0)
+    }
+
+    /// Nothing: the browser does not expose trigger motors.
+    public fn rumbleTriggers(left: F32, right: F32, duration: Duration) { }
+
+    /// Stops the rumble.
+    public fn stopRumble() {
+        host.stopRumble(deviceId)
+    }
+
+    // Takes a record, posting what changed: each stick's axis that moved,
+    // each trigger every poll (as Vixen did), and each named button that
+    // crossed the threshold.
+    fn update(_ record: F64[:], events: PlatformEventBuffer, at timestamp: Instant) {
+        hasStandardMapping = record[2] != 0
+        let reported = Int(record[3])
+        let count = reported < WebGamepad.buttonCount ? reported : WebGamepad.buttonCount
+        for slot in 0..<WebGamepad.axisCount {
+            let value = F32(record[4 + slot])
+            let moved = value - axes[slot]
+            if moved < WebGamepad.axisEpsilon && moved > -WebGamepad.axisEpsilon {
+                continue
+            }
+
+            axes[slot] = value
+            let named = WebGamepad.axis(ofSlot: slot)
+            if named != .None {
+                _ = events.post(PlatformEvent.gamepadAxis(at: timestamp, device: deviceId, axis: named, position: value))
+            }
+        }
+
+        for slot in 0..<count {
+            let value = F32(record[4 + WebGamepad.axisCount + slot])
+            let wasDown = buttons[slot] >= WebGamepad.pressThreshold
+            let isDown = value >= WebGamepad.pressThreshold
+            buttons[slot] = value
+            if slot == 6 || slot == 7 {
+                _ = events.post(PlatformEvent.gamepadAxis(at: timestamp, device: deviceId, axis: slot == 6 ? .LeftTrigger : .RightTrigger, position: value))
+            }
+
+            let named = WebGamepad.button(ofSlot: slot)
+            if wasDown != isDown && named != .None {
+                _ = events.post(PlatformEvent.gamepadButton(isDown ? .GamepadButtonDown : .GamepadButtonUp, at: timestamp, device: deviceId, button: named))
+            }
+        }
+    }
+
+    fn disconnect() {
+        isConnected = false
+    }
+
+    /// Whose pad a name is: by the USB vendor id the browser puts in it, or
+    /// by a word in it. `Unknown` for the rest.
+    public static fn kind(of name: String) -> GamepadKind {
+        let lowered = name.lowercased()
+        if lowered.contains("045e") || lowered.contains("xbox") {
+            return .Xbox
+        }
+
+        if lowered.contains("054c") || lowered.contains("dualsense") || lowered.contains("dualshock") {
+            return .PlayStation
+        }
+
+        if lowered.contains("057e") || lowered.contains("nintendo") || lowered.contains("joy-con") {
+            return .Nintendo
+        }
+
+        return .Unknown
+    }
+
+    /// The standard mapping's axis of a slot, or `None`.
+    public static fn axis(ofSlot slot: Int) -> GamepadAxis {
+        return match slot {
+            case 0 => .LeftStickX
+            case 1 => .LeftStickY
+            case 2 => .RightStickX
+            case 3 => .RightStickY
+            case _ => .None
+        }
+    }
+
+    /// The standard mapping's button of a slot, or `None` (the triggers,
+    /// 6 and 7, are axes).
+    public static fn button(ofSlot slot: Int) -> GamepadButton {
+        return match slot {
+            case 0  => .South
+            case 1  => .East
+            case 2  => .West
+            case 3  => .North
+            case 4  => .LeftShoulder
+            case 5  => .RightShoulder
+            case 8  => .Back
+            case 9  => .Start
+            case 10 => .LeftStick
+            case 11 => .RightStick
+            case 12 => .DPadUp
+            case 13 => .DPadDown
+            case 14 => .DPadLeft
+            case 15 => .DPadRight
+            case 16 => .Guide
+            case 17 => .Touchpad
+            case _  => .None
+        }
+    }
+
+    /// The slot of a button under the standard mapping, or -1.
+    public static fn slot(of button: GamepadButton) -> Int {
+        for slot in 0..<18 {
+            if button != .None && WebGamepad.button(ofSlot: slot) == button {
+                return slot
+            }
+        }
+
+        return -1
+    }
+
+    static fn unit(_ value: F32) -> F32 => value < 0 ? 0 : (value > 1 ? 1 : value)
+}
