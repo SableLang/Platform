@@ -1,0 +1,185 @@
+module Platform.Audio.Null
+
+import Platform.Audio
+import Sable.Concurrency
+import Sable.Time
+
+/// An output that renders and throws the result away, or hands it to a test.
+///
+/// Unpaced (the default), nothing renders until a test asks: `render` fills
+/// its buffer with the source's next frames, and `advance` renders frames to
+/// nowhere. `renderedFrames` is the clock a test asserts against: "after
+/// 48,000 frames the one-second clip has finished" is a statement about this
+/// counter, not about how long the test took.
+///
+/// Paced, a thread of its own renders a block whenever a block's worth of
+/// time has passed since `start`, as a sound card would ask.
+///
+/// ```sable
+/// class Ramp: AudioRenderSource {
+///     var next: F32 = 0
+///     fn prepare(_ format: AudioFormat, maxFrames: Int) { }
+///     fn render(_ destination: inout F32[:], frameCount: Int) {
+///         for i in 0..<destination.count {
+///             destination[i] = next
+///             next += 1
+///         }
+///     }
+/// }
+///
+/// let device = NullAudioBackend().openNullDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 2))
+/// try! device.start(Ramp())
+/// var heard: F32[>..] = [0, 0, 0]
+/// assert(device.render(&heard) == 3)
+/// assert(heard == [0, 1, 2] && device.renderedFrames == 3)
+/// device.dispose()
+/// ```
+public final class NullAudioDevice: AudioDevice {
+    let paced: Bool
+    let running: Atomic<Bool> = Atomic<Bool>(false)
+    let rendered: Atomic<Int> = Atomic<Int>(0)
+    var source: (any AudioRenderSource)? = none
+    var scratch: F32[>..] = []
+    var clock: JoinHandle<(), Never>? = none
+    var paceRendered: Int = 0
+    var disposed: Bool = false
+
+    init(info: AudioDeviceInfo, format: AudioFormat, bufferFrames: Int, paced: Bool) {
+        self.info = info
+        self.format = format
+        self.bufferFrames = bufferFrames
+        self.paced = paced
+    }
+
+    /// Which device this is.
+    public let info: AudioDeviceInfo
+
+    /// The format it was opened in.
+    public let format: AudioFormat
+
+    /// How many frames it asks its source for at a time.
+    public let bufferFrames: Int
+
+    /// Whether a thread of its own renders as the clock says.
+    public var isPaced: Bool => paced
+
+    /// Whether it is pulling.
+    public var isRunning: Bool => running.load()
+
+    /// Zero, always: nothing waits on this device, so nothing is late for it.
+    public var underruns: Int => 0
+
+    /// How many frames it has rendered since it was opened.
+    public var renderedFrames: Int => rendered.load()
+
+    /// Starts pulling from a source: prepared here, and rendered when a test
+    /// asks or, paced, as the clock says.
+    public fn start(_ source: any AudioRenderSource) throws(AudioError) {
+        if disposed {
+            throw AudioError.Refused("The Null audio device was disposed.")
+        }
+
+        if running.load() {
+            throw AudioError.Refused("The device is already running.")
+        }
+
+        self.source = source
+        source.prepare(format, maxFrames: bufferFrames)
+        scratch = F32[>..](repeating: 0, count: bufferFrames * format.channels)
+        paceRendered = 0
+        running.store(true)
+        if paced {
+            // The thread renders on this device, which is not Sendable: it
+            // is the only one that renders while it runs, and stop joins it
+            // before anything else may.
+            unsafe {
+                clock = Thread.spawn(name: "Null audio", priority: .High) {
+                    self.paceLoop()
+                }
+            }
+        }
+    }
+
+    /// Stops pulling; a paced device's thread is joined before this returns.
+    public fn stop() {
+        running.store(false)
+        if let thread = clock {
+            thread.join()
+        }
+
+        clock = none
+    }
+
+    /// Stops. There is nothing else to let go of.
+    public fn dispose() {
+        stop()
+        disposed = true
+    }
+
+    /// Renders the source's next frames into `destination`: as many whole
+    /// frames as it holds, in blocks of at most `bufferFrames`. Says how many
+    /// frames that was; zero, and `destination` silent, while stopped.
+    @discardable
+    public fn render(_ destination: inout F32[:]) -> Int {
+        let channels = format.channels
+        guard let current = source, running.load() else {
+            for i in 0..<destination.count {
+                destination[i] = 0
+            }
+
+            return 0
+        }
+
+        let frames = destination.count / channels
+        var written = 0
+        while written < frames {
+            let block = bufferFrames.min(other: frames - written)
+            current.render(&destination[written * channels..<(written + block) * channels], frameCount: block)
+            written += block
+        }
+
+        _ = rendered.add(written)
+        return written
+    }
+
+    /// Renders `frames` frames and throws them away: how a server moves the
+    /// mixer on without wanting the samples.
+    public fn advance(frames: Int) {
+        var done = 0
+        while done < frames {
+            let block = bufferFrames.min(other: frames - done)
+            if render(&scratch[0..<block * format.channels]) == 0 {
+                return
+            }
+
+            done += block
+        }
+    }
+
+    /// Renders every whole block due by `elapsed` since `start` that has not
+    /// been rendered yet, and says how many blocks that was: what the paced
+    /// thread does each time it wakes, and what a test calls in its place.
+    @discardable
+    public fn pace(elapsed: Duration) -> Int {
+        let due = format.framesFor(elapsed)
+        var blocks = 0
+        while due - paceRendered >= bufferFrames && running.load() {
+            render(&scratch)
+            paceRendered += bufferFrames
+            blocks += 1
+        }
+
+        return blocks
+    }
+
+    // The paced device's thread: wakes several times a block (a millisecond
+    // is a fifth of 480 frames at 48 kHz) and renders what is due.
+    fn paceLoop() {
+        let started = Instant.now()
+        while running.load() {
+            if pace(elapsed: Instant.now() - started) == 0 {
+                Thread.sleep(Duration.milliseconds(1))
+            }
+        }
+    }
+}

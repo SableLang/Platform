@@ -1,0 +1,205 @@
+module Platform.Audio.OpenAL
+
+import Platform.Audio
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Time
+
+/// A microphone, through ALC_EXT_CAPTURE.
+///
+/// **OpenAL's capture is a poll, so there is a thread.** There is no
+/// callback: the only way to know how much has arrived is to ask, and then
+/// take it. A thread doing that every few milliseconds, a ring, and a reader
+/// that never blocks is the whole design.
+///
+/// **Sixteen bits, converted on the way in.** Float capture is far rarer
+/// than float playback, and a microphone is a 16-bit converter in every
+/// consumer machine, so the format that always works loses nothing.
+///
+/// OpenAL drops what does not fit between polls with no way to say so; the
+/// ring here is where a slow reader loses audio, and there it is counted.
+///
+/// ```sable
+/// let backend = OpenALBackend()
+/// if backend.supportsCapture {
+///     if let microphone = try? backend.openOpenALCaptureDevice() {
+///         assert(microphone.format == .mono48k && !microphone.isRunning)
+///         microphone.dispose()
+///     }
+/// }
+/// ```
+public final class OpenALCaptureDevice: AudioCaptureDevice {
+    // A poll takes at most 20 ms at 48 kHz: cheap against the work, and short
+    // enough that a voice-chat packet is not held longer than it takes to
+    // send one.
+    static let pollFrames: Int = 960
+
+    let al: OpenAL
+    let device: RawPtr<ALCdevice>
+    let ring: AudioRingBuffer
+    let running: Atomic<Bool> = Atomic<Bool>(false)
+    let lost: Atomic<Int> = Atomic<Int>(0)
+    var scratch: I16[>..]
+    var converted: F32[>..]
+    var pump: JoinHandle<(), Never>? = none
+    var closed: Bool = false
+
+    init(_ al: OpenAL, device: RawPtr<ALCdevice>, info: AudioDeviceInfo, format: AudioFormat, bufferedFrames: Int) {
+        self.al = al
+        self.device = device
+        self.info = info
+        self.format = format
+        scratch = I16[>..](repeating: 0, count: OpenALCaptureDevice.pollFrames * format.channels)
+        converted = F32[>..](repeating: 0, count: OpenALCaptureDevice.pollFrames * format.channels)
+        ring = AudioRingBuffer(capacity: bufferedFrames * format.channels)
+    }
+
+    // Opens the microphone the options name (the default for none or ""),
+    // asking OpenAL to hold as much as the ring does.
+    static fn open(_ al: OpenAL, _ options: AudioCaptureOptions) throws(AudioError) -> OpenALCaptureDevice {
+        let format = OpenALBackend.granted(options.format, fallback: .mono48k)
+        let buffered = options.bufferedFrames.max(other: OpenALCaptureDevice.pollFrames)
+        let kind = format.channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16
+        let name = OpenAL.deviceName(options.deviceId)
+        let device = al.withName(name) { (text: RawPtr<CChar>) -> RawPtr<ALCdevice> in
+            unsafe {
+                return al.api.alcCaptureOpenDevice(text, CUnsignedInt(format.sampleRate), CInt(kind), CInt(buffered))
+            }
+        }
+
+        if device.isNull {
+            if let named = name {
+                throw .Unavailable("alcCaptureOpenDevice opened nothing for '\(named)'.")
+            }
+
+            throw .Unavailable("alcCaptureOpenDevice opened nothing for the default microphone: there is none here.")
+        }
+
+        let info = AudioDeviceInfo(id: name ?? "", name: name ?? "Default microphone", isDefault: name == none, preferredFormat: format)
+        return OpenALCaptureDevice(al, device: device, info: info, format: format, bufferedFrames: buffered)
+    }
+
+    /// Which device this is.
+    public let info: AudioDeviceInfo
+
+    /// The format it was opened in: 16-bit underneath, floats to a reader.
+    public let format: AudioFormat
+
+    /// Whether it is capturing.
+    public var isRunning: Bool => running.load()
+
+    /// How many frames are waiting to be read.
+    public var available: Int => ring.count / format.channels
+
+    /// How many frames were thrown away because the ring was full.
+    public var overruns: Int => lost.load()
+
+    /// Starts capturing, and the thread that polls OpenAL into the ring.
+    public fn start() throws(AudioError) {
+        if closed {
+            throw AudioError.Refused("The OpenAL microphone was disposed.")
+        }
+
+        if running.load() {
+            return
+        }
+
+        unsafe {
+            al.api.alcCaptureStart(device)
+        }
+
+        running.store(true)
+        // The thread polls this device, which is not Sendable: it alone
+        // touches the device while it runs, and stop joins it before
+        // anything else may. The ring has one writer (it) and one reader.
+        unsafe {
+            pump = Thread.spawn(name: "OpenAL capture", priority: .High) {
+                self.pumpLoop()
+            }
+        }
+    }
+
+    /// Stops capturing; the thread is joined before this returns. What was
+    /// captured stays to be read.
+    public fn stop() {
+        if !running.exchange(false) {
+            return
+        }
+
+        if let thread = pump {
+            thread.join()
+        }
+
+        pump = none
+        unsafe {
+            al.api.alcCaptureStop(device)
+        }
+    }
+
+    /// Takes up to `frameCount` frames of what was captured.
+    public fn read(_ destination: inout F32[:], frameCount: Int) -> Int {
+        let channels = format.channels
+        let wanted = frameCount.min(other: destination.count / channels) * channels
+        if wanted <= 0 {
+            return 0
+        }
+
+        return ring.read(&destination[0..<wanted]) / channels
+    }
+
+    /// Stops, and closes the microphone.
+    public fn dispose() {
+        if closed {
+            return
+        }
+
+        stop()
+        closed = true
+        unsafe {
+            _ = al.api.alcCaptureCloseDevice(device)
+        }
+    }
+
+    // Moves what OpenAL has captured into the ring, at most a poll's worth,
+    // and says how many frames that was: what the thread does each time it
+    // wakes, and only it (the ring has one writer).
+    fn poll() -> Int {
+        let waiting = al.integer(ALC_CAPTURE_SAMPLES, device: device)
+        if waiting <= 0 {
+            return 0
+        }
+
+        let frames = waiting.min(other: OpenALCaptureDevice.pollFrames)
+        scratch.withMutablePointer { (place: RawPtr<I16>) in
+            unsafe {
+                al.api.alcCaptureSamples(device, place.cast(to: Opaque.self), CInt(frames))
+            }
+        }
+
+        let samples = frames * format.channels
+        for i in 0..<samples {
+            // -32,768 is exactly -1 and 32,767 a hair under 1, which keeps a
+            // full-scale input from wrapping when something negates it.
+            converted[i] = F32(scratch[i]) / 32768
+        }
+
+        let written = ring.write(converted[0..<samples])
+        if written < samples {
+            _ = lost.add((samples - written) / format.channels)
+        }
+
+        return frames
+    }
+
+    // The thread: polls, and where nothing had arrived sleeps half a poll's
+    // worth, so a poll that just missed an arrival does not wait a whole
+    // period with OpenAL's buffer filling behind it.
+    fn pumpLoop() {
+        let pause = Duration.milliseconds(OpenALCaptureDevice.pollFrames * 500 / format.sampleRate)
+        while running.load() {
+            if poll() == 0 {
+                Thread.sleep(pause)
+            }
+        }
+    }
+}

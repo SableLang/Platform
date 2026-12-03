@@ -1,0 +1,255 @@
+module OpenALDeviceTests
+
+// OpenALDevice (Platform.Audio.OpenAL): whether it pulls and whether it lets
+// go, from Vixen.Audio.Backend.OpenAL.Tests' OpenALBackendTests
+// (AStartedDevicePullsFromTheMixer, StoppingAndStartingAgainIsLegal,
+// ADeviceCanBeDisposedWhileItIsPlaying), with a counting source in place of
+// Vixen's mixer, which is vixen-engine's.
+//
+// On a loopback device (ALC_SOFT_loopback) every one of them runs without a
+// sound card and without a thread: OpenAL mixes into the test's buffer when
+// asked, so what it played is compared with what the source rendered,
+// sample by sample. On the default device they skip without a card, and
+// what they play is silence: nothing is waited for, as start fills and
+// queues every buffer before it returns, and what OpenAL reports is read.
+
+import Sable.Testing
+import Platform.Audio
+import Platform.Audio.OpenAL
+import Platform.Audio.OpenAL.Testing
+
+// A ramp: what was rendered says in what order. Silent where asked to be,
+// for a real speaker.
+final class Ramp: AudioRenderSource {
+    let silent: Bool
+    var next: Int = 0
+    var calls: Int = 0
+    var preparedFormat: AudioFormat? = none
+    var preparedFrames: Int = 0
+
+    init(silent: Bool = false) {
+        self.silent = silent
+    }
+
+    static fn sample(_ index: Int) -> F32 {
+        return F32(index % 200 - 100) / 400
+    }
+
+    fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        preparedFormat = format
+        preparedFrames = maxFrames
+    }
+
+    fn render(_ destination: inout F32[:], frameCount: Int) {
+        calls += 1
+        for i in 0..<destination.count {
+            destination[i] = silent ? 0 : Ramp.sample(next)
+            next += 1
+        }
+    }
+}
+
+fn loopback(channels: Int = 2, bufferFrames: Int = 64, bufferCount: Int = 4) throws -> OpenALDevice {
+    let backend = try OpenALRequirement.backend()
+    try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
+    return try backend.openLoopbackDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 48000, channels: channels), bufferFrames: bufferFrames, bufferCount: bufferCount))
+}
+
+fn speakers() throws -> OpenALDevice {
+    let backend = try OpenALRequirement.backend()
+    guard let device = try? backend.openOpenALDevice(AudioDeviceOptions(bufferFrames: 256)) else {
+        try skip("OpenAL loaded but no output device would open: there is no sound card here")
+    }
+
+    return device
+}
+
+@test
+fn aLoopbackDeviceIsWhatWasAskedFor() throws {
+    let device = try loopback(channels: 1, bufferFrames: 128, bufferCount: 3)
+    expect(device.isLoopback)
+    expect(device.format == .mono48k)
+    expect(device.bufferFrames == 128)
+    expect(device.bufferCount == 3)
+    expect(device.info.name == "Loopback")
+    expect(!device.isRunning)
+    expect(device.underruns == 0)
+    device.dispose()
+}
+
+@test
+fn floatsGoAcrossAsTheyAreOnOpenALSoft() throws {
+    let device = try loopback()
+    expect(device.isFloatOutput)
+    device.dispose()
+}
+
+@test
+fn twoBuffersAtTheLeast() throws {
+    let device = try loopback(bufferCount: 1)
+    expect(device.bufferCount == 2)
+    device.dispose()
+}
+
+@test
+fn startingPreparesTheSourceAndQueuesEveryBuffer() throws {
+    let device = try loopback(bufferFrames: 64, bufferCount: 4)
+    let source = Ramp()
+    try device.start(source)
+    expect(device.isRunning)
+    expect(source.preparedFormat == .stereo48k)
+    expect(source.preparedFrames == 64)
+    // Every buffer filled and queued before start returned.
+    expect(source.calls == 4)
+    expect(device.renderedFrames == 256)
+    device.dispose()
+}
+
+// The whole of the playback path, OpenAL's mixer included: what it plays is
+// what the source rendered, sample for sample, with every effect off.
+@test(arguments: [1, 2])
+fn whatOpenALPlaysIsWhatTheSourceRendered(_ channels: Int) throws {
+    let device = try loopback(channels: channels, bufferFrames: 64)
+    try device.start(Ramp())
+    var heard = F32[>..](repeating: 0, count: 64 * 10 * channels)
+    expect(device.renderLoopback(&heard) == 640)
+    var differs = 0
+    for i in 0..<heard.count {
+        if heard[i] != Ramp.sample(i) {
+            differs += 1
+        }
+    }
+
+    expect(differs == 0, "\(differs) of \(heard.count) samples were not what the source rendered")
+    expect(device.underruns == 0)
+    device.dispose()
+}
+
+// The queue is refilled as it is played, so a long render never runs dry.
+@test
+fn renderingLongerThanTheQueueRefillsIt() throws {
+    let device = try loopback(channels: 1, bufferFrames: 32, bufferCount: 2)
+    let source = Ramp()
+    try device.start(source)
+    var heard = F32[>..](repeating: 0, count: 32 * 50)
+    expect(device.renderLoopback(&heard) == 32 * 50)
+    expect(heard[32 * 50 - 1] == Ramp.sample(32 * 50 - 1))
+    expect(source.calls >= 50)
+    expect(device.underruns == 0)
+    device.dispose()
+}
+
+@test
+fn aStoppedLoopbackRendersNothing() throws {
+    let device = try loopback()
+    var heard = F32[>..](repeating: 7, count: 8)
+    expect(device.renderLoopback(&heard) == 0)
+    expect(heard[0] == 7)
+    device.dispose()
+}
+
+@test
+fn startingTwiceIsRefused() throws {
+    let device = try loopback()
+    try device.start(Ramp())
+    let error = expectThrows(AudioError.self) { try device.start(Ramp()) }
+    expect(error == AudioError.Refused("The device is already running."))
+    device.dispose()
+}
+
+// Stop empties the queue, so a second start plays the new source's frames
+// and not the rest of the first run's. (OpenAL Soft smooths the first few
+// samples after a source restarts, so that it does not click; the frames
+// after that are the source's exactly.)
+@test
+fn stoppingAndStartingAgainIsLegal() throws {
+    let device = try loopback(channels: 1, bufferFrames: 16)
+    try device.start(Ramp())
+    var heard = F32[>..](repeating: 0, count: 40)
+    device.renderLoopback(&heard)
+    device.stop()
+    device.stop()
+    expect(!device.isRunning)
+    let again = Ramp()
+    try device.start(again)
+    expect(device.isRunning)
+    expect(device.renderLoopback(&heard) == 40)
+    for i in 32..<40 {
+        expect(heard[i] == Ramp.sample(i))
+    }
+
+    expect(again.calls >= 3)
+    device.dispose()
+}
+
+@test
+fn aDisposedDeviceWillNotStart() throws {
+    let device = try loopback()
+    device.dispose()
+    device.dispose()
+    _ = expectThrows(AudioError.self) { try device.start(Ramp()) }
+}
+
+@test
+fn twoDevicesAtOnceDoNotShareAContext() throws {
+    let first = try loopback(channels: 1, bufferFrames: 16)
+    let second = try loopback(channels: 1, bufferFrames: 16)
+    try first.start(Ramp())
+    try second.start(Ramp())
+    var a = F32[>..](repeating: 0, count: 48)
+    var b = F32[>..](repeating: 0, count: 48)
+    first.renderLoopback(&a)
+    second.renderLoopback(&b)
+    expect(a == b)
+    expect(a[47] == Ramp.sample(47))
+    first.dispose()
+    second.dispose()
+}
+
+// On the sound card: the source is pulled (start fills every buffer before
+// it returns), the thread runs, and stop joins it. Silence is played.
+@test
+fn aStartedDevicePullsFromTheSource() throws {
+    let device = try speakers()
+    let source = Ramp(silent: true)
+    try device.start(source)
+    expect(device.isRunning)
+    expect(!device.isLoopback)
+    expect(source.calls >= device.bufferCount)
+    expect(device.renderedFrames >= device.bufferCount * device.bufferFrames)
+    var heard = F32[>..](repeating: 7, count: 4)
+    expect(device.renderLoopback(&heard) == 0)
+    device.dispose()
+}
+
+@test
+fn stoppingAndStartingTheSpeakersAgainIsLegal() throws {
+    let device = try speakers()
+    try device.start(Ramp(silent: true))
+    device.stop()
+    expect(!device.isRunning)
+    try device.start(Ramp(silent: true))
+    expect(device.isRunning)
+    device.dispose()
+}
+
+// The join in stop is what makes this safe: disposing native handles while
+// a thread is still calling into them is the classic way a backend crashes
+// on exit.
+@test
+fn aDeviceCanBeDisposedWhileItIsPlaying() throws {
+    let device = try speakers()
+    try device.start(Ramp(silent: true))
+    device.dispose()
+    expect(!device.isRunning)
+}
+
+// OpenAL Soft renders at 8 kHz and above; asked for less, the loopback
+// device is refused and closed, rather than opened at a rate it is not.
+@test
+fn aLoopbackFormatOpenALCannotRenderIsRefused() throws {
+    let backend = try OpenALRequirement.backend()
+    try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
+    let error = expectThrows(AudioError.self) { _ = try backend.openLoopbackDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 100, channels: 2))) }
+    expect(error == AudioError.Unavailable("The loopback device cannot render 100 Hz × 2 ch as floats."))
+}
