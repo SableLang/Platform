@@ -13,7 +13,9 @@ import Sable.Time
 /// counter, not about how long the test took.
 ///
 /// Paced, a thread of its own renders a block whenever a block's worth of
-/// time has passed since `start`, as a sound card would ask.
+/// time has passed, as a sound card would ask: it tells `pace` how long it
+/// has been since it last asked, never the total since `start`, so a server
+/// that moves its mixer with it runs for as long as it is left to.
 ///
 /// ```sable
 /// class Ramp: AudioRenderSource {
@@ -41,7 +43,7 @@ public final class NullAudioDevice: AudioDevice {
     var source: (any AudioRenderSource)? = none
     var scratch: F32[>..] = []
     var clock: JoinHandle<(), Never>? = none
-    var paceRendered: Int = 0
+    var owed: Int = 0
     var disposed: Bool = false
 
     init(info: AudioDeviceInfo, format: AudioFormat, bufferFrames: Int, paced: Bool) {
@@ -86,7 +88,7 @@ public final class NullAudioDevice: AudioDevice {
         self.source = source
         source.prepare(format, maxFrames: bufferFrames)
         scratch = F32[>..](repeating: 0, count: bufferFrames * format.channels)
-        paceRendered = 0
+        owed = 0
         running.store(true)
         if paced {
             // The thread renders on this device, which is not Sendable: it
@@ -156,16 +158,51 @@ public final class NullAudioDevice: AudioDevice {
         }
     }
 
-    /// Renders every whole block due by `elapsed` since `start` that has not
-    /// been rendered yet, and says how many blocks that was: what the paced
-    /// thread does each time it wakes, and what a test calls in its place.
+    /// Renders every whole block that `elapsed` more time has made due, and
+    /// says how many blocks that was: what the paced thread does each time
+    /// it wakes, with the time since it last did, and what a test calls in
+    /// its place. What is left of a block is kept for the next call.
+    ///
+    /// A device more than a second behind, as one in a process that was
+    /// stopped is, drops what it owes beyond that second, as a sound card
+    /// does rather than playing hours late: catching up is a second's worth
+    /// of blocks, however long the gap.
+    ///
+    /// ```sable
+    /// class Silence: AudioRenderSource {
+    ///     fn prepare(_ format: AudioFormat, maxFrames: Int) { }
+    ///     fn render(_ destination: inout F32[:], frameCount: Int) { }
+    /// }
+    ///
+    /// let device = NullAudioBackend().openNullDevice(AudioDeviceOptions(format: .stereo48k, bufferFrames: 480))
+    /// try! device.start(Silence())
+    /// assert(device.pace(elapsed: Duration.milliseconds(25)) == 2)
+    /// assert(device.pace(elapsed: Duration.milliseconds(5)) == 1)
+    /// device.dispose()
+    /// ```
     @discardable
     public fn pace(elapsed: Duration) -> Int {
-        let due = format.framesFor(elapsed)
+        if !running.load() {
+            return 0
+        }
+
+        // Owed time is kept as frames times a billion (frame-nanoseconds),
+        // which is exact at any rate, and is never more than a second's
+        // frames, or one block, so the products below stay small.
+        let perSecond = 1_000_000_000
+        let block = bufferFrames * perSecond
+        let most = format.sampleRate.max(other: bufferFrames) * perSecond
+        let nanoseconds = elapsed.totalNanoseconds
+        if nanoseconds >= perSecond {
+            owed = most
+        } else if nanoseconds > 0 {
+            owed = (owed + nanoseconds * format.sampleRate).min(other: most)
+        }
+
         var blocks = 0
-        while due - paceRendered >= bufferFrames && running.load() {
+        while owed >= block && running.load() {
             render(&scratch)
-            paceRendered += bufferFrames
+            owed -= block
             blocks += 1
         }
 
@@ -173,11 +210,15 @@ public final class NullAudioDevice: AudioDevice {
     }
 
     // The paced device's thread: wakes several times a block (a millisecond
-    // is a fifth of 480 frames at 48 kHz) and renders what is due.
+    // is a fifth of 480 frames at 48 kHz) and renders what the time since it
+    // last woke has made due.
     fn paceLoop() {
-        let started = Instant.now()
+        var last = Instant.now()
         while running.load() {
-            if pace(elapsed: Instant.now() - started) == 0 {
+            let now = Instant.now()
+            let blocks = pace(elapsed: now - last)
+            last = now
+            if blocks == 0 {
                 Thread.sleep(Duration.milliseconds(1))
             }
         }
