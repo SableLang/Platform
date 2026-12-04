@@ -5,7 +5,12 @@ module VulkanDeviceTests
 // survives a round trip through the GPU, misuse is refused, frames run,
 // lists record on many threads, a cleared pass is the clear colour on both
 // render paths, descriptors are checked, memory is suballocated and given
-// back, and the deny-list is heeded; and a device is made for an XR runtime,
+// back, and the deny-list is heeded; work submitted before the first frame
+// and between frames is waited for before its pool is reset, threads submit
+// at once, destroyed descriptor sets go back to their pool, a sampled view
+// of a depth-stencil texture is of depth, a format the device cannot make
+// is refused, and a device or resource refused part way lets go of what it
+// made; and a device is made for an XR runtime,
 // with what it asks for, on the physical device it names (against a runtime
 // of the test's own: the real one is examples/xr-vulkan, on Monado). Every
 // device runs under the validation layer, which fails the test if it says
@@ -224,6 +229,214 @@ fn submittingAnUnfinishedListTraps() throws {
         list.finish()
         device.endFrame()
         device.waitIdle()
+    }
+}
+
+// Copies a staging buffer into a device-local one, outside any frame, and
+// destroys the staging buffer at once: the interface's own example.
+fn upload(_ device: VulkanDevice, _ name: String) throws -> (BufferHandle, U64) {
+    let staging = try device.createBuffer(BufferDescription(size: 256, usage: .CopySource, access: .HostUpload, name: "\(name) staging"))
+    let local = try device.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, name: name))
+    try device.write(staging, offset: 0, [1, 2, 3, 4])
+    let list = device.beginCommandList(.Transfer, name: "\(name) upload")
+    list.copyBuffer(staging, sourceOffset: 0, to: local, destinationOffset: 0, size: 256)
+    list.finish()
+    device.transferQueue.submit([list])
+    let serial = device.submittedSerial
+    device.destroy(staging)
+    return (local, serial)
+}
+
+@test(arguments: [1, 2, 3])
+fn workSubmittedBeforeTheFirstFrameIsWaitedForBeforeItsPoolIsReset(_ frames: Int) throws {
+    var options = VulkanDeviceOptions()
+    options.framesInFlight = frames
+    try VulkanTestDevice.run(options) { device in
+        let (local, serial) = try upload(device, "before the first frame")
+        expect(serial >= 1)
+        // Its pool and its staging buffer belong to the slot the first frame
+        // reuses, so that frame waits for the copy before resetting either.
+        device.beginFrame()
+        expect(device.completedSerial >= serial, "the first frame began with the upload (serial \(serial)) not known to be done (\(device.completedSerial))")
+        device.endFrame()
+        device.waitIdle()
+        device.destroy(local)
+    }
+}
+
+@test(arguments: [1, 2, 3])
+fn workSubmittedBetweenFramesIsWaitedForAsItsFramesWorkIs(_ frames: Int) throws {
+    var options = VulkanDeviceOptions()
+    options.framesInFlight = frames
+    try VulkanTestDevice.run(options) { device in
+        var serials: U64[>..] = []
+        var buffers: BufferHandle[>..] = []
+        for index in 0..<(frames * 3) {
+            device.beginFrame()
+            if index >= frames {
+                // The frame that uses the slot again waits for what was
+                // submitted after that slot's frame ended.
+                expect(device.completedSerial >= serials[index - frames], "frame \(index) began before work submitted between frames \(index - frames) and \(index - frames + 1) was done")
+            }
+
+            device.endFrame()
+            let (local, serial) = try upload(device, "between frames \(index)")
+            serials.append(serial)
+            buffers.append(local)
+        }
+
+        device.waitIdle()
+        expect(device.completedSerial == device.submittedSerial)
+        for buffer in buffers {
+            device.destroy(buffer)
+        }
+    }
+}
+
+@test
+fn submissionsFromManyThreadsAtOnceAreEachGivenASerial() throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: [.CopySource, .CopyDestination], name: "shared"))
+        device.beginFrame()
+        let before = device.submittedSerial
+        Thread.scope { scope in
+            for index in 0..<4 {
+                // Each thread records from a pool of its own and submits;
+                // the queue's lock keeps the submissions apart.
+                unsafe {
+                    _ = scope.spawn {
+                        for round in 0..<4 {
+                            let list = device.beginCommandList(.Graphics, name: "thread \(index) round \(round)")
+                            list.copyBuffer(buffer, sourceOffset: 0, to: buffer, destinationOffset: 512, size: 256)
+                            list.finish()
+                            device.graphicsQueue.submit([list])
+                        }
+                    }
+                }
+            }
+        }
+
+        expect(device.submittedSerial == before + 16)
+        device.endFrame()
+        device.waitIdle()
+        expect(device.completedSerial == device.submittedSerial)
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn destroyedDescriptorSetsGoBackToTheirPool() throws {
+    try VulkanTestDevice.run { device in
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)], name: "per draw"))
+        let uniform = try device.createBuffer(BufferDescription(size: 256, usage: .Uniform, access: .HostUpload, name: "uniforms"))
+        // 64 sets a frame for 20 frames, each destroyed in its frame: more
+        // than four pools' worth made, and never more than a pool alive.
+        for frame in 0..<20 {
+            device.beginFrame()
+            var sets: DescriptorSetHandle[>..] = []
+            for index in 0..<64 {
+                let made = try device.createDescriptorSet(layout, name: "frame \(frame) set \(index)")
+                try device.updateDescriptorSet(made, [DescriptorWrite.uniform(0, uniform)])
+                sets.append(made)
+            }
+
+            for made in sets {
+                device.destroy(made)
+            }
+
+            device.endFrame()
+        }
+
+        expect(device.descriptorPoolCount == 1, "1280 sets, never more than 192 alive, took \(device.descriptorPoolCount) pools")
+        device.waitIdle()
+        device.destroy(uniform)
+        device.destroy(layout)
+    }
+}
+
+@test(arguments: [PixelFormat.Depth24UNormStencil8, PixelFormat.Depth32FloatStencil8])
+fn aSampledViewOfADepthStencilTextureReadsDepth(_ format: PixelFormat) throws {
+    try VulkanTestDevice.run { device in
+        var made: TextureHandle? = none
+        var reason = ""
+        do {
+            made = try device.createTexture(TextureDescription(format: format, width: 8, height: 8, usage: [.DepthStencilTarget, .Sampled], name: "shadow map"))
+        } catch {
+            reason = error.message
+        }
+
+        try skip(if: made == none, "this device cannot make \(format): \(reason)")
+        let depth = made!
+        let view = try device.createTextureView(depth)
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "shadow"))
+        let descriptors = try device.createDescriptorSet(layout, name: "shadow set")
+        // The layer refuses a sampled descriptor of both aspects; the view
+        // is still both, as an attachment needs.
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, view)])
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "attach")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite)]))
+        list.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: view, stencilLoad: .Clear, stencilStore: .Store), name: "both aspects"))
+        list.endRenderPass()
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        device.destroy(descriptors)
+        device.destroy(layout)
+        device.destroy(view)
+        device.destroy(depth)
+    }
+}
+
+@test
+fn aFormatTheDeviceCannotMakeIsRefusedBeforeVulkanIsAsked() throws {
+    try VulkanTestDevice.run { device in
+        // No device makes a depth attachment of a colour format: an answer,
+        // not an error of the layer's.
+        let refused = refusal {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .DepthStencilTarget, name: "colour depth"))
+        }
+
+        expect(refused.contains("cannot make"), refused)
+    }
+}
+
+// The refusal a device made with `refusedCall` gives, or empty.
+fn refusalOfADeviceRefusing(_ call: String) throws -> String {
+    // A driver, not only a loader: a refusal for want of one is not this test's.
+    try VulkanRequirement.instance().dispose()
+    var options = VulkanDeviceOptions()
+    options.refusedCall = call
+    return refusal { _ = try VulkanDevice.create(options) }
+}
+
+@test(arguments: ["vkCreateSemaphore", "vkCreatePipelineCache"])
+fn aDeviceRefusedPartWayLetsGoOfAllItMade(_ call: String) throws {
+    let refused = try refusalOfADeviceRefusing(call)
+    expect(refused.hasPrefix("\(call) failed with VK_ERROR_INITIALIZATION_FAILED."), refused)
+    // What the layer said as the device was let go is added to the refusal:
+    // a semaphore, a fence or the device left behind would be named here.
+    expect(!refused.contains("validation layer"), refused)
+}
+
+@test(arguments: [false, true])
+fn aBufferOrTextureWhoseMemoryCannotBeBoundIsLetGo(_ texture: Bool) throws {
+    var options = VulkanDeviceOptions()
+    options.refusedCall = texture ? "vkBindImageMemory" : "vkBindBufferMemory"
+    try VulkanTestDevice.run(options) { device in
+        let blocks = device.allocator.liveBlockCount
+        let refused = refusal {
+            if texture {
+                _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .Sampled, name: "unbound"))
+            } else {
+                _ = try device.createBuffer(BufferDescription(size: 1024, usage: .Storage, name: "unbound"))
+            }
+        }
+
+        expect(refused.hasPrefix("\(options.refusedCall!) failed"), refused)
+        expect(device.liveResourceCount == 0)
+        expect(device.allocator.usedBytes == 0 && device.allocator.liveBlockCount == blocks)
     }
 }
 

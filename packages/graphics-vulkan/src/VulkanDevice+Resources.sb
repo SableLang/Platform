@@ -44,8 +44,20 @@ extension VulkanDevice {
             throw error
         }
 
-        unsafe {
-            try check(api.vkBindBufferMemory(handle, buffer, memory.memory, U64(memory.offset)), "vkBindBufferMemory")
+        var bound = VkResult.VK_ERROR_INITIALIZATION_FAILED
+        if !refuses("vkBindBufferMemory") {
+            unsafe {
+                bound = api.vkBindBufferMemory(handle, buffer, memory.memory, U64(memory.offset))
+            }
+        }
+
+        if bound != .VK_SUCCESS {
+            unsafe {
+                api.vkDestroyBuffer(handle, buffer, RawPtr<VkAllocationCallbacks>.null)
+            }
+
+            allocator.free(memory)
+            try check(bound, "vkBindBufferMemory")
         }
 
         name(.VK_OBJECT_TYPE_BUFFER, U64(buffer.raw.address), description.name)
@@ -67,6 +79,16 @@ extension VulkanDevice {
 
         let shared = familiesToShare(description.sharing)
         let arena = CArena()
+        var supported = VkResult.VK_SUCCESS
+        unsafe {
+            supported = instance.api.vkGetPhysicalDeviceImageFormatProperties(vulkanAdapter.handle, format, VulkanEnums.imageType(description.dimension), .VK_IMAGE_TILING_OPTIMAL, VulkanEnums.toVulkan(description.usage),
+                description.dimension == .TextureCube ? [.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT] : [], arena.put(VkImageFormatProperties()))
+        }
+
+        if supported != .VK_SUCCESS {
+            throw .Unsupported("Texture '\(description.name)' is \(description.format) of a usage which '\(vulkanAdapter.name)' cannot make (\(supported.name)). Depth and stencil formats are the usual case: Apple's GPUs have no Depth24UNormStencil8.")
+        }
+
         let info = VkImageCreateInfo(flags: description.dimension == .TextureCube ? [.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT] : [], imageType: VulkanEnums.imageType(description.dimension), format: format,
             extent: VkExtent3D(width: U32(description.width), height: U32(description.height), depth: U32(description.depth)), mipLevels: U32(description.effectiveMipLevels), arrayLayers: U32(description.arrayLayers),
             samples: VulkanFormats.sampleCount(description.sampleCount), tiling: .VK_IMAGE_TILING_OPTIMAL, usage: VulkanEnums.toVulkan(description.usage),
@@ -93,8 +115,20 @@ extension VulkanDevice {
             throw error
         }
 
-        unsafe {
-            try check(api.vkBindImageMemory(handle, image, memory.memory, U64(memory.offset)), "vkBindImageMemory")
+        var bound = VkResult.VK_ERROR_INITIALIZATION_FAILED
+        if !refuses("vkBindImageMemory") {
+            unsafe {
+                bound = api.vkBindImageMemory(handle, image, memory.memory, U64(memory.offset))
+            }
+        }
+
+        if bound != .VK_SUCCESS {
+            unsafe {
+                api.vkDestroyImage(handle, image, RawPtr<VkAllocationCallbacks>.null)
+            }
+
+            allocator.free(memory)
+            try check(bound, "vkBindImageMemory")
         }
 
         name(.VK_OBJECT_TYPE_IMAGE, U64(image.raw.address), description.name)
@@ -104,6 +138,11 @@ extension VulkanDevice {
 
     /// Makes a view of part of a texture: a format of `Undefined` is the
     /// texture's, a count of 0 the rest of its levels or layers.
+    ///
+    /// A view of a depth and stencil format covers both aspects, as an
+    /// attachment needs; where the texture may be sampled, the view is also
+    /// made of depth alone, and a sampled descriptor reads that, since a
+    /// sampled image is one aspect.
     public fn createTextureView(_ texture: TextureHandle, format: PixelFormat, baseMipLevel: Int, mipLevelCount: Int, baseArrayLayer: Int, arrayLayerCount: Int) throws(GraphicsError) -> TextureViewHandle {
         let owner = try resolve(texture)
         let description = owner.description
@@ -115,19 +154,39 @@ extension VulkanDevice {
         }
 
         let aspect = VulkanFormats.aspect(of: viewFormat)
-        let arena = CArena()
-        let info = VkImageViewCreateInfo(image: owner.handle, viewType: VulkanEnums.viewType(description.dimension, layers: layers), format: VulkanFormats.toVulkan(viewFormat),
-            subresourceRange: VkImageSubresourceRange(aspectMask: aspect, baseMipLevel: U32(baseMipLevel), levelCount: U32(levels), baseArrayLayer: U32(baseArrayLayer), layerCount: U32(layers)))
-        let written = arena.put(VkImageView.null)
-        var view = VkImageView.null
-        unsafe {
-            try check(api.vkCreateImageView(handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateImageView")
-            view = written.load()
+        let sampledAspect = VulkanFormats.singleAspect(of: viewFormat)
+        let range = VkImageSubresourceRange(aspectMask: aspect, baseMipLevel: U32(baseMipLevel), levelCount: U32(levels), baseArrayLayer: U32(baseArrayLayer), layerCount: U32(layers))
+        let view = try makeImageView(owner.handle, description, viewFormat, layers, range)
+        var sampled = view
+        if sampledAspect != aspect && description.usage.contains(.Sampled) {
+            var depthOnly = range
+            depthOnly.aspectMask = sampledAspect
+            do {
+                sampled = try makeImageView(owner.handle, description, viewFormat, layers, depthOnly)
+            } catch {
+                unsafe {
+                    api.vkDestroyImageView(handle, view, RawPtr<VkAllocationCallbacks>.null)
+                }
+
+                throw error
+            }
+
+            name(.VK_OBJECT_TYPE_IMAGE_VIEW, U64(sampled.raw.address), "\(description.name) sampled view")
         }
 
         name(.VK_OBJECT_TYPE_IMAGE_VIEW, U64(view.raw.address), "\(description.name) view")
-        let record = VulkanTextureView(handle: view, texture: texture, format: viewFormat, aspect: aspect, baseMipLevel: baseMipLevel, mipLevelCount: levels, baseArrayLayer: baseArrayLayer, arrayLayerCount: layers)
+        let record = VulkanTextureView(handle: view, sampledHandle: sampled, texture: texture, format: viewFormat, aspect: aspect, baseMipLevel: baseMipLevel, mipLevelCount: levels, baseArrayLayer: baseArrayLayer, arrayLayerCount: layers)
         return state.withLock { TextureViewHandle($0.views.insert(record)) }
+    }
+
+    fn makeImageView(_ image: VkImage, _ description: TextureDescription, _ format: PixelFormat, _ layers: Int, _ range: VkImageSubresourceRange) throws(GraphicsError) -> VkImageView {
+        let arena = CArena()
+        let info = VkImageViewCreateInfo(image: image, viewType: VulkanEnums.viewType(description.dimension, layers: layers), format: VulkanFormats.toVulkan(format), subresourceRange: range)
+        let written = arena.put(VkImageView.null)
+        unsafe {
+            try check(api.vkCreateImageView(handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateImageView")
+            return written.load()
+        }
     }
 
     /// Makes a sampler. Anisotropy is clamped to what the device has, and
@@ -293,6 +352,9 @@ extension VulkanDevice {
     public fn destroy(_ handle: TextureViewHandle) {
         if let view = state.withLock({ $0.views.remove(handle.slot(of: VulkanTextureView.self)) }) {
             retire(.View(view.handle))
+            if view.sampledHandle != view.handle {
+                retire(.View(view.sampledHandle))
+            }
         }
     }
 
