@@ -268,6 +268,7 @@ function modifiersOf(event) {
  */
 export function createCanvas(selector) {
     let element;
+    const created = !selector;
 
     if (selector) {
         element = document.querySelector(selector);
@@ -286,10 +287,19 @@ export function createCanvas(selector) {
     const handle = state.nextCanvas++;
     element.setAttribute("data-platform-canvas", String(handle));
 
+    // What an adopted canvas had before it was adopted, for destroyCanvas to put back: the page
+    // keeps its element, and should get it back as it was.
+    const restore = {
+        tabIndex: !element.hasAttribute("tabindex"),
+        touchAction: element.style.touchAction ?? "",
+        width: null,
+        height: null
+    };
+
     // Focusable, or it never sees a key event. -1 keeps it out of the tab order, which is what a
     // full-page canvas wants and what a canvas embedded in a document does not — an application
     // that wants it tabbable sets tabIndex itself afterwards.
-    if (!element.hasAttribute("tabindex")) {
+    if (restore.tabIndex) {
         element.tabIndex = -1;
     }
 
@@ -297,11 +307,18 @@ export function createCanvas(selector) {
     // and swallow the sequence halfway through, which shows up as a drag that stops moving.
     element.style.touchAction = "none";
 
+    if (!created) {
+        pinIntrinsicSize(element, restore);
+    }
+
     const canvas = {
         handle,
         element,
+        created,
+        restore,
         listeners: [],
         observer: null,
+        scaleWatch: null,
         pointers: new Map(),
         lastPointer: null,
         clientSize: [0, 0],
@@ -318,6 +335,12 @@ export function createCanvas(selector) {
     return handle;
 }
 
+/**
+ * Forgets a canvas and undoes what createCanvas did to the page: a canvas it made is removed from
+ * the body, or the next one made would be pushed off screen by a 100%-high corpse; an adopted one
+ * gets back its tabindex, touch-action and size. The text input and the pointer lock it held are
+ * let go.
+ */
 export function destroyCanvas(handle) {
     const canvas = state.canvases.get(handle);
 
@@ -325,13 +348,87 @@ export function destroyCanvas(handle) {
         return;
     }
 
+    if (state.textInputCanvas === handle) {
+        // Forgotten before the blur, so the field's own blur listener does not report a focus
+        // change for a window that is gone.
+        state.textInputCanvas = 0;
+        state.composing = false;
+
+        if (state.textInput) {
+            state.textInput.blur();
+            state.textInput.value = "";
+        }
+    }
+
+    if (state.pointerLockCanvas === handle) {
+        exitPointerLock();
+    }
+
     for (const [target, type, listener] of canvas.listeners) {
         target.removeEventListener(type, listener);
     }
 
     canvas.observer?.disconnect();
-    canvas.element.removeAttribute("data-platform-canvas");
+
+    if (canvas.scaleWatch) {
+        canvas.scaleWatch.query.removeEventListener("change", canvas.scaleWatch.listener);
+        canvas.scaleWatch = null;
+    }
+
+    const element = canvas.element;
+    element.removeAttribute("data-platform-canvas");
     state.canvases.delete(handle);
+
+    if (canvas.created) {
+        element.remove?.();
+        return;
+    }
+
+    if (canvas.restore.tabIndex) {
+        element.removeAttribute("tabindex");
+    }
+
+    element.style.touchAction = canvas.restore.touchAction;
+
+    if (canvas.restore.width !== null) {
+        element.style.width = canvas.restore.width;
+    }
+
+    if (canvas.restore.height !== null) {
+        element.style.height = canvas.restore.height;
+    }
+}
+
+/**
+ * Pins an adopted canvas's layout size where nothing but its own width and height attributes set
+ * it. measure() writes the attributes (the backing store, at devicePixelRatio), and a canvas with
+ * no CSS size is laid out at its attributes in CSS pixels, so without the pin each measure would
+ * see the box it just grew and, at a ratio of 2, double it every round without end.
+ *
+ * Which axes follow the attributes is asked of the layout rather than guessed from style sheets:
+ * the attributes are doubled for one read. Both are doubled, which keeps their aspect, so an axis
+ * that follows the other through the aspect ratio (width: 100%, height: auto) is not pinned. The
+ * read clears the canvas, which the measure after adoption does anyway.
+ */
+function pinIntrinsicSize(element, restore) {
+    const before = element.getBoundingClientRect();
+    const width = element.width;
+    const height = element.height;
+    element.width = Math.max(1, width) * 2;
+    element.height = Math.max(1, height) * 2;
+    const after = element.getBoundingClientRect();
+    element.width = width;
+    element.height = height;
+
+    if (after.width !== before.width) {
+        restore.width = element.style.width ?? "";
+        element.style.width = `${before.width}px`;
+    }
+
+    if (after.height !== before.height) {
+        restore.height = element.style.height ?? "";
+        element.style.height = `${before.height}px`;
+    }
 }
 
 function on(canvas, target, type, listener, options) {
@@ -433,9 +530,12 @@ export function focus(handle) {
     state.canvases.get(handle)?.element.focus();
 }
 
+/** The canvas has the focus, or its text input, the platform's own hidden field, does. */
 export function isFocused(handle) {
     const canvas = state.canvases.get(handle);
-    return !!canvas && document.activeElement === canvas.element;
+    return !!canvas
+        && (document.activeElement === canvas.element
+            || (state.textInputCanvas === handle && !!state.textInput && document.activeElement === state.textInput));
 }
 
 export function setTitle(title) {
@@ -529,19 +629,23 @@ function attach(canvas) {
     // ── Pointer: mouse, pen and touch through one interface ──────────────────────────────────
     //
     // Touches are *also* delivered as pointer events, so a single set of listeners would report a
-    // finger twice — once as a pointer and once as a touch. Non-mouse pointers are ignored here
-    // and handled by the touch listeners below, which is the pair that carries pressure and a
-    // stable identifier.
+    // finger twice — once as a pointer and once as a touch. Touch pointers are ignored here and
+    // handled by the touch listeners below, which is the pair that carries pressure and a stable
+    // identifier. A pen is a mouse: a desktop browser sends no touch events for one, so a pen left
+    // to the touch listeners would arrive as nothing.
 
     on(canvas, element, "pointerdown", event => {
-        if (event.pointerType !== "mouse") {
+        if (event.pointerType === "touch") {
             return;
         }
 
         // Capture, so a drag that leaves the canvas still delivers its release. Without it a
         // button pressed inside and released outside stays down forever.
         element.setPointerCapture?.(event.pointerId);
-        element.focus?.({ preventScroll: true });
+
+        if (!holdsTextInput(canvas)) {
+            element.focus?.({ preventScroll: true });
+        }
 
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
@@ -551,7 +655,7 @@ function attach(canvas) {
     });
 
     on(canvas, element, "pointerup", event => {
-        if (event.pointerType !== "mouse") {
+        if (event.pointerType === "touch") {
             return;
         }
 
@@ -564,7 +668,7 @@ function attach(canvas) {
     });
 
     on(canvas, element, "pointermove", event => {
-        if (event.pointerType !== "mouse") {
+        if (event.pointerType === "touch") {
             return;
         }
 
@@ -585,13 +689,13 @@ function attach(canvas) {
     });
 
     on(canvas, element, "pointerenter", event => {
-        if (event.pointerType === "mouse") {
+        if (event.pointerType !== "touch") {
             push(Kind.windowMouseEntered, canvas.handle, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         }
     });
 
     on(canvas, element, "pointerleave", event => {
-        if (event.pointerType === "mouse") {
+        if (event.pointerType !== "touch") {
             canvas.lastPointer = null;
             push(Kind.windowMouseLeft, canvas.handle, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         }
@@ -601,6 +705,16 @@ function attach(canvas) {
     // that a right-click is a right-click; an application that wants the menu removes the canvas's
     // handler itself.
     on(canvas, element, "contextmenu", event => event.preventDefault());
+
+    // A press on a focusable element moves the focus to it as mousedown's default action, which
+    // pointerdown's preventDefault does not cancel. While the canvas's text input is open that
+    // would take the focus from the field, break the composition, and have the field reopened
+    // the next frame: so the press is kept from moving it.
+    on(canvas, element, "mousedown", event => {
+        if (holdsTextInput(canvas)) {
+            event.preventDefault();
+        }
+    });
 
     // ── Wheel ────────────────────────────────────────────────────────────────────────────────
 
@@ -639,6 +753,11 @@ function attach(canvas) {
         const rect = element.getBoundingClientRect();
 
         for (const point of event.changedTouches) {
+            // An Apple Pencil comes as a touch too on iPadOS, and as the pen pointer above.
+            if (point.touchType === "stylus") {
+                continue;
+            }
+
             push(kind, canvas.handle, event.timeStamp, state.modifiers,
                 point.clientX - rect.left, point.clientY - rect.top,
                 0, 0, point.force || 1, 0, point.identifier);
@@ -648,7 +767,10 @@ function attach(canvas) {
     };
 
     on(canvas, element, "touchstart", event => {
-        element.focus?.({ preventScroll: true });
+        if (!holdsTextInput(canvas)) {
+            element.focus?.({ preventScroll: true });
+        }
+
         touch(Kind.touchDown, event);
     }, { passive: false });
 
@@ -681,15 +803,26 @@ function attach(canvas) {
 
     // ── Focus ────────────────────────────────────────────────────────────────────────────────
 
-    on(canvas, element, "focus", () =>
-        push(Kind.windowFocusGained, canvas.handle, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
+    //
+    // The focus moving between the canvas and the platform's own hidden text field is not the
+    // window's: the field is the canvas's IME, and a chat box opening is not the game losing the
+    // focus. relatedTarget says where the focus came from or went to; the field's own listeners
+    // (ensureTextInput) report the focus leaving or reaching the page while the field holds it.
 
-    on(canvas, element, "blur", () => {
-        // The modifier latch is cleared here on purpose. A user who alt-tabs away releases alt
-        // somewhere the page never hears about, and a latch that kept it set would leave every
-        // subsequent click looking alt-held.
-        state.modifiers = 0;
-        push(Kind.windowFocusLost, canvas.handle, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+    on(canvas, element, "focus", event => {
+        if (isTextInputField(event.relatedTarget)) {
+            return;
+        }
+
+        push(Kind.windowFocusGained, canvas.handle, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    });
+
+    on(canvas, element, "blur", event => {
+        if (isTextInputField(event.relatedTarget)) {
+            return;
+        }
+
+        focusLost(canvas.handle);
     });
 
     // ── Drag and drop ────────────────────────────────────────────────────────────────────────
@@ -754,6 +887,7 @@ function watchScale(canvas) {
 
     const listener = () => {
         query.removeEventListener("change", listener);
+        canvas.scaleWatch = null;
 
         if (state.canvases.has(canvas.handle)) {
             measure(canvas, false);
@@ -762,6 +896,27 @@ function watchScale(canvas) {
     };
 
     query.addEventListener("change", listener);
+
+    // Kept, for destroyCanvas to take off: the query would outlive the canvas otherwise.
+    canvas.scaleWatch = { query, listener };
+}
+
+/** Whether an element is the platform's own hidden text field. */
+function isTextInputField(element) {
+    return !!element && element === state.textInput;
+}
+
+/** Whether a canvas's text input is open and holds the focus. */
+function holdsTextInput(canvas) {
+    return state.textInputCanvas === canvas.handle && isTextInputField(document.activeElement);
+}
+
+function focusLost(handle) {
+    // The modifier latch is cleared here on purpose. A user who alt-tabs away releases alt
+    // somewhere the page never hears about, and a latch that kept it set would leave every
+    // subsequent click looking alt-held.
+    state.modifiers = 0;
+    push(Kind.windowFocusLost, handle, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
 function shouldSuppress(event) {
@@ -1091,6 +1246,23 @@ function ensureTextInput() {
             0, 0, 0, 0, 0, keyOf(event), 0);
     });
 
+    // While the field holds the focus it is the window's: the focus leaving it for anywhere but its
+    // canvas (another tab, the address bar, another element) is the window losing the focus, and
+    // coming back from there is the window gaining it.
+    const fromOrToItsCanvas = target => !!target && target === state.canvases.get(state.textInputCanvas)?.element;
+
+    input.addEventListener("blur", event => {
+        if (state.canvases.has(state.textInputCanvas) && !fromOrToItsCanvas(event.relatedTarget)) {
+            focusLost(state.textInputCanvas);
+        }
+    });
+
+    input.addEventListener("focus", event => {
+        if (state.canvases.has(state.textInputCanvas) && !fromOrToItsCanvas(event.relatedTarget)) {
+            push(Kind.windowFocusGained, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        }
+    });
+
     document.body.appendChild(input);
     state.textInput = input;
     return input;
@@ -1110,16 +1282,27 @@ export function activateTextInput(handle) {
     return true;
 }
 
+/**
+ * Closes the text input and gives the focus back to its canvas, straight from the field, so that
+ * the move is one the canvas's focus listener knows as its own and not a window focus change.
+ */
 export function deactivateTextInput() {
     state.composing = false;
+    const canvas = state.canvases.get(state.textInputCanvas);
+    const input = state.textInput;
 
-    if (state.textInput) {
-        state.textInput.blur();
-        state.textInput.value = "";
+    if (input && document.activeElement === input) {
+        if (canvas) {
+            canvas.element.focus({ preventScroll: true });
+        } else {
+            input.blur();
+        }
     }
 
-    const canvas = state.canvases.get(state.textInputCanvas);
-    canvas?.element.focus({ preventScroll: true });
+    if (input) {
+        input.value = "";
+    }
+
     state.textInputCanvas = 0;
 }
 
