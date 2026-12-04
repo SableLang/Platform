@@ -69,7 +69,9 @@ the engine's input management (action maps, bindings, rebinding), which is
 the engine's own.
 
 Nothing here depends on Anbu except `platform-ui`, its window host, which
-translates the platform's events into `Anbu.Input`'s.
+translates the platform's events into `Anbu.Input`'s. It depends on no
+backend: `UiApplication.run` is given the platform it runs on, so a UI builds
+only the backend its program names.
 
 ## Building
 
