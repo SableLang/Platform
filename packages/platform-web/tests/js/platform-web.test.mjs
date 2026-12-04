@@ -392,16 +392,19 @@ equal(buffer[3], 1 << 8, "caps lock is a modifier bit");
 fire(canvasElement, "wheel", { deltaMode: 1, deltaX: 0, deltaY: -3, offsetX: 10, offsetY: 20, timeStamp: 1 });
 fire(canvasElement, "wheel", { deltaMode: 0, deltaX: 0, deltaY: -100, offsetX: 10, offsetY: 20, timeStamp: 2 });
 fire(canvasElement, "wheel", { deltaMode: 2, deltaX: 0, deltaY: -1, offsetX: 10, offsetY: 20, timeStamp: 3 });
+fire(canvasElement, "wheel", { deltaMode: 1, deltaX: 3, deltaY: 0, offsetX: 10, offsetY: 20, timeStamp: 4 });
 
 taken = platform.drainEvents(buffer);
 
-equal(taken, 3, "three wheel events");
+equal(taken, 4, "four wheel events");
 equal(buffer[0], Kind.mouseWheel, "a wheel event");
 near(buffer[7], 1, "three lines up is one notch, positive up (Firefox)");
 equal(buffer[9], 1, "…and lines are a notched wheel");
 near(buffer[RECORD + 7], 1, "a hundred pixels up is one notch (Chrome, trackpad)");
 equal(buffer[RECORD + 9], 0, "…and pixels are no evidence of notches");
 near(buffer[2 * RECORD + 7], 1, "one page up is one notch");
+near(buffer[3 * RECORD + 6], 1, "three lines right is one notch, positive right, as desktop's SDL gives it");
+near(buffer[3 * RECORD + 7], 0, "…and no vertical scroll");
 
 // ── Mouse: role, not side; offset, not a layout read ─────────────────────────────────────────
 
