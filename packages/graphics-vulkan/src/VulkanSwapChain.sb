@@ -2,6 +2,7 @@ module Platform.Graphics.Vulkan
 
 import Platform
 import Platform.Graphics
+import Platform.Native
 import Sable.Interop
 import Sable.Math.Geometry
 import Vulkan
@@ -17,13 +18,20 @@ import Vulkan
 /// the deepest format of a wide colour space the surface offers (half
 /// floats, then ten bits), and sRGB where there is none.
 ///
-/// Acquiring leaves a semaphore the next submission waits for, and each
-/// submission until the present signals one; presenting waits for the last,
-/// through a semaphore of the image's own, so that a present never waits on
-/// a semaphore a later acquire may signal again.
+/// Acquiring leaves a semaphore the next graphics submission waits for, and
+/// each graphics submission until the present signals one, which the next
+/// waits for in turn; presenting waits for the last (or for the acquire,
+/// where nothing was submitted), through a semaphore of the image's own, so
+/// that a present never waits on a semaphore a later acquire may signal
+/// again. Other queues stay out of the chain.
+///
+/// A surface of no size (a minimised window) has no swapchain: `resize` to
+/// it makes none, and `acquireNextImage` says `.OutOfDate` until a resize to
+/// a size again.
 ///
 /// A surface other than the device's is made for the swapchain, and its
-/// device must be able to present to it.
+/// device must be able to present to it. The swapchain is disposed with its
+/// device if it was not before.
 ///
 /// ```sable
 /// var options = VulkanDeviceOptions()
@@ -49,6 +57,13 @@ public final class VulkanSwapChain: SwapChain {
     var acquireCursor: Int = 0
     var imageAcquired: Bool = false
     var disposed: Bool = false
+    var askedCount: Int = 0
+    var askedFormat: PixelFormat = .Undefined
+    var askedMode: PresentMode = .Fifo
+
+    /// Whether the surface had no size at the last resize, so that there is
+    /// no swapchain to acquire from until it has one.
+    public private(set) var isMinimised: Bool = false
 
     /// The images' format.
     public private(set) var format: PixelFormat = .Undefined
@@ -87,19 +102,33 @@ public final class VulkanSwapChain: SwapChain {
         let arena = CArena()
         let semaphoreOut = arena.put(VkSemaphore.null)
         var semaphores: VkSemaphore[>..] = []
-        for _ in 0..<(device.framesInFlight + 1) {
+        var result = VkResult.VK_SUCCESS
+        for _ in 0..<(device.framesInFlight + 1) where result == .VK_SUCCESS {
             unsafe {
-                try check(device.api.vkCreateSemaphore(device.handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, semaphoreOut), "vkCreateSemaphore")
-                semaphores.append(semaphoreOut.load())
+                result = device.api.vkCreateSemaphore(device.handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, semaphoreOut)
+                if result == .VK_SUCCESS {
+                    semaphores.append(semaphoreOut.load())
+                }
             }
         }
 
         acquired = semaphores
-        if !owned.raw.isNull {
-            try supported()
-        }
+        askedCount = description.imageCount
+        askedFormat = description.format
+        askedMode = description.presentMode
+        // A refusal past here lets go of all that was made: the semaphores,
+        // whatever of the swapchain was built, and the surface of its own.
+        do {
+            try check(result, "vkCreateSemaphore")
+            if !owned.raw.isNull {
+                try supported()
+            }
 
-        try build(description.size, description.format, description.presentMode, description.imageCount)
+            try build(description.size, description.format, description.presentMode, description.imageCount)
+        } catch {
+            release()
+            throw error
+        }
     }
 
     /// How many images it has.
@@ -109,8 +138,12 @@ public final class VulkanSwapChain: SwapChain {
     public var currentTexture: TextureHandle => imageAcquired && Int(currentImage) < images.count ? images[Int(currentImage)] : TextureHandle.null
 
     public fn acquireNextImage() -> (status: SwapChainStatus, view: TextureViewHandle) {
-        if disposed || handle.raw.isNull {
+        if disposed {
             return (status: .DeviceLost, view: TextureViewHandle.null)
+        }
+
+        if isMinimised || handle.raw.isNull {
+            return (status: .OutOfDate, view: TextureViewHandle.null)
         }
 
         let semaphore = acquired[acquireCursor]
@@ -137,8 +170,13 @@ public final class VulkanSwapChain: SwapChain {
     }
 
     public fn present() -> SwapChainStatus {
-        if disposed || handle.raw.isNull {
+        if disposed {
             return .DeviceLost
+        }
+
+        if handle.raw.isNull {
+            imageAcquired = false
+            return .OutOfDate
         }
 
         if !imageAcquired {
@@ -147,21 +185,24 @@ public final class VulkanSwapChain: SwapChain {
 
         imageAcquired = false
         let wait = presentable[Int(currentImage)]
-        let previous = device.takePresentWait()
-        let queue = device.queue(for: .Graphics).handle
-        let arena = CArena()
         // The hand-over: waits for the last submission (or the acquire) and
         // signals the image's own semaphore, which the present waits on.
-        let waits = previous.raw.isNull ? 0 : 1
-        let handover = VkSubmitInfo(waitSemaphoreCount: U32(waits), pWaitSemaphores: waits == 0 ? RawPtr<VkSemaphore>.null : arena.put(previous),
-            pWaitDstStageMask: waits == 0 ? RawPtr<VkPipelineStageFlags>.null : arena.put(VkPipelineStageFlags.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT), signalSemaphoreCount: 1, pSignalSemaphores: arena.put(wait))
-        unsafe {
-            require(device.api.vkQueueSubmit(queue, 1, arena.put(handover), VkFence.null), "vkQueueSubmit")
-            let info = VkPresentInfoKHR(waitSemaphoreCount: 1, pWaitSemaphores: arena.put(wait), swapchainCount: 1, pSwapchains: arena.put(handle), pImageIndices: arena.put(currentImage))
-            return VulkanSwapChain.status(of: device.api.vkQueuePresentKHR(queue, arena.put(info)))
+        device.handOver(signalling: wait)
+        let queue = device.queue(for: .Graphics)
+        let arena = CArena()
+        let info = arena.put(VkPresentInfoKHR(waitSemaphoreCount: 1, pWaitSemaphores: arena.put(wait), swapchainCount: 1, pSwapchains: arena.put(handle), pImageIndices: arena.put(currentImage)))
+        let result = queue.locked { () -> VkResult in
+            unsafe {
+                return device.api.vkQueuePresentKHR(queue.handle, info)
+            }
         }
+
+        return VulkanSwapChain.status(of: result)
     }
 
+    /// Makes the swapchain again at a size, where the surface has one; a
+    /// surface of no size (a minimised window) leaves it unmade, and
+    /// `acquireNextImage` says `.OutOfDate` until a resize finds a size.
     public fn resize(_ size: Int2) {
         if disposed {
             return
@@ -169,19 +210,32 @@ public final class VulkanSwapChain: SwapChain {
 
         device.waitIdle()
         do {
-            try build(size, format, presentMode, images.count)
+            try build(size, askedFormat, askedMode, askedCount)
         } catch {
             fatalError("The swapchain could not be made again at \(size): \(error.message)")
         }
     }
 
+    /// Lets go of the images, the swapchain and its surface. A second call,
+    /// or one after the device was disposed (which disposed of it), does
+    /// nothing.
     public fn dispose() {
         if disposed {
             return
         }
 
         disposed = true
+        if device.isDisposed {
+            return
+        }
+
         device.waitIdle()
+        release()
+    }
+
+    // Lets go of everything made for the swapchain: the images and the
+    // swapchain, the acquire semaphores, and the surface of its own.
+    fn release() {
         teardown()
         unsafe {
             for semaphore in acquired {
@@ -274,11 +328,17 @@ public final class VulkanSwapChain: SwapChain {
         return count
     }
 
-    /// The surface's own size where it has one; else the size asked for,
-    /// within its bounds.
+    /// The surface's own size where it has one (0×0 for a minimised window
+    /// on some systems); else the size asked for, within its bounds, and
+    /// 0×0 where a size of nothing was asked for: a window of no size, which
+    /// has no swapchain.
     public static fn chooseExtent(_ capabilities: VkSurfaceCapabilitiesKHR, _ size: Int2) -> VkExtent2D {
         if capabilities.currentExtent.width != U32.max {
             return capabilities.currentExtent
+        }
+
+        if size.x <= 0 || size.y <= 0 {
+            return VkExtent2D(width: 0, height: 0)
         }
 
         let width = U32(Int(size.x).max(other: 0)).clamped(to: capabilities.minImageExtent.width...capabilities.maxImageExtent.width.max(other: capabilities.minImageExtent.width))
@@ -314,6 +374,10 @@ public final class VulkanSwapChain: SwapChain {
         let arena = CArena()
         let answer = arena.put(U32(0))
         unsafe {
+            if device.refuses("vkGetPhysicalDeviceSurfaceSupportKHR") {
+                throw VulkanDevice.refusal("vkGetPhysicalDeviceSurfaceSupportKHR")
+            }
+
             try check(device.instance.api.vkGetPhysicalDeviceSurfaceSupportKHR(device.vulkanAdapter.handle, device.queue(for: .Graphics).family, surface, answer), "vkGetPhysicalDeviceSurfaceSupportKHR")
             if answer.load() == 0 {
                 throw .Unsupported("This device's graphics queue cannot present to that surface. It is on a display or a GPU the device was not made for, and presenting to it needs a device of its own.")
@@ -362,6 +426,15 @@ public final class VulkanSwapChain: SwapChain {
         let mode = VulkanSwapChain.choosePresentMode(modes, wantedMode)
         let extent = VulkanSwapChain.chooseExtent(capabilities, wantedSize)
         let imageCount = VulkanSwapChain.chooseImageCount(capabilities, wantedCount)
+        if extent.width == 0 || extent.height == 0 {
+            // A surface of no size: no swapchain until it has one.
+            teardown()
+            isMinimised = true
+            imageAcquired = false
+            return
+        }
+
+        isMinimised = false
         let sampled = capabilities.supportedUsageFlags.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) && samples(chosen.format)
         var imageUsage: VkImageUsageFlags = [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_DST_BIT]
         if sampled {
@@ -372,6 +445,10 @@ public final class VulkanSwapChain: SwapChain {
             imageUsage: imageUsage, imageSharingMode: .VK_SHARING_MODE_EXCLUSIVE, preTransform: capabilities.currentTransform, compositeAlpha: [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR],
             presentMode: mode, clipped: 1, oldSwapchain: handle)
         let swapchainOut = arena.put(VkSwapchainKHR.null)
+        if device.refuses("vkCreateSwapchainKHR") {
+            throw VulkanDevice.refusal("vkCreateSwapchainKHR")
+        }
+
         unsafe {
             try check(device.api.vkCreateSwapchainKHR(device.handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, swapchainOut), "vkCreateSwapchainKHR")
         }

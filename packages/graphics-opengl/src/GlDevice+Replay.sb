@@ -32,6 +32,7 @@ extension GlDevice {
                 case .SetStencilReference(let reference) => state.setStencilReference(reference)
                 case .BindPipeline(let pipeline)         => bindPipeline(pipeline)
                 case .BindDescriptorSet(let slot, let descriptors, let offsets) => {
+                    checkDynamicOffsets(descriptors, offsets)
                     let index = slot as Int
                     replayState.boundSets[index] = descriptors
                     replayState.boundOffsets[index] = offsets
@@ -44,9 +45,10 @@ extension GlDevice {
                     replayState.vertexDirty[slot] = true
                 }
                 case .BindIndexBuffer(let buffer, let format, let offset) => {
+                    replayState.indexBuffer = buffer
                     replayState.indexFormat = format
                     replayState.indexOffset = offset
-                    state.bindIndexBuffer(live(buffer).name)
+                    replayState.indexDirty = true
                 }
                 case .Draw(let vertexCount, let instanceCount, let firstVertex, let firstInstance)                        => draw(vertexCount, instanceCount, firstVertex, firstInstance)
                 case .DrawIndexed(let indexCount, let instanceCount, let firstIndex, let vertexOffset, let firstInstance) => drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance)
@@ -119,6 +121,9 @@ extension GlDevice {
         }
 
         state.prepareClear()
+        // The clear opened the masks the bound pipeline may close: binding it
+        // again, or drawing with it, has to send its state again.
+        replayState.pipelineApplied = false
         var index = 0
         for attachment in attachments {
             if attachment.load == .Clear {
@@ -212,6 +217,7 @@ extension GlDevice {
 
     fn bindPipeline(_ handle: PipelineHandle) {
         if replayState.pipelineHandle == handle && replayState.pipeline != none {
+            applyPipelineState()
             return
         }
 
@@ -221,7 +227,8 @@ extension GlDevice {
 
         replayState.pipelineHandle = handle
         replayState.pipeline = pipeline
-        state.applyPipeline(pipeline)
+        replayState.pipelineApplied = false
+        applyPipelineState()
         // Sets are resolved again, because the plan may differ: two layouts
         // put one set at different indices, and where they agree the state
         // cache elides the binds. Push constants are sent again because a
@@ -235,6 +242,45 @@ extension GlDevice {
         }
 
         replayState.pushDirty = !replayState.pushConstants.isEmpty
+        // The index buffer is the vertex array's, and this pipeline's array
+        // has not been given it.
+        replayState.indexDirty = replayState.indexBuffer.isValid
+    }
+
+    // The bound pipeline's state into GL, unless it is there.
+    fn applyPipelineState() {
+        guard let pipeline = replayState.pipeline else {
+            return
+        }
+
+        if replayState.pipelineApplied {
+            return
+        }
+
+        replayState.pipelineApplied = true
+        state.applyPipeline(pipeline)
+    }
+
+    // A bind carries one dynamic offset for each element of each dynamic
+    // binding of the set's layout, as Vulkan's does; any other count would
+    // leave a binding at an offset nobody gave it.
+    fn checkDynamicOffsets(_ descriptors: DescriptorSetHandle, _ offsets: U32[:]) {
+        let bound = trapping { () throws(GraphicsError) -> GlDescriptorSet in
+            return try resolve(descriptors)
+        }
+
+        precondition(offsets.count == bound.dynamicOffsetCount, "Descriptor set '\(bound.name)' was bound with \(offsets.count) dynamic offsets, and its layout has \(bound.dynamicOffsetCount) dynamic descriptors: one offset each, in binding order.")
+    }
+
+    // The index buffer into the bound pipeline's vertex array, where it is
+    // not there.
+    fn applyIndexBuffer() {
+        if !replayState.indexDirty {
+            return
+        }
+
+        replayState.indexDirty = false
+        state.bindIndexBuffer(live(replayState.indexBuffer).name)
     }
 
     fn prepareDraw() -> GlPipeline {
@@ -242,9 +288,11 @@ extension GlDevice {
             preconditionFailure("A draw was recorded with no pipeline bound. Vulkan's validation says the same; GL says nothing and draws with whatever program was used last.")
         }
 
+        applyPipelineState()
         applyDescriptorSets(pipeline)
         applyPushConstants(pipeline)
         applyVertexBuffers(pipeline)
+        applyIndexBuffer()
         return pipeline
     }
 
@@ -254,6 +302,7 @@ extension GlDevice {
         }
 
         precondition(pipeline.isCompute, "Pipeline '\(pipeline.name)' is a graphics pipeline, and a dispatch was recorded against it.")
+        applyPipelineState()
         applyDescriptorSets(pipeline)
         applyPushConstants(pipeline)
     }
@@ -270,7 +319,6 @@ extension GlDevice {
             }
 
             let offsets = replayState.boundOffsets[slot]
-            var dynamic = 0
             for entry in bound.ordered {
                 guard let resolved = pipeline.layout.plan.resolve(bound.slot, entry.key.binding) else {
                     continue
@@ -284,9 +332,14 @@ extension GlDevice {
                         let isUniform = kind == .UniformBuffer || kind == .DynamicUniformBuffer
                         let buffer = live(write.buffer)
                         var offset = write.offset
-                        if kind == .DynamicUniformBuffer || kind == .DynamicStorageBuffer {
-                            offset += dynamic < offsets.count ? offsets[dynamic] as Int : 0
-                            dynamic += 1
+                        if GlDescriptorSet.isDynamic(kind) {
+                            // Its place among the layout's dynamic bindings, not
+                            // among the writes this pipeline happens to use.
+                            guard let first = bound.firstDynamicOffset(of: entry.key.binding) else {
+                                preconditionFailure("Descriptor set '\(bound.name)' has a dynamic buffer written at binding \(entry.key.binding), which its layout does not declare: a dynamic offset has nowhere to come from.")
+                            }
+
+                            offset += offsets[first + entry.key.arrayIndex as Int] as Int
                         }
 
                         let size = write.size > 0 ? write.size : buffer.description.size - offset
@@ -472,6 +525,32 @@ extension GlDevice {
 
     // Transfers
 
+    // How the buffer of an upload or a readback is laid out: the
+    // interface's one layout (`TextureCopyLayout`), rows padded to 256
+    // bytes. GL counts a row in pixels, and rounds each up to its alignment
+    // (4 by default, which an odd-width R8 row is not), so the alignment is
+    // 1 and the row length says the padding. Set on every copy: these are
+    // the only calls that read the pixel-store state.
+    fn storeRows(_ layout: TextureCopyLayout, unpack: Bool) {
+        if unpack {
+            gl.pixelStore(GL_UNPACK_ALIGNMENT as U32, 1)
+            gl.pixelStore(GL_UNPACK_ROW_LENGTH as U32, layout.rowLength)
+            gl.pixelStore(GL_UNPACK_IMAGE_HEIGHT as U32, layout.imageHeight)
+        } else {
+            gl.pixelStore(GL_PACK_ALIGNMENT as U32, 1)
+            gl.pixelStore(GL_PACK_ROW_LENGTH as U32, layout.rowLength)
+        }
+    }
+
+    // A buffer copy moves a combined depth and stencil format's depth plane
+    // alone, four bytes a texel (`PixelFormat.copyBlockSize`), which is how
+    // Vulkan and WebGPU copy; GL moves both planes together, in a layout of
+    // its own, so neither is offered here.
+    static fn checkCopyable(_ texture: GlTexture) {
+        let format = texture.description.format
+        precondition(!(format.hasDepth && format.hasStencil), "Texture '\(texture.description.name)' is \(format): a buffer copy moves its depth plane alone, and GL moves depth and stencil together in a layout of its own. Use Depth32Float for depth a buffer copy reaches.")
+    }
+
     // An upload from a buffer, in one call and with no row flip. The
     // engine's clip space is +Y up, which is why Vulkan renders through a
     // negative-height viewport; GL's flips the other way from the other
@@ -482,10 +561,12 @@ extension GlDevice {
         let buffer = live(source)
         let texture = live(destination.texture)
         precondition(!texture.description.format.isCompressed, "Uploading compressed texture '\(texture.description.name)' needs glCompressedTexSubImage, which this backend does not route. Compressed content reaches GL through the content build's own upload path.")
+        GlDevice.checkCopyable(texture)
         let format = trapping { () throws(GraphicsError) -> GlFormat in
             return try GlFormats.of(texture.description.format, profile)
         }
 
+        storeRows(texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: size.z as Int), unpack: true)
         state.bindBuffer(GL_PIXEL_UNPACK_BUFFER as U32, buffer.name)
         state.activeTexture(0)
         gl.bindTexture(texture.target, texture.name)
@@ -507,22 +588,35 @@ extension GlDevice {
     fn copyTextureToBuffer(_ source: TextureRegion, _ size: Int3, _ destination: BufferHandle, _ destinationOffset: Int) {
         let buffer = live(destination)
         let texture = live(source.texture)
+        GlDevice.checkCopyable(texture)
         let format = trapping { () throws(GraphicsError) -> GlFormat in
             return try GlFormats.of(texture.description.format, profile)
         }
 
         state.bindReadFramebuffer(readbackTarget())
-        if texture.isLayered {
-            gl.framebufferTextureLayer(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.name, level: source.mipLevel, layer: source.arrayLayer)
-        } else {
-            gl.framebufferTexture2D(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.target, texture.name, level: source.mipLevel)
+        state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, buffer.name)
+        // One read a slice: a framebuffer attaches one layer of an array or
+        // one slice of a volume, so a region `size.z` deep is that many
+        // reads, from `origin.z + arrayLayer` up as the upload counts them,
+        // each an image pitch after the last in the buffer.
+        let slices = (size.z as Int).max(other: 1)
+        precondition(slices == 1 || texture.isLayered, "A readback \(slices) deep was recorded from texture '\(texture.description.name)', which has one layer: only an array, a cube or a volume has more than one to read.")
+        let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices)
+        storeRows(layout, unpack: false)
+        let sliceBytes = layout.imagePitch
+        for slice in 0..<slices {
+            if texture.isLayered {
+                gl.framebufferTextureLayer(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.name, level: source.mipLevel, layer: (source.origin.z as Int) + source.arrayLayer + slice)
+            } else {
+                gl.framebufferTexture2D(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.target, texture.name, level: source.mipLevel)
+            }
+
+            gl.readBuffer(GL_COLOR_ATTACHMENT0 as U32)
+            let status = gl.checkFramebufferStatus(GL_READ_FRAMEBUFFER as U32)
+            precondition(status == GL_FRAMEBUFFER_COMPLETE as U32, "Texture '\(texture.description.name)' cannot be read back: attached for reading, it is an incomplete framebuffer (status \(status)). GL reads only what it can render to, so a readback source has to be a colour format.")
+            gl.readPixels(x: source.origin.x as Int, y: source.origin.y as Int, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: destinationOffset + slice * sliceBytes)
         }
 
-        gl.readBuffer(GL_COLOR_ATTACHMENT0 as U32)
-        let status = gl.checkFramebufferStatus(GL_READ_FRAMEBUFFER as U32)
-        precondition(status == GL_FRAMEBUFFER_COMPLETE as U32, "Texture '\(texture.description.name)' cannot be read back: attached for reading, it is an incomplete framebuffer (status \(status)). GL reads only what it can render to, so a readback source has to be a colour format.")
-        state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, buffer.name)
-        gl.readPixels(x: source.origin.x as Int, y: source.origin.y as Int, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: destinationOffset)
         state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, 0)
     }
 

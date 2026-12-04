@@ -216,8 +216,8 @@ fn barriersAreDroppedRatherThanTranslated() {
     expect(binding.names() == ["CreateCommandEncoder", "FinishCommandEncoder", "Submit", "Release"])
 }
 
-// Debug groups and markers go to whichever encoder is open: a render pass's,
-// a compute pass's, or the command encoder.
+// Debug groups go to the render pass they are in, or else to the command
+// encoder; markers to whichever encoder is open.
 @test
 fn debugGroupsGoWhereverTheyAre() {
     let binding = FakeWebGpuBinding()
@@ -239,10 +239,13 @@ fn debugGroupsGoWhereverTheyAre() {
     commands.popDebugGroup()
     commands.finish()
     device.graphicsQueue.submit([commands])
-    expect(binding.names() == ["CreateCommandEncoder", "EncoderPushDebugGroup", "EncoderInsertDebugMarker", "BeginComputePass", "ComputePassDispatch", "ComputePassPushDebugGroup", "ComputePassInsertDebugMarker",
-        "ComputePassPopDebugGroup", "EndComputePass", "BeginRenderPass", "RenderPassPushDebugGroup", "RenderPassInsertDebugMarker", "RenderPassPopDebugGroup", "EndRenderPass", "EncoderPopDebugGroup",
+    // A group outside a render pass closes the compute pass and goes to the
+    // encoder, since a group may not span two passes; a marker stays in the
+    // pass it is in.
+    expect(binding.names() == ["CreateCommandEncoder", "EncoderPushDebugGroup", "EncoderInsertDebugMarker", "BeginComputePass", "ComputePassDispatch", "EndComputePass", "EncoderPushDebugGroup", "EncoderInsertDebugMarker",
+        "EncoderPopDebugGroup", "BeginRenderPass", "RenderPassPushDebugGroup", "RenderPassInsertDebugMarker", "RenderPassPopDebugGroup", "EndRenderPass", "EncoderPopDebugGroup",
         "FinishCommandEncoder", "Submit", "Release"])
-    expect(binding.ofName("EncoderPushDebugGroup")[0].text == "Outer" && binding.ofName("ComputePassInsertDebugMarker")[0].text == "Culling")
+    expect(binding.ofName("EncoderPushDebugGroup")[0].text == "Outer" && binding.ofName("EncoderInsertDebugMarker")[1].text == "Culling")
 }
 
 // Every state call reaches the pass it was recorded in, with its arguments.
@@ -277,7 +280,8 @@ fn aDrawsStateReachesItsPass() {
     expect(binding.ofName("RenderPassDrawIndexed")[0].values == [6, 1, 2, -3, 0])
 }
 
-// A compute pipeline and a set bound outside a pass open a compute pass.
+// A compute pipeline and a set bound outside a pass are kept, and given to
+// the compute pass the dispatch opens.
 @test
 fn computeStateOpensAComputePass() {
     let binding = FakeWebGpuBinding()
@@ -291,8 +295,92 @@ fn computeStateOpensAComputePass() {
     commands.dispatch(8, 8, 1)
     commands.finish()
     device.computeQueue.submit([commands])
-    expect(binding.names() == ["CreateCommandEncoder", "BeginComputePass", "ComputePassSetBindGroup", "ComputePassSetPipeline", "ComputePassDispatch", "EndComputePass", "FinishCommandEncoder", "Submit", "Release"])
+    expect(binding.names() == ["CreateCommandEncoder", "BeginComputePass", "ComputePassSetPipeline", "ComputePassSetBindGroup", "ComputePassDispatch", "EndComputePass", "FinishCommandEncoder", "Submit", "Release"])
     expect(binding.ofName("ComputePassSetBindGroup")[0].values.count == 2)
+}
+
+// A copy closes the compute pass, and the dispatch after it opens another,
+// which starts with nothing bound: the pipeline and the set, with its
+// dynamic offset, are given to it again.
+@test
+fn aDispatchAfterACopyKeepsItsPipelineAndSets() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let pipeline = computePipeline(device)
+    let descriptors = completeSet(device)
+    let source = buffer(device, 64, .CopySource, "Source")
+    let destination = buffer(device, 64, .CopyDestination, "Destination")
+    binding.clear()
+    let commands = device.beginCommandList(.Compute)
+    commands.bindPipeline(pipeline)
+    commands.bindDescriptorSet(.PerDraw, descriptors, dynamicOffsets: [256])
+    commands.dispatch(1)
+    commands.copyBuffer(source, sourceOffset: 0, to: destination, destinationOffset: 0, size: 64)
+    commands.dispatch(2)
+    commands.finish()
+    device.computeQueue.submit([commands])
+    expect(binding.names() == ["CreateCommandEncoder", "BeginComputePass", "ComputePassSetPipeline", "ComputePassSetBindGroup", "ComputePassDispatch", "EndComputePass", "CopyBufferToBuffer", "BeginComputePass",
+        "ComputePassSetPipeline", "ComputePassSetBindGroup", "ComputePassDispatch", "EndComputePass", "FinishCommandEncoder", "Submit", "Release"], "\(binding.names())")
+    let pipelines = binding.ofName("ComputePassSetPipeline")
+    expect(pipelines[0].values == pipelines[1].values)
+    let groups = binding.ofName("ComputePassSetBindGroup")
+    expect(groups[1].values == groups[0].values && groups[1].values[2] == 256)
+}
+
+// A set bound before a render pass reaches the draws in it, and opens no
+// compute pass on the way.
+@test
+fn aSetBoundOutsideAPassReachesTheNextRenderPass() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let target = view(device)
+    let pipeline = graphicsPipeline(device)
+    let descriptors = completeSet(device)
+    binding.clear()
+    let commands = device.beginCommandList()
+    commands.bindDescriptorSet(.PerFrame, descriptors, dynamicOffsets: [512])
+    commands.beginRenderPass(pass(target))
+    commands.bindPipeline(pipeline)
+    commands.draw(3)
+    commands.endRenderPass()
+    // And the pass after it, too: a pass forgets, the interface does not.
+    commands.beginRenderPass(pass(target))
+    commands.bindPipeline(pipeline)
+    commands.draw(3)
+    commands.endRenderPass()
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    expect(binding.ofName("BeginComputePass").isEmpty)
+    let groups = binding.ofName("RenderPassSetBindGroup")
+    require(groups.count == 2)
+    expect(groups[0].values[0] == Int(DescriptorSetSlot.PerFrame as U32) && groups[0].values[2] == 512 && groups[1].values == groups[0].values)
+    // Given to the pass as it begins, before anything is drawn.
+    expect(binding.names().firstIndex(of: "RenderPassSetBindGroup")! < binding.names().firstIndex(of: "RenderPassDraw")!)
+}
+
+// A set bound again replaces the one kept at its index.
+@test
+fn aSetBoundAgainReplacesTheOneKept() {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let pipeline = computePipeline(device)
+    let first = completeSet(device)
+    let second = completeSet(device)
+    binding.clear()
+    let commands = device.beginCommandList(.Compute)
+    commands.bindPipeline(pipeline)
+    commands.bindDescriptorSet(.PerFrame, first, dynamicOffsets: [0])
+    commands.bindDescriptorSet(.PerDraw, first, dynamicOffsets: [0])
+    commands.bindDescriptorSet(.PerFrame, second, dynamicOffsets: [256])
+    commands.dispatch(1)
+    commands.finish()
+    device.computeQueue.submit([commands])
+    let groups = binding.ofName("ComputePassSetBindGroup")
+    require(groups.count == 2)
+    // In index order, the replaced one with its new offset.
+    expect(groups[0].values[0] == Int(DescriptorSetSlot.PerFrame as U32) && groups[0].values[2] == 256)
+    expect(groups[1].values[0] == Int(DescriptorSetSlot.PerDraw as U32))
+    expect(groups[0].values[1] != groups[1].values[1])
 }
 
 // Copies outside a pass close the compute pass and go to the encoder.

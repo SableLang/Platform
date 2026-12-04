@@ -4,7 +4,10 @@ module VulkanSwapChainTests
 // VulkanSwapChainTests and VulkanPresentationTests: which format, colour
 // space, present mode, image count and extent are chosen among what a
 // surface offers; and a chain of a headless surface acquired, drawn,
-// presented and handed round, resized, and clean under validation.
+// presented and handed round, resized (to nothing and back), clean under
+// validation with submissions after an acquire, after a present and on
+// other queues, disposed with its device, and let go of when refused part
+// way.
 
 import Sable.Math.Geometry
 import Sable.Testing
@@ -167,7 +170,17 @@ fn anUnsetExtentTakesTheSizeAskedForWithinBounds() {
     let clamped = VulkanSwapChain.chooseExtent(capabilities, Int2(4000, 2))
     expect(clamped.width == 1024 && clamped.height == 16)
     let minimised = VulkanSwapChain.chooseExtent(capabilities, Int2(0, 0))
-    expect(minimised.width == 16 && minimised.height == 16)
+    expect(minimised.width == 0 && minimised.height == 0, "a window of no size has no swapchain, not one of the least size")
+    let flattened = VulkanSwapChain.chooseExtent(capabilities, Int2(640, 0))
+    expect(flattened.width == 0 && flattened.height == 0)
+}
+
+@test
+fn aMinimisedSurfacesExtentIsNothing() {
+    // What Windows reports for a minimised window.
+    let capabilities = VkSurfaceCapabilitiesKHR(currentExtent: VkExtent2D(width: 0, height: 0), minImageExtent: VkExtent2D(width: 0, height: 0), maxImageExtent: VkExtent2D(width: 0, height: 0))
+    let extent = VulkanSwapChain.chooseExtent(capabilities, Int2(640, 480))
+    expect(extent.width == 0 && extent.height == 0)
 }
 
 @test(arguments: [
@@ -260,6 +273,157 @@ fn aResizeMakesTheChainAgainAndItKeepsPresenting() throws {
         expect(chain.present() == .Ready)
         device.waitIdle()
         chain.dispose()
+    }
+}
+
+@test
+fn aResizeToNothingMakesNoChainUntilThereIsASizeAgain() throws {
+    try VulkanTestDevice.run(try presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64))) as! VulkanSwapChain
+        chain.resize(Int2(0, 0))
+        expect(chain.isMinimised && chain.imageCount == 0)
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .OutOfDate && !view.isValid)
+        chain.resize(Int2(0, 0))
+        expect(chain.acquireNextImage().status == .OutOfDate)
+        chain.resize(Int2(96, 64))
+        expect(!chain.isMinimised && chain.size == Int2(96, 64))
+        let (ready, image) = chain.acquireNextImage()
+        expect(ready == .Ready && image.isValid)
+        draw(device, chain, image)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+@test
+fn aChainMadeAtNoSizeWaitsForOne() throws {
+    try VulkanTestDevice.run(try presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(0, 0)))
+        expect(chain.acquireNextImage().status == .OutOfDate)
+        chain.resize(Int2(32, 32))
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .Ready)
+        draw(device, chain, view)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+// A frame with a graphics submission and nothing acquired or presented.
+fn work(_ device: VulkanDevice, _ buffer: BufferHandle, _ kind: QueueKind = .Graphics) {
+    device.beginFrame()
+    let list = device.beginCommandList(kind, name: "\(kind) work")
+    list.copyBuffer(buffer, sourceOffset: 0, to: buffer, destinationOffset: 128, size: 128)
+    list.finish()
+    submitter(device, kind).submit([list])
+    device.endFrame()
+}
+
+fn submitter(_ device: VulkanDevice, _ kind: QueueKind) -> any CommandSubmitter {
+    return match kind {
+        case .Compute  => device.computeQueue
+        case .Transfer => device.transferQueue
+        case _         => device.graphicsQueue
+    }
+}
+
+@test
+fn submittingAfterAnAcquireWithNoPresentIsCleanUnderValidation() throws {
+    try VulkanTestDevice.run(try presenting()) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "work"))
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .Ready)
+        draw(device, chain, view)
+        // No present for a while: every submission signals for the present
+        // to come, and the next waits for what the last signalled, so no
+        // semaphore is signalled twice with nothing waiting between.
+        for _ in 0..<(device.framesInFlight * 3) {
+            work(device, buffer)
+        }
+
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn submittingAfterAPresentIsCleanUnderValidation() throws {
+    try VulkanTestDevice.run(try presenting()) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "work"))
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        for _ in 0..<2 {
+            let (_, view) = chain.acquireNextImage()
+            draw(device, chain, view)
+            expect(chain.present() == .Ready)
+            // No present is expected now, so nothing signals for one.
+            for _ in 0..<(device.framesInFlight * 3) {
+                work(device, buffer)
+            }
+        }
+
+        device.waitIdle()
+        chain.dispose()
+        device.destroy(buffer)
+    }
+}
+
+@test(arguments: [QueueKind.Transfer, QueueKind.Compute])
+fn anotherQueuesSubmissionRightAfterAnAcquireStaysOutOfThePresent(_ kind: QueueKind) throws {
+    try VulkanTestDevice.run(try presenting()) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "work", sharing: .Concurrent))
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        for _ in 0..<3 {
+            let (status, view) = chain.acquireNextImage()
+            expect(status == .Ready)
+            // On its own family, this queue has no colour-attachment stage
+            // to wait for the acquire at, and is no part of the present.
+            work(device, buffer, kind)
+            draw(device, chain, view)
+            expect(chain.present() == .Ready)
+        }
+
+        device.waitIdle()
+        chain.dispose()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn aChainLeftUndisposedGoesWithItsDevice() throws {
+    let device = try VulkanTestDevice.make(try presenting())
+    let chain = try device.createSwapChain(SwapChainDescription(surface: SurfaceHandle(kind: .Headless, display: 0, handle: 1), size: Int2(64, 64)))
+    let (_, view) = chain.acquireNextImage()
+    draw(device, chain, view)
+    expect(chain.present() == .Ready)
+    device.dispose()
+    // Disposed by the device, before it: nothing of the chain's is left to
+    // destroy, on a device that is gone.
+    chain.dispose()
+    expect(chain.acquireNextImage().status == .DeviceLost)
+    expect(device.diagnostics.isClean, device.diagnostics.report)
+}
+
+@test(arguments: ["vkGetPhysicalDeviceSurfaceSupportKHR", "vkCreateSwapchainKHR"])
+fn aChainRefusedPartWayLetsGoOfAllItMade(_ call: String) throws {
+    var options = try presenting()
+    options.refusedCall = call
+    try VulkanTestDevice.run(options) { device in
+        var reason = ""
+        do {
+            // A surface of its own, which is asked whether it can be
+            // presented to, and is let go of with the semaphores made for it.
+            _ = try device.createSwapChain(SwapChainDescription(surface: SurfaceHandle(kind: .Headless, display: 0, handle: 1), size: Int2(64, 64)))
+        } catch {
+            reason = error.message
+        }
+
+        expect(reason.hasPrefix("\(call) failed"), reason)
     }
 }
 

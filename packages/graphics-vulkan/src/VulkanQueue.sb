@@ -1,15 +1,21 @@
 module Platform.Graphics.Vulkan
 
 import Platform.Graphics
+import Platform.Native
+import Sable.Concurrency
 import Vulkan
 
-/// One of a device's queues: what its command lists are submitted to, a
-/// fence for each frame in flight, and, where the device has timeline
-/// semaphores, the timeline its submissions signal.
+/// One of a device's queues: what its command lists are submitted to, and,
+/// where the device has timeline semaphores, the timeline its submissions
+/// signal.
 ///
 /// The compute and transfer queues are the graphics queue where the device
 /// has no family of its own for them, and say so: their `kind` is then
 /// `Graphics`.
+///
+/// Vulkan has a queue externally synchronised: every submit, present and
+/// wait on it holds its lock (`locked`), so lists may be submitted from one
+/// thread while another presents.
 ///
 /// ```sable
 /// if let device = try? VulkanDevice.create() {
@@ -22,8 +28,8 @@ public final class VulkanQueue: CommandSubmitter {
     weak var owner: VulkanDevice? = none
     let api: VkDeviceDispatch
     let device: VkDevice
-    let fences: VkFence[>..]
     let timeline: VkSemaphore
+    let access: Mutex<Int> = Mutex<Int>(0)
 
     /// Which kind of work it takes.
     public var kind: QueueKind
@@ -37,23 +43,15 @@ public final class VulkanQueue: CommandSubmitter {
     // The value the timeline was last asked to reach.
     var issued: U64 = 0
 
-    init(api: VkDeviceDispatch, device: VkDevice, handle: VkQueue, family: U32, framesInFlight: Int, timelines: Bool) {
+    init(api: VkDeviceDispatch, device: VkDevice, handle: VkQueue, family: U32, timelines: Bool) {
         self.api = api
         self.device = device
         self.handle = handle
         self.family = family
         kind = .Graphics
         let arena = CArena()
-        var made: VkFence[>..] = []
-        let fenceOut = arena.put(VkFence.null)
         let semaphoreOut = arena.put(VkSemaphore.null)
         unsafe {
-            for _ in 0..<framesInFlight {
-                // Signalled, so the first wait on it returns at once.
-                require(api.vkCreateFence(device, arena.put(VkFenceCreateInfo(flags: [.VK_FENCE_CREATE_SIGNALED_BIT])), RawPtr<VkAllocationCallbacks>.null, fenceOut), "vkCreateFence")
-                made.append(fenceOut.load())
-            }
-
             if timelines {
                 var info = VkSemaphoreCreateInfo()
                 info.chain(arena.put(VkSemaphoreTypeCreateInfo(semaphoreType: .VK_SEMAPHORE_TYPE_TIMELINE, initialValue: 0)))
@@ -62,8 +60,6 @@ public final class VulkanQueue: CommandSubmitter {
 
             timeline = semaphoreOut.load()
         }
-
-        fences = made
     }
 
     /// Whether `submit(_:waitingFor:)` works here: the device has timeline
@@ -101,17 +97,28 @@ public final class VulkanQueue: CommandSubmitter {
         _ = device.submit(to: self, VulkanQueue.collect(lists), waitingFor: [], produce: false)
     }
 
-    /// Waits until the queue has finished everything submitted to it.
+    /// Waits until the queue has finished everything submitted to it. A
+    /// lost device traps, naming the result.
     public fn waitIdle() {
-        unsafe {
-            _ = api.vkQueueWaitIdle(handle)
+        let result = locked { () -> VkResult in
+            unsafe {
+                return api.vkQueueWaitIdle(handle)
+            }
         }
+
+        require(result, "vkQueueWaitIdle")
     }
 
-    // The lists' command buffers; a list of another backend, or one not
+    // Runs the body holding the queue's lock: what every call on the
+    // VkQueue does, as Vulkan requires.
+    fn locked<R>(_ body: () -> R) -> R {
+        return access.withLock { (_: inout Int) -> R in body() }
+    }
+
+    // The lists, as Vulkan's; a list of another backend, or one not
     // finished, is a mistake in the caller's code.
-    static fn collect(_ lists: (any CommandList)[:]) -> VkCommandBuffer[>..] {
-        var buffers: VkCommandBuffer[>..] = []
+    static fn collect(_ lists: (any CommandList)[:]) -> VulkanCommandList[>..] {
+        var buffers: VulkanCommandList[>..] = []
         for list in lists {
             guard let vulkan = list as? VulkanCommandList else {
                 fatalError("A command list of another backend was submitted to the Vulkan backend.")
@@ -121,28 +128,14 @@ public final class VulkanQueue: CommandSubmitter {
                 fatalError("Command list '\(vulkan.name)' was submitted before finish(), so the driver would read a buffer still being written.")
             }
 
-            buffers.append(vulkan.buffer)
+            buffers.append(vulkan)
         }
 
         return buffers
     }
 
-    // Waits for the frame's fence, and resets it for the frame to come.
-    fn waitAndReset(_ frame: Int) {
-        let arena = CArena()
-        let fence = arena.put(fences[frame])
-        unsafe {
-            _ = api.vkWaitForFences(device, 1, fence, 1, U64.max)
-            _ = api.vkResetFences(device, 1, fence)
-        }
-    }
-
     fn destroy() {
         unsafe {
-            for fence in fences {
-                api.vkDestroyFence(device, fence, RawPtr<VkAllocationCallbacks>.null)
-            }
-
             if hasTimeline {
                 api.vkDestroySemaphore(device, timeline, RawPtr<VkAllocationCallbacks>.null)
             }

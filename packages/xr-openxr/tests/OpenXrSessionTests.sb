@@ -16,8 +16,10 @@ import Sable.Testing
 import Sable.IO
 import Sable.Math.Geometry
 import Sable.Time
+import OpenXR as C
 import Platform.Xr
 import Platform.Xr.OpenXR
+import Platform.Xr.OpenXR.Testing
 
 // A headless backend, or a skip (a failure where a runtime is required).
 fn headless(_ lines: Ref<String[>..]>? = none) throws -> OpenXrBackend {
@@ -33,6 +35,12 @@ fn headless(_ lines: Ref<String[>..]>? = none) throws -> OpenXrBackend {
 
     try skip(if: !backend.isAvailable, backend.unavailableReason)
     return backend
+}
+
+// A backend on FakeOpenXr, logging to the lines: no skip, there being no
+// runtime to want.
+fn faked(_ fake: FakeOpenXr, _ lines: Ref<String[>..]>) -> OpenXrBackend {
+    return OpenXrBackend(options: OpenXrOptions(log: { lines.value.append($0) }), functions: { fake.table($0) })
 }
 
 fn session(_ backend: OpenXrBackend, _ options: XrSessionOptions = XrSessionOptions()) throws -> OpenXrSession {
@@ -53,9 +61,12 @@ fn run(_ session: OpenXrSession, until wanted: XrSessionState, polls: Int = 2000
             return seen
         }
 
-        if let frame = try session.beginFrame() {
-            _ = try session.locateViews(frame)
-            try session.endFrame(frame, [])
+        // Gated on isRunning, as a game's loop is (#79).
+        if session.isRunning {
+            if let frame = try session.beginFrame() {
+                _ = try session.locateViews(frame)
+                try session.endFrame(frame, [])
+            }
         }
     }
 
@@ -85,6 +96,20 @@ fn aSessionWalksUpToFocusAsTheRuntimeSays() throws {
     expect(running.state == .Focused)
     expect(running.hasFocus && running.isRunning)
     running.dispose()
+    running.dispose()
+    backend.dispose()
+}
+
+// From Ready, a session is running: a loop gated on isRunning gets there
+// and on to focus (#79). A headless session has no frames to submit; the
+// same loop with frames runs in examples/xr-vulkan, on Monado.
+@test
+fn aLoopGatedOnIsRunningReachesFocus() throws {
+    let backend = try headless()
+    let running = try session(backend)
+    let seen = try run(running, until: .Focused)
+    expect(running.state == .Focused, "the states were \(seen)")
+    expect(running.isRunning)
     running.dispose()
     backend.dispose()
 }
@@ -177,10 +202,163 @@ fn requestingAnExitWalksTheSessionDown() throws {
     _ = try run(leaving, until: .Focused)
     try leaving.requestExit()
     _ = try run(leaving, until: .Exiting)
-    expect(lines.value.contains("The OpenXR session moved to Stopping."), "the log says \(lines.value)")
+    // Stopping, then idle once the session is ended (#81), then exiting.
+    for state in ["Stopping", "Idle"] {
+        expect(lines.value.contains("The OpenXR session moved to \(state)."), "the log says \(lines.value)")
+    }
+
     expect(leaving.state == .Exiting)
     expect(!leaving.isRunning)
     expect(!(try leaving.pollEvents()))
+    leaving.dispose()
+    backend.dispose()
+}
+
+// After STOPPING and xrEndSession the runtime gives IDLE, and may give READY
+// again (a headset taken off and put back on). IDLE was dropped, and the
+// state stayed Stopping (#81).
+@test
+fn aStoppedSessionIsIdleAndBeginsAgainWhenReady() throws {
+    let fake = FakeOpenXr()
+    let lines = Ref<String[>..]>([])
+    let backend = faked(fake, lines)
+    let session = try session(backend)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+    _ = try run(session, until: .Focused, polls: 4)
+    expect(session.state == .Focused)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_STOPPING)
+    expect(try session.pollEvents())
+    expect(session.state == .Idle && !fake.sessionRunning)
+    expect(lines.value.contains("The OpenXR session moved to Stopping.") && lines.value.contains("The OpenXR session moved to Idle."))
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+    expect(try session.pollEvents())
+    expect(session.state == .Ready && fake.sessionRunning)
+    expect(fake.calls.filter { (call: String) -> Bool in call == "xrBeginSession" }.count == 2)
+    backend.dispose()
+}
+
+// xrRequestExitSession needs a running session; asked of one that is not,
+// the exit was dropped and a loop polling until the session is unusable
+// spun for ever (#81). It is now the session's own: Exiting at the next
+// poll, and a READY already queued does not begin it.
+@test
+fn anExitBeforeTheSessionRunsEndsItAtTheNextPoll() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref<String[>..]>([]))
+    let session = try session(backend)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+    try session.requestExit()
+    expect(!(try session.pollEvents()))
+    expect(session.state == .Exiting)
+    expect(!fake.calls.contains("xrRequestExitSession") && !fake.calls.contains("xrBeginSession"))
+    backend.dispose()
+}
+
+@test
+fn anExitOnceStoppedEndsTheSessionAtTheNextPoll() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref<String[>..]>([]))
+    let session = try session(backend)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_STOPPING)
+    _ = try session.pollEvents()
+    expect(session.state == .Idle)
+    try session.requestExit()
+    var polls = 0
+    while try session.pollEvents() {
+        polls += 1
+        require(polls < 10)
+    }
+
+    expect(session.state == .Exiting && polls == 0)
+    backend.dispose()
+}
+
+// A running session is walked down by the runtime: stopping, idle, exiting.
+@test
+fn anExitWhileRunningIsTheRuntimes() throws {
+    let fake = FakeOpenXr()
+    let lines = Ref<String[>..]>([])
+    let backend = faked(fake, lines)
+    let session = try session(backend)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+    _ = try run(session, until: .Focused, polls: 4)
+    try session.requestExit()
+    expect(!(try session.pollEvents()))
+    expect(session.state == .Exiting)
+    expect(fake.calls.contains("xrRequestExitSession") && fake.calls.contains("xrEndSession"))
+    for state in ["Stopping", "Idle", "Exiting"] {
+        expect(lines.value.contains("The OpenXR session moved to \(state)."), "the log says \(lines.value)")
+    }
+
+    backend.dispose()
+}
+
+// A loop gated on isRunning submits at Ready, which a runtime needs to see
+// before it moves the session on (#79).
+@test
+fn aLoopGatedOnIsRunningSubmitsAtReadyAndReachesFocus() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref<String[>..]>([]))
+    let session = try session(backend)
+    fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+    let seen = try run(session, until: .Focused, polls: 4)
+    expect(seen == [.Idle, .Ready, .Focused])
+    expect(fake.framesEnded == 1)
+    backend.dispose()
+}
+
+fn suggesting(_ fake: FakeOpenXr, _ lines: Ref<String[>..]>) throws -> (backend: OpenXrBackend, session: OpenXrSession, sets: XrActionSet[>..]) {
+    let backend = faked(fake, lines)
+    let session = try session(backend)
+    let gameplay = XrActionSet("gameplay")
+    let fire = try gameplay.createAction("fire", .Boolean)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.simple, fire, XrPaths.selectClick)
+    try gameplay.suggestBindingForBothHands(XrInteractionProfiles.oculusTouch, fire, XrPaths.triggerValue)
+    return (backend: backend, session: session, sets: [gameplay])
+}
+
+// The runtime takes or refuses a profile's suggestions whole, so a path it
+// does not support loses every binding of that profile: said, with the
+// profile and the result, rather than a controller that does nothing (#81).
+// The other profiles' are kept.
+@test
+fn aRefusedSuggestionIsSaidAndTheOtherProfilesKept() throws {
+    let fake = FakeOpenXr()
+    let lines = Ref<String[>..]>([])
+    let (backend, session, sets) = try suggesting(fake, lines)
+    fake.fail("xrSuggestInteractionProfileBindings", with: C.XrResult.XR_ERROR_PATH_UNSUPPORTED)
+    try session.attachActionSets(sets)
+    expect(lines.value.contains("The OpenXR runtime refused the bindings suggested for \(XrInteractionProfiles.simple) (XR_ERROR_PATH_UNSUPPORTED): none of that profile's bindings apply."), "the log says \(lines.value)")
+    expect(fake.suggestedProfiles == [XrInteractionProfiles.oculusTouch])
+    expect(sets[0].isAttached)
+    backend.dispose()
+}
+
+@test
+fn aMalformedSuggestionIsThrown() throws {
+    let fake = FakeOpenXr()
+    let (backend, session, sets) = try suggesting(fake, Ref<String[>..]>([]))
+    fake.fail("xrSuggestInteractionProfileBindings", with: C.XrResult.XR_ERROR_VALIDATION_FAILURE)
+    let refused = expectThrows(XrError.self) { try session.attachActionSets(sets) }
+    expect(refused == XrError.Runtime(call: "xrSuggestInteractionProfileBindings(\(XrInteractionProfiles.simple))", result: "XR_ERROR_VALIDATION_FAILURE"))
+    backend.dispose()
+}
+
+// On a runtime: an exit asked for before the session was ever ready ends
+// it, rather than leaving a game polling for ever (#81).
+@test
+fn anExitBeforeReadyEndsTheSessionOnARuntime() throws {
+    let backend = try headless()
+    let leaving = try session(backend)
+    try leaving.requestExit()
+    var polls = 0
+    while try leaving.pollEvents() {
+        polls += 1
+        require(polls < 100)
+    }
+
+    expect(leaving.state == .Exiting)
     leaving.dispose()
     backend.dispose()
 }

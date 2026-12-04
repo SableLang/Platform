@@ -1,6 +1,7 @@
 module Platform.Xr.OpenXR
 
 import OpenXR as C
+import Platform.Native
 import Platform.Xr
 import Sable.Interop
 import Sable.Math.Geometry
@@ -16,16 +17,18 @@ import Sable.Time
 /// compositor for the whole system.
 ///
 /// `pollEvents` drives the states: on `Ready` it begins the session, on
-/// `Stopping` it ends it, and a loss of the instance or the session is
-/// `Lost`.
+/// `Stopping` it ends it, after which the runtime gives `Idle` (and may give
+/// `Ready` again, as when a headset is taken off and put back on), and a
+/// loss of the instance or the session is `Lost`.
 public final class OpenXrSession: XrSession {
-    let backend: OpenXrBackend
+    weak var backend: OpenXrBackend? = none
     let runtime: OpenXrRuntime
     let importer: (any XrImageImporter)?
     var handle: C.XrSession = C.XrSession.null
     var space: C.XrSpace = C.XrSpace.null
     var blendMode: C.XrEnvironmentBlendMode = C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_OPAQUE
     var sessionRunning: Bool = false
+    var exitPending: Bool = false
     var frameOpen: Bool = false
     var disposed: Bool = false
     var lastDisplayTime: I64 = 0
@@ -108,6 +111,13 @@ public final class OpenXrSession: XrSession {
                 buffer.store(C.XrEventDataBuffer(type: C.XrStructureType.XR_TYPE_EVENT_DATA_BUFFER))
                 let result = runtime.api.xrPollEvent(runtime.instance, buffer)
                 if result == .XR_EVENT_UNAVAILABLE {
+                    // An exit asked for while the session was not running
+                    // has nothing for the runtime to stop: it is over.
+                    if exitPending && !sessionRunning && state != .Lost && state != .Exiting {
+                        state = .Exiting
+                        backend?.say("The OpenXR session moved to \(state).")
+                    }
+
                     return state != .Exiting && state != .Lost
                 }
 
@@ -116,14 +126,14 @@ public final class OpenXrSession: XrSession {
                 if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
                     try changed(to: buffer.cast(to: C.XrEventDataSessionStateChanged.self).load().state)
                 } else if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING {
-                    backend.say("The OpenXR runtime reports the device is being lost. Everything must be made again.")
+                    backend?.say("The OpenXR runtime reports the device is being lost. Everything must be made again.")
                     state = .Lost
                     sessionRunning = false
                     return false
                 } else if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_EVENTS_LOST {
-                    backend.say("The OpenXR runtime dropped \(buffer.cast(to: C.XrEventDataEventsLost.self).load().lostEventCount) event(s): its queue overflowed between polls.")
+                    backend?.say("The OpenXR runtime dropped \(buffer.cast(to: C.XrEventDataEventsLost.self).load().lostEventCount) event(s): its queue overflowed between polls.")
                 } else if kind == C.XrStructureType.XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED {
-                    backend.say("The active interaction profile changed; the runtime has resolved the bindings again.")
+                    backend?.say("The active interaction profile changed; the runtime has resolved the bindings again.")
                 }
             }
         }
@@ -228,9 +238,11 @@ public final class OpenXrSession: XrSession {
     ///
     /// Every action is declared for both hands, which is what makes "either
     /// hand can pick things up" one action; a profile that binds one hand
-    /// reports the other inactive. A profile the runtime does not know is
-    /// refused and not fatal: a game suggesting bindings for five
-    /// controllers on a runtime that knows three keeps the three.
+    /// reports the other inactive. A profile the runtime does not know, or a
+    /// path it does not support, is refused for the whole profile, said
+    /// through the log, and not fatal: a game suggesting bindings for five
+    /// controllers on a runtime that knows three keeps the three. A
+    /// malformed suggestion throws.
     public fn attachActionSets(_ sets: XrActionSet[:]) throws(XrError) {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         precondition(attached.isEmpty, "Action sets have already been attached to this session.")
@@ -322,25 +334,32 @@ public final class OpenXrSession: XrSession {
         }
     }
 
-    /// Asks the runtime to end the session, which it answers with the
-    /// states that walk it down.
+    /// Asks the runtime to end a running session, which it answers with
+    /// the states that walk it down (stopping, idle, exiting). A session
+    /// that is not running (not yet begun, or already ended by the runtime)
+    /// has nothing to stop, and the next `pollEvents` moves it to
+    /// `Exiting` itself: OpenXR refuses `xrRequestExitSession` there.
     public fn requestExit() throws(XrError) {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         if sessionRunning {
             unsafe {
                 try runtime.api.xrRequestExitSession(handle).check("xrRequestExitSession")
             }
+        } else {
+            exitPending = true
         }
     }
 
     /// Destroys the swapchains, the spaces, the action sets and the
-    /// session. A second call does nothing.
+    /// session. A second call does nothing, and so does a call after the
+    /// backend was disposed, which disposed this first.
     public fn dispose() {
         if disposed {
             return
         }
 
         disposed = true
+        backend?.forget(self)
         for swapchain in swapchains {
             swapchain.dispose()
         }
@@ -371,11 +390,16 @@ public final class OpenXrSession: XrSession {
     }
 
     // The runtime's state, as Platform.Xr's: beginning the session when it
-    // is ready, ending it when it is stopping.
+    // is ready (unless an exit is pending), ending it when it is stopping.
     fn changed(to next: C.XrSessionState) throws(XrError) {
         let arena = CArena()
         unsafe {
             if next == C.XrSessionState.XR_SESSION_STATE_READY {
+                // An exit was asked for: the session is not begun again.
+                if exitPending {
+                    return
+                }
+
                 try runtime.api.xrBeginSession(handle, arena.put(C.XrSessionBeginInfo(type: C.XrStructureType.XR_TYPE_SESSION_BEGIN_INFO, primaryViewConfigurationType: C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO))).check("xrBeginSession")
                 sessionRunning = true
                 state = .Ready
@@ -395,12 +419,14 @@ public final class OpenXrSession: XrSession {
             } else if next == C.XrSessionState.XR_SESSION_STATE_EXITING {
                 sessionRunning = false
                 state = .Exiting
+            } else if next == C.XrSessionState.XR_SESSION_STATE_IDLE {
+                state = .Idle
             } else {
                 return
             }
         }
 
-        backend.say("The OpenXR session moved to \(state).")
+        backend?.say("The OpenXR session moved to \(state).")
     }
 
     // A reference space of the session, and the space it is: the stage
@@ -500,7 +526,13 @@ public final class OpenXrSession: XrSession {
         }
     }
 
-    // Suggests every set's bindings, one call per interaction profile.
+    // Suggests every set's bindings, one call per interaction profile. The
+    // runtime takes or refuses a profile's call whole, so a refusal is one
+    // profile's every binding gone: a profile or a path it does not support
+    // (XR_ERROR_PATH_UNSUPPORTED) is said through the log and not fatal, as
+    // a game suggests for controllers a runtime may not know; a malformed
+    // suggestion (XR_ERROR_VALIDATION_FAILURE) is the game's mistake, and
+    // thrown.
     fn suggest(_ sets: XrActionSet[:]) throws(XrError) {
         var profiles: String[>..] = []
         for group in sets {
@@ -521,9 +553,12 @@ public final class OpenXrSession: XrSession {
             let info = arena.put(C.XrInteractionProfileSuggestedBinding(type: C.XrStructureType.XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING, interactionProfile: try path(profile), countSuggestedBindings: U32(suggested.count), suggestedBindings: arena.array(suggested)))
             unsafe {
                 let result = runtime.api.xrSuggestInteractionProfileBindings(runtime.instance, info)
-                if result != .XR_ERROR_PATH_UNSUPPORTED && result != .XR_ERROR_VALIDATION_FAILURE {
-                    try result.check("xrSuggestInteractionProfileBindings(\(profile))")
+                if result == .XR_ERROR_PATH_UNSUPPORTED {
+                    backend?.say("The OpenXR runtime refused the bindings suggested for \(profile) (\(result.name)): none of that profile's bindings apply.")
+                    continue
                 }
+
+                try result.check("xrSuggestInteractionProfileBindings(\(profile))")
             }
         }
     }

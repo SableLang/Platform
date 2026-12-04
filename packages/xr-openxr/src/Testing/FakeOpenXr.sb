@@ -1,0 +1,581 @@
+module Platform.Xr.OpenXR.Testing
+
+import OpenXR as C
+import Platform.Xr
+import Platform.Xr.OpenXR
+import Sable.Interop
+
+/// An OpenXR runtime that is not there: the table of functions a backend
+/// calls, answered in Sable, with every call written down.
+///
+/// It is what makes the paths only a failing runtime takes testable on a
+/// machine with no runtime and no headset: `fail` makes the next call of a
+/// function give an error, as a lost session or a refusing runtime would,
+/// and `live` and `destroyedWithInstance` say whether what was made was
+/// destroyed, and in what order. Plugged in with
+/// `OpenXrBackend(functions:)`.
+///
+/// It keeps a runtime's rules where a backend could break them: a session
+/// is begun once and ended once, an exit is asked of a running session
+/// only, a second image is not acquired before the first is released, and
+/// a frame is waited for only in a running session. Session states come
+/// from `queue`, and from what a runtime does by itself: the first frame
+/// ended in a begun session moves it on through synchronised and visible
+/// to focused, an exit asked for is answered with stopping, and ending the
+/// session with idle (then exiting, after an exit).
+///
+/// ```sable
+/// let fake = FakeOpenXr()
+/// let backend = OpenXrBackend(functions: { fake.table($0) })
+/// let session = try! backend.createSession(XrVulkanBinding(), options: XrSessionOptions(), importer: none)
+/// fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
+/// _ = try! session.pollEvents()
+/// assert(session.state == .Ready && fake.calls.contains("xrBeginSession"))
+/// backend.dispose()
+/// assert(fake.live == 0 && fake.destroyedWithInstance == 0)
+/// ```
+public final class FakeOpenXr {
+    var next: Int = 0x1000
+    var handles: (address: Int, kind: String)[>..] = []
+    var failures: (call: String, result: C.XrResult)[>..] = []
+    var events: C.XrSessionState[>..] = []
+    var paths: String[>..] = []
+    var acquired: Int[>..] = []
+    var instanceDestroyed: Bool = false
+    var exitRequested: Bool = false
+    var framed: Bool = false
+    var session: C.XrSession = C.XrSession.null
+
+    /// Every function called, by name, in order.
+    public private(set) var calls: String[>..] = []
+
+    /// The functions called with a handle after the instance it came from
+    /// was destroyed: calls into a runtime that no longer has the handle,
+    /// which a real loader answers with undefined behaviour.
+    public private(set) var callsAfterInstance: String[>..] = []
+
+    /// How many handles were still alive (other than the instance) when
+    /// the instance was destroyed: left for the runtime to destroy with it,
+    /// which a backend that destroys in order never does.
+    public private(set) var destroyedWithInstance: Int = 0
+
+    /// Whether a session is begun and not ended.
+    public private(set) var sessionRunning: Bool = false
+
+    /// How many frames were ended.
+    public private(set) var framesEnded: Int = 0
+
+    /// The interaction profiles whose suggested bindings were taken.
+    public private(set) var suggestedProfiles: String[>..] = []
+
+    /// A runtime with a stereo headset named "Fake", offering
+    /// XR_KHR_vulkan_enable and XR_MND_headless.
+    public init() { }
+
+    /// How many handles are alive: made, and not destroyed.
+    public var live: Int => handles.count
+
+    /// How many handles of a kind are alive: `"instance"`, `"session"`,
+    /// `"space"`, `"swapchain"`, `"actionSet"` or `"action"`.
+    public fn live(_ kind: String) -> Int => handles.filter { $0.kind == kind }.count
+
+    /// Makes the next call of `call` give `result` (an error) and do
+    /// nothing else.
+    public fn fail(_ call: String, with result: C.XrResult) {
+        failures.append((call: call, result: result))
+    }
+
+    /// Queues a session state change, for the next `xrPollEvent`s.
+    public fn queue(_ state: C.XrSessionState) {
+        events.append(state)
+    }
+
+    /// The table of functions for an instance, or with the null instance,
+    /// of those that need none: what `OpenXrBackend(functions:)` is given.
+    public fn table(_ instance: C.XrInstance) -> C.XrInstanceDispatch {
+        var api = FakeOpenXr.blank(instance)
+
+        api.PFN_xrEnumerateInstanceExtensionProperties = { (_: RawPtr<CChar>, capacity: U32, count: RawPtr<U32>, properties: RawPtr<C.XrExtensionProperties>) -> C.XrResult in
+            if let failed = self.enter("xrEnumerateInstanceExtensionProperties") {
+                return failed
+            }
+
+            let names = ["XR_KHR_vulkan_enable", "XR_MND_headless"]
+            unsafe {
+                count.store(U32(names.count))
+                if capacity > 0 {
+                    for index in 0..<names.count {
+                        var property = C.XrExtensionProperties(type: C.XrStructureType.XR_TYPE_EXTENSION_PROPERTIES, extensionVersion: 1)
+                        for (at, byte) in FakeOpenXr.bytes(names[index]).enumerated() {
+                            property.extensionName[at] = byte
+                        }
+
+                        properties.store(property, at: index)
+                    }
+                }
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrCreateInstance = { (_: RawPtr<C.XrInstanceCreateInfo>, made: RawPtr<C.XrInstance>) -> C.XrResult in
+            if let failed = self.enter("xrCreateInstance") {
+                return failed
+            }
+
+            self.instanceDestroyed = false
+            unsafe {
+                made.store(C.XrInstance(raw: self.make("instance")))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrDestroyInstance = { (made: C.XrInstance) -> C.XrResult in
+            if let failed = self.enter("xrDestroyInstance") {
+                return failed
+            }
+
+            self.destroy(made.raw)
+            self.destroyedWithInstance = self.handles.count
+            self.handles.removeAll()
+            self.instanceDestroyed = true
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrGetSystem = { (_: C.XrInstance, _: RawPtr<C.XrSystemGetInfo>, id: RawPtr<CUnsignedLongLong>) -> C.XrResult in
+            if let failed = self.enter("xrGetSystem") {
+                return failed
+            }
+
+            unsafe {
+                id.store(1)
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrGetSystemProperties = { (_: C.XrInstance, _: CUnsignedLongLong, properties: RawPtr<C.XrSystemProperties>) -> C.XrResult in
+            if let failed = self.enter("xrGetSystemProperties") {
+                return failed
+            }
+
+            var described = C.XrSystemProperties(type: C.XrStructureType.XR_TYPE_SYSTEM_PROPERTIES, systemId: 1)
+            for (at, byte) in FakeOpenXr.bytes("Fake").enumerated() {
+                described.systemName[at] = byte
+            }
+
+            described.trackingProperties.orientationTracking = 1
+            described.trackingProperties.positionTracking = 1
+            unsafe {
+                properties.store(described)
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrEnumerateViewConfigurationViews = { (_: C.XrInstance, _: CUnsignedLongLong, _: C.XrViewConfigurationType, capacity: U32, count: RawPtr<U32>, views: RawPtr<C.XrViewConfigurationView>) -> C.XrResult in
+            if let failed = self.enter("xrEnumerateViewConfigurationViews") {
+                return failed
+            }
+
+            unsafe {
+                count.store(2)
+                if capacity > 0 {
+                    for index in 0..<2 {
+                        views.store(C.XrViewConfigurationView(type: C.XrStructureType.XR_TYPE_VIEW_CONFIGURATION_VIEW, recommendedImageRectWidth: 1024, maxImageRectWidth: 2048, recommendedImageRectHeight: 1024, maxImageRectHeight: 2048, recommendedSwapchainSampleCount: 1, maxSwapchainSampleCount: 4), at: index)
+                    }
+                }
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrEnumerateEnvironmentBlendModes = { (_: C.XrInstance, _: CUnsignedLongLong, _: C.XrViewConfigurationType, capacity: U32, count: RawPtr<U32>, modes: RawPtr<C.XrEnvironmentBlendMode>) -> C.XrResult in
+            if let failed = self.enter("xrEnumerateEnvironmentBlendModes") {
+                return failed
+            }
+
+            unsafe {
+                count.store(1)
+                if capacity > 0 {
+                    modes.store(C.XrEnvironmentBlendMode.XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
+                }
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrStringToPath = { (_: C.XrInstance, text: RawPtr<CChar>, path: RawPtr<CUnsignedLongLong>) -> C.XrResult in
+            if let failed = self.enter("xrStringToPath") {
+                return failed
+            }
+
+            unsafe {
+                let name = CStr.viewing(text).string
+                if !self.paths.contains(name) {
+                    self.paths.append(name)
+                }
+
+                path.store(CUnsignedLongLong(self.paths.firstIndex(of: name)! + 1))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrPollEvent = { (_: C.XrInstance, buffer: RawPtr<C.XrEventDataBuffer>) -> C.XrResult in
+            if let failed = self.enter("xrPollEvent") {
+                return failed
+            }
+
+            if self.events.isEmpty {
+                return C.XrResult.XR_EVENT_UNAVAILABLE
+            }
+
+            let state = self.events.remove(at: 0)
+            unsafe {
+                buffer.cast(to: C.XrEventDataSessionStateChanged.self).store(C.XrEventDataSessionStateChanged(type: C.XrStructureType.XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED, session: self.session, state: state, time: 0))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrCreateSession = { (_: C.XrInstance, _: RawPtr<C.XrSessionCreateInfo>, made: RawPtr<C.XrSession>) -> C.XrResult in
+            if let failed = self.enter("xrCreateSession") {
+                return failed
+            }
+
+            self.session = C.XrSession(raw: self.make("session"))
+            unsafe {
+                made.store(self.session)
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrDestroySession = { (made: C.XrSession) -> C.XrResult in
+            if let failed = self.enter("xrDestroySession") {
+                return failed
+            }
+
+            self.destroy(made.raw)
+            self.sessionRunning = false
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrBeginSession = { (_: C.XrSession, _: RawPtr<C.XrSessionBeginInfo>) -> C.XrResult in
+            if let failed = self.enter("xrBeginSession") {
+                return failed
+            }
+
+            if self.sessionRunning {
+                return C.XrResult.XR_ERROR_SESSION_RUNNING
+            }
+
+            self.sessionRunning = true
+            self.framed = false
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrEndSession = { (_: C.XrSession) -> C.XrResult in
+            if let failed = self.enter("xrEndSession") {
+                return failed
+            }
+
+            if !self.sessionRunning {
+                return C.XrResult.XR_ERROR_SESSION_NOT_RUNNING
+            }
+
+            self.sessionRunning = false
+            self.events.append(C.XrSessionState.XR_SESSION_STATE_IDLE)
+            if self.exitRequested {
+                self.events.append(C.XrSessionState.XR_SESSION_STATE_EXITING)
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrRequestExitSession = { (_: C.XrSession) -> C.XrResult in
+            if let failed = self.enter("xrRequestExitSession") {
+                return failed
+            }
+
+            if !self.sessionRunning {
+                return C.XrResult.XR_ERROR_SESSION_NOT_RUNNING
+            }
+
+            self.exitRequested = true
+            self.events.append(C.XrSessionState.XR_SESSION_STATE_STOPPING)
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrCreateReferenceSpace = { (_: C.XrSession, _: RawPtr<C.XrReferenceSpaceCreateInfo>, made: RawPtr<C.XrSpace>) -> C.XrResult in
+            if let failed = self.enter("xrCreateReferenceSpace") {
+                return failed
+            }
+
+            unsafe {
+                made.store(C.XrSpace(raw: self.make("space")))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrDestroySpace = { (made: C.XrSpace) -> C.XrResult in
+            if let failed = self.enter("xrDestroySpace") {
+                return failed
+            }
+
+            self.destroy(made.raw)
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrWaitFrame = { (_: C.XrSession, _: RawPtr<C.XrFrameWaitInfo>, frame: RawPtr<C.XrFrameState>) -> C.XrResult in
+            if let failed = self.enter("xrWaitFrame") {
+                return failed
+            }
+
+            if !self.sessionRunning {
+                return C.XrResult.XR_ERROR_SESSION_NOT_RUNNING
+            }
+
+            unsafe {
+                frame.store(C.XrFrameState(type: C.XrStructureType.XR_TYPE_FRAME_STATE, predictedDisplayTime: CLongLong(self.framesEnded + 1) * 11_111_111, predictedDisplayPeriod: 11_111_111, shouldRender: 1))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrBeginFrame = { (_: C.XrSession, _: RawPtr<C.XrFrameBeginInfo>) -> C.XrResult in
+            return self.enter("xrBeginFrame") ?? C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrEndFrame = { (_: C.XrSession, _: RawPtr<C.XrFrameEndInfo>) -> C.XrResult in
+            if let failed = self.enter("xrEndFrame") {
+                return failed
+            }
+
+            self.framesEnded += 1
+
+            // A runtime synchronises a session once it has seen a frame.
+            if !self.framed {
+                self.framed = true
+                self.events.append(C.XrSessionState.XR_SESSION_STATE_SYNCHRONIZED)
+                self.events.append(C.XrSessionState.XR_SESSION_STATE_VISIBLE)
+                self.events.append(C.XrSessionState.XR_SESSION_STATE_FOCUSED)
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        // Both eyes at the origin, looking down -Z, 45° each way: valid, and
+        // not where a test would mistake them for a real head.
+        api.PFN_xrLocateViews = { (_: C.XrSession, _: RawPtr<C.XrViewLocateInfo>, state: RawPtr<C.XrViewState>, capacity: U32, count: RawPtr<U32>, views: RawPtr<C.XrView>) -> C.XrResult in
+            if let failed = self.enter("xrLocateViews") {
+                return failed
+            }
+
+            unsafe {
+                state.store(C.XrViewState(type: C.XrStructureType.XR_TYPE_VIEW_STATE, viewStateFlags: C.XR_VIEW_STATE_POSITION_VALID_BIT | C.XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+                count.store(2)
+                if capacity > 0 {
+                    for index in 0..<Int(capacity.min(other: 2)) {
+                        views.store(C.XrView(type: C.XrStructureType.XR_TYPE_VIEW, pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1)), fov: C.XrFovf(angleLeft: -0.785, angleRight: 0.785, angleUp: 0.785, angleDown: -0.785)), at: index)
+                    }
+                }
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrEnumerateSwapchainFormats = { (_: C.XrSession, capacity: U32, count: RawPtr<U32>, formats: RawPtr<I64>) -> C.XrResult in
+            if let failed = self.enter("xrEnumerateSwapchainFormats") {
+                return failed
+            }
+
+            // VK_FORMAT_R8G8B8A8_SRGB and VK_FORMAT_B8G8R8A8_SRGB.
+            unsafe {
+                count.store(2)
+                if capacity > 0 {
+                    formats.store(43, at: 0)
+                    formats.store(50, at: 1)
+                }
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrCreateSwapchain = { (_: C.XrSession, _: RawPtr<C.XrSwapchainCreateInfo>, made: RawPtr<C.XrSwapchain>) -> C.XrResult in
+            if let failed = self.enter("xrCreateSwapchain") {
+                return failed
+            }
+
+            unsafe {
+                made.store(C.XrSwapchain(raw: self.make("swapchain")))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrDestroySwapchain = { (made: C.XrSwapchain) -> C.XrResult in
+            if let failed = self.enter("xrDestroySwapchain") {
+                return failed
+            }
+
+            self.destroy(made.raw)
+            self.acquired = self.acquired.filter { (address: Int) -> Bool in address != made.raw.address }
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrEnumerateSwapchainImages = { (_: C.XrSwapchain, capacity: U32, count: RawPtr<U32>, images: RawPtr<C.XrSwapchainImageBaseHeader>) -> C.XrResult in
+            if let failed = self.enter("xrEnumerateSwapchainImages") {
+                return failed
+            }
+
+            unsafe {
+                count.store(3)
+                if capacity > 0 {
+                    let vulkan = images.cast(to: C.XrSwapchainImageVulkanKHR.self)
+                    for index in 0..<3 {
+                        vulkan.store(C.XrSwapchainImageVulkanKHR(type: C.XrStructureType.XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, image: C.VkImage(raw: RawPtr<Opaque>(address: 0x5000 + index))), at: index)
+                    }
+                }
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrAcquireSwapchainImage = { (swapchain: C.XrSwapchain, _: RawPtr<C.XrSwapchainImageAcquireInfo>, index: RawPtr<U32>) -> C.XrResult in
+            if let failed = self.enter("xrAcquireSwapchainImage") {
+                return failed
+            }
+
+            if self.acquired.contains(swapchain.raw.address) {
+                return C.XrResult.XR_ERROR_CALL_ORDER_INVALID
+            }
+
+            self.acquired.append(swapchain.raw.address)
+            unsafe {
+                index.store(0)
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrWaitSwapchainImage = { (_: C.XrSwapchain, _: RawPtr<C.XrSwapchainImageWaitInfo>) -> C.XrResult in
+            return self.enter("xrWaitSwapchainImage") ?? C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrReleaseSwapchainImage = { (swapchain: C.XrSwapchain, _: RawPtr<C.XrSwapchainImageReleaseInfo>) -> C.XrResult in
+            if let failed = self.enter("xrReleaseSwapchainImage") {
+                return failed
+            }
+
+            if !self.acquired.contains(swapchain.raw.address) {
+                return C.XrResult.XR_ERROR_CALL_ORDER_INVALID
+            }
+
+            self.acquired = self.acquired.filter { (address: Int) -> Bool in address != swapchain.raw.address }
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrCreateActionSet = { (_: C.XrInstance, _: RawPtr<C.XrActionSetCreateInfo>, made: RawPtr<C.XrActionSet>) -> C.XrResult in
+            if let failed = self.enter("xrCreateActionSet") {
+                return failed
+            }
+
+            unsafe {
+                made.store(C.XrActionSet(raw: self.make("actionSet")))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrDestroyActionSet = { (made: C.XrActionSet) -> C.XrResult in
+            if let failed = self.enter("xrDestroyActionSet") {
+                return failed
+            }
+
+            self.destroy(made.raw)
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrCreateAction = { (_: C.XrActionSet, _: RawPtr<C.XrActionCreateInfo>, made: RawPtr<C.XrAction>) -> C.XrResult in
+            if let failed = self.enter("xrCreateAction") {
+                return failed
+            }
+
+            // An action is destroyed with its set; it is not counted live.
+            self.next += 16
+            unsafe {
+                made.store(C.XrAction(raw: RawPtr<Opaque>(address: self.next)))
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrSuggestInteractionProfileBindings = { (_: C.XrInstance, suggested: RawPtr<C.XrInteractionProfileSuggestedBinding>) -> C.XrResult in
+            if let failed = self.enter("xrSuggestInteractionProfileBindings") {
+                return failed
+            }
+
+            unsafe {
+                let profile = Int(suggested.load().interactionProfile)
+                self.suggestedProfiles.append(profile >= 1 && profile <= self.paths.count ? self.paths[profile - 1] : "")
+            }
+
+            return C.XrResult.XR_SUCCESS
+        }
+
+        api.PFN_xrAttachSessionActionSets = { (_: C.XrSession, _: RawPtr<C.XrSessionActionSetsAttachInfo>) -> C.XrResult in
+            return self.enter("xrAttachSessionActionSets") ?? C.XrResult.XR_SUCCESS
+        }
+
+        return api
+    }
+
+    // Writes the call down, and gives the failure asked for it, if any,
+    // once.
+    fn enter(_ call: String) -> C.XrResult? {
+        calls.append(call)
+        if instanceDestroyed && call != "xrDestroyInstance" {
+            callsAfterInstance.append(call)
+        }
+
+        guard let index = failures.firstIndex(where: { $0.call == call }) else {
+            return none
+        }
+
+        return failures.remove(at: index).result
+    }
+
+    // A new handle of a kind, alive until it is destroyed.
+    fn make(_ kind: String) -> RawPtr<Opaque> {
+        next += 16
+        handles.append((address: next, kind: kind))
+        return RawPtr<Opaque>(address: next)
+    }
+
+    fn destroy(_ handle: RawPtr<Opaque>) {
+        handles = handles.filter { (kept: (address: Int, kind: String)) -> Bool in kept.address != handle.address }
+    }
+
+    // A table with no functions in it, for the fake's to be put in.
+    static fn blank(_ instance: C.XrInstance) -> C.XrInstanceDispatch {
+        unsafe {
+            return C.XrInstanceDispatch(instance) { (_: C.XrInstance, _: RawPtr<CChar>) -> C.PFN_xrVoidFunction in
+                return C.PFN_xrVoidFunction.null
+            }
+        }
+    }
+
+    // The bytes of a name for a fixed-size field, which is longer.
+    static fn bytes(_ text: String) -> CChar[>..] {
+        var chars: CChar[>..] = []
+        for byte in text.utf8 {
+            chars.append(CChar.truncating(byte))
+        }
+
+        return chars
+    }
+}

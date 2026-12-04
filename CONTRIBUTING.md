@@ -13,6 +13,7 @@
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/each.sh` | runs a `sable` command in every member |
 | `tools/skips.sh` | fails a CI job on a test skipped for a reason it does not allow |
+| `tools/pins.sh` | fails if a git dependency is pinned to two commits across `packages/` and `examples/` |
 | `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
 
 A module's directory is the part of its name after the package's root

@@ -278,6 +278,12 @@ fn refusesSpirv() {
     }
 
     expect((error?.message ?? "").contains("SPIR-V"))
+    // A big-endian module is SPIR-V as much as a little-endian one.
+    let swapped = expectThrows(GraphicsError.self) {
+        _ = try made.createShader(.Vertex, [0x07, 0x23, 0x02, 0x03, 0, 0, 0, 0], name: "swapped.vert")
+    }
+
+    expect((swapped?.message ?? "").contains("SPIR-V"))
     expectThrows(GraphicsError.self) {
         _ = try made.createShader(.Vertex, [], name: "empty")
     }
@@ -859,7 +865,7 @@ fn resolvesASetAgainAgainstTheNewLayout() throws {
     submit(made) { (commands: any CommandList) in
         commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
         commands.bindPipeline(first)
-        commands.bindDescriptorSet(.PerDraw, descriptors)
+        commands.bindDescriptorSet(.PerDraw, descriptors, dynamicOffsets: [0])
         commands.draw(3)
         commands.bindPipeline(second)
         commands.draw(3)
@@ -885,6 +891,143 @@ fn takesTheDynamicKindFromTheLayout() throws {
     gl.clear()
     drawOnce(made, view, pipeline, .PerDraw, descriptors, offsets: [256])
     expect(gl.single("BindBufferRange").int(3) == 256)
+}
+
+// A set of two dynamic buffers, binding 1 alone written: its offset is the
+// second, by the layout's binding order, not the first, by what was
+// written.
+fn twoDynamicBuffers(_ made: GlDevice) throws -> (pipeline: PipelineHandle, descriptors: DescriptorSetHandle) {
+    let setLayout = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: .DynamicUniformBuffer, stages: .Vertex), DescriptorBinding(binding: 1, kind: .DynamicUniformBuffer, stages: .Vertex)], name: "draw"))
+    let material = try made.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "material"))
+    let layout = try made.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout, material], name: "two dynamic"))
+    let pipeline = TestPipelines(made).handle(blend: .opaque, depth: .disabled, layout: layout)
+    let descriptors = try made.createDescriptorSet(setLayout, name: "draw")
+    let buffer = try made.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "draw"))
+    try made.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(1, buffer, offset: 0, size: 64)])
+    return (pipeline: pipeline, descriptors: descriptors)
+}
+
+@test
+fn takesADynamicOffsetByTheLayoutsBindingOrder() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let set = try twoDynamicBuffers(made)
+    gl.clear()
+    drawOnce(made, view, set.pipeline, .PerDraw, set.descriptors, offsets: [16, 256])
+    expect(gl.single("BindBufferRange").int(3) == 256)
+}
+
+@test(traps: "dynamic offsets")
+fn refusesTooFewDynamicOffsets() throws {
+    let made = device(RecordingGlApi())
+    let view = colour(made)
+    let set = try twoDynamicBuffers(made)
+    drawOnce(made, view, set.pipeline, .PerDraw, set.descriptors, offsets: [256])
+}
+
+// Two pipelines, two vertex arrays: the element binding is each array's,
+// so the second draw binds the index buffer again into its own.
+@test
+fn bindsTheIndexBufferIntoEachPipelinesVertexArray() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    let layout = pipelines.layout()
+    let first = pipelines.handle(blend: .opaque, depth: .disabled, vertices: TestPipelines.vertexLayout, layout: layout)
+    let second = pipelines.handle(blend: .alphaBlend, depth: .disabled, vertices: TestPipelines.vertexLayout, layout: layout)
+    gl.clear()
+    let indices = try made.createBuffer(BufferDescription(size: 512, usage: .Index, access: .HostUpload, name: "indices"))
+    let name = gl.single("BindBuffer").u32(1)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(first)
+        commands.bindIndexBuffer(indices, format: .UInt16)
+        commands.drawIndexed(3)
+        commands.bindPipeline(second)
+        commands.drawIndexed(3)
+        commands.endRenderPass()
+    }
+
+    var sequence: String[>..] = []
+    for call in gl.calls {
+        if call.name == "BindVertexArray" {
+            sequence.append("array \(call.u32(0))")
+        } else if call.name == "BindBuffer" && call.u32(0) == GL_ELEMENT_ARRAY_BUFFER as U32 {
+            sequence.append("index \(call.u32(1))")
+        } else if call.name == "DrawElementsInstancedBaseVertex" {
+            sequence.append("draw")
+        }
+    }
+
+    let firstArray = try made.glPipeline(first).vertexArray
+    let secondArray = try made.glPipeline(second).vertexArray
+    expect(sequence == ["array \(firstArray)", "index \(name)", "draw", "array \(secondArray)", "index \(name)", "draw"], "\(sequence)")
+}
+
+// A pass's clear opens the write masks; the pipeline bound again in the next
+// pass, or drawn with unbound, closes them again.
+@test
+fn appliesThePipelineAgainAfterAPassClears() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = colour(made)
+    let pipelines = TestPipelines(made)
+    var masked = BlendState.opaque
+    masked.writeMask = .Red
+    let pipeline = pipelines.handle(blend: masked, depth: .testOnly)
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.draw(3)
+        commands.endRenderPass()
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.bindPipeline(pipeline)
+        commands.draw(3)
+        commands.endRenderPass()
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)]))
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    // Each pass: opened for the clear, closed for the draw.
+    var masks: String[>..] = []
+    for call in gl.calls {
+        if call.name == "DepthMask" || call.name == "ColorMask" {
+            masks.append("\(call.name) \(call.arguments[0])\(call.arguments.count > 1 ? call.arguments[1] : "")")
+        }
+    }
+
+    expect(masks == ["DepthMask true", "ColorMask truetrue", "DepthMask false", "ColorMask truefalse", "DepthMask true", "ColorMask truetrue", "DepthMask false", "ColorMask truefalse", "DepthMask true", "ColorMask truetrue", "DepthMask false", "ColorMask truefalse"], "\(masks)")
+}
+
+// Names come back from the driver: the new object of a deleted one's name is
+// bound, not taken for the old one.
+@test
+fn bindsANewObjectOfADeletedName() throws {
+    let gl = RecordingGlApi()
+    gl.reusesNames = true
+    let made = device(gl)
+    gl.clear()
+    let old = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "old"))
+    let oldName = gl.single("BindBuffer").u32(1)
+    made.destroy(old)
+    gl.clear()
+    _ = try made.createBuffer(BufferDescription(size: 64, usage: .Vertex, access: .HostUpload, name: "new"))
+    expect(gl.single("BindBuffer").u32(1) == oldName, "the recorder hands the name back, and it is bound: \(gl.names)")
+    expect(gl.precedes("BindBuffer", "BufferData"), "\(gl.names)")
+    let pipelines = TestPipelines(made)
+    let layout = pipelines.layout()
+    let first = pipelines.handle(blend: .opaque, depth: .disabled, vertices: TestPipelines.vertexLayout, layout: layout)
+    let array = try made.glPipeline(first).vertexArray
+    made.destroy(first)
+    gl.clear()
+    let second = pipelines.handle(blend: .opaque, depth: .disabled, vertices: TestPipelines.vertexLayout, layout: layout)
+    expect(try made.glPipeline(second).vertexArray == array)
+    expect(gl.precedes("BindVertexArray", "EnableVertexAttribArray"), "\(gl.names)")
 }
 
 @test
@@ -1067,6 +1210,11 @@ fn transfersWholeTexturesInOneCall() throws {
     expect(upload.int(2) == 0 && upload.int(3) == 0 && upload.int(4) == 4 && upload.int(5) == 4)
     let read = gl.single("ReadPixels")
     expect(read.int(0) == 0 && read.int(1) == 0 && read.int(2) == 4 && read.int(3) == 4)
+    // Four RGBA8 texels in a 256-byte row: 64 texels long.
+    expect(gl.named("PixelStore").map { $0.arguments } == [
+        ["\(GL_UNPACK_ALIGNMENT)", "1"], ["\(GL_UNPACK_ROW_LENGTH)", "64"], ["\(GL_UNPACK_IMAGE_HEIGHT)", "4"],
+        ["\(GL_PACK_ALIGNMENT)", "1"], ["\(GL_PACK_ROW_LENGTH)", "64"],
+    ])
     expect(gl.single("CopyBufferSubData").arguments == ["\(GL_COPY_READ_BUFFER)", "\(GL_COPY_WRITE_BUFFER)", "0", "32", "16"])
 }
 
@@ -1084,6 +1232,70 @@ fn uploadsAndReadsALayerOfAnArray() throws {
 
     expect(gl.single("TexSubImage3D").int(4) == 2)
     expect(gl.single("FramebufferTextureLayer").int(4) == 1)
+}
+
+// The row layout of a copy (TextureCopyLayout, #74): GL rounds a row up to
+// its alignment, 4 by default, so an odd-width R8 upload sheared unless the
+// alignment is 1 and the row length says the 256-byte padding.
+@test(arguments: [(PixelFormat.R8UNorm, 7, 256), (PixelFormat.Rgba8UNorm, 100, 128), (PixelFormat.Rg8UNorm, 5, 128)])
+fn copiesSayTheInterfacesRowLayout(_ format: PixelFormat, _ width: Int, _ rowLength: Int) throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let texture = try made.createTexture(TextureDescription(format: format, width: width, height: 3, usage: [.CopySource, .CopyDestination, .ColourTarget], name: "odd"))
+    let staging = try made.createBuffer(BufferDescription(size: 4096, usage: [.CopySource, .CopyDestination], access: .HostUpload, name: "staging"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(width as I32, 3, 1))
+        commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(width as I32, 3, 1), to: staging, destinationOffset: 0)
+    }
+
+    let stores = gl.named("PixelStore")
+    require(stores.count == 5)
+    expect(stores[0].int(1) == 1 && stores[1].int(1) == rowLength && stores[3].int(1) == 1 && stores[4].int(1) == rowLength)
+    // Set before the call that reads them.
+    let names = gl.names
+    expect(names.firstIndex(of: "PixelStore")! < names.firstIndex(of: "TexSubImage2D")!)
+}
+
+@test(traps: "moves its depth plane alone")
+fn refusesToCopyACombinedDepthAndStencilFormat() {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let texture = try! made.createTexture(TextureDescription(format: .Depth32FloatStencil8, width: 4, height: 4, usage: [.CopySource, .CopyDestination, .DepthStencilTarget], name: "depth"))
+    let staging = try! made.createBuffer(BufferDescription(size: 4096, usage: [.CopySource, .CopyDestination], access: .HostUpload, name: "staging"))
+    submit(made) { (commands: any CommandList) in
+        commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(4, 4, 1))
+    }
+}
+
+// A volume read back from slice 5, three deep: a read a slice, each
+// attached at origin.z on, each an image pitch (four 256-byte rows) after
+// the last.
+@test
+fn readsBackSlicesOfAVolumeFromItsOrigin() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let volume = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.CopySource, .CopyDestination], depth: 8, dimension: .Texture3D, name: "volume"))
+    let staging = try made.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], access: .HostReadback, name: "staging"))
+    gl.clear()
+    submit(made) { (commands: any CommandList) in
+        commands.copyTextureToBuffer(TextureRegion(texture: volume, origin: Int3(0, 0, 5)), size: Int3(4, 4, 3), to: staging, destinationOffset: 16)
+    }
+
+    let layers = gl.named("FramebufferTextureLayer")
+    expect(layers.count == 3 && layers[0].int(4) == 5 && layers[1].int(4) == 6 && layers[2].int(4) == 7)
+    let reads = gl.named("ReadPixels")
+    expect(reads.count == 3 && reads[0].int(6) == 16 && reads[1].int(6) == 1040 && reads[2].int(6) == 2064)
+}
+
+@test(traps: "has one layer")
+fn refusesAReadbackDeeperThanATexture() throws {
+    let made = device(RecordingGlApi())
+    let texture = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .CopySource, name: "flat"))
+    let staging = try made.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, access: .HostReadback, name: "staging"))
+    submit(made) { (commands: any CommandList) in
+        commands.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(4, 4, 2), to: staging, destinationOffset: 0)
+    }
 }
 
 @test(traps: "glCompressedTexSubImage")

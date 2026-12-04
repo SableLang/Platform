@@ -2,6 +2,7 @@ module Platform.Graphics.Vulkan
 
 import Platform
 import Platform.Graphics
+import Platform.Native
 import Platform.Xr
 import Sable.Concurrency
 import Sable.Interop
@@ -13,14 +14,26 @@ import Vulkan
 /// (`AdapterSelection`), plans its queues (`QueueFamilySelection`), turns on
 /// what the adapter has of what the interface can use, and makes the device.
 /// Every object is named by a handle into the device's tables, and freed
-/// `framesInFlight` frames after it is destroyed, once no frame that could
-/// still read it is running.
+/// `framesInFlight` frames after it is destroyed, once no submission that
+/// could still read it is running.
 ///
-/// A frame is `beginFrame`, which waits on each queue's fence for the frame
-/// `framesInFlight` ago, frees what was destroyed before it and resets its
-/// command pools; recording and submitting; and `endFrame`, which signals
-/// the fences. Command pools are kept per thread, frame and family, so that
-/// lists may be recorded on many threads at once.
+/// Every submission is given a serial and a fence. A frame is `beginFrame`,
+/// which waits until everything submitted up to the end of the frame
+/// `framesInFlight` ago is done (what was submitted after that frame ended
+/// and before the next began, included), frees what was destroyed then and
+/// resets that frame's command pools; then recording and submitting; and
+/// `endFrame`. Work submitted outside a frame, before the first or between
+/// two, belongs to the frame before it and is waited for as its work is.
+/// Command pools are kept per thread, frame and family, so that lists may
+/// be recorded on many threads at once.
+///
+/// Every call on a VkQueue holds that queue's lock, as Vulkan requires. A
+/// lost device, where the device waits or submits, traps naming the
+/// result; a swapchain's acquire and present say `.DeviceLost`.
+///
+/// The device's swapchains are disposed with it, first, where they were
+/// not already: a swapchain may be disposed before its device or by it,
+/// and is not touched after.
 ///
 /// Rendering is dynamic rendering where the device has it (1.3, or the
 /// extension) and VkRenderPass objects otherwise, or where
@@ -38,12 +51,17 @@ import Vulkan
 /// ```
 public final class VulkanDevice: GraphicsDevice {
     static let setsPerPool: U32 = 256
-    static let semaphoresPerFrame: Int = 16
+
+    // The present chain's semaphores made with the device, per frame in
+    // flight; more are made should a frame need them, and each is spare
+    // again once the submission that waited on it is done.
+    static let semaphoresPerFrame: Int = 4
 
     let state: Mutex<DeviceState> = Mutex<DeviceState>(DeviceState())
     let ownsInstance: Bool
     let queueList: VulkanQueue[>..]
     let sharedFamilies: U32[>..]
+    let refusedCall: String?
 
     /// The instance the device was made on.
     public let instance: VulkanInstance
@@ -95,6 +113,7 @@ public final class VulkanDevice: GraphicsDevice {
         self.surface = surface
         self.ownsInstance = ownsInstance
         presenting = options.surface
+        refusedCall = options.refusedCall
         framesInFlight = options.framesInFlight.max(other: 1)
         unsafe {
             api = VkDeviceDispatch(handle, instance.api.PFN_vkGetDeviceProcAddr!)
@@ -170,8 +189,14 @@ public final class VulkanDevice: GraphicsDevice {
     /// The Vulkan objects under the device.
     public var nativeHandles: VulkanNativeHandles => VulkanNativeHandles(instance: instance.handle.raw.address, physicalDevice: vulkanAdapter.handle.raw.address, device: handle.raw.address, graphicsQueueFamily: graphics.family, graphicsQueueIndex: 0)
 
-    // The slot of the frame being recorded.
-    var frameSlot: Int => state.withLock { $0.frame % framesInFlight }
+    /// How many pools of ordinary descriptor sets the device holds.
+    public var descriptorPoolCount: Int => state.withLock { $0.descriptorPools.count }
+
+    /// The serial of the last submission to any of the device's queues.
+    public var submittedSerial: U64 => state.withLock { $0.issued }
+
+    /// The serial up to which every submission is known to be done.
+    public var completedSerial: U64 => state.withLock { $0.completed }
 
     /// Makes a device as the options say; or `GraphicsError.Unsupported`
     /// saying why not: no loader, no usable device, a surface that cannot be
@@ -195,6 +220,7 @@ public final class VulkanDevice: GraphicsDevice {
         instanceOptions.requiredExtensions = extensions
         let instance = try VulkanInstance.create(instanceOptions)
         var surface = VkSurfaceKHR.null
+        var built: VulkanDevice? = none
         do {
             if presentingTo {
                 surface = try VulkanSurface.create(instance, options.surface)
@@ -216,8 +242,9 @@ public final class VulkanDevice: GraphicsDevice {
 
             let adapter = chosen ?? (try VulkanAdapter.select(adapters, presentRequired: presentingTo, denied: options.denyList))
             let made = try makeLogicalDevice(instance, adapter, presentingTo, options.requiredDeviceExtensions)
-            let queues = VulkanDevice.makeQueues(instance, adapter, made, options.framesInFlight.max(other: 1))
+            let queues = VulkanDevice.makeQueues(instance, adapter, made)
             let device = VulkanDevice(instance: instance, adapter: adapter, handle: made, surface: surface, options: options, ownsInstance: true, queues: queues, plan: adapter.queues)
+            built = device
             for queue in queues {
                 queue.owner = device
             }
@@ -225,14 +252,49 @@ public final class VulkanDevice: GraphicsDevice {
             try device.prepare(options)
             return device
         } catch {
-            VulkanSurface.destroy(instance, surface)
-            instance.dispose()
-            throw error
+            // What was made goes, newest first: the device, which takes its
+            // surface and instance with it; or, where there is none yet, the
+            // surface and then the instance.
+            if let device = built {
+                device.dispose()
+            } else {
+                VulkanSurface.destroy(instance, surface)
+                instance.dispose()
+            }
+
+            throw VulkanDevice.withDiagnostics(error, instance.diagnostics)
         }
     }
 
+    // A refusal, with what the validation layer said while the device was
+    // made and let go, where it said anything: the instance is gone, so the
+    // refusal is the one place left to say it.
+    static fn withDiagnostics(_ error: GraphicsError, _ diagnostics: VulkanDiagnostics) -> GraphicsError {
+        if diagnostics.isClean {
+            return error
+        }
+
+        let said = " \(diagnostics.report)"
+        return match error {
+            case .Invalid(let text)             => .Invalid(text + said)
+            case .Refused(let text)             => .Refused(text + said)
+            case .Unsupported(let text)         => .Unsupported(text + said)
+            case .Malformed(let line, let text) => .Malformed(line: line, text + said)
+            default                             => error
+        }
+    }
+
+    // Whether the options name the call as one to refuse, which is what a
+    // test of the path a refusal takes sets.
+    fn refuses(_ call: String) -> Bool => refusedCall == call
+
+    // The refusal of a call the options name.
+    static fn refusal(_ call: String) -> GraphicsError {
+        return .Refused("\(call) failed with \(VkResult.VK_ERROR_INITIALIZATION_FAILED.name).")
+    }
+
     // One queue in each family the plan uses.
-    static fn makeQueues(_ instance: VulkanInstance, _ adapter: VulkanAdapter, _ device: VkDevice, _ frames: Int) -> VulkanQueue[>..] {
+    static fn makeQueues(_ instance: VulkanInstance, _ adapter: VulkanAdapter, _ device: VkDevice) -> VulkanQueue[>..] {
         var queues: VulkanQueue[>..] = []
         let arena = CArena()
         let queueOut = arena.put(VkQueue.null)
@@ -240,53 +302,63 @@ public final class VulkanDevice: GraphicsDevice {
             let api = VkDeviceDispatch(device, instance.api.PFN_vkGetDeviceProcAddr!)
             for family in adapter.queues.distinctFamilies() {
                 api.vkGetDeviceQueue(device, family, 0, queueOut)
-                queues.append(VulkanQueue(api: api, device: device, handle: queueOut.load(), family: family, framesInFlight: frames, timelines: adapter.features.hasTimelineSemaphores))
+                queues.append(VulkanQueue(api: api, device: device, handle: queueOut.load(), family: family, timelines: adapter.features.hasTimelineSemaphores))
             }
         }
 
         return queues
     }
 
-    // What the device makes once it is made: the frames' semaphores and
-    // retired lists, and the pipeline cache.
+    // What the device makes once it is made: the frames' retired lists, the
+    // present chain's first semaphores, and the pipeline cache. Each
+    // semaphore is in the state as it is made, so that a failure part way
+    // lets go of those made before it.
     fn prepare(_ options: VulkanDeviceOptions) throws(GraphicsError) {
-        let arena = CArena()
-        let written = arena.put(VkSemaphore.null)
-        var semaphores: VkSemaphore[>..] = []
-        for _ in 0..<(framesInFlight * VulkanDevice.semaphoresPerFrame) {
-            unsafe {
-                try check(api.vkCreateSemaphore(handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateSemaphore")
-                semaphores.append(written.load())
+        state.withLock { (s: inout DeviceState) in
+            for _ in 0..<framesInFlight {
+                s.retiring.append([])
+                s.slotSerials.append(0)
             }
         }
 
-        state.withLock { (s: inout DeviceState) in
-            s.semaphores = semaphores
-            for _ in 0..<framesInFlight {
-                s.retiring.append([])
+        for _ in 0..<(framesInFlight * VulkanDevice.semaphoresPerFrame) {
+            if refuses("vkCreateSemaphore") {
+                throw VulkanDevice.refusal("vkCreateSemaphore")
+            }
+
+            let arena = CArena()
+            let written = arena.put(VkSemaphore.null)
+            unsafe {
+                try check(api.vkCreateSemaphore(handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateSemaphore")
+                let semaphore = written.load()
+                state.withLock { (s: inout DeviceState) in
+                    s.semaphores.append(semaphore)
+                    s.spareSemaphores.append(semaphore)
+                }
             }
         }
 
         try createPipelineCache(options.pipelineCachePath == none ? none : "\(options.pipelineCachePath!)")
     }
 
-    /// Begins a frame: waits until the frame `framesInFlight` ago is done,
-    /// frees what was destroyed before it, and resets its command pools.
+    /// Begins a frame: waits until everything submitted up to the end of the
+    /// frame `framesInFlight` ago is done, frees what was destroyed then,
+    /// and resets that frame's command pools.
     public fn beginFrame() {
-        var freed: RetiredObject[>..] = []
-        var pools: VkCommandPool[>..] = []
-        let slot = frameSlot
-        for queue in queueList {
-            queue.waitAndReset(slot)
+        let (slot, serial) = state.withLock { (s: inout DeviceState) -> (Int, U64) in
+            precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
+            // The slot being left has seen everything submitted so far.
+            s.slotSerials[s.slot] = s.slotSerials[s.slot].max(other: s.issued)
+            let next = s.frame % framesInFlight
+            return (next, s.slotSerials[next])
         }
 
+        waitUntilComplete(serial)
+        var freed: RetiredObject[>..] = []
+        var pools: VkCommandPool[>..] = []
         state.withLock { (s: inout DeviceState) in
-            precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
             freed = s.retiring[slot]
             s.retiring[slot] = []
-            s.recording = true
-            s.semaphoreCursor = slot * VulkanDevice.semaphoresPerFrame
-            s.lastSignalled = VkSemaphore.null
             for (key, pool) in s.commandPools where key.frame == slot {
                 pools.append(pool)
             }
@@ -295,22 +367,19 @@ public final class VulkanDevice: GraphicsDevice {
         free(freed)
         unsafe {
             for pool in pools {
-                _ = api.vkResetCommandPool(handle, pool, [])
+                require(api.vkResetCommandPool(handle, pool, []), "vkResetCommandPool")
             }
+        }
+
+        state.withLock { (s: inout DeviceState) in
+            s.slot = slot
+            s.recording = true
         }
     }
 
-    /// Ends the frame: each queue's fence is signalled once what was
-    /// submitted to it this frame is done.
+    /// Ends the frame. What it submitted, and what is submitted before the
+    /// next begins, is waited for `framesInFlight` frames on.
     public fn endFrame() {
-        let slot = frameSlot
-        let arena = CArena()
-        unsafe {
-            for queue in queueList {
-                _ = api.vkQueueSubmit(queue.handle, 1, arena.put(VkSubmitInfo()), queue.fences[slot])
-            }
-        }
-
         state.withLock { (s: inout DeviceState) in
             s.recording = false
             s.frame += 1
@@ -326,14 +395,17 @@ public final class VulkanDevice: GraphicsDevice {
             return
         }
 
-        unsafe {
-            _ = api.vkDeviceWaitIdle(handle)
+        let result = withEveryQueue(0) { () -> VkResult in
+            unsafe {
+                return api.vkDeviceWaitIdle(handle)
+            }
         }
 
+        require(result, "vkDeviceWaitIdle")
         state.withLock { (s: inout DeviceState) in
-            let current = s.frame % framesInFlight
+            reap(&s)
             for slot in 0..<s.retiring.count {
-                if s.recording && slot == current {
+                if s.recording && slot == s.slot {
                     continue
                 }
 
@@ -349,31 +421,43 @@ public final class VulkanDevice: GraphicsDevice {
     /// frame.
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
         let queue = queue(for: kind)
-        let slot = frameSlot
-        let key = CommandPoolKey(thread: Thread.current.id, frame: slot, family: queue.family)
         let arena = CArena()
-        let pool = state.withLock { (s: inout DeviceState) -> VkCommandPool in
+        let (pool, slot) = state.withLock { (s: inout DeviceState) -> (VkCommandPool, Int) in
             precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
+            let key = CommandPoolKey(thread: Thread.current.id, frame: s.slot, family: queue.family)
             if let found = s.commandPools[key] {
-                return found
+                return (found, s.slot)
             }
 
             let made = makeCommandPool(queue.family)
             s.commandPools[key] = made
-            return made
+            return (made, s.slot)
         }
 
         let bufferOut = arena.put(VkCommandBuffer.null)
         unsafe {
             require(api.vkAllocateCommandBuffers(handle, arena.put(VkCommandBufferAllocateInfo(commandPool: pool, level: .VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: 1)), bufferOut), "vkAllocateCommandBuffers")
             require(api.vkBeginCommandBuffer(bufferOut.load(), arena.put(VkCommandBufferBeginInfo(flags: [.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT]))), "vkBeginCommandBuffer")
-            return VulkanCommandList(self, bufferOut.load(), kind, name: name)
+            return VulkanCommandList(self, bufferOut.load(), kind, name: name, slot: slot)
         }
     }
 
     /// Lets go of the device and everything made on it, then of its
-    /// instance. A second call does nothing.
+    /// instance: its swapchains first, where they were not disposed already.
+    /// A second call does nothing.
     public fn dispose() {
+        let chains = state.withLock { (s: inout DeviceState) -> SwapChainLink[>..] in
+            let links = s.swapChains
+            s.swapChains = []
+            return links
+        }
+
+        for link in chains {
+            if let chain = link.chain {
+                chain.dispose()
+            }
+        }
+
         let disposedAlready = state.withLock { (s: inout DeviceState) -> Bool in
             let was = s.disposed
             s.disposed = true
@@ -384,14 +468,18 @@ public final class VulkanDevice: GraphicsDevice {
             return
         }
 
-        unsafe {
-            _ = api.vkDeviceWaitIdle(handle)
+        // A lost device is let go of all the same.
+        _ = withEveryQueue(0) { () -> VkResult in
+            unsafe {
+                return api.vkDeviceWaitIdle(handle)
+            }
         }
 
         var everything: RetiredObject[>..] = []
         var pools: VkCommandPool[>..] = []
         var descriptorPools: VkDescriptorPool[>..] = []
         var semaphores: VkSemaphore[>..] = []
+        var fences: VkFence[>..] = []
         state.withLock { (s: inout DeviceState) in
             for frame in s.retiring {
                 everything.append(contentsOf: frame)
@@ -408,6 +496,12 @@ public final class VulkanDevice: GraphicsDevice {
             s.descriptorPools = []
             semaphores = s.semaphores
             s.semaphores = []
+            s.spareSemaphores = []
+            fences = s.fences
+            s.fences = []
+            s.spareFences = []
+            s.inFlight = []
+            s.completed = s.issued
         }
 
         free(everything)
@@ -416,6 +510,10 @@ public final class VulkanDevice: GraphicsDevice {
         unsafe {
             for semaphore in semaphores {
                 api.vkDestroySemaphore(handle, semaphore, RawPtr<VkAllocationCallbacks>.null)
+            }
+
+            for fence in fences {
+                api.vkDestroyFence(handle, fence, RawPtr<VkAllocationCallbacks>.null)
             }
 
             for pool in descriptorPools {
@@ -479,6 +577,9 @@ public final class VulkanDevice: GraphicsDevice {
 
         for (_, view) in s.views {
             all.append(.View(view.handle))
+            if view.sampledHandle != view.handle {
+                all.append(.View(view.sampledHandle))
+            }
         }
 
         for (_, texture) in s.textures where texture.owned {
@@ -503,17 +604,16 @@ public final class VulkanDevice: GraphicsDevice {
         return all
     }
 
-    // Keeps an object until no frame that could read it is running: the
-    // frame being recorded's slot, or, between frames, the last one's.
+    // Keeps an object until no submission that could read it is running:
+    // with the frame being recorded, or, between frames, the last one, whose
+    // slot is waited for before it is used again.
     fn retire(_ object: RetiredObject) {
         let now = state.withLock { (s: inout DeviceState) -> Bool in
             if s.disposed {
                 return true
             }
 
-            let current = s.frame % framesInFlight
-            let slot = s.recording ? current : (current + framesInFlight - 1) % framesInFlight
-            s.retiring[slot].append(object)
+            s.retiring[s.slot].append(object)
             return false
         }
 
@@ -522,7 +622,7 @@ public final class VulkanDevice: GraphicsDevice {
         }
     }
 
-    // Frees objects whose frames are done.
+    // Frees objects whose submissions are done.
     fn free(_ objects: RetiredObject[:]) {
         let none_ = RawPtr<VkAllocationCallbacks>.null
         for object in objects {
@@ -540,6 +640,16 @@ public final class VulkanDevice: GraphicsDevice {
                         renderPasses.invalidate(view)
                         api.vkDestroyImageView(handle, view, none_)
                     }
+                    case .DescriptorSet(let pool, let descriptorSet) => {
+                        // A pool is used by one thread at a time: those that
+                        // allocate from it hold the device's lock.
+                        let arena = CArena()
+                        state.withLock { (s: inout DeviceState) in
+                            if s.descriptorPools.contains(pool) {
+                                _ = api.vkFreeDescriptorSets(handle, pool, 1, arena.put(descriptorSet))
+                            }
+                        }
+                    }
                     case .Sampler(let sampler)                 => api.vkDestroySampler(handle, sampler, none_)
                     case .Shader(let shader)                   => api.vkDestroyShaderModule(handle, shader, none_)
                     case .Pipeline(let pipeline)               => api.vkDestroyPipeline(handle, pipeline, none_)
@@ -553,26 +663,42 @@ public final class VulkanDevice: GraphicsDevice {
         }
     }
 
-    // Submits command buffers to a queue: after whatever the swapchain's
-    // acquire and the last submission left waiting, and after the timeline
-    // points given; signalling, where a present is expected, a semaphore the
-    // present waits for, and where asked, the queue's timeline.
-    fn submit(to queue: VulkanQueue, _ buffers: VkCommandBuffer[:], waitingFor waits: TimelinePoint[:], produce: Bool) -> TimelinePoint {
+    // Submits command lists to a queue: after the timeline points given,
+    // and, on the graphics queue, after whatever the swapchain's acquire and
+    // the last submission left waiting; signalling, where a present is
+    // expected, a semaphore the present (or the next submission) waits for,
+    // and where asked, the queue's timeline. Only the graphics queue takes
+    // the present chain: it is the queue that presents, and the acquire's
+    // stage is one only it has.
+    fn submit(to queue: VulkanQueue, _ lists: VulkanCommandList[:], waitingFor waits: TimelinePoint[:], produce: Bool) -> TimelinePoint {
         let arena = CArena()
+        var buffers: VkCommandBuffer[>..] = []
+        for list in lists {
+            buffers.append(list.buffer)
+        }
+
         return state.withLock { (s: inout DeviceState) -> TimelinePoint in
             precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
-            if !s.lastSignalled.raw.isNull {
-                s.pendingWaits.append(PendingWait(semaphore: s.lastSignalled, stage: [.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT]))
-                s.lastSignalled = VkSemaphore.null
-            }
-
+            reap(&s)
             var waitSemaphores: VkSemaphore[>..] = []
             var waitStages: VkPipelineStageFlags[>..] = []
             var waitValues: U64[>..] = []
-            for wait in s.pendingWaits {
-                waitSemaphores.append(wait.semaphore)
-                waitStages.append(wait.stage)
-                waitValues.append(0)
+            var consumed: VkSemaphore[>..] = []
+            var signal = VkSemaphore.null
+            let presenting = queue === graphics
+            if presenting {
+                for wait in takePendingWaits(&s) {
+                    waitSemaphores.append(wait.semaphore)
+                    waitStages.append(wait.stage)
+                    waitValues.append(0)
+                    if wait.pooled {
+                        consumed.append(wait.semaphore)
+                    }
+                }
+
+                if s.presentExpected {
+                    signal = takeSemaphore(&s)
+                }
             }
 
             var timelineWaits = 0
@@ -590,18 +716,6 @@ public final class VulkanDevice: GraphicsDevice {
                 waitStages.append([.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT])
                 waitValues.append(point.value)
                 timelineWaits += 1
-            }
-
-            s.pendingWaits = []
-            var signal = VkSemaphore.null
-            if s.presentExpected {
-                let start = (s.frame % framesInFlight) * VulkanDevice.semaphoresPerFrame
-                if s.semaphoreCursor >= start + VulkanDevice.semaphoresPerFrame {
-                    fatalError("More than \(VulkanDevice.semaphoresPerFrame) submissions in one frame. The semaphore ring is sized when the device is made, since growing it mid-frame means a driver call at the worst moment; raise it rather than reuse a semaphore that may still be pending.")
-                }
-
-                signal = s.semaphores[s.semaphoreCursor]
-                s.semaphoreCursor += 1
             }
 
             let wantsPoint = produce && queue.hasTimeline
@@ -625,11 +739,15 @@ public final class VulkanDevice: GraphicsDevice {
                     signalSemaphoreValueCount: U32(signalValues.count), pSignalSemaphoreValues: arena.array(signalValues))))
             }
 
-            unsafe {
-                require(api.vkQueueSubmit(queue.handle, 1, arena.put(info), VkFence.null), "vkQueueSubmit")
+            let serial = issue(&s, queue, info, consumed, arena)
+            for list in lists {
+                s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
             }
 
-            s.lastSignalled = signal
+            if presenting {
+                s.lastSignalled = signal
+            }
+
             if !wantsPoint {
                 return TimelinePoint.empty
             }
@@ -639,38 +757,200 @@ public final class VulkanDevice: GraphicsDevice {
         }
     }
 
-    // What the swapchain's acquire leaves: the next submission waits for it.
+    // What the swapchain's acquire leaves: the next graphics submission, or
+    // the present, waits for it, and a present is expected.
     fn waitBeforeNextSubmit(_ semaphore: VkSemaphore, _ stage: VkPipelineStageFlags) {
         state.withLock { (s: inout DeviceState) in
-            s.pendingWaits.append(PendingWait(semaphore: semaphore, stage: stage))
+            s.pendingWaits.append(PendingWait(semaphore: semaphore, stage: stage, pooled: false))
             s.presentExpected = true
         }
     }
 
-    // What a present waits for: the last submission's semaphore, or, where
-    // nothing was submitted since the acquire, the acquire's.
-    fn takePresentWait() -> VkSemaphore {
-        return state.withLock { (s: inout DeviceState) -> VkSemaphore in
-            if !s.lastSignalled.raw.isNull {
-                let signalled = s.lastSignalled
-                s.lastSignalled = VkSemaphore.null
-                return signalled
-            }
-
-            if !s.pendingWaits.isEmpty {
-                let acquired = s.pendingWaits[0].semaphore
-                var rest: PendingWait[>..] = []
-                for i in 1..<s.pendingWaits.count {
-                    rest.append(s.pendingWaits[i])
+    // The hand-over before a present, on the graphics queue: waits for what
+    // the present is to follow (the acquires, and the last submission since)
+    // and signals the image's own semaphore, which the present waits on. No
+    // present is expected after it, so no submission signals for one.
+    fn handOver(signalling presentable: VkSemaphore) {
+        let arena = CArena()
+        state.withLock { (s: inout DeviceState) in
+            precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
+            reap(&s)
+            var waitSemaphores: VkSemaphore[>..] = []
+            var waitStages: VkPipelineStageFlags[>..] = []
+            var consumed: VkSemaphore[>..] = []
+            for wait in takePendingWaits(&s) {
+                waitSemaphores.append(wait.semaphore)
+                waitStages.append(wait.stage)
+                if wait.pooled {
+                    consumed.append(wait.semaphore)
                 }
-
-                s.pendingWaits = rest
-                return acquired
             }
 
-            return VkSemaphore.null
+            s.presentExpected = false
+            let info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
+                signalSemaphoreCount: 1, pSignalSemaphores: arena.put(presentable))
+            _ = issue(&s, graphics, info, consumed, arena)
         }
     }
+
+    // What the next graphics submission waits for: the acquires', and the
+    // last submission's signal, which is never dropped while unwaited.
+    fn takePendingWaits(_ s: inout DeviceState) -> PendingWait[>..] {
+        var waits = s.pendingWaits
+        if !s.lastSignalled.raw.isNull {
+            waits.append(PendingWait(semaphore: s.lastSignalled, stage: [.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT], pooled: true))
+            s.lastSignalled = VkSemaphore.null
+        }
+
+        s.pendingWaits = []
+        return waits
+    }
+
+    // A semaphore of the present chain that nothing will wait on before it
+    // is signalled: a spare one, or a new one.
+    fn takeSemaphore(_ s: inout DeviceState) -> VkSemaphore {
+        if !s.spareSemaphores.isEmpty {
+            return s.spareSemaphores.removeLast()
+        }
+
+        let arena = CArena()
+        let written = arena.put(VkSemaphore.null)
+        unsafe {
+            require(api.vkCreateSemaphore(handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateSemaphore")
+            let semaphore = written.load()
+            s.semaphores.append(semaphore)
+            return semaphore
+        }
+    }
+
+    // Submits a batch with the next serial's fence, holding the queue's
+    // lock (the caller holds the device's), and gives the serial. `consumed`
+    // are the device's semaphores it waits on, spare again once it is done.
+    fn issue(_ s: inout DeviceState, _ queue: VulkanQueue, _ info: VkSubmitInfo, _ consumed: VkSemaphore[>..], _ arena: CArena) -> U64 {
+        let fence = takeFence(&s)
+        let submitted = arena.put(info)
+        let result = queue.locked { () -> VkResult in
+            unsafe {
+                return api.vkQueueSubmit(queue.handle, 1, submitted, fence)
+            }
+        }
+
+        require(result, "vkQueueSubmit")
+        s.issued += 1
+        s.inFlight.append(InFlightSubmission(serial: s.issued, fence: fence, consumed: consumed))
+        s.slotSerials[s.slot] = s.issued
+        return s.issued
+    }
+
+    // An unsignalled fence: a spare one, reset, or a new one. A spare fence
+    // is reset only here, so that one being waited on stays signalled until
+    // it is used again.
+    fn takeFence(_ s: inout DeviceState) -> VkFence {
+        let arena = CArena()
+        if !s.spareFences.isEmpty {
+            let fence = s.spareFences.removeLast()
+            unsafe {
+                require(api.vkResetFences(handle, 1, arena.put(fence)), "vkResetFences")
+            }
+
+            return fence
+        }
+
+        let written = arena.put(VkFence.null)
+        unsafe {
+            require(api.vkCreateFence(handle, arena.put(VkFenceCreateInfo()), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateFence")
+            let fence = written.load()
+            s.fences.append(fence)
+            return fence
+        }
+    }
+
+    // Marks the submissions that are done, oldest first, up to the first
+    // that is not, and gives back their fences and the semaphores they
+    // waited on.
+    fn reap(_ s: inout DeviceState) {
+        var done = 0
+        while done < s.inFlight.count {
+            let submission = s.inFlight[done]
+            var status = VkResult.VK_SUCCESS
+            unsafe {
+                status = api.vkGetFenceStatus(handle, submission.fence)
+            }
+
+            if status == .VK_NOT_READY {
+                break
+            }
+
+            require(status, "vkGetFenceStatus")
+            s.completed = submission.serial
+            s.spareFences.append(submission.fence)
+            s.spareSemaphores.append(contentsOf: submission.consumed)
+            done += 1
+        }
+
+        if done == 0 {
+            return
+        }
+
+        var rest: InFlightSubmission[>..] = []
+        for index in done..<s.inFlight.count {
+            rest.append(s.inFlight[index])
+        }
+
+        s.inFlight = rest
+    }
+
+    // Waits until every submission up to the serial is done. The fences are
+    // waited on without the device's lock, so other threads go on recording
+    // and submitting meanwhile.
+    fn waitUntilComplete(_ serial: U64) {
+        var fences: VkFence[>..] = []
+        state.withLock { (s: inout DeviceState) in
+            reap(&s)
+            for submission in s.inFlight where submission.serial <= serial {
+                fences.append(submission.fence)
+            }
+        }
+
+        if fences.isEmpty {
+            return
+        }
+
+        let arena = CArena()
+        unsafe {
+            require(api.vkWaitForFences(handle, U32(fences.count), arena.array(fences), 1, U64.max), "vkWaitForFences")
+        }
+
+        state.withLock { (s: inout DeviceState) in
+            reap(&s)
+        }
+    }
+
+    // Runs the body holding every queue's lock, taken in the order the
+    // queues were made: what a call on the whole device needs.
+    fn withEveryQueue<R>(_ index: Int, _ body: () -> R) -> R {
+        if index >= queueList.count {
+            return body()
+        }
+
+        return queueList[index].locked { () -> R in withEveryQueue(index + 1, body) }
+    }
+
+    // Keeps a swapchain, weakly, to dispose of before the device.
+    fn adopt(_ chain: VulkanSwapChain) {
+        state.withLock { (s: inout DeviceState) in
+            var kept: SwapChainLink[>..] = []
+            for link in s.swapChains where link.chain != none {
+                kept.append(link)
+            }
+
+            kept.append(SwapChainLink(chain))
+            s.swapChains = kept
+        }
+    }
+
+    // Whether the device has been disposed.
+    var isDisposed: Bool => state.withLock { $0.disposed }
 
     // The families a resource of the sharing is shared between: none for an
     // exclusive one, or where the device has one family.
