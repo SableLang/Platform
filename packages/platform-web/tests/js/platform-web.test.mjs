@@ -50,6 +50,8 @@ function makeElement(tag) {
         removeEventListener() { },
         focus() { globalThis.document.activeElement = this; },
         blur() { globalThis.document.activeElement = null; },
+        removed: false,
+        remove() { this.removed = true; },
         appendChild() { },
         requestPointerLock() { },
         requestFullscreen: () => Promise.resolve(),
@@ -61,6 +63,18 @@ function makeElement(tag) {
 const body = makeElement("body");
 const canvasElement = makeElement("canvas");
 
+// A canvas with no CSS size, which the layout sizes from its own width and height attributes, in
+// CSS pixels: what measure() writes, it would read back next time.
+const bareElement = makeElement("canvas");
+bareElement.width = 300;
+bareElement.height = 150;
+bareElement.getBoundingClientRect = () => ({
+    left: 0,
+    top: 0,
+    width: bareElement.style.width ? parseFloat(bareElement.style.width) : bareElement.width,
+    height: bareElement.style.height ? parseFloat(bareElement.style.height) : bareElement.height
+});
+
 globalThis.document = {
     __id: 0,
     body,
@@ -70,19 +84,33 @@ globalThis.document = {
     fullscreenElement: null,
     pointerLockElement: null,
     createElement: makeElement,
-    querySelector: selector => (selector === "#view" ? canvasElement : null),
+    querySelector: selector => (selector === "#view" ? canvasElement : selector === "#bare" ? bareElement : null),
     addEventListener(type, listener) {
         listeners.set(keyOf(this, type), (listeners.get(keyOf(this, type)) ?? []).concat(listener));
     },
     removeEventListener() { },
-    exitPointerLock() { },
+    exitPointerLock() { this.pointerLockExits = (this.pointerLockExits ?? 0) + 1; },
     exitFullscreen: () => Promise.resolve()
 };
 
 globalThis.devicePixelRatio = 2;
 globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040 };
-globalThis.matchMedia = () => ({ matches: false, addEventListener() { }, removeEventListener() { } });
-globalThis.ResizeObserver = class { observe() { } disconnect() { } };
+// The `change` listeners the resolution queries hold, so that a test can see one taken off.
+const mediaListeners = new Set();
+globalThis.matchMedia = query => ({
+    matches: false,
+    addEventListener(_, listener) { if (query.startsWith("(resolution")) mediaListeners.add(listener); },
+    removeEventListener(_, listener) { mediaListeners.delete(listener); }
+});
+
+// Each observer, with the element it watches, for a test to call back as the layout would.
+const observers = [];
+globalThis.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); }
+    observe(element) { this.element = element; }
+    disconnect() { this.disconnected = true; }
+};
+const observe = element => observers.filter(o => o.element === element && !o.disconnected).forEach(o => o.callback([]));
 globalThis.addEventListener = () => { };
 globalThis.requestAnimationFrame = () => 1;
 globalThis.cancelAnimationFrame = () => { };
@@ -402,6 +430,29 @@ fire(canvasElement, "pointerdown", {
 
 equal(platform.drainEvents(buffer), 0, "a touch is not also reported as a pointer, or every finger arrives twice");
 
+// ── A pen is a mouse ─────────────────────────────────────────────────────────────────────────
+
+fire(canvasElement, "pointerdown", {
+    pointerType: "pen", button: 0, offsetX: 7, offsetY: 8, detail: 1, timeStamp: 4, pointerId: 3
+});
+fire(canvasElement, "pointermove", { pointerType: "pen", offsetX: 9, offsetY: 8, timeStamp: 4 });
+fire(canvasElement, "pointerup", {
+    pointerType: "pen", button: 0, offsetX: 9, offsetY: 8, detail: 1, timeStamp: 4, pointerId: 3
+});
+
+taken = platform.drainEvents(buffer);
+
+equal(taken, 3, "a pen's press, move and release arrive, which a desktop browser sends no touches for");
+equal(buffer[0], Kind.mouseButtonDown, "…as the mouse's");
+equal(buffer[9], 1, "…the primary button");
+equal(buffer[RECORD + 0], Kind.mouseMoved, "…then a move");
+equal(buffer[2 * RECORD + 0], Kind.mouseButtonUp, "…then the release");
+
+fire(canvasElement, "touchstart", {
+    changedTouches: [{ identifier: 5, clientX: 1, clientY: 1, force: 0.5, touchType: "stylus" }], timeStamp: 4
+});
+equal(platform.drainEvents(buffer), 0, "a pencil iPadOS also sends as a touch is not a finger as well");
+
 // ── Touch: the browser's identifier and its pressure ─────────────────────────────────────────
 
 fire(canvasElement, "touchstart", {
@@ -426,6 +477,45 @@ fire(canvasElement, "blur", {});
 platform.drainEvents(buffer);
 equal(buffer[0], Kind.windowFocusLost, "losing the focus is the window's");
 equal(buffer[3], 0, "…and forgets the modifiers, released where the page did not hear");
+
+// ── The text input's field is the canvas's, not another window ───────────────────────────────
+
+platform.focus(handle);
+fire(canvasElement, "focus", {});
+platform.drainEvents(buffer);
+check(platform.activateTextInput(handle), "text input opens on a canvas");
+const field = document.activeElement;
+check(field !== canvasElement && platform.isTextInputActive(), "…and the hidden field has the focus");
+check(platform.isFocused(handle), "…which is still the window's focus");
+fire(canvasElement, "blur", { relatedTarget: field });
+fire(field, "focus", { relatedTarget: canvasElement });
+equal(platform.drainEvents(buffer), 0, "the focus moving from the canvas to its own field is no focus change");
+
+let prevented = false;
+fire(canvasElement, "mousedown", { preventDefault() { prevented = true; } });
+check(prevented, "a press on the canvas is kept from taking the focus from the field");
+fire(canvasElement, "pointerdown", { pointerType: "mouse", button: 0, offsetX: 1, offsetY: 1, detail: 1, timeStamp: 6, pointerId: 1 });
+equal(document.activeElement, field, "…and pointerdown does not take it either");
+check(platform.isTextInputActive(), "…so the text input stays open");
+fire(canvasElement, "pointerup", { pointerType: "mouse", button: 0, offsetX: 1, offsetY: 1, detail: 1, timeStamp: 6, pointerId: 1 });
+platform.drainEvents(buffer);
+
+fire(field, "blur", { relatedTarget: null });
+platform.drainEvents(buffer);
+equal(buffer[0], Kind.windowFocusLost, "the focus leaving the page from the field is the window's");
+equal(buffer[1], handle, "…the field's canvas's");
+fire(field, "focus", { relatedTarget: null });
+platform.drainEvents(buffer);
+equal(buffer[0], Kind.windowFocusGained, "…and coming back to the field is the window's too");
+
+platform.deactivateTextInput();
+equal(document.activeElement, canvasElement, "closing the text input gives the focus back to the canvas");
+fire(field, "blur", { relatedTarget: canvasElement });
+fire(canvasElement, "focus", { relatedTarget: field });
+equal(platform.drainEvents(buffer), 0, "…which is no focus change either");
+prevented = false;
+fire(canvasElement, "mousedown", { preventDefault() { prevented = true; } });
+check(!prevented, "…and a press focuses the canvas again as it should");
 
 // ── Strings travel by handle ─────────────────────────────────────────────────────────────────
 
@@ -591,8 +681,49 @@ near(platform.refreshRate(), 120, "the rate is measured from the frames, here 12
 platform.stopFrameLoop();
 near(platform.refreshRate(), 120, "the measure is kept after the loop stops");
 
+platform.activateTextInput(handle);
+platform.requestPointerLock(handle);
+const exitsBefore = document.pointerLockExits ?? 0;
+equal(mediaListeners.size, 1, "the canvas watches its scale");
 platform.destroyCanvas(handle);
 check(!("data-platform-canvas" in canvasElement.attributes), "a destroyed canvas loses the attribute");
 equal(platform.clientWidth(handle), 0, "…and is forgotten");
+check(!platform.isTextInputActive(), "…and lets its text input go");
+equal(document.pointerLockExits, exitsBefore + 1, "…and its pointer lock");
+platform.drainEvents(buffer);
+check(!platform.activateTextInput(handle), "…and text input cannot open on it");
+check(!("tabindex" in canvasElement.attributes), "…an adopted canvas has the tabindex it was given taken back");
+equal(canvasElement.style.touchAction, "", "…and its touch-action");
+equal(mediaListeners.size, 0, "…and the scale's media query no longer listened to");
+check(!canvasElement.removed, "…and stays in the page, which owns it");
+
+// ── An adopted canvas with no CSS size does not grow ─────────────────────────────────────────
+
+const bare = platform.createCanvas("#bare");
+equal(bareElement.style.width, "300px", "a canvas sized by its attributes is pinned to its layout width");
+equal(bareElement.style.height, "150px", "…and height");
+equal(platform.pixelWidth(bare), 600, "…and its backing store is that times the ratio");
+
+for (let round = 0; round < 3; round++) {
+    observe(bareElement);
+}
+
+equal(platform.clientWidth(bare), 300, "…and stays so when the observer sees the store it wrote");
+equal(bareElement.width, 600, "…rather than doubling every round");
+platform.destroyCanvas(bare);
+equal(bareElement.style.width, "", "…and is unpinned when destroyed");
+equal(bareElement.style.height, "", "…on both axes");
+
+// The CSS-sized canvas was not pinned: its width is the one setClientSize asked for.
+equal(canvasElement.style.width, "320px", "a canvas sized by CSS is not pinned");
+
+// ── A canvas made is a canvas removed ────────────────────────────────────────────────────────
+
+const made = platform.createCanvas(null);
+check(made > 0, "a canvas is made where no selector is given");
+const madeElement = observers.at(-1).element;
+check(madeElement !== canvasElement && madeElement !== bareElement && !madeElement.removed, "…a new element");
+platform.destroyCanvas(made);
+check(madeElement.removed, "…and destroying it takes it out of the page");
 
 console.log(`${passed} assertions passed`);
