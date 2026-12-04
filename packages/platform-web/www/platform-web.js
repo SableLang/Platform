@@ -721,8 +721,10 @@ function attach(canvas) {
     on(canvas, element, "wheel", event => {
         // deltaMode is the browser's unit and differs between browsers for the same gesture:
         // pixels on a trackpad and in Chrome, lines in Firefox, pages when a page-scroll key is
-        // involved. The platform's contract is notches, positive up and right, so all three are converted
-        // here rather than by every caller.
+        // involved. The platform's contract (PlatformEvent.delta) is notches, y positive up and x
+        // positive right, so all three are converted here rather than by every caller. The DOM's
+        // deltaY is positive scrolling down and its deltaX positive scrolling right, so y alone is
+        // negated. The OS's natural-scrolling setting is already in both, as the contract asks.
         const scale = event.deltaMode === 1 ? 1 / 3 : event.deltaMode === 2 ? 1 : 1 / 100;
         const [x, y] = pointInCanvas(event);
 
@@ -734,7 +736,7 @@ function attach(canvas) {
         const notched = event.deltaMode !== 0 ? 1 : 0;
 
         push(Kind.mouseWheel, canvas.handle, event.timeStamp, modifiersOf(event),
-            x, y, -event.deltaX * scale, -event.deltaY * scale, 0, notched, 0);
+            x, y, event.deltaX * scale, -event.deltaY * scale, 0, notched, 0);
 
         // Otherwise the page scrolls under the game. Only when the canvas has focus, so a canvas
         // embedded in a document does not trap the reader's scroll wheel.
