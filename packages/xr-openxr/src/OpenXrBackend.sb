@@ -19,6 +19,13 @@ import Sable.Math.Geometry
 /// ask `vulkanRequirements` and `vulkanPhysicalDevice`, make the device,
 /// then `createSession` with an importer of the device's.
 ///
+/// Disposing the backend disposes every session it made that is still
+/// open, and each session its swapchains, before the instance is
+/// destroyed: destroying the instance destroys everything made from it,
+/// and a session destroying its handles afterwards would be calling the
+/// runtime with handles it no longer has. A session disposed after its
+/// backend has nothing left to do.
+///
 /// `XR_KHR_vulkan_enable`, not `_enable2`: the second has the runtime make
 /// the Vulkan instance and device itself, which would hand this backend the
 /// graphics backend's job.
@@ -33,6 +40,7 @@ public final class OpenXrBackend: XrBackend {
     let log: ((String) -> Void)?
     var runtime: OpenXrRuntime? = none
     var disposed: Bool = false
+    var sessions: OpenXrSession[>..] = []
 
     /// Why there is no session to be had, when there is none; empty when
     /// there is.
@@ -43,7 +51,34 @@ public final class OpenXrBackend: XrBackend {
     public init(options: OpenXrOptions = OpenXrOptions()) {
         log = options.log
         do {
-            runtime = try OpenXrBackend.open(options)
+            let entry = try OpenXrLoader.entry()
+            runtime = try OpenXrBackend.open(options) { entry.table($0) }
+        } catch {
+            unavailableReason = error.message
+            say("No OpenXR: \(error.message)")
+        }
+    }
+
+    /// Connects to a runtime whose functions are given rather than found
+    /// through the loader: `functions` gives the table of an instance's
+    /// functions, and with the null instance of those that need none. What
+    /// a test's runtime (`FakeOpenXr`, in Platform.Xr.OpenXR.Testing) is
+    /// plugged in with, so the paths that only a failing runtime takes are
+    /// run on a machine with no runtime at all.
+    ///
+    /// ```sable
+    /// import Platform.Xr.OpenXR.Testing
+    ///
+    /// let fake = FakeOpenXr()
+    /// let backend = OpenXrBackend(functions: { fake.table($0) })
+    /// assert(backend.isAvailable && backend.system!.name == "Fake")
+    /// backend.dispose()
+    /// assert(fake.live == 0)
+    /// ```
+    public init(options: OpenXrOptions = OpenXrOptions(), functions: (C.XrInstance) -> C.XrInstanceDispatch) {
+        log = options.log
+        do {
+            runtime = try OpenXrBackend.open(options, functions)
         } catch {
             unavailableReason = error.message
             say("No OpenXR: \(error.message)")
@@ -95,13 +130,22 @@ public final class OpenXrBackend: XrBackend {
     /// the importer adopts. A headless backend's ignores both.
     public fn createSession(_ binding: XrVulkanBinding, options: XrSessionOptions, importer: (any XrImageImporter)?) throws(XrError) -> any XrSession {
         let opened = try available()
-        return try OpenXrSession(backend: self, runtime: opened, binding: binding, options: options, importer: importer)
+        let session = try OpenXrSession(backend: self, runtime: opened, binding: binding, options: options, importer: importer)
+        sessions.append(session)
+        return session
     }
 
-    /// Destroys the instance. A second call does nothing.
+    /// Disposes every session still open (and so their swapchains), then
+    /// destroys the instance. A second call does nothing.
     public fn dispose() {
         if disposed {
             return
+        }
+
+        let remaining = sessions
+        sessions.removeAll()
+        for session in remaining {
+            session.dispose()
         }
 
         disposed = true
@@ -129,6 +173,12 @@ public final class OpenXrBackend: XrBackend {
         return Version(Int.truncating(version >> 48), Int.truncating((version >> 32) & 0xFFFF), Int.truncating(version & 0xFFFF_FFFF))
     }
 
+    // Lets go of a session disposed on its own, so that dispose does not
+    // dispose it again.
+    fn forget(_ session: OpenXrSession) {
+        sessions = sessions.filter { (kept: OpenXrSession) -> Bool in kept !== session }
+    }
+
     fn say(_ line: String) {
         if let log = log {
             log(line)
@@ -146,16 +196,15 @@ public final class OpenXrBackend: XrBackend {
 
     // Finds the loader, makes an instance with XR_KHR_vulkan_enable, and
     // asks for a system of the form factor.
-    static fn open(_ options: OpenXrOptions) throws(XrError) -> OpenXrRuntime {
-        let entry = try OpenXrLoader.entry()
-        let global = entry.table(C.XrInstance.null)
+    static fn open(_ options: OpenXrOptions, _ functions: (C.XrInstance) -> C.XrInstanceDispatch) throws(XrError) -> OpenXrRuntime {
+        let global = functions(C.XrInstance.null)
         let wanted = options.headless ? "XR_MND_headless" : "XR_KHR_vulkan_enable"
         if !(try extensions(global).contains(wanted)) {
             throw .Unavailable(options.headless ? "The OpenXR runtime does not offer XR_MND_headless, so it has no session without graphics." : "The OpenXR runtime does not offer XR_KHR_vulkan_enable, and this backend renders with Vulkan.")
         }
 
         let instance = try createInstance(global, applicationName: options.applicationName, enabling: wanted)
-        let api = entry.table(instance)
+        let api = functions(instance)
         do {
             let systemId = try systemOf(api, instance, handheld: options.handheld)
             return OpenXrRuntime(api: api, instance: instance, systemId: systemId, system: try describe(api, instance, systemId), headless: options.headless)
