@@ -17,18 +17,12 @@
 # is found through the context's own procAddress, so which library it lives
 # in is the context's business, not the binding's.
 #
-# Two things `sable bindgen` does not do yet are done here, and both are
-# SableLang/Platform#35 (Rikarin/Sable#491, #498):
-#
-# - It binds what the header it is given declares, not what that header
-#   includes, so khrplatform.h, eglplatform.h, egl.h and eglext.h are written
-#   one after another into a header of their own, which is what is bound.
-# - It writes a table of functions found as the program runs only for a
-#   `...Get<Handle>ProcAddr(handle, name)` whose handle is defined as
-#   Vulkan defines its own (`..._DEFINE_HANDLE`), which neither API has. So
-#   one is declared at the end of each: GLLoaderDispatch is every GL
-#   function, looked up through a context's procAddress, and
-#   EGLLibraryDispatch every EGL one, looked up in libEGL.
+# Each binding is a table of every function, found by name as the program
+# runs (`--dynamic`), so nothing links with libGL, libGLESv2 or libEGL:
+# GLDispatch is made from a loader of a name (a context's procAddress), and
+# EGLDispatch from libEGL opened as a DynamicLibrary. khrplatform.h is read
+# but not bound: its types are written as the C types they are, so neither
+# module declares them.
 #
 # EGL's platform types are its portable ones (EGL_NO_PLATFORM_SPECIFIC_TYPES):
 # a native display, window and pixmap are each a pointer, which is what every
@@ -41,6 +35,7 @@ egl_pin=aa39a34729e6d20b0b982e279c351976a5c91075  # EGL-Registry, 2026-11-23
 sable=${SABLE:-sable}
 registries=${KHRONOS_REGISTRIES:-}
 fetched=""
+trap 'if [ -n "$fetched" ]; then rm -rf "$fetched"; fi' EXIT
 
 if [ -z "$registries" ]; then
     fetched=$(mktemp -d)
@@ -64,46 +59,9 @@ done
 
 gl="$registries/OpenGL-Registry/api"
 egl="$registries/EGL-Registry/api"
-work=$(mktemp -d)
-trap 'rm -rf "$work"; if [ -n "$fetched" ]; then rm -rf "$fetched"; fi' EXIT
-
-{
-    echo '#define GL_GLEXT_PROTOTYPES 1'
-    cat "$egl/KHR/khrplatform.h"
-    grep -v -E '#include <KHR/' "$gl/GL/glcorearb.h"
-    cat <<'C'
-
-/* What GLLoaderDispatch is filled by: each function, by name, from the
-   context's procAddress. */
-#define GL_DEFINE_HANDLE(object) typedef struct object##_T *object;
-GL_DEFINE_HANDLE(GLLoader)
-typedef void (*PFN_GLLoaderFunction)(void);
-PFN_GLLoaderFunction glGetLoaderProcAddr(GLLoader loader, const char *name);
-C
-} > "$work/gl.h"
-
-{
-    echo '#define EGL_EGLEXT_PROTOTYPES 1'
-    echo '#define EGL_NO_PLATFORM_SPECIFIC_TYPES 1'
-    cat "$egl/KHR/khrplatform.h"
-    for header in eglplatform egl eglext; do
-        grep -v -E '#include <(KHR|EGL)/' "$egl/EGL/$header.h"
-    done
-    cat <<'C'
-
-/* What EGLLibraryDispatch is filled by: each function, by name, from libEGL. */
-#define EGL_DEFINE_HANDLE(object) typedef struct object##_T *object;
-EGL_DEFINE_HANDLE(EGLLibrary)
-typedef void (*PFN_EGLLibraryFunction)(void);
-PFN_EGLLibraryFunction eglGetLibraryProcAddr(EGLLibrary library, const char *name);
-C
-} > "$work/egl.h"
-
-"$sable" bindgen "$work/gl.h" --module OpenGL -o src/OpenGL.sb
-"$sable" bindgen "$work/egl.h" --module OpenGL.EGL -o src/EGL/EglBinding.sb
-# The headers bound are the work directory's; say which they were made of.
-sed -i.orig "1s|from gl.h:|from glcorearb.h (OpenGL-Registry ${gl_pin%"${gl_pin#???????}"}):|" src/OpenGL.sb
-sed -i.orig "1s|from egl.h:|from egl.h and eglext.h (EGL-Registry ${egl_pin%"${egl_pin#???????}"}):|" src/EGL/EglBinding.sb
-rm -f src/OpenGL.sb.orig src/EGL/EglBinding.sb.orig
+"$sable" bindgen "$gl/GL/glcorearb.h" --module OpenGL --dynamic GLDispatch -o src/OpenGL.sb \
+    -- -I "$egl" -D GL_GLEXT_PROTOTYPES=1
+"$sable" bindgen "$egl/EGL/egl.h" "$egl/EGL/eglext.h" --module OpenGL.EGL --dynamic EGLDispatch -o src/EGL/EglBinding.sb \
+    -- -I "$egl" -D EGL_EGLEXT_PROTOTYPES=1 -D EGL_NO_PLATFORM_SPECIFIC_TYPES=1
 "$sable" fmt src/OpenGL.sb
 "$sable" fmt src/EGL/EglBinding.sb
