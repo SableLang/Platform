@@ -1,0 +1,151 @@
+module Platform.Graphics.Testing
+
+import Sable.Math.Geometry
+import Platform.Graphics
+
+/// An image sent up to a texture and read back, in the one row layout of a
+/// buffer↔texture copy (`TextureCopyLayout`): the conformance check each
+/// backend's tests run on a device of their own, so that "what goes up
+/// comes back, in the interface's layout" is written once and not once a
+/// backend.
+///
+/// `cases` are the images that catch a backend picking a layout of its
+/// own: an odd-width R8 image, whose 7-byte rows GL's default alignment of
+/// 4 would round to 8, and a 100-wide RGBA8 one, whose 400-byte rows the
+/// layout pads to 512 — Vulkan, left to itself, would pack them tightly and
+/// shear the image, and WebGPU would refuse a buffer sized for tight rows.
+///
+/// `run(on:)` does the copies and gives back the bytes that came back;
+/// `mismatches(in:)` says which texels came back wrong, the rows' padding
+/// not compared. A device with no memory behind its buffers (graphics-null)
+/// can still run it, to show it takes the layout's buffers.
+///
+/// ```sable
+/// let narrow = TextureCopyRoundTrip.cases[0]
+/// assert(narrow.format == .R8UNorm && narrow.layout.rowPitch == 256)
+///
+/// // Seven bytes of texels a row, none zero, then the padding, all zero.
+/// let sent = narrow.texels()
+/// assert(sent.count == narrow.layout.byteCount && sent[6] != 0 && sent[7] == 0)
+/// assert(narrow.mismatches(in: sent).isEmpty)
+///
+/// // What a backend that packed the rows tightly would give back.
+/// var sheared = sent
+/// sheared[256] = 0
+/// assert(narrow.mismatches(in: sheared).count == 1)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct TextureCopyRoundTrip: Sendable {
+    /// The images every backend sends up and reads back: an odd-width R8
+    /// one and a 100-wide RGBA8 one, neither of whose rows is a multiple of
+    /// 256 bytes or of 4 texels.
+    public static var cases: TextureCopyRoundTrip[>..] => [
+        TextureCopyRoundTrip(format: .R8UNorm, width: 7, height: 3),
+        TextureCopyRoundTrip(format: .Rgba8UNorm, width: 100, height: 4),
+    ]
+
+    /// The texture's format: an uncompressed colour format.
+    public var format: PixelFormat
+
+    /// The image's width, in texels.
+    public var width: Int
+
+    /// The image's height, in texels.
+    public var height: Int
+
+    /// An image of a format and a size, uncompressed and of colour: a
+    /// compressed or depth format has a layout, but no pattern here to fill
+    /// it with.
+    public init(format: PixelFormat, width: Int, height: Int) {
+        precondition(!format.isCompressed && !format.hasDepth && !format.hasStencil, "A round trip of \(format), which is not an uncompressed colour format.")
+        precondition(width > 0 && height > 0, "A round trip of a \(width)×\(height) image.")
+        self.format = format
+        self.width = width
+        self.height = height
+    }
+
+    /// How the image lies in the buffers: `format.copyLayout`.
+    public var layout: TextureCopyLayout => format.copyLayout(width: width, height: height)
+
+    /// The copy's extent, one layer deep.
+    public var extent: Int3 => Int3(width as I32, height as I32, 1)
+
+    /// The bytes sent up, as many as the layout spans: a pattern with no
+    /// zero in the texels, so a texel left unwritten shows, and zeros in
+    /// the rows' padding.
+    public fn texels() -> U8[>..] {
+        let laid = layout
+        var bytes = U8[>..](repeating: 0, count: laid.byteCount)
+        for y in 0..<height {
+            for x in 0..<(width * laid.blockSize) {
+                bytes[y * laid.rowPitch + x] = ((y * 31 + x) % 251 + 1) as U8
+            }
+        }
+
+        return bytes
+    }
+
+    /// Sends `texels()` up from an upload buffer into a texture, copies it
+    /// back into a readback buffer, and gives what came back: the whole
+    /// layout's bytes, padding included. The commands are one list on the
+    /// graphics queue, in a frame, with the barriers a copy needs; the
+    /// device is idle again, and the buffers and texture destroyed, when it
+    /// returns.
+    public fn run(on device: any GraphicsDevice) throws(GraphicsError) -> U8[>..] {
+        let laid = layout
+        let staging = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopySource, access: .HostUpload, name: "Round trip staging"))
+        let readback = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopyDestination, access: .HostReadback, name: "Round trip readback"))
+        let texture = try device.createTexture(TextureDescription(format: format, width: width, height: height, usage: [.CopySource, .CopyDestination], name: "Round trip"))
+        try device.write(staging, offset: 0, texels())
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "Round trip")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .CopyDestination)]))
+        list.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: texture), size: extent)
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: texture), size: extent, to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var back = U8[>..](repeating: 0, count: laid.byteCount)
+        try device.read(readback, offset: 0, into: &back)
+        device.destroy(texture)
+        device.destroy(readback)
+        device.destroy(staging)
+        return back
+    }
+
+    /// What came back wrong, a line for each texel byte that is not what
+    /// `texels()` sent, up to eight and then how many more; empty when the
+    /// image came back whole. The rows' padding is not compared: a copy
+    /// neither reads nor writes it.
+    public fn mismatches(in back: U8[:]) -> String[>..] {
+        let laid = layout
+        let sent = texels()
+        var lines: String[>..] = []
+        if back.count < laid.byteCount {
+            lines.append("\(back.count) bytes came back, short of the layout's \(laid.byteCount).")
+            return lines
+        }
+
+        var more = 0
+        for y in 0..<height {
+            for x in 0..<(width * laid.blockSize) {
+                let at = y * laid.rowPitch + x
+                if back[at] != sent[at] {
+                    if lines.count < 8 {
+                        lines.append("\(format) \(width)×\(height): byte \(x) of row \(y) came back \(back[at]), not \(sent[at]).")
+                    } else {
+                        more += 1
+                    }
+                }
+            }
+        }
+
+        if more > 0 {
+            lines.append("And \(more) more.")
+        }
+
+        return lines
+    }
+}

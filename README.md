@@ -38,6 +38,7 @@ what is waiting on Sable.
 | `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
 | | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | ported |
+| | `Platform.Graphics.Testing` | the checks every graphics backend's tests run against the interface: a texture sent up and read back in the copy layout (`TextureCopyRoundTrip`) | none: Vixen's backends each wrote their own | new |
 | | `Platform.Audio` | an audio backend, its outputs and microphones, their formats, and the source an output pulls from | the seam under `Vixen.Audio` (its `Devices/`, `AudioFormat`, `AudioRingBuffer`) | ported |
 | | `Platform.Xr` | an XR system and session, its state, views, poses and swapchains, and tracked-controller actions | the engine-free part of `Vixen.Xr` (1.2k) | ported |
 | | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |
