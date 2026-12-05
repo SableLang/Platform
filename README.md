@@ -86,27 +86,28 @@ sable check
 ```
 
 ```bash
-tools/each.sh test
+sable test
 ```
 
 ```bash
-tools/each.sh test --doc
+sable test --doc
 ```
 
-`sable check` and `sable fmt` cover every member from the root; the tests
-are run member by member, which is what `tools/each.sh` does, because `sable
-test` at the root tests only the first member
-([Rikarin/Sable#488](https://github.com/Rikarin/Sable/issues/488)). A library
-package is run in three modes, which CI does: the default,
-`SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
+Each covers every member from the root; `sable test` says at the end how
+each member did. A library package is run in three modes, which CI does: the
+default, `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
 
 `graphics-vulkan`'s tests need a Vulkan loader and driver, and skip with the
 reason without one (`PLATFORM_REQUIRE_VULKAN=1` makes that a failure, as the
 CI job on lavapipe does). They run under the Khronos validation layer
 wherever it is installed, and fail on anything it says. On macOS, Homebrew's
-`vulkan-loader`, `molten-vk` and `vulkan-validationlayers` will do;
-`tools/each.sh` points `VK_LAYER_PATH` at a copy of the layer's manifest that
-loads (`tools/vulkan-layer-path.sh` says why).
+`vulkan-loader`, `molten-vk` and `vulkan-validationlayers` will do, with
+`VK_LAYER_PATH` pointed at a copy of the layer's manifest that loads
+(`tools/vulkan-layer-path.sh` says why):
+
+```bash
+export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"
+```
 
 `graphics-opengl`'s tests of its translation run everywhere, against a
 recorder of the GL calls. Its tests on a driver need EGL (Mesa's, on Linux:

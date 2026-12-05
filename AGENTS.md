@@ -53,14 +53,15 @@ commands; this file is what to hold to while changing things.
 ```bash
 sable fmt --check
 sable check
-tools/each.sh test
-tools/each.sh test --doc
+sable test
+sable test --doc
 ```
 
-- `sable check` and `sable fmt` cover every member from the root; `sable
-  test` at the root tests only the first member and still reports success
-  (Rikarin/Sable#488, #20), so tests run through `tools/each.sh`, or from the
-  member's own directory.
+- Each covers every member from the root; a member's own directory runs
+  only that member.
+- On macOS, graphics-vulkan's tests need
+  `export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` to load Homebrew's
+  validation layer.
 - Every package is run in three modes, as CI does: the default,
   `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its

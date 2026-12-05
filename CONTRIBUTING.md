@@ -11,7 +11,6 @@
 | `packages/<package>/src/<Module>/<Module>.sb` | another module's index |
 | `packages/<package>/src/<Module>/<Type>.sb` | one file per type, named after it |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
-| `tools/each.sh` | runs a `sable` command in every member |
 | `tools/skips.sh` | fails a CI job on a test skipped for a reason it does not allow |
 | `tools/pins.sh` | fails if a git dependency is pinned to two commits across `packages/` and `examples/` |
 | `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
@@ -37,21 +36,21 @@ sable check
 ```
 
 ```bash
-tools/each.sh test
+sable test
 ```
 
 ```bash
-tools/each.sh test --doc
+sable test --doc
 ```
 
 The three modes every package is run in:
 
 ```bash
-tools/each.sh test && SABLE_GENERICS=unspecialised tools/each.sh test && SABLE_CHECK_SHARED=1 tools/each.sh test
+sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sable test
 ```
 
-`SABLE` names the `sable` that `tools/each.sh` runs, for a toolchain built
-from source.
+On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
+`export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first.
 
 ## Adding a backend
 
@@ -70,7 +69,7 @@ from source.
 
 ## Before opening a pull request
 
-- `sable fmt --check`, `sable check`, `tools/each.sh test` and
-  `tools/each.sh test --doc` all pass.
+- `sable fmt --check`, `sable check`, `sable test` and `sable test --doc`
+  all pass.
 - The suite was run unfiltered, and in the three modes.
 - Anything not run or not verified is said plainly in the description.
