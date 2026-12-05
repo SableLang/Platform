@@ -1,19 +1,19 @@
 #!/bin/sh
-# Writes src/Vulkan.sb, the binding of vulkan_core.h and of the platform
-# headers a window's surface is made with (vulkan_metal.h, vulkan_win32.h,
-# vulkan_xlib.h, vulkan_wayland.h, vulkan_android.h), with `sable bindgen`,
-# from the headers of the version pinned here, so that the binding changes
-# only when the pin does.
+# Writes src/Vulkan.sb, the binding of vulkan.h with the platforms a window's
+# surface is made with switched on (VK_USE_PLATFORM_METAL_EXT, _WIN32_KHR,
+# _XLIB_KHR, _WAYLAND_KHR, _ANDROID_KHR), with `sable bindgen`, from the
+# headers of the version pinned here, so that the binding changes only when
+# the pin does. vulkan.h is an umbrella header: what it includes from
+# Vulkan's own directory (vulkan_core.h, vulkan_metal.h and the rest) is
+# bound with it, through --bind-from.
 #
-# `sable bindgen` binds what the header it is given declares, not what that
-# header includes (Rikarin/Sable#491), so the headers are written one after
-# another into a header of their own under the work directory, which is what
-# is bound (SableLang/Platform#31). Before the platform headers go the
-# types their platforms' own headers would give them, which are not here:
-# Win32's handles and integers, Xlib's display and window, and Wayland's
-# structs, declared before the header names them in a field (bindgen binds a
-# struct whose field names a struct for the first time as not bindable:
-# Rikarin/Sable#494).
+# vulkan_win32.h and vulkan_xlib.h need what windows.h and X11/Xlib.h would
+# give them, which are not on the machine generating it. include/ holds
+# stand-ins of the package's own for the few types they name (Win32's
+# handles and integers, Xlib's display, window and visual), and is bound
+# too, so that HINSTANCE, HWND and HMONITOR are handles as Win32's are.
+# vulkan_wayland.h and vulkan_android.h name their platforms' types through
+# a pointer alone (struct wl_display*, struct ANativeWindow*) and need none.
 #
 #     packages/vulkan/generate.sh
 #     VULKAN_INCLUDE=/opt/homebrew/include packages/vulkan/generate.sh
@@ -32,6 +32,7 @@ version=1.4.363
 sable=${SABLE:-sable}
 include=${VULKAN_INCLUDE:-}
 fetched=""
+trap 'if [ -n "$fetched" ]; then rm -rf "$fetched"; fi' EXIT
 
 if [ -z "$include" ]; then
     fetched=$(mktemp -d)
@@ -46,34 +47,9 @@ if [ "1.4.$found" != "$version" ]; then
     exit 1
 fi
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"; if [ -n "$fetched" ]; then rm -rf "$fetched"; fi' EXIT
-{
-    cat "$header"
-    cat <<'TYPES'
-
-/* What the platforms' own headers would declare, which are not here: opaque
-   handles, and integers of the widths their platforms give them. */
-typedef struct HINSTANCE__* HINSTANCE;
-typedef struct HWND__* HWND;
-typedef struct HMONITOR__* HMONITOR;
-typedef void* HANDLE;
-typedef unsigned int DWORD;
-typedef const unsigned short* LPCWSTR;
-typedef struct _SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
-typedef struct _XDisplay Display;
-typedef unsigned long Window;
-typedef unsigned long VisualID;
-struct wl_display;
-struct wl_surface;
-TYPES
-    for platform in metal win32 xlib wayland android; do
-        cat "$include/vulkan/vulkan_$platform.h"
-    done
-} > "$work/vulkan.h"
-
-"$sable" bindgen "$work/vulkan.h" --module Vulkan -o src/Vulkan.sb -- -I "$include" -I "$include/vulkan"
-# The header bound is the work directory's; say which it was made of.
-sed -i.orig '1s/from vulkan.h:/from vulkan_core.h and vulkan_{metal,win32,xlib,wayland,android}.h:/' src/Vulkan.sb
-rm -f src/Vulkan.sb.orig
+"$sable" bindgen "$include/vulkan/vulkan.h" --module Vulkan -o src/Vulkan.sb \
+    --bind-from "$include/vulkan" --bind-from "$PWD/include" -- \
+    -I "$include" -I "$PWD/include" \
+    -D VK_USE_PLATFORM_METAL_EXT -D VK_USE_PLATFORM_WIN32_KHR -D VK_USE_PLATFORM_XLIB_KHR \
+    -D VK_USE_PLATFORM_WAYLAND_KHR -D VK_USE_PLATFORM_ANDROID_KHR
 "$sable" fmt src/Vulkan.sb
