@@ -135,7 +135,7 @@ silence where there is.
 
 `platform-web`'s Sable tests run on a fake of the page everywhere. Its JavaScript
 half has tests of its own, run under Node (`node --test
-packages/platform-web/tests/js/`), which also check that the script and the
+packages/platform-web/tests/js/*.test.mjs`), which also check that the script and the
 Sable agree on the record, the event kinds, the key table, every `WebHost`
 call and every function `BrowserWebHost` imports. `BrowserWebHost` itself is
 compiled for `wasm32-browser` alone, and runs in a page: `examples/web-canvas`,
