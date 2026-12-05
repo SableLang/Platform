@@ -25,28 +25,11 @@ if [ -n "$layers" ]; then
     export VK_LAYER_PATH
 fi
 
-# 'sable test --doc' runs the doc examples of every file of the program, a
-# dependency's too, and from the member's directory: a git dependency's
-# examples that read their own repository's files (Anbu's fonts) fail there.
-# So a --doc run is cut to the member's own files; each dependency in this
-# workspace runs its examples as a member of its own. (SableLang/Platform#38,
-# waiting on Rikarin/Sable#500.)
-doc=""
-for argument in "$@"; do
-    if [ "$argument" = "--doc" ]; then
-        doc=1
-    fi
-done
-
 for manifest in "$root"/packages/*/package.sb; do
     member=$(dirname "$manifest")
     name=${member#"$root"/}
     printf '\n== %s: sable %s\n' "$name" "$*"
-    if [ -n "$doc" ]; then
-        if ! (cd "$member" && "$sable" "$@" --filter "file:*$name/*"); then
-            failed="$failed $name"
-        fi
-    elif ! (cd "$member" && "$sable" "$@"); then
+    if ! (cd "$member" && "$sable" "$@"); then
         failed="$failed $name"
     fi
 done
