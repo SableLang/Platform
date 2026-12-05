@@ -1,0 +1,303 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+//
+// examples/web-canvas, built for the browser, run in headless Chromium: the
+// program loads, BrowserWebHost adopts the page's canvas, the canvas is drawn,
+// and a click and a key reach the program as events.
+//
+//     cd examples/web-canvas && sable build --target wasm32-browser
+//     node packages/platform-web/tests/js/browser-page.mjs <the directory of web-canvas.wasm>
+//
+// The directory is the one the build wrote the module and its loader
+// (sable.mjs) to. The page is served from here, over HTTP on the loopback
+// (a page cannot load a module from a file:// URL), with platform-web's
+// scripts beside it, and Chromium is driven over its DevTools protocol:
+// Node's own WebSocket, no package. CHROME names the browser; by default
+// google-chrome, chromium or chromium-browser on the path.
+//
+// With --serve it serves the page and prints its address, for a person to
+// open, and runs no browser.
+//
+// Waiting is for what the page says, polled: a deadline bounds each wait so
+// that a page that never gets there fails rather than hangs, and is not what
+// is being tested. Exits non-zero on the first failure.
+
+import { createServer } from "node:http";
+import { readFile, mkdtemp } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, "../../../..");
+
+// The browser and its profile, once started: what a failure stops and removes.
+let browser = null;
+let profile = null;
+let server = null;
+
+/** Stops the browser and the server, and exits with `status`. */
+function finish(status) {
+    browser?.kill();
+    server?.close();
+    // Best effort: the browser may still be writing its profile as it goes.
+    try {
+        if (profile) {
+            rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        }
+    } catch {
+        // Left in the temporary directory.
+    }
+
+    process.exit(status);
+}
+
+function fail(what) {
+    console.error(`FAILED: ${what}`);
+    finish(1);
+}
+
+const given = process.argv.slice(2);
+const serveOnly = given.includes("--serve");
+const build = given.find(argument => !argument.startsWith("--"));
+
+if (!build) {
+    console.error("usage: node browser-page.mjs [--serve] <the directory of web-canvas.wasm>");
+    process.exit(2);
+}
+
+// ── The page, and what it loads ──────────────────────────────────────────────────────────────
+
+const files = {
+    "/": join(root, "examples/web-canvas/index.html"),
+    "/index.html": join(root, "examples/web-canvas/index.html"),
+    "/web-canvas.wasm": join(resolve(build), "web-canvas.wasm"),
+    "/sable.mjs": join(resolve(build), "sable.mjs"),
+    "/platform-web.js": join(root, "packages/platform-web/www/platform-web.js"),
+    "/browser-web-host.js": join(root, "packages/platform-web/www/browser-web-host.js")
+};
+
+const types = { html: "text/html", js: "text/javascript", mjs: "text/javascript", wasm: "application/wasm" };
+
+server = createServer(async (request, response) => {
+    const path = new URL(request.url, "http://localhost").pathname;
+    const file = files[path];
+
+    if (!file) {
+        response.writeHead(404).end();
+        return;
+    }
+
+    try {
+        const body = await readFile(file);
+        response.writeHead(200, { "Content-Type": types[file.split(".").pop()] ?? "application/octet-stream" }).end(body);
+    } catch {
+        response.writeHead(404).end();
+    }
+});
+
+await new Promise(started => server.listen(0, "127.0.0.1", started));
+const address = `http://127.0.0.1:${server.address().port}/`;
+
+if (serveOnly) {
+    console.log(`web-canvas at ${address} (Ctrl-C stops it)`);
+    await new Promise(() => { });
+}
+
+for (const [path, file] of Object.entries(files)) {
+    try {
+        await readFile(file);
+    } catch {
+        fail(`${file}, served as ${path}, is not there: was web-canvas built for wasm32-browser into ${build}?`);
+    }
+}
+
+// ── Chromium ─────────────────────────────────────────────────────────────────────────────────
+
+function chrome() {
+    if (process.env.CHROME) {
+        return process.env.CHROME;
+    }
+
+    for (const name of ["google-chrome", "chromium", "chromium-browser"]) {
+        if (spawnSync("which", [name]).status === 0) {
+            return name;
+        }
+    }
+
+    fail("no Chromium: name one with CHROME");
+}
+
+profile = await mkdtemp(join(tmpdir(), "web-canvas-chrome-"));
+browser = spawn(chrome(), [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--window-size=800,600",
+    // Ubuntu 24.04 keeps unprivileged user namespaces from Chrome's sandbox; the page is our own.
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+    "about:blank"
+], { stdio: ["ignore", "ignore", "pipe"] });
+
+const socketUrl = await new Promise((found, failed) => {
+    let said = "";
+    browser.stderr.on("data", chunk => {
+        said += chunk;
+        const match = said.match(/DevTools listening on (ws:\/\/\S+)/);
+        if (match) {
+            found(match[1]);
+        }
+    });
+    browser.on("exit", code => failed(new Error(`Chromium exited (${code}) before it listened:\n${said}`)));
+}).catch(error => fail(error.message));
+
+// ── The DevTools protocol, over one socket ───────────────────────────────────────────────────
+
+const socket = new WebSocket(socketUrl);
+await new Promise((opened, failed) => {
+    socket.onopen = opened;
+    socket.onerror = () => failed(new Error(`no DevTools socket at ${socketUrl}`));
+}).catch(error => fail(error.message));
+
+let nextId = 1;
+const pending = new Map();
+const consoleLines = [];
+
+socket.onmessage = message => {
+    const data = JSON.parse(message.data);
+
+    if (data.id && pending.has(data.id)) {
+        const { done, failed } = pending.get(data.id);
+        pending.delete(data.id);
+        data.error ? failed(new Error(`${data.error.message} (${data.error.code})`)) : done(data.result);
+        return;
+    }
+
+    if (data.method === "Runtime.consoleAPICalled") {
+        consoleLines.push(data.params.args.map(arg => arg.value ?? arg.description ?? "").join(" "));
+    } else if (data.method === "Runtime.exceptionThrown") {
+        consoleLines.push(`exception: ${data.params.exceptionDetails.exception?.description ?? data.params.exceptionDetails.text}`);
+    }
+};
+
+function send(method, params = {}, sessionId = undefined) {
+    const id = nextId++;
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
+    return new Promise((done, failed) => pending.set(id, { done, failed }));
+}
+
+const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+const page = (method, params) => send(method, params, sessionId);
+
+async function evaluate(expression) {
+    const { result, exceptionDetails } = await page("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+
+    if (exceptionDetails) {
+        fail(`${expression} threw: ${exceptionDetails.exception?.description ?? exceptionDetails.text}`);
+    }
+
+    return result.value;
+}
+
+const sleep = milliseconds => new Promise(done => setTimeout(done, milliseconds));
+
+/** Polls `expression` until `accept` takes its value; fails, saying `what`, past the deadline. */
+async function until(expression, accept, what) {
+    const deadline = Date.now() + 30000;
+    let value;
+
+    while (Date.now() < deadline) {
+        value = await evaluate(expression);
+
+        if (accept(value)) {
+            return value;
+        }
+
+        await sleep(50);
+    }
+
+    const state = await evaluate("JSON.stringify(window.webCanvas ?? null)");
+    fail(`${what}: last ${JSON.stringify(value)}\npage: ${state}\nconsole:\n${consoleLines.join("\n")}`);
+}
+
+let passed = 0;
+
+function check(condition, what) {
+    if (!condition) {
+        fail(what);
+    }
+
+    passed++;
+    console.log(`ok: ${what}`);
+}
+
+const centre = `(() => {
+    const canvas = document.getElementById("canvas");
+    const pixel = canvas.getContext("2d").getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data;
+    return [...pixel];
+})()`;
+
+const colour = (expected) => value => Array.isArray(value) && expected.every((channel, index) => value[index] === channel);
+
+// ── The run ──────────────────────────────────────────────────────────────────────────────────
+
+await page("Runtime.enable");
+await page("Page.enable");
+await page("Page.navigate", { url: address });
+
+const status = await until("window.webCanvas?.status", value => value && value !== "loading", "the program loaded and main returned");
+check(status === "running", `main returned 0 (${status})`);
+
+const output = () => "window.webCanvas.output";
+await until(output(), text => text.includes("main returns"), "main printed that it returns");
+check(true, "main ran to its end and returned to the page");
+
+const canvas = await evaluate(`(() => {
+    const canvas = document.getElementById("canvas");
+    const rect = canvas.getBoundingClientRect();
+    return { handle: canvas.getAttribute("data-platform-canvas"), width: canvas.width, height: canvas.height,
+             x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, dpr: devicePixelRatio };
+})()`);
+check(canvas.handle === "1", `BrowserWebHost adopted the page's canvas as handle 1 (${canvas.handle})`);
+check(canvas.width === Math.round(320 * canvas.dpr) && canvas.height === Math.round(240 * canvas.dpr),
+    `its backing store is its CSS box times the ratio (${canvas.width}x${canvas.height} at ${canvas.dpr})`);
+check(await evaluate("document.title") === "web-canvas", "the window's title is the document's");
+check((await evaluate(output())).includes(`canvas 1, 320x240 CSS pixels`), "the program read the canvas's size through the host");
+
+await until(centre, colour([0x20, 0x40, 0xC0, 255]), "the canvas was painted blue");
+check(true, "the canvas was drawn from the program's memory");
+
+// The page's own count of animation frames, beside the program's loop: input is pumped a frame at
+// a time, so frames must be running for it to arrive.
+await evaluate(`window.frames_ = 0; requestAnimationFrame(function count() { window.frames_++; requestAnimationFrame(count); })`);
+await until("window.frames_", value => value >= 3, "the page ran frames");
+check(true, "the page is running animation frames");
+
+// A click on the canvas: the DOM's pointer events, through platform-web.js's ring, a drain, and
+// WebPlatform's translation.
+for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    await page("Input.dispatchMouseEvent", { type, x: canvas.x, y: canvas.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
+}
+
+await until(output(), text => text.includes("MouseButtonDown Primary"), "the click reached the program");
+check(true, "the click reached the program as a MouseButtonDown of the primary button");
+await until(centre, colour([0xC0, 0x20, 0x20, 255]), "the program painted the canvas red for the click");
+check(true, "the program painted the canvas red for the click");
+
+// A key, to the canvas the click focused.
+check(await evaluate(`document.activeElement === document.getElementById("canvas")`), "the click gave the canvas the keyboard");
+await page("Input.dispatchKeyEvent", { type: "keyDown", code: "KeyA", key: "a", text: "a", windowsVirtualKeyCode: 65 });
+await page("Input.dispatchKeyEvent", { type: "keyUp", code: "KeyA", key: "a", windowsVirtualKeyCode: 65 });
+
+await until(output(), text => text.includes("KeyDown"), "the key reached the program");
+check(true, "the key reached the program as a KeyDown");
+await until(centre, colour([0x20, 0xA0, 0x40, 255]), "the program painted the canvas green for the key");
+check(true, "the program painted the canvas green for the key");
+
+console.log(`\n${passed} checks passed. The program printed:\n${await evaluate(output())}`);
+finish(0);
