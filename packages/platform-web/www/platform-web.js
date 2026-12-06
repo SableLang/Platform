@@ -292,6 +292,7 @@ export function createCanvas(selector) {
     const restore = {
         tabIndex: !element.hasAttribute("tabindex"),
         touchAction: element.style.touchAction ?? "",
+        opacity: element.style.opacity ?? "",
         width: null,
         height: null
     };
@@ -325,6 +326,7 @@ export function createCanvas(selector) {
         pixelSize: [0, 0],
         dpiScale: 0,
         cursor: "default",
+        opacity: 1,
         hidden: false
     };
 
@@ -338,7 +340,7 @@ export function createCanvas(selector) {
 /**
  * Forgets a canvas and undoes what createCanvas did to the page: a canvas it made is removed from
  * the body, or the next one made would be pushed off screen by a 100%-high corpse; an adopted one
- * gets back its tabindex, touch-action and size. The text input and the pointer lock it held are
+ * gets back its tabindex, touch-action, opacity and size. The text input and the pointer lock it held are
  * let go.
  */
 export function destroyCanvas(handle) {
@@ -389,6 +391,7 @@ export function destroyCanvas(handle) {
     }
 
     element.style.touchAction = canvas.restore.touchAction;
+    element.style.opacity = canvas.restore.opacity;
 
     if (canvas.restore.width !== null) {
         element.style.width = canvas.restore.width;
@@ -524,6 +527,25 @@ export function setVisible(handle, visible) {
 export function isVisible(handle) {
     const canvas = state.canvases.get(handle);
     return !!canvas && !canvas.hidden && document.visibilityState !== "hidden";
+}
+
+/**
+ * The canvas's CSS opacity, over whatever the page has behind it: the nearest thing a page has to a
+ * translucent window, and one the browser always honours, so what was set is what it is.
+ */
+export function setOpacity(handle, opacity) {
+    const canvas = state.canvases.get(handle);
+
+    if (!canvas) {
+        return;
+    }
+
+    canvas.opacity = opacity;
+    canvas.element.style.opacity = opacity === 1 ? canvas.restore.opacity : String(opacity);
+}
+
+export function opacity(handle) {
+    return state.canvases.get(handle)?.opacity ?? 1;
 }
 
 export function focus(handle) {

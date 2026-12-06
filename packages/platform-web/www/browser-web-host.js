@@ -75,6 +75,8 @@ export function imports(program) {
             setClientSize: (handle, width, height) => platform.setClientSize(handle, width, height),
             setVisible: (handle, visible) => platform.setVisible(handle, visible !== 0),
             isVisible: handle => platform.isVisible(handle),
+            setOpacity: (handle, opacity) => platform.setOpacity(handle, opacity),
+            opacity: handle => platform.opacity(handle),
             focus: handle => platform.focus(handle),
             isFocused: handle => platform.isFocused(handle),
             setTitle: (address, count) => platform.setTitle(text(address, count)),

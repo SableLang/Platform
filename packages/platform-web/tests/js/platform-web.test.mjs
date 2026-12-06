@@ -261,6 +261,8 @@ const calls = {
     setClientSize: ["setClientSize"],
     setVisible: ["setVisible"],
     isVisible: ["isVisible"],
+    setOpacity: ["setOpacity"],
+    opacity: ["opacity"],
     focus: ["focus"],
     isFocused: ["isFocused"],
     setTitle: ["setTitle"],
@@ -578,6 +580,14 @@ check(!platform.isVisible(handle), "…and reads back");
 platform.drainEvents(buffer);
 equal(buffer[0], Kind.windowHidden, "…and is the window's event");
 platform.setVisible(handle, true);
+equal(platform.opacity(handle), 1, "a canvas is opaque until told otherwise");
+platform.setOpacity(handle, 0.5);
+equal(canvasElement.style.opacity, "0.5", "opacity is the canvas's CSS");
+equal(platform.opacity(handle), 0.5, "…and reads back");
+platform.setOpacity(handle, 1);
+equal(canvasElement.style.opacity, "", "…and opaque again is the page's own opacity back");
+platform.setOpacity(handle, 0.25);
+equal(platform.opacity(0), 1, "an unknown canvas is opaque");
 platform.focus(handle);
 check(platform.isFocused(handle), "focus is the canvas's");
 platform.setClientSize(handle, 320, 200);
@@ -697,6 +707,7 @@ platform.drainEvents(buffer);
 check(!platform.activateTextInput(handle), "…and text input cannot open on it");
 check(!("tabindex" in canvasElement.attributes), "…an adopted canvas has the tabindex it was given taken back");
 equal(canvasElement.style.touchAction, "", "…and its touch-action");
+equal(canvasElement.style.opacity, "", "…and its opacity");
 equal(mediaListeners.size, 0, "…and the scale's media query no longer listened to");
 check(!canvasElement.removed, "…and stays in the page, which owns it");
 
