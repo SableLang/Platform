@@ -19,6 +19,13 @@ import Sable.IO
 /// once. Where no picker can be shown, the answer is what Cancel answers:
 /// nothing chosen.
 ///
+/// Either is shown from the platform's thread alone, which on macOS is the
+/// main thread, where AppKit makes its panels (and aborts the process
+/// anywhere else). Asked for from another thread, as a task awaiting one
+/// usually is, it is shown at the platform's next pump; asked for after the
+/// platform is disposed, or still waiting when it is, the answer is nothing
+/// chosen, and `None` for a message box.
+///
 /// ```sable
 /// let images = FileFilter(name: "Images", extensions: ["png", "jpg"])
 /// assert(DesktopDialogs.pattern(of: images) == "png;jpg")
@@ -26,10 +33,17 @@ import Sable.IO
 /// ```
 public final class DesktopDialogs: NativeDialogs {
     let sdl: Sdl
+    let ownerThread: Int
+    let queue: Mutex<DialogQueue> = Mutex(DialogQueue())
 
-    init(sdl: Sdl) {
+    init(sdl: Sdl, ownerThread: Int) {
         self.sdl = sdl
+        self.ownerThread = ownerThread
     }
+
+    /// How many dialogs asked for from another thread wait for the
+    /// platform's next pump.
+    package var waiting: Int => queue.withLock { $0.requests.count }
 
     /// One file to open, or none.
     public async fn openFile(_ options: FileDialogOptions, owner: (any Window)?) -> FilePath? {
@@ -64,6 +78,13 @@ public final class DesktopDialogs: NativeDialogs {
     /// the first button and Escape the last, as on all three desktops;
     /// `None` where the system would not show one.
     public async fn showMessage(_ options: MessageBoxOptions, owner: (any Window)?) -> MessageBoxResult {
+        let answer = Promise<MessageBoxResult, Never>()
+        onOwnerThread(show: { _ = answer.succeed(self.present(options, owner: owner)) }, refuse: { _ = answer.succeed(.None) })
+        return await answer.value()
+    }
+
+    // Shows a message box, on the platform's thread, and gives the answer.
+    fn present(_ options: MessageBoxOptions, owner: (any Window)?) -> MessageBoxResult {
         let labels = DesktopDialogs.labels(for: options.buttons)
         let results = DesktopDialogs.results(for: options.buttons)
         var texts: CString[>..] = []
@@ -231,6 +252,21 @@ public final class DesktopDialogs: NativeDialogs {
             _ = chosen.succeed(paths)
         }
 
+        let function = callback.function
+        let context = callback.context
+        let list = filters
+        onOwnerThread(show: { self.present(type, options, owner: owner, filters: list, callback: function, context: context) }, refuse: { _ = chosen.succeed([]) })
+        let paths = await chosen.value()
+        // Held until SDL has called back.
+        _ = callback
+        _ = texts
+        _ = filters
+        return paths
+    }
+
+    // Shows a picker, on the platform's thread; SDL calls back when the
+    // user answers. The filters share `show`'s memory, held until then.
+    fn present(_ type: SDL_FileDialogType, _ options: FileDialogOptions, owner: (any Window)?, filters: SDL_DialogFileFilter[>..], callback: SDL_DialogFileCallback, context: RawPtr<Opaque>) {
         unsafe {
             let properties = sdl.api.SDL_CreateProperties()
             let parent = DesktopDialogs.handle(of: owner)
@@ -263,19 +299,60 @@ public final class DesktopDialogs: NativeDialogs {
                 }
 
                 unsafe {
-                    sdl.api.SDL_ShowFileDialogWithProperties(type, callback.function, callback.context, properties)
+                    sdl.api.SDL_ShowFileDialogWithProperties(type, callback, context, properties)
                 }
             }
 
             sdl.api.SDL_DestroyProperties(properties)
         }
+    }
 
-        let paths = await chosen.value()
-        // Held until SDL has called back.
-        _ = callback
-        _ = texts
-        _ = filters
-        return paths
+    // Shows a dialog now on the platform's thread, and from another at the
+    // platform's next pump; refuses it once the platform is disposed.
+    fn onOwnerThread(show: @escaping () -> (), refuse: @escaping () -> ()) {
+        let here = Thread.current.id == ownerThread
+        let accepted = queue.withLock { (waiting: inout DialogQueue) -> Bool in
+            if waiting.isOpen && !here {
+                waiting.requests.append(DialogRequest(show: show, refuse: refuse))
+            }
+
+            return waiting.isOpen
+        }
+
+        if !accepted {
+            refuse()
+        } else if here {
+            show()
+        }
+    }
+
+    // On the platform's thread, as it pumps: shows what other threads asked
+    // for since the last pump.
+    fn showWaiting() {
+        let due = queue.withLock { (waiting: inout DialogQueue) -> DialogRequest[>..] in
+            let taken = waiting.requests
+            waiting.requests = []
+            return taken
+        }
+
+        for request in due {
+            request.show()
+        }
+    }
+
+    // As the platform is disposed, before SDL stops: refuses what still
+    // waits, and all that is asked for from now on.
+    fn close() {
+        let abandoned = queue.withLock { (waiting: inout DialogQueue) -> DialogRequest[>..] in
+            let taken = waiting.requests
+            waiting.requests = []
+            waiting.isOpen = false
+            return taken
+        }
+
+        for request in abandoned {
+            request.refuse()
+        }
     }
 
     fn setPointer(_ properties: CUnsignedInt, _ name: String, _ value: RawPtr<Opaque>) {
@@ -309,4 +386,18 @@ public final class DesktopDialogs: NativeDialogs {
 
         return RawPtr<SDL_Window>.null
     }
+}
+
+// A dialog asked for from another thread than the platform's: what shows it
+// at the next pump, and what answers it where the platform goes first.
+struct DialogRequest {
+    let show: () -> ()
+    let refuse: () -> ()
+}
+
+// The dialogs waiting for the platform's next pump, and whether it still
+// takes them.
+struct DialogQueue {
+    var requests: DialogRequest[>..] = []
+    var isOpen: Bool = true
 }

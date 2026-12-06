@@ -1,14 +1,49 @@
 module DesktopDialogsTests
 
 // DesktopDialogs (Platform.Desktop): what is handed to SDL, with no SDL
-// running. Showing a picker or a message box needs a hand to answer it, and
-// is not done here: see Vixen.Platform.Desktop.Tests' PickerAvailabilityTests
-// in DesktopSupplementsTests for what the platform says it has.
+// running; and, with SDL running, what a dialog asked for from another
+// thread than the platform's comes to. Showing a picker or a message box
+// needs a hand to answer it, and is not done here: see Vixen.Platform.
+// Desktop.Tests' PickerAvailabilityTests in DesktopSupplementsTests for what
+// the platform says it has.
+//
+// Vixen.Platform.MacOS.Tests' APanelAskedForOffTheMainThreadChoosesNothing:
+// AppKit aborts the process when a panel is made off the main thread, and a
+// task awaiting a picker is on one of the executor's threads. Here the
+// dialog waits for the platform's next pump instead, and where the platform
+// is disposed first, nothing is chosen.
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Testing
 import Platform
 import Platform.Desktop
+
+// Places that are never made: the platform makes no folder of its own with a
+// host it is given, so a test leaves nothing in its user's folders.
+struct NoFiles: FileSystemHost {
+    var applicationDirectory: FilePath => FilePath("/nonexistent/application")
+    var dataDirectory: FilePath => FilePath("/nonexistent/data")
+    var cacheDirectory: FilePath => FilePath("/nonexistent/cache")
+    var temporaryDirectory: FilePath => FilePath("/nonexistent/temporary")
+    var isSandboxed: Bool => false
+
+    async fn requestPermission(_ permission: PermissionKind) -> Bool => false
+}
+
+// The system's own video driver, as an application has it: Cocoa on macOS,
+// where a panel made off the main thread would abort the process.
+fn makePlatform() throws(TestSkip) -> DesktopPlatform {
+    try skip(if: !DesktopPlatform.isAvailable, "libSDL3 is not installed")
+    var options = DesktopPlatformOptions()
+    options.fileSystem = NoFiles()
+    options.useNativeSupplement = false
+    do {
+        return try DesktopPlatform(options)
+    } catch {
+        try skip("SDL will not start its video here: \(error.reason)")
+    }
+}
 
 @test(arguments: [MessageBoxButtons.Ok, .OkCancel, .YesNo, .YesNoCancel])
 fn eachButtonHasALabelAndAnAnswer(_ buttons: MessageBoxButtons) {
@@ -42,4 +77,71 @@ fn aPickerOpensWhereItWasAskedTo() {
     options.initialDirectory = FilePath("/projects")
     // Joined with the system's separator: "/projects\\scene.json" on Windows.
     expect(DesktopDialogs.location(of: options, saving: true) == "\(FilePath("/projects").appending("scene.json"))")
+}
+
+@test
+fn aPickerAskedForFromAnotherThreadWaitsForThePumpAndChoosesNothingIfThePlatformGoesFirst() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? DesktopDialogs)
+    let answered = Promise<FilePath?, Never>()
+    // A thread of its own; unsafe because the dialogs are not Sendable.
+    unsafe {
+        let other = Thread.spawn {
+            _ = answered.succeed(Thread.blockOn { await dialogs.openFile(FileDialogOptions(), owner: none) })
+        }
+
+        // Until it waits, or (wrongly) answered: either ends the loop.
+        while dialogs.waiting == 0 && !answered.isCompleted {
+            Thread.yield()
+        }
+
+        expect(dialogs.waiting == 1 && !answered.isCompleted)
+        platform.dispose()
+        other.join()
+    }
+
+    expect(dialogs.waiting == 0)
+    expect(Thread.blockOn { await answered.value() } == none)
+}
+
+@test
+fn aMessageBoxAskedForFromAnotherThreadWaitsForThePumpAndAnswersNoneIfThePlatformGoesFirst() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? DesktopDialogs)
+    let answered = Promise<MessageBoxResult, Never>()
+    unsafe {
+        let other = Thread.spawn {
+            _ = answered.succeed(Thread.blockOn { await dialogs.showMessage(MessageBoxOptions(), owner: none) })
+        }
+
+        while dialogs.waiting == 0 && !answered.isCompleted {
+            Thread.yield()
+        }
+
+        expect(dialogs.waiting == 1 && !answered.isCompleted)
+        platform.dispose()
+        other.join()
+    }
+
+    expect(Thread.blockOn { await answered.value() } == .None)
+}
+
+@test
+fn onceThePlatformIsDisposedEveryDialogChoosesNothing() throws {
+    let platform = try makePlatform()
+    let dialogs = platform.dialogs
+    platform.dispose()
+    // Off the platform's thread (the task is on one of the executor's), and
+    // after it: nothing is shown, and nothing waits. Unsafe because the
+    // dialogs are not Sendable.
+    let options = FileDialogOptions(title: "Open scene", filters: [FileFilter(name: "Scenes", extensions: ["json"])])
+    unsafe {
+        expect(Thread.blockOn { await dialogs.openFile(options, owner: none) } == none)
+        expect(Thread.blockOn { await dialogs.openFiles(options, owner: none) }.isEmpty)
+        expect(Thread.blockOn { await dialogs.saveFile(options, owner: none) } == none)
+        expect(Thread.blockOn { await dialogs.openFolder(options, owner: none) } == none)
+        expect(Thread.blockOn { await dialogs.showMessage(MessageBoxOptions(), owner: none) } == .None)
+    }
+
+    expect(require(dialogs as? DesktopDialogs).waiting == 0)
 }
