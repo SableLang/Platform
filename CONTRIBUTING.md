@@ -43,7 +43,8 @@ sable test
 sable test --doc
 ```
 
-The three modes every package is run in:
+CI runs every package in three modes; locally the default is enough, and
+the other two reproduce what only CI caught:
 
 ```bash
 sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sable test
@@ -71,5 +72,5 @@ On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
 
 - `sable fmt --check`, `sable check`, `sable test` and `sable test --doc`
   all pass.
-- The suite was run unfiltered, and in the three modes.
+- The suite was run unfiltered.
 - Anything not run or not verified is said plainly in the description.
