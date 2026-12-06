@@ -8,12 +8,11 @@
 # the SDK's include/openxr (openxr.h, openxr_platform_defines.h) bound with
 # it, and XR_USE_GRAPHICS_API_VULKAN defined. Like any program that uses its
 # Vulkan part, it is read with vulkan_core.h included first (clang's
-# `-include`), from the Vulkan-Headers release pinned here, which is not
-# bound: bindgen gives a Vulkan type the header names as what it is in C (a
-# VkInstance is a RawPtr<VkInstance_T>, a VkResult a CInt), and declares the
-# structs it points at as opaque, in this module. A Vulkan handle crosses
-# into OpenXR as an address (Platform.Xr's XrVulkanBinding), so nothing
-# needs them to be the vulkan package's own types.
+# `-include`), from the Vulkan-Headers release pinned here, which must be
+# the vulkan package's pin. What that header declares is the Vulkan module's
+# (`--import Vulkan=`), bound in ../vulkan: a Vulkan type the header names
+# is the vulkan package's own (Vulkan.VkInstance, Vulkan.VkResult), imported
+# and not declared again.
 #
 # xrGetInstanceProcAddr(instance, name, &function) is the loader of
 # XrInstanceDispatch: Platform.Xr.OpenXR makes the table with the one it
@@ -66,7 +65,7 @@ if [ "1.4.$found" != "$vulkan" ]; then
     exit 1
 fi
 
-"$sable" bindgen "$include/openxr/openxr_platform.h" --bind-from "$include/openxr" --module OpenXR -o src/OpenXR.sb -- -I "$include" -I "$vulkanInclude" -include vulkan/vulkan_core.h -DXR_USE_GRAPHICS_API_VULKAN -DXR_EXTENSION_PROTOTYPES
+"$sable" bindgen "$include/openxr/openxr_platform.h" --bind-from "$include/openxr" --import Vulkan="$vulkanInclude/vulkan" --module OpenXR -o src/OpenXR.sb -- -I "$include" -I "$vulkanInclude" -include vulkan/vulkan_core.h -DXR_USE_GRAPHICS_API_VULKAN -DXR_EXTENSION_PROTOTYPES
 # Say which release it was made of.
 sed -i.orig '1s/from openxr_platform.h:/from openxr_platform.h (Vulkan) and openxr.h of OpenXR-SDK '"$version"':/' src/OpenXR.sb
 rm -f src/OpenXR.sb.orig
