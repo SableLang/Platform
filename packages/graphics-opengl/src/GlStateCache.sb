@@ -16,6 +16,12 @@ import Platform.Graphics
 /// cache that guessed GL's defaults works until a driver disagrees, and the
 /// call that would have fixed the picture is the one it elided.
 ///
+/// Blending is shadowed per draw buffer: a pipeline whose colour targets
+/// agree sets every draw buffer with one `glBlendFuncSeparate`, and one
+/// whose targets differ gives each its own with `glBlendFuncSeparatei` and
+/// the other indexed calls, so either one after the other sends only what
+/// changed for each buffer.
+///
 /// The viewport and scissor are flipped here too: the interface's are
 /// measured from the top left, as Vulkan's are, and GL's from the bottom
 /// left whatever `glClipControl` says (it changes how clip space maps into
@@ -54,16 +60,15 @@ public final class GlStateCache {
     var blendConstant: F32[>..] = [-1, -1, -1, -1]
     var rasterizer: RasterizerState? = none
     var depthStencil: DepthStencilState? = none
-    var blend: BlendState? = none
+    var blends: BlendState[] = []
     var stencilReference: U32 = GlStateCache.unset
     var stencilReadMask: U32 = GlStateCache.unset
 
-    // The last depth function, blend factors and blend equations sent:
-    // apart from the state blocks above, which a disabled test or blend
-    // stores whole without sending the parts it switched off.
+    // The last depth function sent, and each draw buffer's blending as
+    // last sent: apart from the state blocks above, which a disabled test
+    // or blend stores whole without sending the parts it switched off.
     var depthFunction: U32 = GlStateCache.unset
-    var blendFactors: U32[>..] = [GlStateCache.unset, GlStateCache.unset, GlStateCache.unset, GlStateCache.unset]
-    var blendEquations: U32[>..] = [GlStateCache.unset, GlStateCache.unset]
+    var targets: GlTargetBlend[>..]
 
     /// The height of the framebuffer bound for drawing, which the viewport
     /// and the scissor are flipped against.
@@ -72,6 +77,17 @@ public final class GlStateCache {
     /// A cache in front of a context's entry points, knowing nothing yet.
     public init(_ gl: any GlApi) {
         self.gl = gl
+        targets = GlStateCache.unsentTargets(gl.profile)
+    }
+
+    // A draw buffer's blending unsent, for each a pipeline may write.
+    static fn unsentTargets(_ profile: GlProfile) -> GlTargetBlend[>..] {
+        var all: GlTargetBlend[>..] = []
+        for _ in 0..<profile.features.maxColourAttachments {
+            all.append(GlTargetBlend())
+        }
+
+        return all
     }
 
     /// Forgets everything, so the next of each call is sent: after
@@ -96,12 +112,11 @@ public final class GlStateCache {
         blendConstant = [-1, -1, -1, -1]
         rasterizer = none
         depthStencil = none
-        blend = none
+        blends = []
         stencilReference = GlStateCache.unset
         stencilReadMask = GlStateCache.unset
         depthFunction = GlStateCache.unset
-        blendFactors = [GlStateCache.unset, GlStateCache.unset, GlStateCache.unset, GlStateCache.unset]
-        blendEquations = [GlStateCache.unset, GlStateCache.unset]
+        targets = GlStateCache.unsentTargets(gl.profile)
     }
 
     /// Forgets a buffer as it is deleted: GL hands a deleted name out
@@ -319,7 +334,11 @@ public final class GlStateCache {
     }
 
     /// Enables a capability, or disables it, unless it is so.
+    ///
+    /// Not `GL_BLEND`, which is each draw buffer's and goes with the rest
+    /// of a pipeline's blending (`applyPipeline`).
     public fn toggle(_ capability: U32, _ on: Bool) {
+        precondition(capability != GL_BLEND as U32, "GL_BLEND is each draw buffer's, shadowed with the pipeline's blending: it is not toggled alone.")
         if enabled[capability] == on {
             return
         }
@@ -407,7 +426,10 @@ public final class GlStateCache {
         gl.colourMask(red: true, green: true, blue: true, alpha: true)
         gl.stencilMaskSeparate(GL_FRONT_AND_BACK as U32, 0xFF)
         depthStencil = none
-        blend = none
+        blends = []
+        for index in 0..<targets.count {
+            targets[index].mask = ColourWriteMask.All
+        }
     }
 
     /// Applies a pipeline's state, sending only what differs from what is
@@ -421,7 +443,7 @@ public final class GlStateCache {
         bindVertexArray(pipeline.vertexArray)
         applyRasterizer(pipeline.rasterizer)
         applyDepthStencil(pipeline.depthStencil)
-        applyBlend(pipeline.blend)
+        applyBlend(pipeline.blends, independent: pipeline.independentBlend)
     }
 
     fn applyRasterizer(_ state: RasterizerState) {
@@ -496,34 +518,111 @@ public final class GlStateCache {
         gl.stencilMaskSeparate(GL_FRONT_AND_BACK as U32, state.stencilWriteMask as U32)
     }
 
-    fn applyBlend(_ state: BlendState) {
-        if blend == state {
+    // A pipeline's blending: one state for every draw buffer with the plain
+    // calls where its targets agree, and each target's own to its own draw
+    // buffer with the indexed calls where they differ (GL 4.0, GLES 3.2;
+    // GlDevice refuses such a pipeline below that).
+    fn applyBlend(_ states: BlendState[], independent: Bool) {
+        if blends == states {
             return
         }
 
-        let previous = blend
-        blend = state
-        toggle(GL_BLEND as U32, state.enabled)
-        if state.enabled {
-            let factors: U32[>..] = [GlEnums.blend(state.sourceColour), GlEnums.blend(state.destinationColour), GlEnums.blend(state.sourceAlpha), GlEnums.blend(state.destinationAlpha)]
-            if blendFactors != factors {
-                blendFactors = factors
-                gl.blendFuncSeparate(sourceColour: factors[0], destinationColour: factors[1], sourceAlpha: factors[2], destinationAlpha: factors[3])
-            }
-
-            let equations: U32[>..] = [GlEnums.blendOperation(state.colourOperation), GlEnums.blendOperation(state.alphaOperation)]
-            if blendEquations != equations {
-                blendEquations = equations
-                gl.blendEquationSeparate(equations[0], equations[1])
-            }
-        }
-
-        if previous?.writeMask == state.writeMask {
+        blends = states
+        if !independent {
+            applyBlend(states[0], to: none)
             return
         }
 
-        gl.colourMask(red: state.writeMask.contains(.Red), green: state.writeMask.contains(.Green), blue: state.writeMask.contains(.Blue), alpha: state.writeMask.contains(.Alpha))
+        for index in 0..<states.count {
+            applyBlend(states[index], to: index)
+        }
     }
+
+    // One blend state, to one draw buffer or (with none) to every one: each
+    // call is sent where a draw buffer it reaches was last sent something
+    // else, and the shadow of every buffer it reaches is what it sent.
+    fn applyBlend(_ state: BlendState, to buffer: Int?) {
+        let first = buffer ?? 0
+        let end = buffer == none ? targets.count : first + 1
+        let factors: U32[>..] = [GlEnums.blend(state.sourceColour), GlEnums.blend(state.destinationColour), GlEnums.blend(state.sourceAlpha), GlEnums.blend(state.destinationAlpha)]
+        let equations: U32[>..] = [GlEnums.blendOperation(state.colourOperation), GlEnums.blendOperation(state.alphaOperation)]
+        var sendEnable = false
+        var sendFactors = false
+        var sendEquations = false
+        var sendMask = false
+        for index in first..<end {
+            let sent = targets[index]
+            sendEnable = sendEnable || sent.enabled != state.enabled
+            sendFactors = sendFactors || (state.enabled && sent.factors != factors)
+            sendEquations = sendEquations || (state.enabled && sent.equations != equations)
+            sendMask = sendMask || sent.mask != state.writeMask
+            targets[index].enabled = state.enabled
+            targets[index].mask = state.writeMask
+            if state.enabled {
+                targets[index].factors = factors
+                targets[index].equations = equations
+            }
+        }
+
+        let red = state.writeMask.contains(.Red)
+        let green = state.writeMask.contains(.Green)
+        let blue = state.writeMask.contains(.Blue)
+        let alpha = state.writeMask.contains(.Alpha)
+        if let index = buffer {
+            let at = index as U32
+            if sendEnable {
+                if state.enabled {
+                    gl.enablei(GL_BLEND as U32, at)
+                } else {
+                    gl.disablei(GL_BLEND as U32, at)
+                }
+            }
+
+            if sendFactors {
+                gl.blendFuncSeparatei(at, sourceColour: factors[0], destinationColour: factors[1], sourceAlpha: factors[2], destinationAlpha: factors[3])
+            }
+
+            if sendEquations {
+                gl.blendEquationSeparatei(at, equations[0], equations[1])
+            }
+
+            if sendMask {
+                gl.colourMaski(at, red: red, green: green, blue: blue, alpha: alpha)
+            }
+
+            return
+        }
+
+        if sendEnable {
+            if state.enabled {
+                gl.enable(GL_BLEND as U32)
+            } else {
+                gl.disable(GL_BLEND as U32)
+            }
+        }
+
+        if sendFactors {
+            gl.blendFuncSeparate(sourceColour: factors[0], destinationColour: factors[1], sourceAlpha: factors[2], destinationAlpha: factors[3])
+        }
+
+        if sendEquations {
+            gl.blendEquationSeparate(equations[0], equations[1])
+        }
+
+        if sendMask {
+            gl.colourMask(red: red, green: green, blue: blue, alpha: alpha)
+        }
+    }
+}
+
+// What one draw buffer's blending was last sent as: none, or empty, for
+// what was never sent. GL_BLEND is shadowed here and not through `toggle`,
+// because the plain and the indexed calls both set it, per draw buffer.
+struct GlTargetBlend {
+    var enabled: Bool? = none
+    var factors: U32[>..] = []
+    var equations: U32[>..] = []
+    var mask: ColourWriteMask? = none
 }
 
 // A storage image as an image unit holds it.
