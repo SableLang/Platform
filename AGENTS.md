@@ -62,8 +62,6 @@ sable test --doc
 - On macOS, graphics-vulkan's tests need
   `export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` to load Homebrew's
   validation layer.
-- Every package is run in three modes, as CI does: the default,
-  `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
 - Before calling a change done, run the whole suite, not a filter.
