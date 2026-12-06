@@ -95,8 +95,7 @@ sable test --doc
 ```
 
 Each covers every member from the root; `sable test` says at the end how
-each member did. A library package is run in three modes, which CI does: the
-default, `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
+each member did.
 
 `graphics-vulkan`'s tests need a Vulkan loader and driver, and skip with the
 reason without one (`PLATFORM_REQUIRE_VULKAN=1` makes that a failure, as the

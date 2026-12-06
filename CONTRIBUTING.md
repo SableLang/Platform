@@ -43,13 +43,6 @@ sable test
 sable test --doc
 ```
 
-CI runs every package in three modes; locally the default is enough, and
-the other two reproduce what only CI caught:
-
-```bash
-sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sable test
-```
-
 On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
 `export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first.
 
