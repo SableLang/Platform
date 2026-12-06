@@ -8,7 +8,8 @@ import Vulkan
 
 extension VulkanDevice {
     // The pipeline cache, seeded from the file where one is given and was
-    // written by this device and driver.
+    // written by this device and driver. What became of the file is logged
+    // (`VulkanLog`): seeded, discarded as another's, or unreadable.
     fn createPipelineCache(_ path: String?) throws(GraphicsError) {
         pipelineCachePath = path
         if refuses("vkCreatePipelineCache") {
@@ -24,6 +25,9 @@ extension VulkanDevice {
         }
 
         pipelineCacheSeedBytes = seed.count
+        if seed.count > 0 {
+            VulkanLog.pipelineCacheSeeded(logger, bytes: seed.count, path: path!)
+        }
     }
 
     fn readSeed(_ path: String?) -> U8[>..] {
@@ -31,30 +35,46 @@ extension VulkanDevice {
             return []
         }
 
-        if file.isEmpty || !File.exists(file) {
+        if file.isEmpty {
             return []
         }
 
-        guard let blob = try? File.readBytes(file) else {
+        // No file is the first run, and nothing to say; anything else that
+        // stops the read (a directory there, no permission) is.
+        var blob: U8[>..] = []
+        do {
+            blob = try File.readBytes(file)
+        } catch {
+            let missing = match error {
+                case .NotFound(_) => true
+                default           => false
+            }
+
+            if !missing {
+                VulkanLog.pipelineCacheUnreadable(logger, path: file, error: "\(error)")
+            }
+
             return []
         }
 
-        if !isOwnPipelineCache(blob) {
+        if let reason = pipelineCacheRefusal(blob) {
+            VulkanLog.pipelineCacheDiscarded(logger, path: file, reason: reason)
             return []
         }
 
         return blob
     }
 
-    // Whether a cache blob's header says this device and driver wrote it.
-    fn isOwnPipelineCache(_ blob: U8[:]) -> Bool {
+    // Why a cache blob's header says this device and driver did not write
+    // it; none where they did.
+    fn pipelineCacheRefusal(_ blob: U8[:]) -> String? {
         let properties = vulkanAdapter.properties
         var uuid: U8[>..] = []
         for i in 0..<VulkanPipelineCacheBlob.uuidSize {
             uuid.append(properties.pipelineCacheUUID[i])
         }
 
-        return VulkanPipelineCacheBlob.refusal(blob, vendor: properties.vendorID, device: properties.deviceID, uuid: uuid) == none
+        return VulkanPipelineCacheBlob.refusal(blob, vendor: properties.vendorID, device: properties.deviceID, uuid: uuid)
     }
 
     // Writes the cache back where it came from, beside it first and then
@@ -62,7 +82,9 @@ extension VulkanDevice {
     // it. A cache that cannot be written is let go: it is only a cache. So is
     // one whose header the next device would refuse: Mesa 26.2's lavapipe
     // hands back 20 bytes, shorter than the header Vulkan defines, and such a
-    // file would only be read back and thrown away.
+    // file would only be read back and thrown away. Either is logged as a
+    // cache that could not be written, so that one that never persists can
+    // be told from one that works.
     fn savePipelineCache() {
         if pipelineCache.raw.isNull {
             return
@@ -70,25 +92,8 @@ extension VulkanDevice {
 
         if let path = pipelineCachePath {
             if !path.isEmpty {
-                let arena = CArena()
-                let size = arena.put(CSize(0))
-                unsafe {
-                    if api.vkGetPipelineCacheData(handle, pipelineCache, size, RawPtr<Opaque>.null) == .VK_SUCCESS && Int(size.load()) >= VulkanPipelineCacheBlob.headerSize {
-                        let data = arena.room(Int(size.load()), U8(0))
-                        if api.vkGetPipelineCacheData(handle, pipelineCache, size, data.cast(to: Opaque.self)) == .VK_SUCCESS {
-                            var blob: U8[>..] = []
-                            for i in 0..<Int(size.load()) {
-                                blob.append(data.load(at: i))
-                            }
-
-                            if isOwnPipelineCache(blob) {
-                                let temporary = "\(path).tmp"
-                                if (try? File.writeBytes(temporary, blob)) != none {
-                                    _ = try? File.rename(from: temporary, to: path)
-                                }
-                            }
-                        }
-                    }
+                if let failure = writePipelineCache(path) {
+                    VulkanLog.pipelineCacheUnwritable(logger, path: path, error: failure)
                 }
             }
         }
@@ -98,5 +103,42 @@ extension VulkanDevice {
         }
 
         pipelineCache = VkPipelineCache.null
+    }
+
+    // Writes the driver's cache to the path; why not, where it was not.
+    fn writePipelineCache(_ path: String) -> String? {
+        let arena = CArena()
+        let size = arena.put(CSize(0))
+        var blob: U8[>..] = []
+        unsafe {
+            let sized = api.vkGetPipelineCacheData(handle, pipelineCache, size, RawPtr<Opaque>.null)
+            if sized != .VK_SUCCESS {
+                return "vkGetPipelineCacheData failed with \(sized.name)"
+            }
+
+            let data = arena.room(Int(size.load()).max(other: 1), U8(0))
+            let read = api.vkGetPipelineCacheData(handle, pipelineCache, size, data.cast(to: Opaque.self))
+            if read != .VK_SUCCESS {
+                return "vkGetPipelineCacheData failed with \(read.name)"
+            }
+
+            for i in 0..<Int(size.load()) {
+                blob.append(data.load(at: i))
+            }
+        }
+
+        if let refused = pipelineCacheRefusal(blob) {
+            return "the driver gave back a cache the next device would refuse: \(refused)"
+        }
+
+        let temporary = "\(path).tmp"
+        do {
+            try File.writeBytes(temporary, blob)
+            try File.rename(from: temporary, to: path)
+        } catch {
+            return "\(error)"
+        }
+
+        return none
     }
 }

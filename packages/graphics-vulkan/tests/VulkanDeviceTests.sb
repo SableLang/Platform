@@ -17,6 +17,7 @@ module VulkanDeviceTests
 // anything.
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Math.Geometry
 import Sable.Testing
@@ -729,6 +730,33 @@ fn compile(_ device: VulkanDevice) throws {
     _ = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "multiply"))
 }
 
+// A logger that keeps what it hears, the cache's Debug lines included.
+fn recording() -> FakeLogger {
+    let log = FakeLogger()
+    log.threshold = Level.Debug
+    return log
+}
+
+// Whether a line the logger kept at the level has every one of the parts.
+fn logged(_ log: FakeLogger, _ level: Level, _ parts: String[:]) -> Bool {
+    for line in log.messages(at: level) {
+        var all = true
+        for part in parts where !line.contains(part) {
+            all = false
+        }
+
+        if all {
+            return true
+        }
+    }
+
+    return false
+}
+
+// A device written to, a second that compiled a pipeline, a third seeded
+// from what the second wrote: counted in bytes rather than timed, and each
+// verdict naming the adapter (PipelineCacheGrowth). A cache that never
+// persists is told from one that works by the log.
 @test
 fn aCacheWrittenByOneDeviceSeedsTheNext() throws {
     let directory = try Temp.directory()
@@ -736,8 +764,11 @@ fn aCacheWrittenByOneDeviceSeedsTheNext() throws {
     cold.pipelineCachePath = directory.path.appending("empty.vkcache")
     var warm = VulkanDeviceOptions()
     warm.pipelineCachePath = directory.path.appending("pipelines.vkcache")
-    try VulkanTestDevice.run(cold) { device in
+    let written = recording()
+    warm.logger = written
+    let adapter = try VulkanTestDevice.run(cold) { device in
         expect(device.pipelineCacheSeedBytes == 0)
+        return device.adapter.name
     }
 
     try VulkanTestDevice.run(warm) { device in
@@ -746,17 +777,29 @@ fn aCacheWrittenByOneDeviceSeedsTheNext() throws {
     }
 
     // A driver may give back no cache the next device would take: then
-    // nothing is written, and there is nothing to seed from.
-    try skip(if: !File.exists(warm.pipelineCachePath!), "the driver stores nothing in a pipeline cache that the next device would read (Mesa 26.2's lavapipe gives back 20 bytes, shorter than the header), which the specification permits: whether a cache seeds the next device cannot be shown here")
-    expect(File.exists(cold.pipelineCachePath!), "no pipeline cache was written with no pipelines, but one was with a pipeline")
-    let nothing = try File.readBytes(cold.pipelineCachePath!).count
-    let learned = try File.readBytes(warm.pipelineCachePath!).count
-    expect(learned >= nothing && nothing >= VulkanPipelineCacheBlob.headerSize, "the caches are \(nothing) and \(learned) bytes")
-    try VulkanTestDevice.run(warm) { device in
-        expect(device.pipelineCacheSeedBytes == learned, "the device wrote a \(learned)-byte cache and took back \(device.pipelineCacheSeedBytes)")
+    // nothing is written, there is nothing to seed from, and the log says
+    // why.
+    let path = "\(warm.pipelineCachePath!)"
+    if !File.exists(warm.pipelineCachePath!) {
+        expect(logged(written, Level.Warning, ["'\(path)'", "could not be written"]), "no cache was written to \(path) on '\(adapter)' and nothing was logged")
+        try skip("'\(adapter)' wrote no pipeline cache the next device would read, which the specification permits (Mesa 26.2's lavapipe gives back 20 bytes, shorter than the header): \(written.messages(at: Level.Warning).joined(separator: " "))")
     }
 
-    try skip(if: learned == nothing, "the driver stores nothing in a pipeline cache, which the specification permits: whether a cache seeds the next device cannot be shown here")
+    expect(written.messages(at: Level.Warning).isEmpty, "\(written.messages(at: Level.Warning))")
+    expect(File.exists(cold.pipelineCachePath!), "no pipeline cache was written to \(cold.pipelineCachePath!) on '\(adapter)', but one was with a pipeline")
+    let nothing = try File.readBytes(cold.pipelineCachePath!).count
+    let learned = try File.readBytes(warm.pipelineCachePath!).count
+    let growth = PipelineCacheGrowth.decide(nothing: nothing, learned: learned)
+    let verdict = growth.describe(adapter: adapter, nothing: nothing, learned: learned)
+    expect(growth == .Grew || growth == .StoresNothing, verdict)
+    let seeded = recording()
+    warm.logger = seeded
+    try VulkanTestDevice.run(warm) { device in
+        expect(device.pipelineCacheSeedBytes == learned, "'\(adapter)' wrote a \(learned)-byte cache and took back \(device.pipelineCacheSeedBytes)")
+    }
+
+    expect(logged(seeded, Level.Debug, ["seeded with \(learned) bytes", "'\(path)'"]), "\(seeded.messages(at: Level.Debug))")
+    try skip(if: growth == .StoresNothing, verdict)
 }
 
 @test
@@ -773,11 +816,51 @@ fn aForeignCacheIsLetGoRatherThanHandedToTheDriver() throws {
     foreign.writeU32(0x10DE, at: 8, endian: .Little)
     foreign.writeU32(0x2204, at: 12, endian: .Little)
     try File.writeBytes(path, foreign)
+    let log = recording()
     var options = VulkanDeviceOptions()
     options.pipelineCachePath = path
+    options.logger = log
     try VulkanTestDevice.run(options) { device in
         expect(device.pipelineCacheSeedBytes == 0)
     }
+
+    expect(logged(log, Level.Debug, ["'\(path)' was discarded", "vendor 4318 device 8708"]), "\(log.messages(at: Level.Debug))")
+}
+
+// A cache where a directory is can be neither read nor written over: the
+// device still opens, and says both.
+@test
+fn aCacheThatCannotBeReadOrWrittenIsAWarning() throws {
+    let directory = try Temp.directory()
+    let path = directory.path.appending("pipelines.vkcache")
+    try Directory.create(path)
+    let log = recording()
+    var options = VulkanDeviceOptions()
+    options.pipelineCachePath = path
+    options.logger = log
+    try VulkanTestDevice.run(options) { device in
+        expect(device.pipelineCacheSeedBytes == 0)
+        try compile(device)
+    }
+
+    expect(logged(log, Level.Warning, ["'\(path)'", "could not be read"]), "\(log.messages(at: Level.Warning))")
+    expect(logged(log, Level.Warning, ["'\(path)'", "could not be written"]), "\(log.messages(at: Level.Warning))")
+}
+
+// The line worth having in every bug report: the adapter, its Vulkan
+// version, the render path and validation, at Info.
+@test(arguments: [false, true])
+fn theDeviceIsLoggedAsItIsMade(_ renderPassObjects: Bool) throws {
+    let log = FakeLogger()
+    var options = VulkanDeviceOptions()
+    options.preferRenderPassObjects = renderPassObjects
+    options.logger = log
+    let (adapter, dynamic, validated) = try VulkanTestDevice.run(options) { device in (device.adapter.name, device.usesDynamicRendering, device.validationEnabled) }
+    let path = dynamic ? "dynamic rendering" : "render-pass objects"
+    let validation = validated ? "validation on" : "validation off"
+    expect(log.messages(at: Level.Info).count == 1, "\(log.messages(at: Level.Info))")
+    expect(logged(log, Level.Info, ["Vulkan device created on '\(adapter)'", "Vulkan 1.", path, validation]), "\(log.messages(at: Level.Info))")
+    expect(log.messages(at: Level.Warning).isEmpty, "\(log.messages(at: Level.Warning))")
 }
 
 // A runtime of the test's own: it asks for what it is told to, names the
