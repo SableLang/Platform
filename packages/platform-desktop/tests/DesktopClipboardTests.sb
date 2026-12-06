@@ -1,10 +1,12 @@
 module DesktopClipboardTests
 
-// DesktopClipboard (Platform.Desktop). Images through PNG and BMP with no SDL;
-// the round trips through SDL's clipboard on its offscreen driver, which
-// keeps a clipboard of its own, so a test never touches its user's.
+// DesktopClipboard (Platform.Desktop). Images through PNG, BMP and TIFF with
+// no SDL, and on macOS a TIFF on a pasteboard of the test's own; the round
+// trips through SDL's clipboard on its offscreen driver, which keeps a
+// clipboard of its own, so a test never touches its user's.
 
 import Sable.IO
+import Sable.Interop
 import Sable.Math.Geometry
 import Sable.Testing
 import Platform
@@ -51,7 +53,7 @@ fn checker() -> ClipboardImage {
     return ClipboardImage(pixels: pixels as U8[], size: Int2(3, 2))
 }
 
-@test(arguments: ["image/png", "image/bmp"])
+@test(arguments: ["image/png", "image/bmp", "image/tiff"])
 fn anImageSurvivesItsFormat(_ type: String) {
     let image = checker()
     let bytes = require(DesktopClipboard.encoded(image, as: type))
@@ -61,10 +63,28 @@ fn anImageSurvivesItsFormat(_ type: String) {
 }
 
 @test
+fn aTiffIsATiff() {
+    // It begins with its byte order, "II" or "MM", and 42 in that order.
+    let bytes = require(DesktopClipboard.encoded(checker(), as: "image/tiff"))
+    expect(bytes[0] == bytes[1] && (bytes[0] == 0x49 || bytes[0] == 0x4D))
+    expect((bytes[0] == 0x49 ? bytes[2] : bytes[3]) == 42)
+}
+
+@test(arguments: ["image/png", "image/bmp", "image/tiff"])
+fn bytesThatAreNotTheFormatAreNotAnImage(_ type: String) {
+    expect(DesktopClipboard.decoded([1, 2, 3], as: type) == none)
+}
+
+@test
 fn anotherFormatIsNotAnImage() {
-    expect(DesktopClipboard.encoded(checker(), as: "image/tiff") == none)
-    expect(DesktopClipboard.decoded([1, 2, 3], as: "image/png") == none)
+    expect(DesktopClipboard.encoded(checker(), as: "image/gif") == none)
     expect(DesktopClipboard.decoded([1, 2, 3], as: "text/plain") == none)
+}
+
+@test
+fn onMacOSTiffIsOfferedAndLookedForAfterPngAndBmp() {
+    let expected: String[] = Sable.Core.Platform.operatingSystem == .MacOS ? ["image/png", "image/bmp", "image/tiff"] : ["image/png", "image/bmp"]
+    expect(DesktopClipboard.imageTypes == expected)
 }
 
 @test(traps: "needs 24 bytes")
@@ -112,4 +132,170 @@ fn anImageSurvivesTheRoundTrip() throws {
     expect(back.size == image.size && back.pixels == image.pixels)
     platform.clipboard.clear()
     expect(!platform.clipboard.hasImage)
+}
+
+fn onMacOS() throws(TestSkip) {
+    try skip(if: Sable.Core.Platform.operatingSystem != .MacOS, "an image is offered and looked for as TIFF on macOS alone")
+}
+
+// A pasteboard of the test's own (+[NSPasteboard pasteboardWithUniqueName]),
+// not the general one, so its user's clipboard is not touched; released
+// when the test is done with it.
+final class PrivatePasteboard {
+    let objc: ObjCRuntime
+    let appKit: DynamicLibrary
+    let board: ObjCObject
+
+    init(objc: ObjCRuntime, appKit: DynamicLibrary, board: ObjCObject) {
+        self.objc = objc
+        self.appKit = appKit
+        self.board = board
+    }
+
+    static fn make() -> PrivatePasteboard? {
+        unsafe {
+            guard let appKit = try? DynamicLibrary.open("/System/Library/Frameworks/AppKit.framework/AppKit") else {
+                return none
+            }
+
+            guard let objc = try? ObjCRuntime.load() else {
+                return none
+            }
+
+            guard let cls = objc.classNamed("NSPasteboard") else {
+                return none
+            }
+
+            let send: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+            let board = send(cls.object, objc.selector("pasteboardWithUniqueName"))
+            return board.isNull ? none : PrivatePasteboard(objc: objc, appKit: appKit, board: board)
+        }
+    }
+
+    // An autoreleased NSString.
+    fn string(_ text: String) -> ObjCObject {
+        return text.withCString { (value: CStr) -> ObjCObject in
+            unsafe {
+                let make: (ObjCObject, ObjCSelector, RawPtr<CChar>) -> ObjCObject = objc.messageSender()
+                return make(objc.classNamed("NSString")!.object, objc.selector("stringWithUTF8String:"), value.pointer)
+            }
+        }
+    }
+
+    // Empties the pasteboard and puts the bytes on it as the one type.
+    fn put(_ bytes: U8[:], as type: String) -> Bool {
+        return objc.withAutoreleasePool {
+            var copied: U8[>..] = []
+            for byte in bytes {
+                copied.append(byte)
+            }
+
+            let data = copied.withPointer { (start: RawPtr<U8>) -> ObjCObject in
+                unsafe {
+                    let make: (ObjCObject, ObjCSelector, RawPtr<U8>, U64) -> ObjCObject = objc.messageSender()
+                    return make(objc.classNamed("NSData")!.object, objc.selector("dataWithBytes:length:"), start, copied.count as U64)
+                }
+            }
+
+            unsafe {
+                let clear: (ObjCObject, ObjCSelector) -> Int = objc.messageSender()
+                let set: (ObjCObject, ObjCSelector, ObjCObject, ObjCObject) -> Bool = objc.messageSender()
+                _ = clear(board, objc.selector("clearContents"))
+                return set(board, objc.selector("setData:forType:"), data, string(type))
+            }
+        }
+    }
+
+    // Whether the pasteboard has data of the type.
+    fn has(_ type: String) -> Bool {
+        return objc.withAutoreleasePool {
+            unsafe {
+                let send: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+                let contains: (ObjCObject, ObjCSelector, ObjCObject) -> Bool = objc.messageSender()
+                return contains(send(board, objc.selector("types")), objc.selector("containsObject:"), string(type))
+            }
+        }
+    }
+
+    // The pasteboard's data of the type; none where it has none.
+    fn data(_ type: String) -> U8[]? {
+        return objc.withAutoreleasePool {
+            unsafe {
+                let sendObject: (ObjCObject, ObjCSelector, ObjCObject) -> ObjCObject = objc.messageSender()
+                let length: (ObjCObject, ObjCSelector) -> U64 = objc.messageSender()
+                let start: (ObjCObject, ObjCSelector) -> RawPtr<U8> = objc.messageSender()
+                let found = sendObject(board, objc.selector("dataForType:"), string(type))
+                if found.isNull {
+                    return none
+                }
+
+                let place = start(found, objc.selector("bytes"))
+                var copied: U8[>..] = []
+                for index in 0..<length(found, objc.selector("length")) as Int {
+                    copied.append(place.load(at: index))
+                }
+
+                return copied as U8[]
+            }
+        }
+    }
+
+    fn release() {
+        unsafe {
+            let send: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+            _ = send(board, objc.selector("releaseGlobally"))
+        }
+    }
+}
+
+@test
+fn onMacOSAnImageOnAPasteboardOnlyAsTiffIsRead() throws {
+    try onMacOS()
+    let made = PrivatePasteboard.make()
+    try skip(if: made == none, "AppKit would not make a pasteboard")
+    let pasteboard = made!
+    defer {
+        pasteboard.release()
+    }
+
+    let image = checker()
+    let tiff = require(DesktopClipboard.encoded(image, as: "image/tiff"))
+    expect(pasteboard.put(tiff, as: "public.tiff"))
+    expect(pasteboard.has("public.tiff"))
+    expect(!pasteboard.has("public.png"))
+    let bytes = require(pasteboard.data("public.tiff"))
+    let back = require(DesktopClipboard.decoded(bytes, as: "image/tiff"))
+    expect(back.size == image.size && back.pixels == image.pixels)
+}
+
+@test
+fn onMacOSAClipboardImageOnlyAsTiffIsRead() throws {
+    try onMacOS()
+    let platform = try offscreen()
+    defer {
+        platform.dispose()
+    }
+
+    let image = checker()
+    let tiff = require(DesktopClipboard.encoded(image, as: "image/tiff"))
+    expect(platform.clipboard.setData(tiff, format: "image/tiff"))
+    expect(platform.clipboard.data(format: "image/png") == none)
+    expect(platform.clipboard.hasImage)
+    let back = require(platform.clipboard.image())
+    expect(back.size == image.size && back.pixels == image.pixels)
+}
+
+@test
+fn onMacOSAnImageIsOfferedAsTiffToo() throws {
+    try onMacOS()
+    let platform = try offscreen()
+    defer {
+        platform.dispose()
+    }
+
+    let image = checker()
+    expect(platform.clipboard.setImage(image))
+    let tiff = require(platform.clipboard.data(format: "image/tiff"))
+    let back = require(DesktopClipboard.decoded(tiff, as: "image/tiff"))
+    expect(back.size == image.size && back.pixels == image.pixels)
 }
