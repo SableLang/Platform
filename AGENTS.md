@@ -53,18 +53,34 @@ commands; this file is what to hold to while changing things.
 ```bash
 sable fmt --check
 sable check
-sable test
-sable test --doc
+sable test --affected origin/master
+sable test --doc --affected origin/master
 ```
 
 - Each covers every member from the root; a member's own directory runs
   only that member.
+- **Run only the tests your change reaches, never the whole suite.**
+  `sable test --affected origin/master` selects the test modules of the
+  units your branch changed (commits, staged and unstaged edits, new files)
+  and of every unit depending on them; `--list` says which and why. A pull
+  request's CI runs the same selection; master's CI runs everything after
+  the push. While developing, a filter (`sable test <TestClass>`) is enough.
+- A change to a `package.sb`, `sable.lock` or `sable-toolchain` selects
+  every test: the one case where everything runs locally, and it does so
+  through `--affected` too.
+- A changed file `--affected` lists as unmapped (a data file, a script)
+  reaches no test: declare it in the manifest's `tests:` inputs or data, or
+  run the tests that read it by name.
+- The examples are not members, so `--affected` never reaches them: check
+  an example you changed, or one whose packages' API you changed, from its
+  own directory.
 - On macOS, graphics-vulkan's tests need
   `export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` to load Homebrew's
   validation layer.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
-- Before calling a change done, run the whole suite, not a filter.
+- Before calling a change done, run `fmt --check`, `check`, and the tests
+  and doc examples `--affected origin/master` selects, not a filter.
 
 ## Tests
 

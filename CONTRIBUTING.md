@@ -36,12 +36,16 @@ sable check
 ```
 
 ```bash
-sable test
+sable test --affected origin/master
 ```
 
 ```bash
-sable test --doc
+sable test --doc --affected origin/master
 ```
+
+`--affected origin/master` runs only the tests and doc examples a change
+since master can reach (`--list` says which and why); a pull request's CI
+runs the same, and master's CI runs every test.
 
 On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
 `export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first.
@@ -63,7 +67,7 @@ On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
 
 ## Before opening a pull request
 
-- `sable fmt --check`, `sable check`, `sable test` and `sable test --doc`
-  all pass.
-- The suite was run unfiltered.
+- `sable fmt --check` and `sable check` pass, and so do
+  `sable test --affected origin/master` and
+  `sable test --doc --affected origin/master`.
 - Anything not run or not verified is said plainly in the description.
