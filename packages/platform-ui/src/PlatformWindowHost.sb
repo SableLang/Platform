@@ -5,118 +5,332 @@ import Platform
 import Sable.Drawing
 import Sable.Math.Geometry
 
-/// Shows an Anbu document in a platform window: lays the document out for
-/// the window it is in, keeps it laid out as the window is resized or moved
-/// to a display of another scale, and says which window's events belong to
-/// the document.
+/// Shows an Anbu document in platform windows: the document's primary
+/// surface in the window the head made, and a window of its own for each
+/// surface an element asks for (`Document.openWindow`, a torn-off docking
+/// panel). It lays each surface out for its window and keeps it laid out as
+/// the window is resized or moved to a display of another scale, says which
+/// surface a window's events belong to, and sends them there.
 ///
-/// Ported from Vixen.Platform.Ui's `PlatformWindowHost`, for one window.
-/// Vixen's opened a further window for each surface a docking host asked
-/// for (`IUiWindowHost`); an Anbu document has one surface, so that half
-/// waits on Anbu (see the issue this package's index links), and
-/// `isReachable`, the rule a restored window's position is checked
-/// against, is here already.
+/// Ported from Vixen.Platform.Ui's `PlatformWindowHost`: Anbu's
+/// `WindowHost`, as Vixen's was its `IUiWindowHost`. It sets itself on the
+/// document (`Document.windows`) as it is made, since a host the document
+/// was not told about is one nothing ever asks; `dispose` takes it off
+/// again, and closes what it opened.
 ///
-/// **The window is the head's.** The application made it, and is presenting
-/// to it; this only needs to know which one it is. It does not consume a
-/// resize — the head still has a swapchain or a canvas to rebuild for it —
-/// and it does not close the window: closing the last window is the
-/// application quitting, which is the head's decision.
+/// **The main window is the head's.** The application made it, and is
+/// presenting to it; this only needs to know which one it is. It does not
+/// consume a resize — the head still has a swapchain or a canvas to rebuild
+/// for it — and it does not close it: closing the last window is the
+/// application quitting, which is the head's decision. Its wrapper
+/// (`mainWindow`) closes nothing.
+///
+/// **It opens a window where the platform has `.MultiWindow`**, and not
+/// `.Windowing` as well: a headless window has a size, an id and an event
+/// stream and shows nobody anything, which is enough to lay a torn-off panel
+/// out and prove the path rather than skip it.
 ///
 /// ```sable
 /// fn show(_ document: Document, in window: any Platform.Window, on platform: any Platform) -> PlatformWindowHost {
 ///     let host = PlatformWindowHost(platform: platform, document: document, main: window)
 ///     // Laid out for the window: its framebuffer over its scale.
 ///     assert(document.width == window.framebufferSize.x as F32 / host.scale)
-///     assert(host.resolve(window.id)! === document && host.resolve(window.id + 1) == none)
+///     assert(host.resolve(window.id)! === document.primary && host.resolve(window.id + 1) == none)
+///     assert(document.canOpenWindows == platform.has(.MultiWindow))
 ///     return host
 /// }
 /// ```
 ///
 /// **Threading.** The platform is owned by the thread that made it and so is
 /// this: every window operation here is a platform call.
-public final class PlatformWindowHost {
+public final class PlatformWindowHost: WindowHost {
     let platform: any Platform
+    var opened: PlatformUiWindow[>..] = []
 
-    /// The document shown in the window.
+    // The files of a drop the platform has begun and not finished
+    // (`DropBegin` to `DropComplete`); none outside one.
+    var dropping: String[>..]? = none
+
+    /// The document shown in the windows.
     public let document: Document
 
-    /// The window the document is shown in.
+    /// The window the document's primary surface is shown in.
     public let main: any Platform.Window
 
-    /// Lays the document out for the window it is already in: nothing else
+    /// The main window, as Anbu's kind of window: what `window(of:)` gives
+    /// for the primary surface. `close` on it does nothing.
+    public let mainWindow: PlatformUiWindow
+
+    /// Lays the document out for the window it is already in — nothing else
     /// has told it, and a document made at a nominal size would lay out at
-    /// that size until the first resize.
+    /// that size until the first resize — and sets itself on the document as
+    /// its window host.
     public init(platform: any Platform, document: Document, main: any Platform.Window) {
         self.platform = platform
         self.document = document
         self.main = main
-        fit()
+        mainWindow = PlatformUiWindow(window: main, surface: document.primary)
+        mainWindow.host = self
+        mainWindow.fit()
+        document.windows = self
     }
 
-    /// How many device pixels go to one of the document's: the window's
-    /// pixel density times its content scale, each one where the window
-    /// reports none. 2 on a Retina Mac (density 2, content 1) and 1.5 on a
-    /// 150% Windows display (density 1, content 1.5): what Anbu draws at.
-    public var scale: F32 => density * contentScale
+    /// The windows this opened and has not closed, in the order it opened
+    /// them; not the main window, which it did not open.
+    public var windows: PlatformUiWindow[>..] => opened
 
-    /// How many of the window's units (`clientSize`'s, a pointer's) go to
-    /// one of the document's: the window's content scale, or one where it
-    /// reports none. 1 on macOS and the web, the user's scale on Windows and
-    /// X11; what a pointer's position is divided by.
-    public var contentScale: F32 => main.contentScale <= 0 ? 1 : main.contentScale
+    /// How many device pixels go to one of the document's in the main
+    /// window: its pixel density times its content scale, each one where the
+    /// window reports none. 2 on a Retina Mac (density 2, content 1) and 1.5
+    /// on a 150% Windows display (density 1, content 1.5): what Anbu draws
+    /// at. Another window's is its own (`PlatformUiWindow.scale`).
+    public var scale: F32 => mainWindow.scale
 
-    var density: F32 => main.dpiScale <= 0 ? 1 : main.dpiScale
+    /// How many of the main window's units (`clientSize`'s, a pointer's) go
+    /// to one of the document's: its content scale, or one where it reports
+    /// none. 1 on macOS and the web, the user's scale on Windows and X11;
+    /// what a pointer's position is divided by.
+    public var contentScale: F32 => mainWindow.contentScale
 
-    /// Lays the document out for the window as it is now.
-    ///
-    /// ⚠ **The framebuffer divided by the scale, not the client size.** The
-    /// two agree but for the platform's rounding, and where they disagree
-    /// the framebuffer is what is drawn into — so a document laid out from
-    /// the client size can be a pixel wider than the picture, which is a
-    /// column of interface clipped off the right on exactly the
-    /// fractional-scale displays that are hardest to test on.
+    /// Lays the document's primary surface out for the main window as it is
+    /// now: its framebuffer over its scale (`PlatformUiWindow`).
     public fn fit() {
-        let scale = self.scale
-        let framebuffer = main.framebufferSize
-        DocumentMedia.resize(document, width: framebuffer.x as F32 / scale, height: framebuffer.y as F32 / scale, scale: scale)
+        mainWindow.fit()
     }
 
-    /// The document a window's events belong to: this one's for its window,
-    /// none for any other — a window that has just closed, whose last few
-    /// events are dropped rather than sent somewhere arbitrary.
-    public fn resolve(_ windowId: U32) -> Document? => windowId == main.id ? document : none
+    /// Whether it can open a window: whether the platform has
+    /// `.MultiWindow`.
+    public var canOpen: Bool => platform.has(.MultiWindow)
 
-    /// Deals with the events that are about the window rather than about
-    /// input: a resize or a change of scale lays the document out again.
+    /// Opens a platform window with the request's title, bounds, and
+    /// whether it is resizable and decorated, and makes it a surface of the
+    /// document under the request's owner, laid out for the window as the
+    /// platform made it; the window, or none where the platform has no
+    /// `.MultiWindow`. Traps for a document other than its own.
     ///
-    /// ⚠ **Never consumed.** The head still has a canvas or a swapchain to
-    /// rebuild for the window, and a resize this quietly ate would be a
-    /// window that lays out at its new size and presents at its old one; a
-    /// close is the head's to decide.
-    public fn handle(_ event: PlatformEvent) {
-        if event.windowId != main.id {
-            return
+    /// ⚠ **The request's position is dropped where it is not reachable**
+    /// (`isReachable`): a torn-off panel restored onto a display that has
+    /// since been unplugged is a window nobody can see or move, and unlike
+    /// the main window it has no entry in the task switcher to find it by.
+    /// The platform places it instead.
+    ///
+    /// ⚠ **Laid out for the window as made, not as asked for.** A window
+    /// manager may put it elsewhere, clamp its size, or open it on a display
+    /// of another scale, and a surface laid out for the request would be
+    /// laid out for a window that does not exist.
+    public fn open(_ request: WindowRequest, in document: Document) -> (any Anbu.Window)? {
+        precondition(document === self.document, "the document this host was made for")
+        if !canOpen {
+            return none
         }
 
-        if event.kind == .WindowResized || event.kind == .WindowDpiChanged {
-            fit()
+        let bounds = request.bounds
+        var options = WindowOptions()
+        options.title = request.title
+        options.size = PlatformUiWindow.whole(bounds.width, bounds.height)
+        if PlatformWindowHost.isReachable(on: platform, x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height) {
+            options.position = PlatformUiWindow.whole(bounds.x, bounds.y)
         }
+
+        options.isResizable = request.isResizable
+        options.isDecorated = request.isDecorated
+        options.isVisible = true
+        var window = platform.createWindow(options)
+        // The request is in the document's units; where the system leaves
+        // the user's scale to the application (Windows, X11), the window's
+        // are that much smaller.
+        let units = window.contentScale
+        if units > 0 && units != 1 {
+            window.clientSize = PlatformUiWindow.whole(bounds.width * units, bounds.height * units)
+        }
+
+        let made = PlatformUiWindow(window: window, surface: document.createSurface(width: bounds.width, height: bounds.height, owner: request.owner))
+        made.host = self
+        made.fit()
+        opened.append(made)
+        return made
     }
 
-    /// Where the window's top-left corner is on the desktop, in
-    /// device-independent desktop pixels; none on a platform that cannot
-    /// position windows, rather than a guess.
+    /// Where a surface's top-left corner is on the desktop, in
+    /// device-independent desktop pixels; none for a surface this does not
+    /// show, and none on a platform that cannot position windows, rather
+    /// than a guess.
     ///
     /// It is what lets something dragged out of one window be dropped into
     /// another: two windows' coordinates have nothing in common, and only
     /// the thing that placed them knows where each starts.
-    public fn locate() -> Int2? {
+    public fn locate(_ surface: Anbu.Surface) -> PointF? {
         if !platform.has(.WindowPositioning) {
             return none
         }
 
-        return main.position
+        guard let shown = showing(surface) else {
+            return none
+        }
+
+        let position = shown.window.position
+        return PointF(x: position.x as F32, y: position.y as F32)
+    }
+
+    /// The window a surface is shown in: the main window's for the primary
+    /// surface, and none for a surface this did not open a window for.
+    public fn window(of surface: Anbu.Surface) -> (any Anbu.Window)? {
+        guard let shown = showing(surface) else {
+            return none
+        }
+
+        return shown
+    }
+
+    /// The window a surface is shown in, as this host's kind; none for one
+    /// it does not show.
+    public fn showing(_ surface: Anbu.Surface) -> PlatformUiWindow? {
+        if surface === mainWindow.surface {
+            return mainWindow
+        }
+
+        for shown in opened {
+            if shown.surface === surface {
+                return shown
+            }
+        }
+
+        return none
+    }
+
+    /// The window a platform window's id is, the main one included; none
+    /// for any other.
+    public fn showing(window windowId: U32) -> PlatformUiWindow? {
+        if windowId == main.id {
+            return mainWindow
+        }
+
+        for shown in opened {
+            if shown.window.id == windowId {
+                return shown
+            }
+        }
+
+        return none
+    }
+
+    /// The surface a window's events belong to: the primary for the main
+    /// window, its own for one this opened, and none for any other — a
+    /// window that has just closed, whose last few events are dropped
+    /// rather than sent somewhere arbitrary.
+    public fn resolve(_ windowId: U32) -> Anbu.Surface? {
+        guard let shown = showing(window: windowId) else {
+            return none
+        }
+
+        return shown.surface
+    }
+
+    /// Sends an event about input to the surface of the window it names
+    /// (`PlatformInput`), in that window's units, and says whether the
+    /// document was given anything; nothing for a window this does not
+    /// show.
+    ///
+    /// A drop the platform says in pieces — begun, a file, another, done —
+    /// is gathered here into one, as Vixen's bridge did: a drag of five
+    /// files is one drop of five (`Anbu.Input.DropEvent`), so a handler
+    /// that opens what was dropped does not open five windows for one
+    /// gesture. A file outside such a bracket is a drop of its own.
+    @discardable
+    public fn dispatch(_ event: PlatformEvent) -> Bool {
+        guard let shown = showing(window: event.windowId) else {
+            return false
+        }
+
+        let units = shown.contentScale
+        if event.kind == .DropBegin {
+            dropping = []
+            return true
+        }
+
+        if event.kind == .DropFile {
+            if var files = dropping {
+                files.append(event.text)
+                dropping = files
+                return true
+            }
+        }
+
+        if event.kind == .DropComplete {
+            let files = dropping ?? []
+            dropping = none
+            // A bracket that carried nothing delivers nothing: SDL brackets
+            // a drag whose payload it could not make a path of, and a drop
+            // of nothing is one a handler cannot refuse.
+            if !files.isEmpty {
+                PlatformInput.drop(event, files: files, text: none, to: document, on: shown.surface, contentScale: units)
+            }
+
+            return true
+        }
+
+        return PlatformInput.dispatch(event, to: document, on: shown.surface, contentScale: units)
+    }
+
+    /// Deals with the events that are about a window rather than about
+    /// input: a resize or a change of scale lays that window's surface out
+    /// again.
+    ///
+    /// ⚠ **Never consumed.** The head still has a canvas or a swapchain to
+    /// rebuild for the window, and a resize this quietly ate would be a
+    /// window that lays out at its new size and presents at its old one; a
+    /// close of the main window is the head's to decide.
+    public fn handle(_ event: PlatformEvent) {
+        guard let shown = showing(window: event.windowId) else {
+            return
+        }
+
+        match event.kind {
+            case .WindowResized, .WindowDpiChanged => shown.fit()
+
+            // ⚠ A close asked for, or a move, of a window this opened is
+            // for whatever asked for the window to hear — a docking host
+            // puts its panels back, or records where the window went —
+            // before anything is closed. Anbu's `Window` has no way to say
+            // either yet (Vixen's `CloseRequested` and `Moved`,
+            // SableLang/Anbu#367), so this is where they will be raised
+            // (SableLang/Platform#112). Until then a close asked for closes
+            // nothing, as Vixen's did where nothing answered it.
+            case .WindowCloseRequested, .WindowMoved => { }
+
+            case _ => { }
+        }
+    }
+
+    /// Closes every window this opened, taking their surfaces out of the
+    /// document, and takes itself off the document; the main window is the
+    /// head's and is left alone.
+    ///
+    /// ⚠ **Not optional for a document that outlives it.** The document
+    /// holds its host and the host its document, and only this lets go.
+    public fn dispose() {
+        while let last = opened.last {
+            last.close()
+        }
+
+        if let installed = document.windows as? PlatformWindowHost {
+            if installed === self {
+                document.windows = none
+            }
+        }
+    }
+
+    // Lets go of a window that closed.
+    fn forget(_ window: PlatformUiWindow) {
+        var at = 0
+        while at < opened.count {
+            if opened[at] === window {
+                _ = opened.remove(at: at)
+                return
+            }
+
+            at += 1
+        }
     }
 
     /// Whether a window put there would have a title bar somebody can grab,
