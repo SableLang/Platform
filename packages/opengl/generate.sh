@@ -24,6 +24,11 @@
 # but not bound: its types are written as the C types they are, so neither
 # module declares them.
 #
+# khrplatform.h spells the pointer-sized types 'signed long int' off Windows,
+# and a C long is 32 bits on 64-bit Windows, where the binding is used too: so
+# they are read as stdint.h's, which bindgen writes as Sable.Interop's CSize
+# and CSignedSize, a pointer's width everywhere.
+#
 # EGL's platform types are its portable ones (EGL_NO_PLATFORM_SPECIFIC_TYPES):
 # a native display, window and pixmap are each a pointer, which is what every
 # platform's are as EGL is called.
@@ -57,11 +62,13 @@ for pair in "OpenGL-Registry $gl_pin" "EGL-Registry $egl_pin"; do
     fi
 done
 
+set -- -include stdint.h -D khronos_intptr_t=intptr_t -D khronos_ssize_t=intptr_t \
+    -D khronos_uintptr_t=uintptr_t -D khronos_usize_t=uintptr_t
 gl="$registries/OpenGL-Registry/api"
 egl="$registries/EGL-Registry/api"
 "$sable" bindgen "$gl/GL/glcorearb.h" --module OpenGL --dynamic GLDispatch -o src/OpenGL.sb \
-    -- -I "$egl" -D GL_GLEXT_PROTOTYPES=1
+    -- -I "$egl" -D GL_GLEXT_PROTOTYPES=1 "$@"
 "$sable" bindgen "$egl/EGL/egl.h" "$egl/EGL/eglext.h" --module OpenGL.EGL --dynamic EGLDispatch -o src/EGL/EglBinding.sb \
-    -- -I "$egl" -D EGL_EGLEXT_PROTOTYPES=1 -D EGL_NO_PLATFORM_SPECIFIC_TYPES=1
+    -- -I "$egl" -D EGL_EGLEXT_PROTOTYPES=1 -D EGL_NO_PLATFORM_SPECIFIC_TYPES=1 "$@"
 "$sable" fmt src/OpenGL.sb
 "$sable" fmt src/EGL/EglBinding.sb
