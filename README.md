@@ -39,7 +39,7 @@ what is waiting on Sable.
 | | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | ported |
 | | `Platform.Graphics.Testing` | the checks every graphics backend's tests run against the interface: a texture sent up and read back in the copy layout (`TextureCopyRoundTrip`) | none: Vixen's backends each wrote their own | new |
-| | `Platform.Audio` | an audio backend, its outputs and microphones, their formats, and the source an output pulls from | the seam under `Vixen.Audio` (its `Devices/`, `AudioFormat`, `AudioRingBuffer`) | ported |
+| | `Platform.Audio` | an audio backend, its outputs and microphones, their formats and which channel is which speaker, and the source an output pulls from | the seam under `Vixen.Audio` (its `Devices/`, `AudioFormat`, `AudioRingBuffer`, `SpeakerLayout`) | ported |
 | | `Platform.Xr` | an XR system and session, its state, views, poses and swapchains, and tracked-controller actions | the engine-free part of `Vixen.Xr` (1.2k) | ported |
 | | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |
 | `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | ported |
@@ -65,7 +65,9 @@ What is in Vixen's `Platform/` and is **not** ported here: the golden-image
 tests (`Vixen.Graphics.Golden.Tests`, 47k lines) and the GPU tests of Raven
 and VFX, which test the renderer and go with it to vixen-engine; the mixer,
 spatial audio and ECS systems of `Vixen.Audio`, and the components of
-`Vixen.Xr`, which depend on the engine and go there too; and `Vixen.Input`,
+`Vixen.Xr`, which depend on the engine and go there too; `Vixen.Audio`'s
+signal processing (`Dsp/`) and decoders and streaming (`Streaming/`, but for
+its ring buffer), which go with the mixer that uses them; and `Vixen.Input`,
 the engine's input management (action maps, bindings, rebinding), which is
 the engine's own.
 
