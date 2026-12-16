@@ -8,8 +8,11 @@ to try every part of the platform layer, and of Anbu on top of it, by hand.
 
 ```bash
 cd examples/workbench
-sable run
+sable run --release
 ```
+
+The window is drawn on the CPU, so run it optimised: a dev build (`sable run`)
+takes seconds to draw a large window whole.
 
 It is not built by CI and has no tests: it is something to run and look at.
 
