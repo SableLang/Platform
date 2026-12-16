@@ -11,7 +11,7 @@ bind MTLDevice name registryID hasUnifiedMemory isLowPower isRemovable supportsF
     argumentBuffersSupport readWriteTextureSupport supportsBCTextureCompression isDepth24Stencil8PixelFormatSupported maxBufferLength \
     recommendedMaxWorkingSetSize currentAllocatedSize maxThreadsPerThreadgroup maxThreadgroupMemoryLength \
     supportsTextureSampleCount: supportsCounterSampling: counterSets sampleTimestamps:gpuTimestamp: \
-    newCommandQueue newBufferWithLength:options: newTextureWithDescriptor: newSamplerStateWithDescriptor: \
+    newCommandQueueWithMaxCommandBufferCount: newBufferWithLength:options: newTextureWithDescriptor: newSamplerStateWithDescriptor: \
     newDepthStencilStateWithDescriptor: newLibraryWithSource:options:error: newLibraryWithData:error: \
     newRenderPipelineStateWithDescriptor:options:reflection:error: \
     newComputePipelineStateWithDescriptor:options:reflection:error: newFence newSharedEvent \
@@ -137,7 +137,7 @@ bind MTLCommandBuffer commit waitUntilCompleted status error logs setLabel: GPUS
     pushDebugGroup: popDebugGroup presentDrawable: encodeWaitForEvent:value: encodeSignalEvent:value: \
     blitCommandEncoder blitCommandEncoderWithDescriptor: computeCommandEncoderWithDescriptor: \
     renderCommandEncoderWithDescriptor: accelerationStructureCommandEncoder
-bind MTLCommandQueue commandBufferWithDescriptor: setLabel: addResidencySet:
+bind MTLCommandQueue commandBufferWithDescriptor: setLabel: addResidencySet: removeResidencySet:
 bind MTLFunctionLog type debugLocation
 
 bind CALayer bounds contentsScale setContentsScale: setBounds:
