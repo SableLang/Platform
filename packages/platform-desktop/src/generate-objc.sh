@@ -19,13 +19,19 @@
 # - It stops at a macro whose text is not UTF-8, and Carbon's
 #   Multiprocessing.h, which AppKit includes, has one (a copyright sign in
 #   MacRoman). The two -D are that header's include guard and
-#   MultiprocessingInfo.h's, so neither is read. Undo: drop both.
+#   MultiprocessingInfo.h's, so neither is read (Rikarin/Sable#1095).
+#   Undo: drop both.
 # - It drops the messages of a class that a later '@class' names again, as
 #   NSDictionary and NSNumber are: MacOSAccessibility.flag sends objectForKey:
-#   and boolValue itself. Undo: add them to the list below.
+#   and boolValue itself (Rikarin/Sable#1096). Undo: add them to the list
+#   below.
 # - It gives a property marked API_AVAILABLE as a RawPtr<Opaque> and not its
-#   class: MacOSAccent and MacOSSemanticColors wrap those. Undo: drop the
-#   NSColor(raw:) and NSColorSpace(raw:), which then no longer compile.
+#   class: MacOSAccent and MacOSSemanticColors wrap those
+#   (Rikarin/Sable#1097). Undo: drop the NSColor(raw:) and
+#   NSColorSpace(raw:), which then no longer compile.
+# - It binds an NS_ENUM of a header that is not named as a CInt, the wrong
+#   width (Rikarin/Sable#1098), so NSProcessInfo.h is named for
+#   NSProcessInfoThermalState.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
