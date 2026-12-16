@@ -1,0 +1,641 @@
+module Workbench
+
+import Anbu
+import Anbu.Controls
+import Anbu.Controls.Advanced
+import Anbu.Markup
+import Anbu.Markup.Core
+import Anbu.Reactive
+import Platform
+import Platform.Desktop
+import Platform.Ui
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+
+// The application: the stores, the markup and stylesheets they are shown
+// by, the commands and their keys, and the window's loop. It wires; the
+// stores hold the state and the files under ui/ say how it looks.
+final class Workbench {
+    var options: UiApplicationOptions = UiApplicationOptions()
+    var uiRoot: FilePath = FilePath("ui")
+    var firstView: String = "editor"
+    var firstTheme: String = "dark"
+    var firstFile: String = ""
+
+    let settings: Settings = Settings()
+    let output: OutputLog = OutputLog()
+    let log: EventLog = EventLog()
+    let workspace: Workspace = Workspace()
+    let commands: CommandRegistry = CommandRegistry()
+    let keys: KeyMap = KeyMap()
+    let cursor: Signal<String> = Signal("Ln 1, Col 1")
+    let selection: Signal<String> = Signal("")
+    let frames: Signal<String> = Signal("")
+    let panelTab: Signal<Int> = Signal(1)
+
+    // Made once the window is open (`start`).
+    var application: UiApplication? = none
+    var files: UiFiles? = none
+    var dialogs: DialogRunner? = none
+    var documents: Documents? = none
+    var input: InputMonitor? = none
+    var system: SystemInfo? = none
+    var actions: WindowActions? = none
+    var palette: Palette? = none
+    var editor: CodeEditor? = none
+
+    // The file in the editor, and the chords of the editor's own commands.
+    var showing: OpenDocument? = none
+    var shownChords: [String: KeyChord] = [:]
+    var toasts: ToastHost? = none
+    var closing: Bool = false
+
+    init(arguments: String[:]) {
+        options.title = "Workbench"
+        options.size = Int2(1440, 900)
+        options.organisation = "SableLang"
+        options.application = "Workbench"
+        options.installControlTheme = false
+        options.ground = Color(r: 0.12, g: 0.12, b: 0.12)
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            let next = index + 1 < arguments.count ? arguments[index + 1] : ""
+            if argument == "--ui" && !next.isEmpty {
+                uiRoot = FilePath(next)
+                index += 1
+            } else if argument == "--view" && !next.isEmpty {
+                firstView = next
+                index += 1
+            } else if argument == "--theme" && !next.isEmpty {
+                firstTheme = next
+                index += 1
+            } else if argument == "--open" && !next.isEmpty {
+                firstFile = next
+                index += 1
+            }
+
+            index += 1
+        }
+
+        options.read(arguments)
+    }
+
+    fn run() -> Int {
+        let workbench = self
+        options.started = { application in workbench.start(application) }
+        options.event = { application, event in workbench.heard(event) }
+        options.frame = { application, frame in workbench.frame(frame) }
+        return UiApplication.run(options, platform: Workbench.desktop)
+    }
+
+    // The desktop, its windows presented through their own surfaces: no GPU
+    // is asked for, since the document is drawn in software.
+    static fn desktop(_ options: UiApplicationOptions) -> (any Platform)? {
+        var desktop = DesktopPlatformOptions()
+        desktop.organisation = options.organisation
+        desktop.application = options.application
+        desktop.requestGpuSurface = false
+        do {
+            return try DesktopPlatform(desktop)
+        } catch {
+            Console.writeErrorLine("no desktop to open a window on: \(error.reason)")
+            return none
+        }
+    }
+
+    // ---- Start -------------------------------------------------------------
+
+    fn start(_ application: UiApplication) {
+        self.application = application
+        let platform = application.platform
+        let window = application.window
+        let dialogs = DialogRunner(platform: platform, window: window)
+        self.dialogs = dialogs
+        let documents = Documents(dialogs: dialogs, output: output)
+        self.documents = documents
+        let input = InputMonitor(platform: platform)
+        self.input = input
+        let system = SystemInfo(platform: platform, window: window)
+        self.system = system
+        system.readAll()
+        actions = WindowActions(platform: platform, window: window, dialogs: dialogs, documents: documents)
+        let palette = Palette(commands: commands)
+        self.palette = palette
+        let owner = self
+        palette.chord = { id in owner.chord(for: id) }
+
+        settings.theme.value = firstTheme
+        settings.view.value = firstView
+        settings.systemScheme.value = platform.colorScheme == .Light ? "light" : "dark"
+        registerCommands()
+
+        let document = application.document
+        let host = UiFiles(root: uiRoot.absolute().lexicallyNormalized(), document: document, types: elementTypes(), output: output)
+        files = host
+        host.components(Views.markupComponents())
+        applyTheme(document)
+        for sheet in ["theme.acss", "shell.acss", "editor.acss", "panels.acss", "platform.acss", "gallery.acss"] {
+            host.sheet(sheet)
+        }
+
+        let scope = rootScope()
+        host.mount("app.axml", in: document.root, scope: scope)
+        for (view, hostName) in [("explorer.axml", "explorerHost"), ("editor.axml", "editorHost"), ("panel.axml", "panelHost"), ("platform.axml", "platformHost"), ("gallery.axml", "galleryHost"), ("palette.axml", "paletteHost"), ("statusbar.axml", "statusHost")] {
+            if let parent = scope.element(named: hostName) {
+                host.mount(view, in: parent, scope: scope)
+            } else {
+                output.write("app.axml has no element named \(hostName) for \(view)", kind: "error")
+            }
+        }
+
+        wire(scope, document)
+        host.safelist()
+        host.reportUtilities()
+        host.watch()
+        let workbench = self
+        host.diagnosed = { () in workbench.diagnose() }
+
+        // A quit or a close of the window is refused while there is unsaved
+        // work, and asked about instead.
+        EventRouter.addHandler(CloseRequestEvent.self, on: document.root) { _, event in
+            if !workbench.closing && documents.anyDirty {
+                event.args.cancel()
+                workbench.requestClose()
+            }
+        }
+
+        let dispatcher = CommandDispatcher(commands, keys)
+        dispatcher.attach(to: document)
+        documents.shown = { shown in
+            workbench.show(shown, in: document)
+            window.title = shown.map { "\($0.name) — Workbench" } ?? "Workbench"
+        }
+
+        workspace.show("\(FilePath(".").absolute().lexicallyNormalized())")
+        if !firstFile.isEmpty {
+            documents.open(firstFile)
+        } else {
+            documents.open("\(uiRoot.appending("app.axml"))")
+        }
+
+        // The effects the build made run once before the first frame.
+        EffectScheduler.shared.flush()
+        output.write("\(platform.name): window #\(window.id), \(Format.size(window.framebufferSize)) px at ×\(Format.number(application.host.scale)); clipboard \(application.clipboard == none ? "none" : "the system's")")
+    }
+
+    // The controls, the advanced controls, the documents' code, and the events the workbench's
+    // markup names that Anbu does not register itself.
+    fn elementTypes() -> ElementTypes {
+        var types = AdvancedTypes.registry()
+        types.register(event: "caret", CaretMovedEvent.self)
+        types.register(event: "codechanged", CodeChangedEvent.self)
+        types.register(event: "activate", NodeActivatedEvent.self)
+        // A drawer's side, which the controls register no reading for
+        // (SableLang/Anbu#494).
+        types.register(DrawerSide.self) { text in
+            let side: DrawerSide? = match text {
+                case "Left"   => .Left
+                case "Right"  => .Right
+                case "Top"    => .Top
+                case "Bottom" => .Bottom
+                case _        => none
+            }
+
+            if let read = side {
+                return read
+            }
+
+            return none
+        }
+
+        types.register(code: Views.markupCode())
+        return types
+    }
+
+    // Everything the markup can name, by store.
+    fn rootScope() -> MarkupScope {
+        let scope = MarkupScope()
+        scope.set("settings", settings.scope())
+        scope.set("output", output.scope())
+        scope.set("log", log.scope())
+        scope.set("workspace", workspace.scope())
+        scope.set("docs", documents!.scope())
+        scope.set("input", input!.scope())
+        scope.set("system", system!.scope())
+        scope.set("window", actions!.scope())
+        scope.set("palette", palette!.scope())
+        scope.set("cmd", commandScope())
+        scope.set("keys", keyScope())
+        scope.set("chords", chordScope())
+        let status = MarkupScope()
+        status.set("cursor", signal: cursor)
+        status.set("selection", signal: selection)
+        status.set("frames", signal: frames)
+        status.set("backend", "\(application!.platform.name) · software")
+        scope.set("status", status)
+        let panel = MarkupScope()
+        panel.set("tab", signal: panelTab)
+        scope.set("panel", panel)
+        let log = self.log
+        scope.on("clearLog") { log.clear() }
+        let documents = self.documents!
+        scope.on("openNode", taking: RoutedEvent<NodeActivatedEvent>.self) { event in
+            if let file = event.args.node as? FileNode {
+                if !file.isFolder {
+                    documents.open(file.path)
+                }
+            }
+        }
+
+        let cursor = self.cursor
+        let selection = self.selection
+        scope.on("caretMoved", taking: RoutedEvent<CaretMovedEvent>.self) { event in
+            let caret = event.args.caret
+            let anchor = event.args.anchor
+            cursor.value = "Ln \(caret.line + 1), Col \(caret.column + 1)"
+            if caret.line == anchor.line && caret.column == anchor.column {
+                selection.value = ""
+            } else {
+                let lines = caret.line > anchor.line ? caret.line - anchor.line : anchor.line - caret.line
+                selection.value = lines == 0 ? "(\(caret.column > anchor.column ? caret.column - anchor.column : anchor.column - caret.column) selected)" : "(\(lines + 1) lines selected)"
+            }
+        }
+
+        return scope
+    }
+
+    // What the markup handed back by `ref`, given what only code can give it.
+    fn wire(_ scope: MarkupScope, _ document: Document) {
+        if let view = scope.element(named: "editor") as? CodeEditor {
+            editor = view
+            view.isReadOnly = true
+        }
+
+        if let tree = scope.element(named: "tree") as? TreeView {
+            workspace.attach(tree)
+        }
+
+        if let host = scope.element(named: "toasts") as? ToastHost {
+            toasts = host
+        }
+
+        let palette = self.palette!
+        palette.focus = { () in
+            // The box is there once the palette's `@if` has run.
+            EffectScheduler.shared.flush()
+            if let box = scope.element(named: "paletteBox") {
+                document.focus(box)
+            }
+        }
+
+        let settings = self.settings
+        _ = Effect {
+            _ = settings.scheme.value
+            self.applyTheme(document)
+        }
+    }
+
+    // The control theme for the scheme in force, and the root's class for
+    // the workbench's own sheets: `theme-dark`, `theme-light`, or none for
+    // "system", where `prefers-color-scheme` decides.
+    fn applyTheme(_ document: Document) {
+        let scheme = settings.scheme.peek()
+        document.theme = scheme == "light" ? AdvancedTheme.light : AdvancedTheme.dark
+        document.root.removeClass("theme-dark")
+        document.root.removeClass("theme-light")
+        let chosen = settings.theme.peek()
+        if chosen != "system" {
+            document.root.addClass("theme-\(chosen)")
+        }
+    }
+
+    // Puts a file in the editor, as it was left, coloured and edited as its
+    // language is; with none, an empty one that cannot be typed in.
+    fn show(_ shown: OpenDocument?, in document: Document) {
+        guard let view = editor else {
+            return
+        }
+
+        if let before = showing {
+            before.viewState = view.saveViewState()
+        }
+
+        showing = shown
+        guard let chosen = shown else {
+            view.buffer = CodeBuffer("")
+            view.isReadOnly = true
+            return
+        }
+
+        let language = chosen.language
+        view.buffer = chosen.buffer
+        view.tokenizer = language.tokenizer
+        view.language = language.rules
+        view.isReadOnly = false
+        if let left = chosen.viewState {
+            view.restoreViewState(left)
+        }
+
+        diagnose()
+        document.focus(view)
+    }
+
+    // What the last read of the file shown said is wrong with it, under the
+    // text it is about.
+    fn diagnose() {
+        if let view = editor {
+            view.setDiagnostics(files?.diagnostics(of: showing?.path ?? "") ?? [])
+        }
+    }
+
+    // ---- Commands ----------------------------------------------------------
+
+    fn command(_ id: String, _ title: String, _ category: String, _ chord: String = "", _ run: @escaping () -> Void) {
+        let made = EditorCommand(id, title: title, run: run)
+        made.category = category
+        commands.add(made)
+        if let parsed = KeyChord.parse(chord) {
+            keys.setDefault(id, parsed)
+        } else if !chord.isEmpty {
+            output.write("\(chord) is no key chord, so \(title) has no shortcut", kind: "error")
+        }
+    }
+
+    // One of the code editor's own commands, for the menus and the palette.
+    // The editor answers its chord itself while it has the focus
+    // (`CodeEditorCommands.keys`); here it is only shown.
+    fn editing(_ id: String, _ title: String, _ category: String, _ named: String) {
+        let workbench = self
+        command(id, title, category) {
+            if let view = workbench.editor {
+                workbench.settings.view.value = "editor"
+                view.document?.focus(view)
+                view.execute(named)
+            }
+        }
+
+        commands.command(id)!.enablement = { workbench.editor?.canExecute(named) ?? false }
+        shownChords[id] = CodeEditorCommands.keys.chord(for: named)
+    }
+
+    // The chord a command is run by, as its own or the editor's key map says.
+    fn chord(for id: String) -> KeyChord => (shownChords[id] ?? keys.chord(for: id)).forPlatform(.current)
+
+    fn registerCommands() {
+        let documents = self.documents!
+        let dialogs = self.dialogs!
+        let settings = self.settings
+        let palette = self.palette!
+        let actions = self.actions!
+        let workbench = self
+
+        command("newFile", "New File", "File", "Ctrl+N") { documents.newFile() }
+        command("openFile", "Open File…", "File", "Ctrl+O") {
+            dialogs.openFile(FileDialogOptions()) { path in
+                if let chosen = path {
+                    documents.open(chosen)
+                }
+            }
+        }
+
+        command("openFolder", "Open Folder…", "File", "Ctrl+Shift+O") {
+            var options = FileDialogOptions()
+            options.title = "Open a folder in the explorer"
+            dialogs.openFolder(options) { path in
+                if let chosen = path {
+                    workbench.workspace.show(chosen)
+                    workbench.output.write("Opened folder \(chosen)")
+                }
+            }
+        }
+
+        command("save", "Save", "File", "Ctrl+S") {
+            if let shown = documents.active {
+                documents.save(shown) { saved in
+                    if saved {
+                        workbench.toast("Saved \(shown.name)")
+                    }
+                }
+            }
+        }
+
+        command("saveAs", "Save As…", "File", "Ctrl+Shift+S") {
+            if let shown = documents.active {
+                documents.save(shown, as: true)
+            }
+        }
+
+        command("closeEditor", "Close Editor", "File", "Ctrl+W") { documents.close(documents.activeIndex.peek()) }
+        command("quit", "Quit", "File", "Ctrl+Q") { workbench.requestClose() }
+
+        command("undo", "Undo", "Edit") { _ = workbench.editor?.undo() }
+        command("redo", "Redo", "Edit") { _ = workbench.editor?.redo() }
+        command("cut", "Cut", "Edit") { _ = workbench.editor?.cut() }
+        command("copy", "Copy", "Edit") { _ = workbench.editor?.copy() }
+        command("paste", "Paste", "Edit") { _ = workbench.editor?.paste() }
+        command("selectAll", "Select All", "Edit") { workbench.editor?.selectAll() }
+        command("nextProblem", "Next Problem", "Selection", "F8") { _ = workbench.editor?.nextProblem() }
+        editing("find", "Find", "Edit", CodeEditorCommands.find)
+        editing("replace", "Replace", "Edit", CodeEditorCommands.replace)
+        editing("lineComment", "Toggle Line Comment", "Edit", CodeEditorCommands.toggleLineComment)
+        editing("blockComment", "Toggle Block Comment", "Edit", CodeEditorCommands.toggleBlockComment)
+        editing("moveLineUp", "Move Line Up", "Selection", CodeEditorCommands.moveLinesUp)
+        editing("moveLineDown", "Move Line Down", "Selection", CodeEditorCommands.moveLinesDown)
+        editing("copyLineUp", "Copy Line Up", "Selection", CodeEditorCommands.copyLinesUp)
+        editing("copyLineDown", "Copy Line Down", "Selection", CodeEditorCommands.copyLinesDown)
+        editing("deleteLine", "Delete Line", "Selection", CodeEditorCommands.deleteLines)
+        editing("cursorAbove", "Add Cursor Above", "Selection", CodeEditorCommands.addCaretAbove)
+        editing("cursorBelow", "Add Cursor Below", "Selection", CodeEditorCommands.addCaretBelow)
+        editing("nextOccurrence", "Add Next Occurrence", "Selection", CodeEditorCommands.addNextOccurrence)
+        editing("allOccurrences", "Select All Occurrences", "Selection", CodeEditorCommands.selectAllOccurrences)
+        editing("goToBracket", "Go to Bracket", "Selection", CodeEditorCommands.jumpToBracket)
+
+        command("commandPalette", "Command Palette…", "View", "Ctrl+Shift+P") { palette.toggle() }
+        command("showEditor", "Show Editor", "View", "Ctrl+Number1") { settings.view.value = "editor" }
+        command("showPlatform", "Show Platform Panel", "View", "Ctrl+Number2") { settings.view.value = "platform" }
+        command("showGallery", "Show Controls Gallery", "View", "Ctrl+Number3") { settings.view.value = "gallery" }
+        command("toggleSideBar", "Toggle Side Bar", "View", "Ctrl+B") { settings.sideBarShown.value = !settings.sideBarShown.peek() }
+        command("togglePanel", "Toggle Panel", "View", "Ctrl+J") { settings.panelShown.value = !settings.panelShown.peek() }
+        command("showProblems", "Show Problems", "View", "Ctrl+Shift+M") {
+            settings.panelShown.value = true
+            workbench.panelTab.value = 0
+        }
+
+        command("showEvents", "Show Event Log", "View", "Ctrl+Shift+U") {
+            settings.panelShown.value = true
+            workbench.panelTab.value = 2
+        }
+
+        command("wordWrap", "Toggle Word Wrap", "View", "Alt+Z") { settings.wordWrap.value = !settings.wordWrap.peek() }
+        command("minimap", "Toggle Minimap", "View") { settings.minimap.value = !settings.minimap.peek() }
+        command("stickyScroll", "Toggle Sticky Scroll", "View") { settings.stickyScroll.value = !settings.stickyScroll.peek() }
+        command("indentGuides", "Toggle Indent Guides", "View") { settings.indentGuides.value = !settings.indentGuides.peek() }
+        command("themeDark", "Theme: Dark", "Preferences") { settings.theme.value = "dark" }
+        command("themeLight", "Theme: Light", "Preferences") { settings.theme.value = "light" }
+        command("themeSystem", "Theme: Follow the System", "Preferences") { settings.theme.value = "system" }
+        command("toggleTheme", "Theme: Toggle Light and Dark", "Preferences", "Ctrl+Shift+T") {
+            settings.theme.value = settings.scheme.peek() == "dark" ? "light" : "dark"
+        }
+
+        command("nextEditor", "Next Editor", "View", "Ctrl+PageDown") { documents.selectNext(1) }
+        command("previousEditor", "Previous Editor", "View", "Ctrl+PageUp") { documents.selectNext(-1) }
+
+        command("maximise", "Maximise Window", "Window") { actions.mode(.Maximised) }
+        command("restore", "Restore Window", "Window") { actions.mode(.Windowed) }
+        command("fullScreen", "Toggle Full Screen", "Window", "F11") {
+            actions.mode(actions.window.mode == .BorderlessFullscreen ? .Windowed : .BorderlessFullscreen)
+        }
+
+        command("centre", "Centre Window", "Window") {
+            actions.window.centre()
+            actions.tell("centre()")
+        }
+
+        command("minimise", "Minimise Window", "Window") { actions.minimise() }
+
+        command("reloadUi", "Reload the UI Files", "Developer", "Ctrl+R") { workbench.reloadUi() }
+        command("about", "About the Workbench", "Help") {
+            var options = MessageBoxOptions()
+            options.title = "Workbench"
+            options.message = "A small editor built from markup, stylesheets and signals, on the Sable platform layer (\(actions.platform.name)) and Anbu."
+            dialogs.message(options) { _ in }
+        }
+
+        command("shortcuts", "Keyboard Shortcuts", "Help", "Ctrl+K") { palette.open() }
+    }
+
+    // A handler per command, under its id: what a menu item's `on:click`
+    // names (`@cmd.save`).
+    fn commandScope() -> MarkupScope {
+        let scope = MarkupScope()
+        let registry = commands
+        for command in commands.commands {
+            let id = command.id
+            scope.on(id) { _ = registry.execute(id) }
+        }
+
+        return scope
+    }
+
+    // Each command's shortcut as this platform writes it (`@keys.save`).
+    fn keyScope() -> MarkupScope {
+        let scope = MarkupScope()
+        for command in commands.commands {
+            scope.set(command.id, chord(for: command.id).describe(on: .current))
+        }
+
+        return scope
+    }
+
+    // The same as chords, for a `KeyboardShortcut` (`@chords.save`).
+    fn chordScope() -> MarkupScope {
+        let scope = MarkupScope()
+        for command in commands.commands {
+            scope.set(command.id, chord(for: command.id))
+        }
+
+        return scope
+    }
+
+    fn reloadUi() {
+        guard let host = files else {
+            return
+        }
+
+        if let watching = host.watcher {
+            for path in host.host.watched(under: host.root) {
+                watching.notify(path)
+            }
+        }
+
+        output.write("Asked for every UI file to be read again")
+    }
+
+    fn toast(_ message: String) {
+        if let host = toasts {
+            host.show(message)
+        }
+    }
+
+    // ---- The loop ----------------------------------------------------------
+
+    // Every platform event, before the window's host acts on it: logged and
+    // shown.
+    fn heard(_ event: PlatformEvent) {
+        log.record(event)
+        input?.handle(event)
+        system?.handle(event)
+        if event.kind == .SystemColorSchemeChanged {
+            if let platform = application?.platform {
+                settings.systemScheme.value = platform.colorScheme == .Light ? "light" : "dark"
+            }
+        }
+    }
+
+    // Quits, asking first where something is unsaved.
+    fn requestClose() {
+        guard let documents = self.documents, let dialogs = self.dialogs else {
+            return
+        }
+
+        if !documents.anyDirty {
+            closing = true
+            application?.stop()
+            return
+        }
+
+        var options = MessageBoxOptions()
+        options.title = "Unsaved changes"
+        options.message = "\(documents.countDirty()) file(s) have unsaved changes. Save them before quitting?"
+        options.buttons = .YesNoCancel
+        options.severity = .Warning
+        let workbench = self
+        dialogs.message(options) { answer in
+            match answer {
+                case .Yes => {
+                    for document in documents.items {
+                        if document.dirty.peek() && !document.isUntitled {
+                            _ = documents.write(document)
+                        }
+                    }
+
+                    if documents.anyDirty {
+                        workbench.output.write("Untitled files are still unsaved: save them one by one, or quit without saving", kind: "warning")
+                        return
+                    }
+
+                    workbench.closing = true
+                    workbench.application?.stop()
+                }
+                case .No => {
+                    workbench.closing = true
+                    workbench.application?.stop()
+                }
+                case _ => workbench.output.write("Quit cancelled")
+            }
+        }
+    }
+
+    fn frame(_ frame: UiFrame) {
+        dialogs?.poll()
+        files?.poll()
+        input?.poll()
+        actions?.tick()
+        guard let application = self.application else {
+            return
+        }
+
+        let count = application.frameCount
+        if count % 180 == 0 {
+            system?.readPower()
+        }
+
+        if count % 30 == 0 && frame.delta.totalNanoseconds > 0 {
+            frames.value = "\(1_000_000_000 / frame.delta.totalNanoseconds) fps"
+        }
+
+        EffectScheduler.shared.flush()
+    }
+}

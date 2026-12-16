@@ -1,0 +1,275 @@
+module Workbench
+
+import Anbu.Markup.Core
+import Anbu.Reactive
+import Platform
+import Sable.IO
+
+// The files open in the editor, in tab order, and which one is shown. Open,
+// save and close go through the platform: its pickers for a path, its file
+// system for the bytes, its message box to ask about unsaved changes.
+final class Documents {
+    let dialogs: DialogRunner
+    let output: OutputLog
+    var items: OpenDocument[>..] = []
+    var untitled: Int = 0
+
+    let tabs: Signal<MarkupScope[>..]> = Rows.list()
+    let activeIndex: Signal<Int> = Signal(-1)
+    let count: Signal<Int> = Signal(0)
+    let hasDocuments: Computed<Bool>
+    let activeTitle: Signal<String> = Signal("")
+    let language: Signal<String> = Signal("")
+    let dirtyCount: Signal<Int> = Signal(0)
+
+    // Told when the shown document changes, with it or none.
+    var shown: ((OpenDocument?) -> Void)? = none
+
+    init(dialogs: DialogRunner, output: OutputLog) {
+        self.dialogs = dialogs
+        self.output = output
+        let count = self.count
+        hasDocuments = Computed { count.value > 0 }
+    }
+
+    var active: OpenDocument? {
+        get {
+            let at = activeIndex.peek()
+            return at >= 0 && at < items.count ? items[at] : none
+        }
+    }
+
+    fn newFile() {
+        untitled += 1
+        add(OpenDocument(path: "", title: "Untitled-\(untitled)", text: ""))
+    }
+
+    // Opens a file, or shows it where it is open already.
+    fn open(_ named: String) {
+        // One spelling of a file, however it was named: opened twice, it is
+        // one tab.
+        let path = "\(FilePath(named).absolute().lexicallyNormalized())"
+        var at = 0
+        while at < items.count {
+            if items[at].path == path {
+                select(at)
+                return
+            }
+
+            at += 1
+        }
+
+        do {
+            let text = try File.read(FilePath(path))
+            add(OpenDocument(path: path, title: FilePath(path).fileName ?? path, text: text))
+            output.write("Opened \(OpenDocument.shortened(path))")
+        } catch {
+            output.write("Could not open \(path): \(error)", kind: "error")
+        }
+    }
+
+    fn add(_ document: OpenDocument) {
+        let index = items.count
+        items.append(document)
+        let documents = self
+        document.row.on("select") { documents.select(documents.index(of: document)) }
+        document.row.on("close") { documents.close(documents.index(of: document)) }
+        // After the document's own observer, which marks it dirty.
+        document.buffer.observe { _ in
+            if documents.dirtyCount.peek() != documents.countDirty() {
+                documents.refresh()
+            }
+        }
+
+        refresh()
+        select(index)
+    }
+
+    fn index(of document: OpenDocument) -> Int {
+        var at = 0
+        while at < items.count {
+            if items[at] === document {
+                return at
+            }
+
+            at += 1
+        }
+
+        return -1
+    }
+
+    fn select(_ index: Int) {
+        if index < 0 || index >= items.count {
+            return
+        }
+
+        activeIndex.value = index
+        var at = 0
+        while at < items.count {
+            items[at].isActive.value = at == index
+            at += 1
+        }
+
+        let document = items[index]
+        activeTitle.value = document.name
+        language.value = document.language.name
+        if let tell = shown {
+            tell(document)
+        }
+    }
+
+    fn selectNext(_ step: Int) {
+        if items.isEmpty {
+            return
+        }
+
+        select((activeIndex.peek() + step + items.count) % items.count)
+    }
+
+    fn refresh() {
+        var made: MarkupScope[>..] = []
+        var dirty = 0
+        for document in items {
+            made.append(document.row)
+            if document.dirty.peek() {
+                dirty += 1
+            }
+        }
+
+        tabs.value = made
+        count.value = items.count
+        dirtyCount.value = dirty
+    }
+
+    // Writes a document where it came from, or where the save picker says
+    // for one that came from nowhere; `then` hears whether it was written.
+    fn save(_ document: OpenDocument, as asking: Bool = false, done: @escaping (Bool) -> Void = { _ in }) {
+        if document.isUntitled || asking {
+            var options = FileDialogOptions()
+            options.title = "Save \(document.name)"
+            options.suggestedFileName = document.isUntitled ? "\(document.name).txt" : document.name
+            let documents = self
+            dialogs.saveFile(options) { chosen in
+                guard let path = chosen else {
+                    done(false)
+                    return
+                }
+
+                document.path = path
+                document.title.value = FilePath(path).fileName ?? path
+                document.row.set("path", OpenDocument.shortened(path))
+                done(documents.write(document))
+            }
+
+            return
+        }
+
+        done(write(document))
+    }
+
+    fn write(_ document: OpenDocument) -> Bool {
+        do {
+            try File.write(FilePath(document.path), document.buffer.text)
+            document.dirty.value = false
+            output.write("Saved \(document.path)")
+            refresh()
+            if active === document {
+                activeTitle.value = document.name
+                language.value = document.language.name
+            }
+
+            return true
+        } catch {
+            output.write("Could not save \(document.path): \(error)", kind: "error")
+            return false
+        }
+    }
+
+    // Closes a tab, asking first where it has unsaved changes.
+    fn close(_ index: Int) {
+        if index < 0 || index >= items.count {
+            return
+        }
+
+        let document = items[index]
+        if !document.dirty.peek() {
+            remove(document)
+            return
+        }
+
+        var options = MessageBoxOptions()
+        options.title = "Unsaved changes"
+        options.message = "Save the changes to \(document.name) before closing it?"
+        options.buttons = .YesNoCancel
+        options.severity = .Warning
+        let documents = self
+        dialogs.message(options) { answer in
+            match answer {
+                case .Yes => documents.save(document) { saved in
+                    if saved {
+                        documents.remove(document)
+                    }
+                }
+                case .No => documents.remove(document)
+                case _   => documents.output.write("Kept \(document.name) open")
+            }
+        }
+    }
+
+    fn remove(_ document: OpenDocument) {
+        let at = index(of: document)
+        if at < 0 {
+            return
+        }
+
+        items.remove(at: at)
+        refresh()
+        if items.isEmpty {
+            activeIndex.value = -1
+            activeTitle.value = ""
+            language.value = ""
+            if let tell = shown {
+                tell(none)
+            }
+
+            return
+        }
+
+        select(at < items.count ? at : items.count - 1)
+    }
+
+    fn countDirty() -> Int {
+        var dirty = 0
+        for document in items {
+            if document.dirty.peek() {
+                dirty += 1
+            }
+        }
+
+        return dirty
+    }
+
+    // Whether anything open has unsaved changes.
+    var anyDirty: Bool {
+        get {
+            for document in items {
+                if document.dirty.peek() {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    fn scope() -> MarkupScope {
+        let scope = MarkupScope()
+        scope.set("tabs", signal: tabs)
+        scope.set("count", signal: count)
+        scope.set("hasDocuments", signal: hasDocuments)
+        scope.set("activeTitle", signal: activeTitle)
+        scope.set("language", signal: language)
+        scope.set("dirtyCount", signal: dirtyCount)
+        return scope
+    }
+}
