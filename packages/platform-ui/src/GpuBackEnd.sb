@@ -1,0 +1,416 @@
+module Platform.Ui
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Platform.Graphics
+import Anbu.Draw
+
+/// Draws a document's drawings (`Anbu.Draw.DrawList`) on the GPU, through
+/// the platform's graphics interface, on any backend that takes SPIR-V: what
+/// `UiApplication` draws its windows with where
+/// `UiApplicationOptions.graphics` gives it a device.
+///
+/// A drawing is turned into quads: a box, round its corners or not, the
+/// ring between two and a shadow of one are covered by the shader; a glyph
+/// and any other small path are drawn once in software into an atlas, and
+/// read from it. What is new in the atlas is copied up, each layer is drawn
+/// to a texture of its own, the window's picture last, and that is put on
+/// the window's next image. One pipeline draws every quad.
+///
+/// What the shader has no way to — a gradient, a filter, a mask, a clip to a
+/// path, a large path, anything but a fill turned — is drawn in software,
+/// those commands alone, and kept as a picture while it does not change. A
+/// drawing that reads what is under it (a blend mode, a backdrop) is drawn
+/// whole in software (`softwareFrames`).
+///
+/// A device's error is thrown, and leaves the back end only to be disposed
+/// of. It does not own the device.
+///
+/// ```sable
+/// import Anbu.Draw
+/// import Platform.Graphics
+/// import Sable.Drawing
+/// import Sable.Math.Geometry
+///
+/// fn picture(of list: DrawList, on device: any GraphicsDevice) throws -> Image<Rgba8>? {
+///     let back = try GpuBackEnd(device)
+///     let target = GpuPicture(device, surface: .nothing)
+///     defer {
+///         target.dispose()
+///         back.dispose()
+///     }
+///
+///     try back.draw(list, Int2(640, 480), scale: 2, ground: .black, into: target)
+///     return try target.read()
+/// }
+/// ```
+public final class GpuBackEnd {
+    let device: any GraphicsDevice
+    var encoder: GpuEncoder
+    var shaders: ShaderHandle[>..] = []
+    var setLayout: DescriptorSetLayoutHandle = .null
+    var layout: PipelineLayoutHandle = .null
+    var sampler: SamplerHandle = .null
+    var drawing: PipelineHandle = .null
+    var showing: (format: PixelFormat, pipeline: PipelineHandle)? = none
+    var atlas: GpuTexture? = none
+
+    // What a quad that reads no image is drawn with.
+    var blank: GpuTexture? = none
+    var pictures: [Int: GpuTexture] = [:]
+
+    // The layers' textures, kept from frame to frame.
+    var layers: GpuTexture[>..] = []
+    var frames: GpuFrameBuffers[>..] = []
+    var frame: Int = 0
+
+    /// How many frames were drawn whole in software.
+    public private(set) var softwareFrames: Int = 0
+
+    /// How many pictures were drawn in software, for the parts of a frame
+    /// the shader has no way to.
+    public var softwarePictures: Int => encoder.pictures.drawn
+
+    /// A back end on a device.
+    public init(_ device: any GraphicsDevice) throws(GraphicsError) {
+        self.device = device
+        let largest = device.features.maxTextureSize
+        encoder = GpuEncoder(atlasSize: largest.min(other: 2048), largestTexture: largest)
+        for _ in 0..<device.framesInFlight.max(other: 1) {
+            frames.append(GpuFrameBuffers())
+        }
+
+        do {
+            try prepare()
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    fn prepare() throws(GraphicsError) {
+        shaders.append(try device.createShader(.Vertex, UiShaders.vertex(), name: "ui vertex"))
+        shaders.append(try device.createShader(.Fragment, UiShaders.fragment(), name: "ui fragment"))
+        setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
+            DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment),
+            DescriptorBinding(binding: 1, kind: .SampledTexture, stages: .Fragment),
+            DescriptorBinding(binding: 2, kind: .Sampler, stages: .Fragment),
+        ], name: "ui images"))
+        layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "ui"))
+        sampler = try device.createSampler(.linearClamp)
+        drawing = try pipeline(.Rgba8UNorm, .premultipliedAlpha)
+        atlas = try GpuTexture(device, .R8UNorm, encoder.atlas.size, encoder.atlas.size, [.Sampled, .CopyDestination], name: "ui atlas")
+        var made = try GpuTexture(device, .Rgba8UNorm, 1, 1, [.Sampled, .CopyDestination], name: "ui blank")
+        try bind(&made)
+        blank = made
+    }
+
+    fn pipeline(_ format: PixelFormat, _ blend: BlendState) throws(GraphicsError) -> PipelineHandle {
+        return try device.createGraphicsPipeline(GraphicsPipelineDescription(
+            vertex: shaders[0],
+            fragment: shaders[1],
+            layout: layout,
+            colourTargets: [ColourTargetState(format: format, blend: blend)],
+            vertexBuffers: [GpuQuad.layout],
+            rasterizer: .twoSided,
+            depthStencil: .disabled,
+            name: "ui"
+        ))
+    }
+
+    // Gives a texture what it is sampled through, beside the atlas.
+    fn bind(_ texture: inout GpuTexture) throws(GraphicsError) {
+        texture.set = try device.createDescriptorSet(setLayout, name: "ui image")
+        try device.updateDescriptorSet(texture.set, [.texture(0, atlas!.view), .texture(1, texture.view), .samplerAt(2, sampler)])
+    }
+
+    /// What the drawings' handles name: the faces, the one for handle 1
+    /// first, as `SoftwareBackEnd.fonts` is, and the images.
+    public fn use(_ fonts: Font[>..], _ images: (any ImageResolver)?) {
+        encoder.use(fonts, images)
+    }
+
+    /// Draws a list over the ground into a window's picture of this size in
+    /// pixels, at `scale` of them to a unit, and shows it.
+    public fn draw(_ list: DrawList, _ size: Int2, scale: F32, ground: Color, into target: GpuPicture) throws(GraphicsError) {
+        try target.fit(size)
+        var passes: GpuPass[>..] = []
+        if let encoded = encoder.encode(list, Int(size.x), Int(size.y), scale: scale) {
+            passes = encoded
+        } else {
+            target.painter.paint(list, size, scale: scale, ground: ground, with: &encoder.back, into: &target.painted)
+            passes = encoder.whole(target.painted!)
+            softwareFrames += 1
+        }
+
+        let view = try target.next(size)
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "ui")
+        do {
+            frame += 1
+            try record(passes, ground, target, view, commands)
+        } catch {
+            commands.finish()
+            device.endFrame()
+            throw error
+        }
+
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        if view != none {
+            if target.chain!.present() == .DeviceLost {
+                throw .Invalid("The GPU was lost.")
+            }
+        }
+    }
+
+    fn record(_ passes: GpuPass[>..], _ ground: Color, _ target: GpuPicture, _ view: TextureViewHandle?, _ commands: any CommandList) throws(GraphicsError) {
+        let slot = frame % frames.count
+        try upload(slot, passes, commands)
+        let show = try quads(slot, passes, target, sRGB: target.chain?.format.isSrgb ?? false)
+        var drawn: Int[>..] = []
+        for index in 0..<(passes.count - 1) {
+            let layer = try layer(passes[index].width, passes[index].height)
+            drawn.append(layer)
+            layers[layer].ready(.ColourTarget, on: commands)
+            run(passes, index, layers[layer].view, Vector4(repeating: 0), drawn, show.firsts[index], slot, commands)
+            layers[layer].ready(.ShaderRead, on: commands)
+        }
+
+        let last = passes.count - 1
+        let under = ground.rgba8.premultiplied()
+        var picture = target.picture!
+        picture.ready(.ColourTarget, on: commands)
+        run(passes, last, picture.view, Vector4(F32(under.r), F32(under.g), F32(under.b), F32(under.a)) / 255, drawn, show.firsts[last], slot, commands)
+        picture.ready(.ShaderRead, on: commands)
+        if picture.set == .null {
+            try bind(&picture)
+        }
+
+        target.picture = picture
+        if let image = view {
+            try present(picture, target.chain!, image, show.window, slot, commands)
+        }
+
+        trim()
+    }
+
+    // ---- Copying up ------------------------------------------------------------------
+
+    // Copies to the atlas and the pictures what they were not given yet.
+    fn upload(_ slot: Int, _ passes: GpuPass[>..], _ commands: any CommandList) throws(GraphicsError) {
+        for id in encoder.pictures.retire() {
+            if let old = pictures.remove(id) {
+                old.destroy(device)
+            }
+        }
+
+        var texels = encoder.atlas.waiting
+        var fresh: (id: Int, offset: Int)[>..] = []
+        for pass in passes {
+            for batch in pass.batches {
+                guard case .Kept(let id) = batch.source else {
+                    continue
+                }
+
+                if pictures[id] != none {
+                    continue
+                }
+
+                let pixels = encoder.pictures.kept[id]!.pixels
+                var made = try GpuTexture(device, .Rgba8UNorm, pixels.width, pixels.height, [.Sampled, .CopyDestination], name: "ui image")
+                try bind(&made)
+                pictures[id] = made
+                fresh.append((id: id, offset: texels.count))
+                GpuBackEnd.lay(pixels, &texels)
+            }
+        }
+
+        blank!.ready(.ShaderRead, on: commands)
+        if texels.isEmpty {
+            atlas!.ready(.ShaderRead, on: commands)
+            return
+        }
+
+        try frames[slot].fitTexels(texels.count, device)
+        let buffer = frames[slot].texels
+        try device.write(buffer, offset: 0, texels)
+        if !encoder.atlas.copies.isEmpty {
+            atlas!.ready(.CopyDestination, on: commands)
+            for (mask, offset) in encoder.atlas.copies {
+                let place = TextureRegion(texture: atlas!.texture, origin: Int3(mask.x as I32, mask.y as I32, 0))
+                commands.copyBufferToTexture(buffer, sourceOffset: offset, to: place, size: Int3(mask.width as I32, mask.height as I32, 1))
+            }
+
+            encoder.atlas.sent()
+        }
+
+        atlas!.ready(.ShaderRead, on: commands)
+        for (id, offset) in fresh {
+            var made = pictures[id]!
+            made.ready(.CopyDestination, on: commands)
+            commands.copyBufferToTexture(buffer, sourceOffset: offset, to: TextureRegion(texture: made.texture), size: Int3(made.width as I32, made.height as I32, 1))
+            made.ready(.ShaderRead, on: commands)
+            pictures[id] = made
+        }
+    }
+
+    // An image's bytes, its rows as far apart as a copy to a texture wants.
+    static fn lay(_ image: Image<Rgba8>, _ bytes: inout U8[>..]) {
+        let layout = PixelFormat.Rgba8UNorm.copyLayout(width: image.width, height: image.height)
+        let first = bytes.count
+        bytes.append(contentsOf: U8[>..](repeating: 0, count: layout.byteCount))
+        for y in 0..<image.height {
+            var at = first + y * layout.rowPitch
+            let from = y * image.stride
+            for x in 0..<image.width {
+                let pixel = image.pixels[from + x]
+                bytes[at] = pixel.r
+                bytes[at + 1] = pixel.g
+                bytes[at + 2] = pixel.b
+                bytes[at + 3] = pixel.a
+                at += 4
+            }
+        }
+    }
+
+    // Writes every pass's quads, and the one that shows the picture; gives
+    // where each begins.
+    fn quads(_ slot: Int, _ passes: GpuPass[>..], _ target: GpuPicture, sRGB: Bool) throws(GraphicsError) -> (firsts: Int[>..], window: Int) {
+        var floats: F32[>..] = []
+        var firsts: Int[>..] = []
+        for pass in passes {
+            firsts.append(floats.count / GpuQuad.floats)
+            floats.append(contentsOf: pass.floats)
+        }
+
+        let window = floats.count / GpuQuad.floats
+        let all = Vector4(0, 0, F32(target.picture!.width), F32(target.picture!.height))
+        var show = GpuQuad(kind: .Picture, colour: Vector4(repeating: 1))
+        show.first = sRGB ? 1 : 0
+        show.write(all, clip: all, round: .all, into: &floats)
+        try frames[slot].fitQuads(floats.count * 4, device)
+        try device.write(frames[slot].quads, offset: 0, GpuQuad.bytes(floats))
+        return (firsts: firsts, window: window)
+    }
+
+    // ---- Drawing ---------------------------------------------------------------------
+
+    // A layer's texture at least this size that this frame has not drawn in.
+    fn layer(_ width: Int, _ height: Int) throws(GraphicsError) -> Int {
+        // In steps, so that a layer that grows a little fits the same one.
+        let wide = (width + 127) / 128 * 128
+        let tall = (height + 127) / 128 * 128
+        for index in 0..<layers.count where layers[index].width == wide && layers[index].height == tall && layers[index].used != frame {
+            layers[index].used = frame
+            return index
+        }
+
+        var made = try GpuTexture(device, .Rgba8UNorm, wide, tall, [.ColourTarget, .Sampled], name: "ui layer")
+        try bind(&made)
+        made.used = frame
+        layers.append(made)
+        return layers.count - 1
+    }
+
+    fn run(_ passes: GpuPass[>..], _ index: Int, _ view: TextureViewHandle, _ clear: Vector4, _ drawn: Int[>..], _ first: Int, _ slot: Int, _ commands: any CommandList) {
+        let pass = passes[index]
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: clear)], name: "ui"))
+        if !pass.batches.isEmpty {
+            begin(drawing, pass.x, pass.y, pass.width, pass.height, slot, commands)
+            for batch in pass.batches {
+                var set = blank!.set
+                match batch.source {
+                    case .Nothing         => { }
+                    case .Kept(let id)    => set = pictures[id]!.set
+                    case .Layer(let from) => set = layers[drawn[from]].set
+                }
+
+                commands.bindDescriptorSet(.PerFrame, set)
+                commands.draw(6, instanceCount: batch.count, firstVertex: 0, firstInstance: first + batch.first)
+            }
+        }
+
+        commands.endRenderPass()
+    }
+
+    fn begin(_ pipeline: PipelineHandle, _ x: Int, _ y: Int, _ width: Int, _ height: Int, _ slot: Int, _ commands: any CommandList) {
+        commands.setViewport(Viewport(x: 0, y: 0, width: F32(width), height: F32(height)))
+        commands.setScissor(ScissorRect(x: 0, y: 0, width: width, height: height))
+        commands.bindPipeline(pipeline)
+        let place: F32[>..] = [F32(x), F32(y), F32(width), F32(height)]
+        commands.pushConstants(.Vertex, offset: 0, GpuQuad.bytes(place))
+        commands.bindVertexBuffer(0, frames[slot].quads)
+    }
+
+    // Puts the picture on the window's image.
+    fn present(_ picture: GpuTexture, _ chain: any SwapChain, _ view: TextureViewHandle, _ quad: Int, _ slot: Int, _ commands: any CommandList) throws(GraphicsError) {
+        if showing?.format != chain.format {
+            let made = try pipeline(chain.format, .opaque)
+            if let old = showing {
+                device.destroy(old.pipeline)
+            }
+
+            showing = (format: chain.format, pipeline: made)
+        }
+
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: chain.currentTexture, before: .Undefined, after: .ColourTarget)]))
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "ui window"))
+        begin(showing!.pipeline, 0, 0, Int(chain.size.x), Int(chain.size.y), slot, commands)
+        commands.bindDescriptorSet(.PerFrame, picture.set)
+        commands.draw(6, instanceCount: 1, firstVertex: 0, firstInstance: quad)
+        commands.endRenderPass()
+        commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: chain.currentTexture, before: .ColourTarget, after: .Present)]))
+    }
+
+    // Lets go of the layers no frame has drawn in for a while.
+    fn trim() {
+        var index = 0
+        while index < layers.count {
+            if layers[index].used + GpuPictures.patience < frame {
+                layers.remove(at: index).destroy(device)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    /// Frees everything it made. Its windows' pictures are disposed of
+    /// before it, and the device after.
+    public fn dispose() {
+        device.waitIdle()
+        for (_, picture) in pictures {
+            picture.destroy(device)
+        }
+
+        pictures.removeAll()
+        for texture in layers {
+            texture.destroy(device)
+        }
+
+        layers.removeAll()
+        for buffers in frames {
+            buffers.destroy(device)
+        }
+
+        frames.removeAll()
+        blank?.destroy(device)
+        atlas?.destroy(device)
+        blank = none
+        atlas = none
+        if let old = showing {
+            device.destroy(old.pipeline)
+        }
+
+        if drawing.isValid { device.destroy(drawing) }
+        if sampler.isValid { device.destroy(sampler) }
+        if layout.isValid { device.destroy(layout) }
+        if setLayout.isValid { device.destroy(setLayout) }
+        for shader in shaders {
+            device.destroy(shader)
+        }
+
+        shaders.removeAll()
+    }
+}

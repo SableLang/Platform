@@ -1,0 +1,240 @@
+module Platform.Ui
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Anbu.Draw
+
+// A rectangle in the window's pixels with circular corners: the shape the
+// GPU back end's shader covers without a mask.
+//
+// Most of what a document fills is one, drawn as a path like any other, so
+// `read` finds it in the path: a contour whose sides are level and whose
+// curves are quarters of a circle in the corners.
+@derive(Equatable, Debug)
+struct RoundBox {
+    // Left, top, right, bottom.
+    var edges: Vector4
+
+    // Top left, top right, bottom right, bottom left.
+    var radii: Vector4 = Vector4(repeating: 0)
+
+    // Nothing, which covers no pixel.
+    static var none_: RoundBox => RoundBox(edges: Vector4(repeating: 0))
+
+    // So large that it cuts nothing.
+    static var all: RoundBox => RoundBox(edges: Vector4(-100000, -100000, 100000, 100000))
+
+    var isEmpty: Bool => edges.z <= edges.x || edges.w <= edges.y
+
+    var isRound: Bool => radii != Vector4(repeating: 0)
+
+    static fn edges(_ rect: RectF) -> Vector4 => Vector4(rect.minX, rect.minY, rect.maxX, rect.maxY)
+
+    // The rectangle a transform with no turn in it puts this one at.
+    static fn placed(_ rect: RectF, _ transform: Matrix3x2) -> Vector4 => edges(transform.transform(rect))
+
+    static fn intersection(_ a: Vector4, _ b: Vector4) -> Vector4 {
+        return Vector4(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w)
+    }
+
+    // Whether the transform keeps level sides level and the right way round.
+    static fn isLevel(_ transform: Matrix3x2) -> Bool => transform.m12 == 0 && transform.m21 == 0 && transform.m11 > 0 && transform.m22 > 0
+
+    // The box with these corners where the transform puts it; none where a
+    // corner comes out an ellipse.
+    static fn box(_ rect: RectF, _ corners: CornerRadii, _ transform: Matrix3x2) -> RoundBox? {
+        let fitted = corners.fitted(to: rect)
+        guard let a = circle(fitted.topLeft, transform), let b = circle(fitted.topRight, transform),
+            let c = circle(fitted.bottomRight, transform), let d = circle(fitted.bottomLeft, transform) else {
+            return none
+        }
+
+        return RoundBox(edges: placed(rect, transform), radii: Vector4(a, b, c, d))
+    }
+
+    static fn circle(_ corner: SizeF, _ transform: Matrix3x2) -> F32? {
+        let x = corner.width * transform.m11
+        let y = corner.height * transform.m22
+        if x <= 0 || y <= 0 {
+            return 0
+        }
+
+        return (x - y).abs() <= 0.05 ? (x + y) / 2 : none
+    }
+
+    // Grown by a length on every side, or shrunk by one; a square corner
+    // stays square.
+    fn grown(by length: F32) -> RoundBox {
+        return RoundBox(
+            edges: Vector4(edges.x - length, edges.y - length, edges.z + length, edges.w + length),
+            radii: Vector4(RoundBox.grown(radii.x, length), RoundBox.grown(radii.y, length), RoundBox.grown(radii.z, length), RoundBox.grown(radii.w, length))
+        )
+    }
+
+    static fn grown(_ radius: F32, _ length: F32) -> F32 => radius <= 0 || radius + length <= 0 ? 0 : radius + length
+
+    // Whether all of the rectangle is inside, clear of the corners.
+    fn holds(_ rect: Vector4) -> Bool {
+        if rect.x < edges.x || rect.y < edges.y || rect.z > edges.z || rect.w > edges.w {
+            return false
+        }
+
+        return !RoundBox.cuts(rect.x - edges.x, rect.y - edges.y, radii.x) && !RoundBox.cuts(edges.z - rect.z, rect.y - edges.y, radii.y)
+            && !RoundBox.cuts(edges.z - rect.z, edges.w - rect.w, radii.z) && !RoundBox.cuts(rect.x - edges.x, edges.w - rect.w, radii.w)
+    }
+
+    // Whether a corner this far in from the sides is past the circle.
+    static fn cuts(_ x: F32, _ y: F32, _ radius: F32) -> Bool {
+        let dx = radius - x
+        let dy = radius - y
+        return dx > 0 && dy > 0 && dx * dx + dy * dy > radius * radius
+    }
+
+    // ---- Out of a path ----------------------------------------------------------
+
+    // The box a path fills, less the one it leaves out of it: one contour,
+    // or two of which the second is inside the first and left out by the
+    // rule. None where the path is anything else.
+    static fn read(_ path: DrawPath, _ geometry: DrawGeometry, _ rule: FillRule, _ transform: Matrix3x2) -> (outer: RoundBox, inner: RoundBox)? {
+        if !isLevel(transform) || path.verbs.count > 24 {
+            return none
+        }
+
+        var verb = path.verbs.first
+        var point = path.points.first
+        guard let first = contour(&verb, &point, path.verbs.end, geometry, transform) else {
+            return none
+        }
+
+        if verb == path.verbs.end {
+            return (outer: first.box, inner: none_)
+        }
+
+        guard let second = contour(&verb, &point, path.verbs.end, geometry, transform) else {
+            return none
+        }
+
+        if verb != path.verbs.end {
+            return none
+        }
+
+        if second.box.isEmpty {
+            return (outer: first.box, inner: none_)
+        }
+
+        let opposed = (first.area > 0) != (second.area > 0)
+        if !(rule == .EvenOdd || opposed) || !within(second.box.edges, first.box.edges) {
+            return none
+        }
+
+        return (outer: first.box, inner: second.box)
+    }
+
+    static fn within(_ a: Vector4, _ b: Vector4) -> Bool => a.x >= b.x && a.y >= b.y && a.z <= b.z && a.w <= b.w
+
+    // One contour read as a box, and its area, whose sign says which way
+    // round it goes. The area is what makes sure: a contour with level
+    // sides and quarter circles in its corners that is not the box has
+    // another.
+    static fn contour(_ verb: inout Int, _ point: inout Int, _ end: Int, _ geometry: DrawGeometry, _ transform: Matrix3x2) -> (box: RoundBox, area: F32)? {
+        if verb >= end || geometry.verb(at: verb) != .MoveTo {
+            return none
+        }
+
+        let start = transform.transform(geometry.point(at: point))
+        verb += 1
+        point += 1
+        var low = start
+        var high = start
+        var at = start
+        var twice: F32 = 0
+        var corners: (PointF, F32)[>..] = []
+        var closed = false
+        while verb < end && !closed {
+            let next = geometry.verb(at: verb)
+            var to = start
+            match next {
+                case .MoveTo => return none
+                case .QuadTo => return none
+                case .Close  => closed = true
+                case .LineTo => to = transform.transform(geometry.point(at: point))
+                case .CubicTo => {
+                    let one = transform.transform(geometry.point(at: point))
+                    let two = transform.transform(geometry.point(at: point + 1))
+                    to = transform.transform(geometry.point(at: point + 2))
+                    guard let corner = quarter(at, one, two, to) else {
+                        return none
+                    }
+
+                    corners.append(corner)
+                }
+            }
+
+            if next != .CubicTo && !near(at.x, to.x) && !near(at.y, to.y) {
+                return none
+            }
+
+            twice += at.x * to.y - to.x * at.y
+            at = to
+            low = PointF(x: at.x < low.x ? at.x : low.x, y: at.y < low.y ? at.y : low.y)
+            high = PointF(x: at.x > high.x ? at.x : high.x, y: at.y > high.y ? at.y : high.y)
+            point += next.pointCount
+            verb += 1
+        }
+
+        // What is left open is closed by a line, when it is filled.
+        if !closed {
+            if !near(at.x, start.x) && !near(at.y, start.y) {
+                return none
+            }
+
+            twice += at.x * start.y - start.x * at.y
+        }
+
+        var radii = Vector4(repeating: 0)
+        var cut: F32 = 0
+        for (corner, radius) in corners {
+            let left = near(corner.x, low.x)
+            let top = near(corner.y, low.y)
+            if !(left || near(corner.x, high.x)) || !(top || near(corner.y, high.y)) {
+                return none
+            }
+
+            if top && left { radii.x = radius } else if top { radii.y = radius } else if left { radii.w = radius } else { radii.z = radius }
+            cut += radius * radius / 2
+        }
+
+        let whole = (high.x - low.x) * (high.y - low.y)
+        let area = twice / 2
+        if (whole - cut - area.abs()).abs() > 0.01 * whole + 0.05 {
+            return none
+        }
+
+        return (box: RoundBox(edges: Vector4(low.x, low.y, high.x, high.y), radii: radii), area: area)
+    }
+
+    static fn near(_ a: F32, _ b: F32) -> Bool => (a - b).abs() < 0.01
+
+    // The corner a curve rounds and by how much, where it is a quarter of a
+    // circle between two level sides.
+    static fn quarter(_ from: PointF, _ one: PointF, _ two: PointF, _ to: PointF) -> (PointF, F32)? {
+        let x = (to.x - from.x).abs()
+        let y = (to.y - from.y).abs()
+        if (x - y).abs() > 0.05 {
+            return none
+        }
+
+        let radius = (x + y) / 2
+        let level = near(one.y, from.y) && near(two.x, to.x)
+        let upright = near(one.x, from.x) && near(two.y, to.y)
+        if !level && !upright {
+            return none
+        }
+
+        let corner = level ? PointF(x: to.x, y: from.y) : PointF(x: from.x, y: to.y)
+        let reach = (one.x - from.x).abs() + (one.y - from.y).abs()
+        let back = (two.x - to.x).abs() + (two.y - to.y).abs()
+        let circle = radius * 0.5522847
+        return (reach - circle).abs() <= 0.05 * radius + 0.02 && (back - circle).abs() <= 0.05 * radius + 0.02 ? (corner, radius) : none
+    }
+}

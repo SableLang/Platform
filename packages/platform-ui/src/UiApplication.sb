@@ -15,10 +15,12 @@ import Sable.Time
 ///
 /// Ported from Vixen.Ui.Desktop's `UiApplication`, without its renderer.
 /// Vixen drew through Vulkan, its UI shaders and a render graph, which are
-/// the engine's and go to vixen-engine; this draws the document with Anbu's
-/// software back end (`Anbu.Draw.SoftwareBackEnd`, over `Sable.Drawing`) and
-/// hands the pixels to the window (`PixelPresenter`), so an interface needs
-/// no GPU backend at all. A GPU back end plugs in at the same place later.
+/// the engine's and go to vixen-engine. This draws the document on the GPU
+/// through the platform's own graphics interface (`GpuBackEnd`), on a device
+/// the application makes (`UiApplicationOptions.graphics`); with none, or
+/// where the device fails, with Anbu's software back end
+/// (`Anbu.Draw.SoftwareBackEnd`, over `Sable.Drawing`), whose pixels it hands
+/// to the window (`PixelPresenter`). So an interface needs no GPU backend.
 ///
 /// **It is given its platform.** This package builds no backend: a
 /// consumer names the one it runs on (`examples/ui-window` makes the
@@ -100,8 +102,14 @@ public final class UiApplication {
     var running: Bool = true
     var presentedSize: Int2 = .zero
 
-    // What the main window was last drawn from.
+    // What the main window was last drawn from, and what software drew.
     var painter: FramePainter = FramePainter()
+    var softwareFrame: Image<Rgba8>? = none
+
+    // What draws on the GPU, and the main window's picture there; none
+    // where software draws.
+    var gpu: GpuBackEnd? = none
+    var picture: GpuPicture? = none
     var fittedSize: Int2 = .zero
     var drawnFonts: Int = -1
 
@@ -132,8 +140,23 @@ public final class UiApplication {
     public private(set) var frameCount: Int = 0
 
     /// The last picture drawn, in the window's pixels; none before the
-    /// first.
-    public private(set) var lastFrame: Image<Rgba8>? = none
+    /// first. Where the GPU draws, asking for it waits for the GPU and reads
+    /// it back, and there is none once `run` has ended.
+    public var lastFrame: Image<Rgba8>? {
+        get {
+            if let drawn = picture {
+                return (try? drawn.read()) ?? none
+            }
+
+            return softwareFrame
+        }
+    }
+
+    /// What draws the windows: the GPU only where
+    /// `UiApplicationOptions.renderer` asks for it and
+    /// `UiApplicationOptions.graphics` gave a device, and until that device
+    /// fails.
+    public var renderer: UiRenderer => gpu == none ? .Software : .Gpu
 
     /// The user-agent sheet the host gives every document: the root a
     /// column, its children stretched across it.
@@ -200,6 +223,62 @@ public final class UiApplication {
         textInput = PlatformTextInput(platform.textInput)
         if let content = options.content {
             content(document)
+        }
+
+        back.images = document.images
+        beginGraphics()
+    }
+
+    // The GPU's back end, where the options ask for one and there is one.
+    fn beginGraphics() {
+        guard options.renderer == .Gpu, let make = options.graphics, let device = make(window) else {
+            return
+        }
+
+        do {
+            gpu = try GpuBackEnd(device)
+            picture = GpuPicture(device, surface: options.isOffscreen ? .nothing : window.surface.handle)
+        } catch {
+            Console.writeErrorLine("the GPU cannot draw the interface, and software will: \(error.message)")
+            device.dispose()
+        }
+    }
+
+    // Frees what the GPU draws with, and its device.
+    fn endGraphics() {
+        guard let drawing = gpu else {
+            return
+        }
+
+        for opened in host.windows {
+            opened.picture?.dispose()
+            opened.picture = none
+        }
+
+        picture?.dispose()
+        picture = none
+        gpu = none
+        drawing.dispose()
+        drawing.device.dispose()
+    }
+
+    // Draws a window's picture on the GPU and shows it; says not where
+    // software is to draw it, which is from then on.
+    fn draw(_ list: DrawList, _ size: Int2, _ scale: F32, into target: GpuPicture?) -> Bool {
+        guard let drawing = gpu, let shown = target else {
+            return false
+        }
+
+        do {
+            try drawing.draw(list, size, scale: scale, ground: options.ground, into: shown)
+            return true
+        } catch {
+            Console.writeErrorLine("the GPU stopped drawing the interface, and software goes on: \(error.message)")
+            endGraphics()
+            // Every window is to be drawn again.
+            drawnFonts = -1
+            presentedSize = .zero
+            return false
         }
     }
 
@@ -331,6 +410,7 @@ public final class UiApplication {
         // The windows the document opened close with the loop, after the
         // hook that may want them, and the document lets go of its host.
         host.dispose()
+        endGraphics()
 
         if let folder = options.capturePath {
             if !captured {
@@ -435,19 +515,25 @@ public final class UiApplication {
             return
         }
 
-        if !drew && size == presentedSize && lastFrame != none {
+        if !drew && size == presentedSize {
             return
         }
 
         collectFonts()
-        painter.paint(document.drawing, size, scale: host.scale, ground: options.ground, with: &back, into: &lastFrame)
+        if draw(document.drawing, size, host.scale, into: picture) {
+            presentedSize = size
+            return
+        }
+
+        collectFonts()
+        painter.paint(document.drawing, size, scale: host.scale, ground: options.ground, with: &back, into: &softwareFrame)
         presentedSize = size
         if options.isOffscreen {
             return
         }
 
         if let presenter = window as? any PixelPresenter {
-            if let image = lastFrame {
+            if let image = softwareFrame {
                 presenter.present(image)
             }
         }
@@ -467,19 +553,31 @@ public final class UiApplication {
             return
         }
 
-        if !drew && opened.lastFrame?.width == size.x as Int && opened.lastFrame?.height == size.y as Int {
+        if !drew && size == opened.presentedSize && (gpu != none || opened.softwareFrame != none) {
+            return
+        }
+
+        opened.presentedSize = size
+        collectFonts()
+        if let drawing = gpu {
+            if opened.picture == none {
+                opened.picture = GpuPicture(drawing.device, surface: options.isOffscreen ? .nothing : opened.window.surface.handle)
+            }
+        }
+
+        if draw(opened.surface.drawing, size, opened.scale, into: opened.picture) {
             return
         }
 
         collectFonts()
-        opened.painter.paint(opened.surface.drawing, size, scale: opened.scale, ground: options.ground, with: &back, into: &opened.lastFrame)
+        opened.painter.paint(opened.surface.drawing, size, scale: opened.scale, ground: options.ground, with: &back, into: &opened.softwareFrame)
         if options.isOffscreen {
             return
         }
 
         if let presenter = opened.window as? any PixelPresenter {
-            if let picture = opened.lastFrame {
-                presenter.present(picture)
+            if let image = opened.softwareFrame {
+                presenter.present(image)
             }
         }
     }
@@ -494,6 +592,7 @@ public final class UiApplication {
 
         if fonts.count != drawnFonts {
             back.fonts = fonts
+            gpu?.use(fonts, document.images)
             drawnFonts = fonts.count
         }
     }

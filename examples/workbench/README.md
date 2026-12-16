@@ -11,8 +11,10 @@ cd examples/workbench
 sable run --release
 ```
 
-The window is drawn on the CPU, so run it optimised: a dev build (`sable run`)
-takes seconds to draw a large window whole.
+The window is drawn on the GPU, through `graphics-vulkan` (MoltenVK on
+macOS), and on the CPU where there is no Vulkan; the status bar says which.
+Run it optimised: a dev build (`sable run`) lays out and records slowly, and
+on the CPU takes seconds to draw a large window whole.
 
 It is not built by CI and has no tests: it is something to run and look at.
 
@@ -23,6 +25,7 @@ It is not built by CI and has no tests: it is something to run and look at.
   `system` follows the system's colour scheme as it changes).
 - `--open <file>` — a file to open (by default its own `ui/app.axml`).
 - `--ui <folder>` — where the markup and stylesheets are read from.
+- `--ui-renderer gpu|software` — what draws the window (the GPU by default).
 - `--ui-frames N` stops by itself after N frames; `--ui-capture <folder>`
   writes the last frame there as `frame.png` and hides the window, as
   `examples/ui-window` does.
