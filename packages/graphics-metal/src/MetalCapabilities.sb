@@ -1,0 +1,165 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Sable.Interop
+import Sable.Math.Geometry
+
+// What a Metal device said of itself: everything this backend decides by,
+// asked once, and plain values, so that what is made of them is tested
+// without a device of that kind.
+struct MetalCapabilities {
+    // The families, as `supportsFamily` answered.
+    var apple: Int = 0
+    var mac2: Bool = false
+    var metal3: Bool = false
+    var common3: Bool = false
+
+    // Whether argument buffers are of tier 2.
+    var argumentBuffers2: Bool = false
+
+    // Whether the GPU is macOS's virtual one.
+    var isParavirtual: Bool = false
+    var unified: Bool = false
+    var rayTracing: Bool = false
+    var bc: Bool = false
+    var depth24Stencil8: Bool = false
+
+    // Whether a timestamp can be sampled as an encoder begins and ends.
+    var timestamps: Bool = false
+
+    // Whether macOS is 15 or later: it has MTLResidencySet's class.
+    var isMacOS15: Bool = false
+
+    // Whether samplers have a level-of-detail bias: macOS 26's.
+    var lodBias: Bool = false
+    var sampleCounts: Int[>..] = [1]
+    var maxBufferLength: Int = 0
+    var workgroup: Int3 = Int3(1, 1, 1)
+
+    // ETC and ASTC came with Apple's second family; Intel's and AMD's GPUs
+    // have neither.
+    var appleFormats: Bool => apple >= 2
+
+    // Residency sets are for Apple's sixth family and Metal 3's. The virtual
+    // GPU has the class and refuses to make one.
+    var residencySets: Bool => isMacOS15 && !isParavirtual && (apple >= 6 || metal3)
+
+    // Why this backend cannot use the device; none where it can.
+    fn refusal(of name: String) -> String? {
+        if !isMacOS15 {
+            return "'\(name)' is on a macOS before 15; this backend needs 15, for MSL 3.2 and residency sets."
+        }
+
+        if !argumentBuffers2 {
+            return "'\(name)' has argument buffers of tier 1; this backend binds descriptor sets as tier 2's."
+        }
+
+        if !common3 && !mac2 {
+            return "'\(name)' is of no GPU family this backend knows: it needs Mac 2 or Common 3."
+        }
+
+        return none
+    }
+
+    // The interface's features and limits, as this backend gives them.
+    var features: GraphicsDeviceFeatures {
+        get {
+            var result = GraphicsDeviceFeatures.minimum
+            result.shaderDialects = [.Msl, .MetalLibrary]
+            result.hasCompute = true
+            result.hasBindless = true
+            result.hasMultiDrawIndirect = true
+            result.hasDrawIndirectFirstInstance = true
+            result.hasDrawIndirectCount = true
+            result.hasTimelineSemaphores = true
+            result.hasAsyncCompute = true
+            result.hasAsyncTransfer = true
+            result.hasRayTracing = rayTracing
+            result.hasSubgroupOperations = true
+            result.hasDynamicRendering = true
+            result.hasDepthClamp = true
+            result.hasWireframe = true
+            result.hasAnisotropicFiltering = true
+            result.hasIndependentBlend = true
+            result.hasTimestampQueries = timestamps
+            result.timestampPeriod = timestamps ? 1 : 0
+            result.hasUnifiedMemory = unified
+            result.maxTextureSize = 16384
+            result.maxTextureArrayLayers = 2048
+            result.maxColourAttachments = 8
+            result.maxVertexBuffers = MetalBindings.maxVertexBuffers
+            result.maxDescriptorSets = MetalBindings.maxSets
+            result.maxPushConstantSize = MetalBindings.maxPushConstantSize
+            result.maxBindlessDescriptors = MetalCapabilities.maxBindless
+            result.maxAnisotropy = 16
+            result.maxComputeWorkgroupSize = workgroup
+            var counts = 0
+            for bit in 0..<5 where sampleCounts.contains(1 << bit) {
+                counts += 1 << bit
+            }
+
+            result.supportedSampleCounts = counts
+            for mode in [DepthResolveMode.SampleZero, .Min, .Max] {
+                result.supportedDepthResolveModes = result.supportedDepthResolveModes | (1 << (mode as Int))
+            }
+
+            return result
+        }
+    }
+
+    // As many textures as Metal's feature set allows a tier 2 argument
+    // buffer.
+    static let maxBindless: Int = 1_000_000
+
+    static fn ask(_ device: MTLDevice, _ frameworks: MetalFrameworks) -> MetalCapabilities {
+        var said = MetalCapabilities()
+        unsafe {
+            for family in 1...9 where device.supportsFamily(MTLGPUFamily(rawValue: CLong(1000 + family))) {
+                said.apple = family
+            }
+
+            said.mac2 = device.supportsFamily(.MTLGPUFamilyMac2)
+            said.metal3 = device.supportsFamily(.MTLGPUFamilyMetal3)
+            said.common3 = device.supportsFamily(.MTLGPUFamilyCommon3)
+            said.argumentBuffers2 = device.argumentBuffersSupport() == .MTLArgumentBuffersTier2
+            said.isParavirtual = MetalFrameworks.string(device.name()).contains("Paravirtual")
+            said.unified = device.hasUnifiedMemory()
+            said.rayTracing = device.supportsRaytracing()
+            said.bc = device.supportsBCTextureCompression()
+            said.depth24Stencil8 = device.isDepth24Stencil8PixelFormatSupported()
+            said.timestamps = !timestampSet(device).isNull && device.supportsCounterSampling(.MTLCounterSamplingPointAtStageBoundary)
+            said.isMacOS15 = !MTLResidencySetDescriptor.objcClass.isNull
+            let sampler = MTLSamplerDescriptor(raw: frameworks.make(MTLSamplerDescriptor.objcClass))
+            said.lodBias = frameworks.responds(sampler.raw, to: "setLodBias:")
+            frameworks.release(sampler.raw)
+            for count in [2, 4, 8, 16] where device.supportsTextureSampleCount(CUnsignedLong(count)) {
+                said.sampleCounts.append(count)
+            }
+
+            said.maxBufferLength = Int(device.maxBufferLength())
+            let group = device.maxThreadsPerThreadgroup()
+            said.workgroup = Int3(I32(group.width), I32(group.height), I32(group.depth))
+        }
+
+        return said
+    }
+
+    // The device's set of timestamp counters; null where it has none.
+    unsafe static fn timestampSet(_ device: MTLDevice) -> MTLCounterSet {
+        unsafe {
+            guard let sets = device.counterSets() else {
+                return .null
+            }
+
+            for i in 0..<Int(sets.count()) {
+                let counters = MTLCounterSet(raw: sets.objectAtIndex(CUnsignedLong(i)))
+                if MetalFrameworks.string(counters.name()) == "timestamp" {
+                    return counters
+                }
+            }
+
+            return .null
+        }
+    }
+}

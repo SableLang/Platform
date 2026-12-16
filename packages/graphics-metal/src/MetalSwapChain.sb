@@ -1,0 +1,305 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform
+import Platform.Graphics
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// A swapchain of a window's CAMetalLayer: its drawables, acquired, drawn and
+/// presented in turn.
+///
+/// The format asked for is used where a layer shows it (8-bit BGRA, sRGB or
+/// not, half floats and ten bits), and BGRA otherwise; `.Immediate` turns the
+/// layer's wait for the display off, and every other present mode is FIFO,
+/// which is what a layer does; and a layer has two or three images. A wide
+/// gamut asked for is half floats in the extended linear sRGB colour space,
+/// shown past white where the display can.
+///
+/// The layer's size is the swapchain's to set, at creation and in `resize`.
+/// Where something else changed it since, which a window's view does as the
+/// window is resized, `acquireNextImage` says `.OutOfDate` until a resize;
+/// and `.Suboptimal` where the picture is merely not as many pixels as the
+/// layer covers. A layer of no size (a minimised window) has no images:
+/// `acquireNextImage` says `.OutOfDate` until a resize to a size again.
+///
+/// A drawable is taken as late as `acquireNextImage`, which waits for one to
+/// come free. `present` waits for nothing: the image is shown once what was
+/// submitted before is done. The swapchain is disposed with its device if it
+/// was not before.
+///
+/// ```sable
+/// if let device = try? MetalDevice.create() {
+///     // There is no layer here, which is a window's to give.
+///     let refused = try? device.createSwapChain(SwapChainDescription(surface: SurfaceHandle(kind: .Metal, display: 0, handle: 0), size: Int2(64, 64)))
+///     assert(refused == none)
+///     device.dispose()
+/// }
+/// ```
+public final class MetalSwapChain: SwapChain {
+    let device: MetalDevice
+    let layer: CAMetalLayer
+    var residency: MTLResidencySet = .null
+    var drawable: CAMetalDrawable = .null
+    var view: TextureViewHandle = .null
+    var disposed: Bool = false
+
+    /// Whether the size was none at the last resize, so that there is nothing
+    /// to acquire until it is one.
+    public private(set) var isMinimised: Bool = false
+
+    /// The images' format.
+    public let format: PixelFormat
+
+    /// The gamut of the colour space chosen.
+    public let gamut: ColorGamut
+
+    /// The size of its images.
+    public private(set) var size: Int2 = Int2(0, 0)
+
+    /// How it presents.
+    public let presentMode: PresentMode
+
+    /// How many images the layer turns between.
+    public let imageCount: Int
+
+    /// The image acquired last, until it is presented.
+    public private(set) var currentTexture: TextureHandle = .null
+
+    init(_ device: MetalDevice, _ description: SwapChainDescription) throws(GraphicsError) {
+        self.device = device
+        let surface = description.surface
+        if surface.kind != .Metal || surface.handle == 0 {
+            throw .Invalid("A swapchain of this device is over a CAMetalLayer, and the surface given is \(surface.kind)\(surface.handle == 0 ? ", of no handle" : ""). A window's SurfaceHandle has its layer.")
+        }
+
+        format = MetalSwapChain.chooseFormat(description.format, gamut: description.gamut)
+        gamut = description.gamut == .Srgb ? .Srgb : .Rec2020
+        presentMode = description.presentMode == .Immediate ? .Immediate : .Fifo
+        imageCount = description.imageCount.clamped(to: 2...3)
+        unsafe {
+            layer = CAMetalLayer(raw: RawPtr(address: surface.handle))
+        }
+
+        if !device.frameworks.responds(layer.raw, to: "nextDrawable") {
+            throw .Invalid("The surface's handle is no CAMetalLayer, but \(device.frameworks.className(layer.raw)).")
+        }
+
+        device.frameworks.keep(layer.raw)
+        device.call { () in
+            configure(wide: description.gamut != .Srgb)
+            setSize(description.size)
+        }
+    }
+
+    /// A colour target that can be copied from and into, and sampled.
+    public var usage: TextureUsage => MetalOffscreenSwapChain.created
+
+    /// The format images are made in, for one asked for: itself where a layer
+    /// shows it, half floats for a gamut wider than sRGB, and BGRA, sRGB as
+    /// asked, for any other.
+    public static fn chooseFormat(_ wanted: PixelFormat, gamut: ColorGamut = .Srgb) -> PixelFormat {
+        if gamut != .Srgb {
+            return .Rgba16Float
+        }
+
+        return match wanted {
+            case .Bgra8UNorm, .Bgra8UNormSrgb, .Rgba16Float, .Rgb10A2UNorm => wanted
+            case _                                                         => wanted.isSrgb ? .Bgra8UNormSrgb : .Bgra8UNorm
+        }
+    }
+
+    /// What became of a layer since the swapchain set its size: `.OutOfDate`
+    /// where something else set another, `.Suboptimal` where it is the
+    /// swapchain's but not as many pixels as the layer covers, and `.Ready`
+    /// otherwise. A layer in no window covers nothing, which says nothing.
+    public static fn status(size: Int2, drawable: Int2, covered: Int2) -> SwapChainStatus {
+        if drawable != size {
+            return .OutOfDate
+        }
+
+        return covered.x > 0 && covered.y > 0 && covered != size ? .Suboptimal : .Ready
+    }
+
+    // Tells the layer what its images are. In a pool.
+    fn configure(wide: Bool) {
+        unsafe {
+            layer.setDevice(device.handle)
+            layer.setPixelFormat(MetalFormats.toMetal(format))
+            // Copied from and sampled too, not only drawn into.
+            layer.setFramebufferOnly(false)
+            layer.setMaximumDrawableCount(CUnsignedLong(imageCount))
+            layer.setDisplaySyncEnabled(presentMode != .Immediate)
+            layer.setPresentsWithTransaction(false)
+            layer.setWantsExtendedDynamicRangeContent(wide)
+            let name = device.frameworks.coreGraphics.variable(wide ? "kCGColorSpaceExtendedLinearSRGB" : "kCGColorSpaceSRGB", as: RawPtr<__CFString>.self)
+            if let key = name {
+                let space = device.frameworks.graphics.CGColorSpaceCreateWithName(key.load())
+                layer.setColorspace(space)
+                device.frameworks.release(space.raw)
+            }
+
+            if device.usesResidencySets {
+                residency = layer.residencySet()
+                device.frameworks.keep(residency.raw)
+                device.graphics.handle.addResidencySet(residency)
+            }
+        }
+    }
+
+    // In a pool.
+    fn setSize(_ size: Int2) {
+        isMinimised = size.x <= 0 || size.y <= 0
+        if isMinimised {
+            self.size = Int2(0, 0)
+            return
+        }
+
+        let limit = device.features.maxTextureSize as I32
+        self.size = Int2(size.x.min(other: limit), size.y.min(other: limit))
+        unsafe {
+            layer.setDrawableSize(CGSize(width: CDouble(Int(self.size.x)), height: CDouble(Int(self.size.y))))
+        }
+    }
+
+    // How the layer is now, in a pool.
+    fn status() -> SwapChainStatus {
+        unsafe {
+            let now = layer.drawableSize()
+            let bounds = layer.asCALayer.bounds().size
+            let scale = layer.asCALayer.contentsScale()
+            return MetalSwapChain.status(size: size, drawable: MetalSwapChain.pixels(now.width, now.height), covered: MetalSwapChain.pixels(bounds.width * scale, bounds.height * scale))
+        }
+    }
+
+    static fn pixels(_ width: CDouble, _ height: CDouble) -> Int2 => Int2(Int(width + 0.5) as I32, Int(height + 0.5) as I32)
+
+    public fn acquireNextImage() -> (status: SwapChainStatus, view: TextureViewHandle) {
+        if disposed || device.lossReason != none {
+            return (status: .DeviceLost, view: .null)
+        }
+
+        if isMinimised {
+            return (status: .OutOfDate, view: .null)
+        }
+
+        return device.call { () in
+            let status = self.status()
+            if status == .OutOfDate {
+                return (status: status, view: .null)
+            }
+
+            // One acquired and not presented is the one drawn.
+            if !drawable.isNull {
+                return (status: status, view: view)
+            }
+
+            unsafe {
+                // None where no image came free in a second, which is a
+                // window nobody is showing.
+                let next = device.refuses("nextDrawable") ? none : layer.nextDrawable()
+                guard let taken = next else {
+                    return (status: .OutOfDate, view: .null)
+                }
+
+                drawable = taken
+                device.frameworks.keep(taken.raw)
+                currentTexture = device.adoptDrawable(taken.texture(), TextureDescription(format: format, width: Int(size.x), height: Int(size.y), usage: usage, name: "swapchain image"))
+                do {
+                    view = try device.createTextureView(currentTexture)
+                } catch {
+                    letGo()
+                    return (status: .DeviceLost, view: .null)
+                }
+            }
+
+            return (status: status, view: view)
+        }
+    }
+
+    public fn present() -> SwapChainStatus {
+        if disposed || device.lossReason != none {
+            return .DeviceLost
+        }
+
+        if isMinimised {
+            return .OutOfDate
+        }
+
+        if drawable.isNull {
+            fatalError("present() was called with no image acquired: there is nothing to show.")
+        }
+
+        return device.call { () in
+            let hand = device.makeCommandBuffer(device.graphics, "present")
+            unsafe {
+                hand.presentDrawable(drawable.asMTLDrawable)
+                device.state.withLock { (s: inout MetalDeviceState) in
+                    device.reap(&s)
+                    device.commitResidency(&s)
+                    hand.commit()
+                    device.issue(&s, [hand], [])
+                }
+            }
+
+            letGo()
+            return status()
+        }
+    }
+
+    // Lets go of the image acquired: the device keeps its texture until what
+    // draws it is done.
+    fn letGo() {
+        device.destroy(view)
+        device.destroy(currentTexture)
+        view = .null
+        currentTexture = .null
+        device.frameworks.release(drawable.raw)
+        drawable = .null
+    }
+
+    /// Sets the layer's size, once the GPU is done with its images; a size of
+    /// nothing (a minimised window) leaves none to acquire.
+    public fn resize(_ size: Int2) {
+        if disposed || device.lossReason != none {
+            return
+        }
+
+        device.call { () in
+            if !drawable.isNull {
+                letGo()
+            }
+
+            device.waitIdle()
+            setSize(size)
+        }
+    }
+
+    /// Lets go of the images and the layer, which is the window's. A second
+    /// call, or one after the device was disposed (which disposed of it),
+    /// does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        device.call { () in
+            if !drawable.isNull {
+                letGo()
+            }
+
+            device.waitUntilComplete(device.submittedSerial)
+            if !residency.isNull {
+                unsafe {
+                    device.graphics.handle.removeResidencySet(residency)
+                }
+
+                device.frameworks.release(residency.raw)
+                residency = .null
+            }
+
+            device.frameworks.release(layer.raw)
+        }
+    }
+}

@@ -1,0 +1,162 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Sable.Concurrency
+import Sable.Core
+import Sable.IO
+import Sable.Interop
+
+// Metal's API validation, turned on for the process and heard.
+//
+// The layer is MTL_DEBUG_LAYER=1 in the environment, which Metal reads as the
+// process makes its first device: so it is set here just before that, where a
+// device asks for it, and a process that made one before has none. On its own
+// it ends the process at the first mistake. With MTL_DEBUG_LAYER_ERROR_MODE
+// and _WARNING_MODE set to nslog it says it with NSLog and goes on, and
+// Foundation hands every NSLog to the one function _NSSetLogCStringFunction
+// was given: `hearLog`, here. That setter is in no header, so where it is
+// missing the modes are left as they are and a mistake ends the process,
+// which is as loud. It is called only where validation is asked for. Modes
+// the environment already sets are left alone.
+//
+// A message is Metal's where Metal is among the callers of the NSLog: the
+// layer's messages have no mark of their own. Any other is printed as NSLog
+// would print it.
+struct MetalValidation {
+    static let setup: Mutex<Bool> = Mutex(false)
+
+    // The diagnostics of the device whose call this thread is in.
+    static let speaking: ThreadLocal<MetalDiagnostics?> = ThreadLocal({ none })
+
+    // The diagnostics of every live device that validates.
+    static let listening: Mutex<MetalDiagnostics[>..]> = Mutex([])
+
+    // Turns the layer on for devices made from here on, once.
+    static fn prepare(_ frameworks: MetalFrameworks) {
+        setup.withLock { (done: inout Bool) in
+            if done {
+                return
+            }
+
+            done = true
+            unsafe {
+                _ = Runtime.setEnvironment("MTL_DEBUG_LAYER", "1")
+                let hear: ((CFunction<(RawPtr<CChar>, CUnsignedInt, Bool) -> Void>) -> Void)? = frameworks.foundation.symbol("_NSSetLogCStringFunction")
+                if let set = hear {
+                    set(cFunction(hearLog))
+                    for name in ["MTL_DEBUG_LAYER_ERROR_MODE", "MTL_DEBUG_LAYER_WARNING_MODE"] {
+                        if Environment.variable(name) == none {
+                            _ = Runtime.setEnvironment(name, "nslog")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Whether the layer is under a device: it wraps every object in a class
+    // of its own.
+    static fn isOn(_ device: MTLDevice, _ frameworks: MetalFrameworks) -> Bool => frameworks.className(device.raw).starts(with: "MTLDebug")
+
+    static fn listen(_ diagnostics: MetalDiagnostics) {
+        listening.withLock { $0.append(diagnostics) }
+    }
+
+    static fn stopListening(_ diagnostics: MetalDiagnostics) {
+        listening.withLock { (all: inout MetalDiagnostics[>..]) in
+            var kept: MetalDiagnostics[>..] = []
+            for each in all where each !== diagnostics {
+                kept.append(each)
+            }
+
+            all = kept
+        }
+    }
+
+    // Runs the body as a call of the device's: what Metal says in it on this
+    // thread is the device's.
+    static fn attributing<R, E: Error>(_ diagnostics: MetalDiagnostics, _ body: () throws(E) -> R) throws(E) -> R {
+        let before = speaking.value
+        speaking.value = diagnostics
+        defer {
+            speaking.value = before
+        }
+
+        return try body()
+    }
+
+    // Whether the message says it is a warning: the layer's errors end in
+    // the assertion that would have ended the process.
+    static fn isWarning(_ text: String) -> Bool => !text.contains("failed assertion") && text.lowercased().contains("warning")
+
+    static fn hear(_ text: String) {
+        if !isMetals() {
+            Console.writeErrorLine(text)
+            return
+        }
+
+        // What the layer says as it starts.
+        if text.contains("Validation Enabled") {
+            return
+        }
+
+        let isError = !isWarning(text)
+        Console.writeErrorLine("[metal] \(isError ? "error" : "warning"): \(text)")
+        if let mine = speaking.value {
+            mine.record(isError: isError, text)
+            return
+        }
+
+        for each in listening.withLock({ $0 }) {
+            each.record(isError: isError, text)
+        }
+    }
+
+    // Whether Metal is among the callers.
+    static fn isMetals() -> Bool {
+        unsafe {
+            let trace: ((RawPtr<RawPtr<Opaque>>, CInt) -> CInt)? = DynamicLibrary.program.symbol("backtrace")
+            let find: ((RawPtr<Opaque>, RawPtr<RawPtr<CChar>>) -> CInt)? = DynamicLibrary.program.symbol("dladdr")
+            guard let backtrace = trace else {
+                return true
+            }
+
+            guard let dladdr = find else {
+                return true
+            }
+
+            let frames = RawPtr<RawPtr<Opaque>>.allocate(count: 64)
+            // Dl_info: the image's path, its base, the symbol's name and address.
+            let image = RawPtr<RawPtr<CChar>>.allocate(count: 4)
+            defer {
+                frames.deallocate()
+                image.deallocate()
+            }
+
+            for i in 0..<Int(backtrace(frames, 64)) {
+                image.store(RawPtr<CChar>.null)
+                if dladdr(frames.load(at: i), image) == 0 || image.load().isNull {
+                    continue
+                }
+
+                let path = CStr.viewing(image.load()).string
+                if path.starts(with: "/System/") && path.contains("/Metal") {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+// What Foundation calls with every NSLog once it is set.
+fn hearLog(_ text: RawPtr<CChar>, _ _length: CUnsignedInt, _ _banner: Bool) {
+    if text.isNull {
+        return
+    }
+
+    unsafe {
+        MetalValidation.hear(CStr.viewing(text).string)
+    }
+}

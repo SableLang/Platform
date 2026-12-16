@@ -1,0 +1,320 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+import Sable.Math.Geometry
+
+// Dispatches and what else runs outside a render pass but copies.
+extension MetalCommandList {
+    public fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
+        dispatch("dispatch", base: none, groupsX, groupsY, groupsZ)
+    }
+
+    /// Dispatches from a group other than the first, for a pipeline made with
+    /// `ComputePipelineDescription.dispatchBase`: the base, in threads, is
+    /// the shader's `[[grid_origin]]`.
+    public fn dispatchBase(baseX: Int, baseY: Int, groupsX: Int, groupsY: Int) {
+        dispatch("dispatchBase", base: (baseX, baseY), groupsX, groupsY, 1)
+    }
+
+    fn dispatch(_ call: String, base: (Int, Int)?, _ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
+        refuseRecorded()
+        refuseInPass("dispatched")
+        let bound = requireCompute(call)
+        if base != none && !bound.dispatchBase {
+            fatalError("dispatchBase on '\(name)' with '\(bound.name)' bound, which was not made for it: set ComputePipelineDescription.dispatchBase.")
+        }
+
+        if groupsX <= 0 || groupsY <= 0 || groupsZ <= 0 {
+            return
+        }
+
+        device.call { () in
+            let open = prepare(bound, base: base ?? (0, 0))
+            unsafe {
+                open.dispatchThreadgroups(MTLSize(width: CUnsignedLong(groupsX), height: CUnsignedLong(groupsY), depth: CUnsignedLong(groupsZ)), threadsPerThreadgroup: bound.workgroup)
+            }
+        }
+    }
+
+    public fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
+        refuseRecorded()
+        refuseInPass("dispatched")
+        let bound = requireCompute("dispatchIndirect")
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
+        device.call { () in
+            let open = prepare(bound, base: (0, 0))
+            unsafe {
+                open.dispatchThreadgroupsWithIndirectBuffer(resolved.handle, indirectBufferOffset: CUnsignedLong(offset), threadsPerThreadgroup: bound.workgroup)
+            }
+        }
+    }
+
+    fn requireCompute(_ call: String) -> MetalPipeline {
+        let bound = requirePipeline(call)
+        if !bound.isCompute {
+            fatalError("\(call) on '\(name)' with '\(bound.name)' bound, a graphics pipeline.")
+        }
+
+        return bound
+    }
+
+    // The encoder of dispatches, opened if it is not, told what changed.
+    fn prepare(_ bound: MetalPipeline, base: (Int, Int)) -> MTLComputeCommandEncoder {
+        let open = computeEncoder()
+        unsafe {
+            if compute.pipelineUntold {
+                compute.pipelineUntold = false
+                open.setComputePipelineState(bound.compute)
+            }
+
+            for (slot, arguments) in compute.take(0, bound.used.0) {
+                open.setBuffer(arguments.buffer, offset: CUnsignedLong(arguments.offset), atIndex: CUnsignedLong(slot))
+                if !device.usesResidencySets {
+                    useHeld(arguments.descriptors, open)
+                }
+            }
+
+            if compute.takeConstants(0, bound.used.0) {
+                let length = bound.layout.pushConstantLength
+                var bytes: U8[>..] = []
+                for i in 0..<length {
+                    bytes.append(i < constants.count ? constants[i] : 0)
+                }
+
+                let arena = CArena()
+                open.setBytes(arena.array(bytes).cast(to: Opaque.self), length: CUnsignedLong(length), atIndex: CUnsignedLong(MetalBindings.pushConstants))
+            }
+
+            let isZero = base.0 == 0 && base.1 == 0
+            if !isZero || !baseIsZero {
+                baseIsZero = isZero
+                let origin = MTLOrigin(x: CUnsignedLong(base.0) * bound.workgroup.width, y: CUnsignedLong(base.1) * bound.workgroup.height, z: 0)
+                open.setStageInRegion(MTLRegion(origin: origin, size: MTLSize(width: 1, height: 1, depth: 1)))
+            }
+        }
+
+        return open
+    }
+
+    fn computeEncoder() -> MTLComputeCommandEncoder {
+        if case .Compute(let open) = encoder {
+            return open
+        }
+
+        endEncoder()
+        let made = beginCompute("dispatches")
+        // Open past the pool it was made in.
+        device.frameworks.keep(made.raw)
+        compute.forget()
+        baseIsZero = true
+        encoder = .Compute(made)
+        return made
+    }
+
+    // A compute encoder of the epoch's, whose dispatches may overlap.
+    fn beginCompute(_ what: String) -> MTLComputeCommandEncoder {
+        unsafe {
+            let info = MTLComputePassDescriptor.computePassDescriptor()
+            info.setDispatchType(.MTLDispatchTypeConcurrent)
+            guard let made = buffer.computeCommandEncoderWithDescriptor(info) else {
+                fatalError("Metal would not make an encoder for the \(what) of '\(name)'.")
+            }
+
+            for fence in waits {
+                made.waitForFence(fence)
+            }
+
+            label(made.asMTLCommandEncoder, what)
+            encodersInEpoch += 1
+            return made
+        }
+    }
+
+    // Runs a compute shader of the backend's in an encoder of its own, which
+    // what follows waits for.
+    fn runBuiltIn(_ what: String, _ body: (MTLComputeCommandEncoder) -> ()) {
+        endEncoder()
+        let made = beginCompute(what)
+        body(made)
+        unsafe {
+            made.updateFence(updates)
+            made.asMTLCommandEncoder.endEncoding()
+        }
+
+        nextEpoch()
+    }
+
+    unsafe fn useHeld(_ descriptors: MetalDescriptorSet, _ target: MTLComputeCommandEncoder) {
+        var reads: MTLResource[>..] = []
+        var writes: MTLResource[>..] = []
+        heldResources(descriptors, &reads, &writes)
+        let arena = CArena()
+        unsafe {
+            if !reads.isEmpty {
+                target.useResources(arena.array(reads), count: CUnsignedLong(reads.count), usage: .MTLResourceUsageRead)
+            }
+
+            if !writes.isEmpty {
+                target.useResources(arena.array(writes), count: CUnsignedLong(writes.count), usage: MetalCommandList.readWrite)
+            }
+        }
+    }
+
+    // Works out the arguments of a pass's counted draws.
+    fn gather(_ draws: GatheredDraws[:]) {
+        runBuiltIn("counted draws") { target in
+            let arena = CArena()
+            unsafe {
+                target.setComputePipelineState(device.builtIns.compute(.GatherDraws))
+                for draw in draws {
+                    target.setBuffer(draw.source, offset: CUnsignedLong(draw.offset), atIndex: 0)
+                    target.setBuffer(draw.count, offset: CUnsignedLong(draw.countOffset), atIndex: 1)
+                    target.setBuffer(draw.target.buffer, offset: CUnsignedLong(draw.target.offset), atIndex: 2)
+                    target.setBytes(arena.array([U32(draw.stride / 4), U32(draw.maximum)]).cast(to: Opaque.self), length: 8, atIndex: 3)
+                    target.dispatchThreadgroups(BuiltInPipelines.groups(draw.maximum), threadsPerThreadgroup: BuiltInPipelines.group)
+                }
+            }
+        }
+    }
+
+    public fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
+        refuseRecorded()
+        refuseInPass("built an acceleration structure")
+        if !device.features.hasRayTracing {
+            fatalError("buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing, which this device reports absent.")
+        }
+
+        let structure = trapping { () throws(GraphicsError) in try device.resolve(target) }
+        let room = trapping { () throws(GraphicsError) in try device.addressed(scratch, "scratch") }
+        device.call { () in
+            var converted: TransientSlice? = none
+            if input.kind == .TopLevel && input.instances.count > 0 {
+                converted = convert(input.instances)
+            }
+
+            endEncoder()
+            let description = trapping { () throws(GraphicsError) in try device.describeBuild(input, instances: converted) }
+            unsafe {
+                guard let made = buffer.accelerationStructureCommandEncoder() else {
+                    fatalError("Metal would not make an encoder to build an acceleration structure in '\(name)'.")
+                }
+
+                for fence in waits {
+                    made.waitForFence(fence)
+                }
+
+                label(made.asMTLCommandEncoder, "acceleration structure")
+                if !device.usesResidencySets && input.kind == .TopLevel {
+                    let all = device.state.withLock { (s: inout MetalDeviceState) in
+                        var found: MTLResource[>..] = []
+                        for (_, other) in s.structures {
+                            found.append(MTLResource(raw: other.handle.raw))
+                        }
+
+                        return found
+                    }
+
+                    let arena = CArena()
+                    made.useResources(arena.array(all), count: CUnsignedLong(all.count), usage: .MTLResourceUsageRead)
+                }
+
+                made.buildAccelerationStructure(structure.handle, descriptor: description, scratchBuffer: room.handle, scratchBufferOffset: CUnsignedLong(scratchOffset))
+                made.updateFence(updates)
+                made.asMTLCommandEncoder.endEncoding()
+            }
+
+            // A build is read after it without a barrier, as on Vulkan's
+            // backend, which places one itself.
+            encodersInEpoch += 1
+            nextEpoch()
+        }
+    }
+
+    // The instances as Metal lays them out, from the interface's layout,
+    // which is Vulkan's.
+    fn convert(_ instances: AccelerationStructureInstances) -> TransientSlice {
+        let source = trapping { () throws(GraphicsError) in try device.addressed(instances.buffer, "instance") }
+        let result = takeTransient(instances.count * MetalCommandList.instanceSize)
+        runBuiltIn("instances") { target in
+            let arena = CArena()
+            unsafe {
+                target.setComputePipelineState(device.builtIns.compute(.ConvertInstances))
+                target.setBuffer(source.handle, offset: CUnsignedLong(instances.offset), atIndex: 0)
+                target.setBuffer(result.buffer, offset: CUnsignedLong(result.offset), atIndex: 1)
+                target.setBytes(arena.put(U32(instances.count)).cast(to: Opaque.self), length: 4, atIndex: 2)
+                target.dispatchThreadgroups(BuiltInPipelines.groups(instances.count), threadsPerThreadgroup: BuiltInPipelines.group)
+            }
+        }
+
+        return result
+    }
+
+    // The bytes of MTLIndirectAccelerationStructureInstanceDescriptor.
+    static var instanceSize: Int => 72
+
+    public fn resetQueries(_ pool: QueryPoolHandle, first: Int, count: Int) {
+        refuseRecorded()
+        if count <= 0 {
+            return
+        }
+
+        if pass != none {
+            fatalError("Command list '\(name)' reset queries inside a render pass. Reset the range at the top of the list, before the first pass.")
+        }
+
+        queryChanges.append(MetalQueryChange(pool: bounds(pool, first, count), first: first, count: count, sample: none))
+    }
+
+    /// Writes the GPU's clock into a query, in nanoseconds, once everything
+    /// recorded before is done. A GPU of Apple's reads its clock only as an
+    /// encoder begins or ends: in a render pass, one written before anything
+    /// is drawn is the pass's start, and any other its end.
+    public fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
+        refuseRecorded()
+        let resolved = bounds(pool, index, 1)
+        if let open = pass {
+            sampleInPass(open, resolved, index)
+            return
+        }
+
+        device.call { () in
+            endEncoder()
+            unsafe {
+                let info = MTLBlitPassDescriptor.blitPassDescriptor()
+                let attachment = info.sampleBufferAttachments().objectAtIndexedSubscript(0)
+                attachment.setSampleBuffer(resolved.buffer(of: index))
+                attachment.setStartOfEncoderSampleIndex(MetalCommandList.noSample)
+                attachment.setEndOfEncoderSampleIndex(CUnsignedLong(resolved.index(of: index)))
+                guard let made = buffer.blitCommandEncoderWithDescriptor(info) else {
+                    fatalError("Metal would not make an encoder for a timestamp of '\(name)'.")
+                }
+
+                // After all before it, whatever its epoch.
+                made.waitForFence(queue.fences[0])
+                made.waitForFence(queue.fences[1])
+                // An encoder of nothing is never run, and samples nothing.
+                let touched = takeTransient(4)
+                made.fillBuffer(touched.buffer, range: _NSRange(location: CUnsignedLong(touched.offset), length: 4), value: 0)
+                made.updateFence(updates)
+                label(made.asMTLCommandEncoder, "timestamp")
+                made.asMTLCommandEncoder.endEncoding()
+            }
+
+            encodersInEpoch += 1
+        }
+
+        queryChanges.append(MetalQueryChange(pool: resolved, first: index, count: 1, sample: index))
+    }
+
+    fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int) -> MetalQueryPool {
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(pool) }
+        if first < 0 || count < 0 || first + count > resolved.count {
+            fatalError("Queries \(first)..<\(first + count) are outside a pool of \(resolved.count).")
+        }
+
+        return resolved
+    }
+}

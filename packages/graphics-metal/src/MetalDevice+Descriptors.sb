@@ -1,0 +1,204 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Sable.Interop
+
+extension MetalDevice {
+    /// Makes a descriptor-set layout, refusing one `MetalBindings` has no
+    /// room for.
+    public fn createDescriptorSetLayout(_ description: DescriptorSetLayoutDescription) throws(GraphicsError) -> DescriptorSetLayoutHandle {
+        let record = try MetalDescriptorSetLayout(description, features)
+        return state.withLock { DescriptorSetLayoutHandle($0.setLayouts.insert(record)) }
+    }
+
+    /// Makes a pipeline layout.
+    public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
+        var layouts: MetalDescriptorSetLayout[>..] = []
+        var tables = 0
+        for descriptorSet in description.sets {
+            let resolved = try resolve(descriptorSet)
+            layouts.append(resolved)
+            for binding in resolved.bindings where binding.isUnbounded {
+                tables += resolved.bindlessCapacity
+            }
+        }
+
+        if layouts.count > features.maxDescriptorSets {
+            throw .Invalid("Pipeline layout '\(description.name)' has \(layouts.count) sets, past this device's \(features.maxDescriptorSets).")
+        }
+
+        if tables > features.maxBindlessDescriptors {
+            throw .Invalid("Pipeline layout '\(description.name)' declares \(tables) descriptors across its unbounded bindings, past this device's limit of \(features.maxBindlessDescriptors). Give DescriptorSetLayoutDescription.bindlessCapacity.")
+        }
+
+        if description.pushConstantBytes > features.maxPushConstantSize {
+            throw .Invalid("Pipeline layout '\(description.name)' declares \(description.pushConstantBytes) bytes of push constants, past this device's \(features.maxPushConstantSize)-byte limit.")
+        }
+
+        let record = MetalPipelineLayout(name: description.name, sets: layouts, pushConstantBytes: description.pushConstantBytes)
+        return state.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(record)) }
+    }
+
+    /// Makes a descriptor set: an argument buffer, every descriptor null
+    /// until it is written.
+    public fn createDescriptorSet(_ layout: DescriptorSetLayoutHandle, name: String) throws(GraphicsError) -> DescriptorSetHandle {
+        let resolved = try resolve(layout)
+        return try call { () throws(GraphicsError) in
+            let memory = try takeArguments(resolved.byteCount)
+            if resolved.sizes > 0 {
+                // Where the shader finds the sizes: after the descriptors.
+                unsafe {
+                    memory.contents.cast(to: U64.self).store(memory.address + U64(resolved.slots * MetalBindings.descriptorSize), at: MetalBindings.bufferSizes)
+                }
+            }
+
+            let record = MetalDescriptorSet(resolved, memory)
+            return state.withLock { (s: inout MetalDeviceState) in
+                requireAlive(s)
+                if s.residency.isNull {
+                    record.held[MetalBindings.bufferSizes] = HeldResource(resource: MTLResource(raw: memory.buffer.raw), isWritten: false)
+                }
+
+                return DescriptorSetHandle(s.sets.insert(record))
+            }
+        }
+    }
+
+    /// Writes descriptors. The set must not be in use by the GPU, but for an
+    /// unbounded table's, whose other elements may be.
+    public fn updateDescriptorSet(_ descriptors: DescriptorSetHandle, _ writes: DescriptorWrite[:]) throws(GraphicsError) {
+        if writes.isEmpty {
+            return
+        }
+
+        let target = try resolve(descriptors)
+        let layout = target.layout
+        var ready: ResolvedDescriptor[>..] = []
+        for write in writes {
+            ready.append(try resolve(write, layout))
+        }
+
+        unsafe {
+            let slots = target.memory.contents.cast(to: U64.self)
+            let sizes = target.memory.contents.advanced(by: layout.slots * MetalBindings.descriptorSize).cast(to: U32.self)
+            for descriptor in ready {
+                slots.store(descriptor.value, at: descriptor.id)
+                if descriptor.id < layout.sizes && descriptor.size >= 0 {
+                    sizes.store(U32(descriptor.size.min(other: Int(U32.max))), at: descriptor.id)
+                }
+            }
+        }
+
+        state.withLock { (s: inout MetalDeviceState) in
+            if s.residency.isNull {
+                for descriptor in ready where !descriptor.held.resource.isNull {
+                    target.held[descriptor.id] = descriptor.held
+                }
+            }
+        }
+    }
+
+    // A write, checked against the layout, as the eight bytes it is.
+    fn resolve(_ write: DescriptorWrite, _ layout: MetalDescriptorSetLayout) throws(GraphicsError) -> ResolvedDescriptor {
+        let declared = try layout.declared(write.binding)
+        if declared.kind != write.kind {
+            throw .Invalid("Binding \(write.binding) was declared as \(declared.kind) and is being written as \(write.kind).")
+        }
+
+        let length = declared.isUnbounded ? layout.bindlessCapacity : declared.count.max(other: 1)
+        if write.arrayIndex < 0 || write.arrayIndex >= length {
+            throw .Invalid("Binding \(write.binding) holds \(length) descriptor(s), so element \(write.arrayIndex) is outside it.")
+        }
+
+        let id = MetalBindings.isArray(declared) ? MetalBindings.id(binding: write.binding, element: write.arrayIndex) : MetalBindings.id(binding: write.binding)
+        match write.kind {
+            case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
+                let buffer = try resolve(write.buffer)
+                let size = write.size > 0 ? write.size : buffer.description.size - write.offset
+                if write.offset < 0 || size <= 0 || write.offset + size > buffer.description.size {
+                    throw .Invalid("Binding \(write.binding) is \(size) bytes at offset \(write.offset) of '\(buffer.description.name)', which is \(buffer.description.size) bytes.")
+                }
+
+                let isStorage = write.kind == .StorageBuffer || write.kind == .DynamicStorageBuffer
+                return ResolvedDescriptor(id: id, value: buffer.address + U64(write.offset), size: isStorage ? size : -1, held: HeldResource(resource: MTLResource(raw: buffer.handle.raw), isWritten: isStorage))
+            }
+            case .SampledTexture, .StorageTexture => {
+                let view = try resolve(write.textureView)
+                if write.kind == .SampledTexture && declared.sampleType != .Float && !declared.sampleType.accepts(view.format) {
+                    throw .Invalid("Binding \(write.binding) declares \(declared.sampleType) and a \(view.format) view is being written to it, which is \(view.format.sampleType).")
+                }
+
+                return ResolvedDescriptor(id: id, value: view.resource, size: -1, held: HeldResource(resource: MTLResource(raw: view.root.raw), isWritten: write.kind == .StorageTexture))
+            }
+            case .Sampler => {
+                let sampler = try resolve(write.sampler)
+                if declared.isComparisonSampler && !sampler.compares {
+                    throw .Invalid("Binding \(write.binding) declares a comparison sampler and '\(sampler.name)' does not compare.")
+                }
+
+                return ResolvedDescriptor(id: id, value: sampler.resource, size: -1, held: HeldResource(resource: .null, isWritten: false))
+            }
+            case .AccelerationStructure => {
+                let structure = try resolve(write.structure)
+                return ResolvedDescriptor(id: id, value: structure.resource, size: -1, held: HeldResource(resource: MTLResource(raw: structure.handle.raw), isWritten: false))
+            }
+        }
+    }
+
+    public fn destroy(_ handle: DescriptorSetLayoutHandle) {
+        _ = state.withLock { $0.setLayouts.remove(handle.slot(of: MetalDescriptorSetLayout.self)) }
+    }
+
+    public fn destroy(_ handle: PipelineLayoutHandle) {
+        _ = state.withLock { $0.pipelineLayouts.remove(handle.slot(of: MetalPipelineLayout.self)) }
+    }
+
+    public fn destroy(_ handle: DescriptorSetHandle) {
+        if let descriptorSet = state.withLock({ $0.sets.remove(handle.slot(of: MetalDescriptorSet.self)) }) {
+            retire([.Arguments(descriptorSet.memory)])
+        }
+    }
+
+    fn resolve(_ handle: DescriptorSetLayoutHandle) throws(GraphicsError) -> MetalDescriptorSetLayout {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalDescriptorSetLayout.self)
+            if !s.setLayouts.contains(slot) {
+                throw .Invalid("The descriptor-set layout does not exist, or has been destroyed.")
+            }
+
+            return s.setLayouts[slot]
+        }
+    }
+
+    fn resolve(_ handle: PipelineLayoutHandle) throws(GraphicsError) -> MetalPipelineLayout {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalPipelineLayout.self)
+            if !s.pipelineLayouts.contains(slot) {
+                throw .Invalid("The pipeline layout does not exist, or has been destroyed.")
+            }
+
+            return s.pipelineLayouts[slot]
+        }
+    }
+
+    fn resolve(_ handle: DescriptorSetHandle) throws(GraphicsError) -> MetalDescriptorSet {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalDescriptorSet.self)
+            if !s.sets.contains(slot) {
+                throw .Invalid("The descriptor set does not exist, or has been destroyed.")
+            }
+
+            return s.sets[slot]
+        }
+    }
+}
+
+// A descriptor ready to be written: its id, its eight bytes, its size in
+// bytes where it is a storage buffer and -1 otherwise, and what it points at.
+struct ResolvedDescriptor {
+    let id: Int
+    let value: U64
+    let size: Int
+    let held: HeldResource
+}

@@ -1,0 +1,151 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+import Sable.Math.Geometry
+
+// Copies: a blit encoder's, which runs them in order.
+extension MetalCommandList {
+    public fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
+        refuseRecorded()
+        refuseInPass("copied")
+        let from = trapping { () throws(GraphicsError) in try device.resolve(source) }
+        let to = trapping { () throws(GraphicsError) in try device.resolve(destination) }
+        if size <= 0 {
+            return
+        }
+
+        within(from, sourceOffset, size)
+        within(to, destinationOffset, size)
+        device.call { () in
+            if sourceOffset % 4 == 0 && destinationOffset % 4 == 0 && size % 4 == 0 {
+                unsafe {
+                    blitEncoder().copyFromBuffer(from.handle, sourceOffset: CUnsignedLong(sourceOffset), toBuffer: to.handle, destinationOffset: CUnsignedLong(destinationOffset), size: CUnsignedLong(size))
+                }
+
+                return
+            }
+
+            // A Mac's blit encoder copies whole words: what is not, a shader
+            // copies.
+            runBuiltIn("copies of bytes") { target in
+                let arena = CArena()
+                unsafe {
+                    target.setComputePipelineState(device.builtIns.compute(.CopyBytes))
+                    target.setBuffer(from.handle, offset: 0, atIndex: 0)
+                    target.setBuffer(to.handle, offset: 0, atIndex: 1)
+                    target.setBytes(arena.array([U64(sourceOffset), U64(destinationOffset), U64(size)]).cast(to: Opaque.self), length: 24, atIndex: 2)
+                    target.dispatchThreadgroups(BuiltInPipelines.groups(size), threadsPerThreadgroup: BuiltInPipelines.group)
+                }
+            }
+        }
+    }
+
+    fn within(_ buffer: MetalBuffer, _ offset: Int, _ size: Int) {
+        if offset < 0 || offset + size > buffer.description.size {
+            fatalError("'\(name)' copied \(size) bytes at offset \(offset) of '\(buffer.description.name)', which is \(buffer.description.size) bytes.")
+        }
+    }
+
+    public fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
+        refuseRecorded()
+        refuseInPass("copied")
+        let from = trapping { () throws(GraphicsError) in try device.resolve(source) }
+        let texture = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
+        device.call { () in
+            copy(from.handle, sourceOffset, from.description.size, to: texture, destination, size)
+        }
+    }
+
+    public fn copyTextureToBuffer(_ source: TextureRegion, size: Int3, to destination: BufferHandle, destinationOffset: Int) {
+        refuseRecorded()
+        refuseInPass("copied")
+        let texture = trapping { () throws(GraphicsError) in try device.resolve(source.texture) }
+        let to = trapping { () throws(GraphicsError) in try device.resolve(destination) }
+        device.call { () in
+            copy(texture, source, size, to: to.handle, destinationOffset, to.description.size)
+        }
+    }
+
+    public fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
+        refuseRecorded()
+        refuseInPass("copied")
+        let from = trapping { () throws(GraphicsError) in try device.resolve(source.texture) }
+        let to = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
+        device.call { () in
+            if MetalDevice.linear(from.description.format) == MetalDevice.linear(to.description.format) {
+                unsafe {
+                    blitEncoder().copyFromTexture(from.handle, sourceSlice: CUnsignedLong(source.arrayLayer), sourceLevel: CUnsignedLong(source.mipLevel), sourceOrigin: MetalCommandList.origin(source.origin), sourceSize: MetalCommandList.size(size),
+                        toTexture: to.handle, destinationSlice: CUnsignedLong(destination.arrayLayer), destinationLevel: CUnsignedLong(destination.mipLevel), destinationOrigin: MetalCommandList.origin(destination.origin))
+                }
+
+                return
+            }
+
+            // Metal copies between textures of one format. Between two whose
+            // blocks are as many bytes, the bytes go by way of a buffer.
+            let layout = from.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
+            let block = to.description.format.copyLayout(width: 1, height: 1).blockSize
+            if block != layout.blockSize {
+                fatalError("'\(name)' copied '\(from.description.name)' (\(from.description.format)) to '\(to.description.name)' (\(to.description.format)), whose texels are not as many bytes.")
+            }
+
+            let between = takeTransient(layout.byteCount)
+            let extent = to.description.format.blockExtent
+            let sourceExtent = from.description.format.blockExtent
+            let columns = (Int(size.x) + sourceExtent.width - 1) / sourceExtent.width
+            let written = Int3((columns * extent.width) as I32, (layout.rowsPerImage * extent.height) as I32, size.z)
+            copy(from, source, size, to: between.buffer, between.offset, .max)
+            copy(between.buffer, between.offset, .max, to: to, destination, MetalCommandList.clipped(written, to.description, destination))
+        }
+    }
+
+    // A size in whole blocks, ending where the texture does: a level whose
+    // side is no multiple of a block ends in a part of one.
+    static fn clipped(_ size: Int3, _ description: TextureDescription, _ place: TextureRegion) -> Int3 {
+        let width = (description.width >> place.mipLevel).max(other: 1) - Int(place.origin.x)
+        let height = (description.height >> place.mipLevel).max(other: 1) - Int(place.origin.y)
+        return Int3(Int(size.x).min(other: width) as I32, Int(size.y).min(other: height) as I32, size.z)
+    }
+
+    // A buffer's bytes, in the interface's one layout (`TextureCopyLayout`),
+    // into a texture. Of a depth and stencil format, its depth.
+    fn copy(_ source: MTLBuffer, _ offset: Int, _ room: Int, to texture: MetalTexture, _ place: TextureRegion, _ size: Int3) {
+        let layout = texture.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
+        fits(layout, offset, room, texture)
+        unsafe {
+            blitEncoder().copyFromBuffer(source, sourceOffset: CUnsignedLong(offset), sourceBytesPerRow: CUnsignedLong(layout.rowPitch), sourceBytesPerImage: CUnsignedLong(layout.imagePitch), sourceSize: MetalCommandList.size(size),
+                toTexture: texture.handle, destinationSlice: CUnsignedLong(place.arrayLayer), destinationLevel: CUnsignedLong(place.mipLevel), destinationOrigin: MetalCommandList.origin(place.origin), options: MetalCommandList.aspect(texture))
+        }
+    }
+
+    fn copy(_ texture: MetalTexture, _ place: TextureRegion, _ size: Int3, to target: MTLBuffer, _ offset: Int, _ room: Int) {
+        let layout = texture.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
+        fits(layout, offset, room, texture)
+        unsafe {
+            blitEncoder().copyFromTexture(texture.handle, sourceSlice: CUnsignedLong(place.arrayLayer), sourceLevel: CUnsignedLong(place.mipLevel), sourceOrigin: MetalCommandList.origin(place.origin), sourceSize: MetalCommandList.size(size),
+                toBuffer: target, destinationOffset: CUnsignedLong(offset), destinationBytesPerRow: CUnsignedLong(layout.rowPitch), destinationBytesPerImage: CUnsignedLong(layout.imagePitch), options: MetalCommandList.aspect(texture))
+        }
+    }
+
+    // Traps on a copy past the buffer's end, whose last row may be as short
+    // as its texels.
+    fn fits(_ layout: TextureCopyLayout, _ offset: Int, _ room: Int, _ texture: MetalTexture) {
+        let last = layout.rowLength > 0 ? layout.byteCount - layout.rowPitch : 0
+        if offset < 0 || (room != .max && offset + last >= room) {
+            fatalError("'\(name)' copied \(layout.byteCount) bytes of '\(texture.description.name)' at offset \(offset) of a buffer of \(room) bytes.")
+        }
+    }
+
+    // Which aspect a copy is of: the depth, of a format with a stencil too.
+    static fn aspect(_ texture: MetalTexture) -> MTLBlitOption {
+        let format = texture.description.format
+        return format.hasDepth && format.hasStencil ? .MTLBlitOptionDepthFromDepthStencil : .MTLBlitOptionNone
+    }
+
+    static fn origin(_ value: Int3) -> MTLOrigin => MTLOrigin(x: CUnsignedLong(Int(value.x)), y: CUnsignedLong(Int(value.y)), z: CUnsignedLong(Int(value.z)))
+
+    static fn size(_ value: Int3) -> MTLSize => MTLSize(width: CUnsignedLong(Int(value.x)), height: CUnsignedLong(Int(value.y)), depth: CUnsignedLong(Int(value.z)))
+}

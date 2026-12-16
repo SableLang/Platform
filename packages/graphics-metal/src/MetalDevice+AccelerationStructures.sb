@@ -1,0 +1,128 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+
+extension MetalDevice {
+    /// How much memory a build of an input needs, as the driver says.
+    public fn accelerationStructureSizes(_ input: AccelerationStructureBuildInput) throws(GraphicsError) -> AccelerationStructureSizes {
+        try requireRayTracing("Acceleration-structure sizes were")
+        return try call { () throws(GraphicsError) in
+            let description = try describeBuild(input, instances: none, addressed: false)
+            unsafe {
+                let sizes = handle.accelerationStructureSizesWithDescriptor(description)
+                return AccelerationStructureSizes(structure: Int(sizes.accelerationStructureSize), scratch: Int(sizes.buildScratchBufferSize))
+            }
+        }
+    }
+
+    /// Makes an acceleration structure, in memory of its own.
+    public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
+        try requireRayTracing("Acceleration structure '\(description.name)' was")
+        if description.size <= 0 {
+            throw .Invalid("Acceleration structure '\(description.name)' asked for \(description.size) bytes; ask the device with accelerationStructureSizes.")
+        }
+
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                let made = refuses("newAccelerationStructureWithSize") ? none : handle.newAccelerationStructureWithSize(CUnsignedLong(description.size))
+                guard let structure = made else {
+                    throw .Refused("Metal would not make acceleration structure '\(description.name)' of \(description.size) bytes: the device is out of memory.")
+                }
+
+                name(structure.raw, description.name)
+                let record = MetalAccelerationStructure(handle: structure, resource: structure.gpuResourceID()._impl)
+                return state.withLock { (s: inout MetalDeviceState) in
+                    requireAlive(s)
+                    keepResident(&s, structure.raw)
+                    return AccelerationStructureHandle(s.structures.insert(record))
+                }
+            }
+        }
+    }
+
+    /// A structure's GPU resource id, for an instance of it in a top level.
+    public fn accelerationStructureAddress(_ structure: AccelerationStructureHandle) throws(GraphicsError) -> U64 {
+        try requireRayTracing("An acceleration-structure address was")
+        return (try resolve(structure)).resource
+    }
+
+    /// Destroys an acceleration structure, once no frame in flight can read
+    /// it.
+    public fn destroy(_ handle: AccelerationStructureHandle) {
+        if let structure = state.withLock({ $0.structures.remove(handle.slot(of: MetalAccelerationStructure.self)) }) {
+            retire([.Resource(structure.handle.raw)])
+        }
+    }
+
+    fn resolve(_ handle: AccelerationStructureHandle) throws(GraphicsError) -> MetalAccelerationStructure {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalAccelerationStructure.self)
+            if !s.structures.contains(slot) {
+                throw .Invalid("The acceleration structure does not exist, or has been destroyed.")
+            }
+
+            return s.structures[slot]
+        }
+    }
+
+    // The input as Metal's descriptor, in a pool. `addressed` for a build, and not for a size query,
+    // which reads no memory.
+    fn describeBuild(_ input: AccelerationStructureBuildInput, instances: TransientSlice?, addressed: Bool = true) throws(GraphicsError) -> MTLAccelerationStructureDescriptor {
+        unsafe {
+            if input.kind == .TopLevel {
+                let info = MTLInstanceAccelerationStructureDescriptor.descriptor()
+                info.setInstanceDescriptorType(.MTLAccelerationStructureInstanceDescriptorTypeIndirect)
+                info.setInstanceDescriptorStride(CUnsignedLong(MetalCommandList.instanceSize))
+                info.setInstanceCount(CUnsignedLong(input.instances.count.max(other: 0)))
+                if let converted = instances {
+                    info.setInstanceDescriptorBuffer(converted.buffer)
+                    info.setInstanceDescriptorBufferOffset(CUnsignedLong(converted.offset))
+                }
+
+                return info.asMTLAccelerationStructureDescriptor
+            }
+
+            let triangles = input.triangles
+            let geometry = MTLAccelerationStructureTriangleGeometryDescriptor.descriptor()
+            geometry.asMTLAccelerationStructureGeometryDescriptor.setOpaque(true)
+            geometry.setVertexFormat(MetalDevice.float3)
+            geometry.setVertexStride(CUnsignedLong(triangles.vertexStride))
+            geometry.setVertexBufferOffset(CUnsignedLong(triangles.vertexOffset))
+            geometry.setIndexType(.MTLIndexTypeUInt32)
+            geometry.setIndexBufferOffset(CUnsignedLong(triangles.indexOffset))
+            geometry.setTriangleCount(CUnsignedLong((triangles.indexCount / 3).max(other: 0)))
+            if addressed {
+                geometry.setVertexBuffer((try self.addressed(triangles.vertexBuffer, "vertex")).handle)
+                geometry.setIndexBuffer((try self.addressed(triangles.indexBuffer, "index")).handle)
+            }
+
+            let info = MTLPrimitiveAccelerationStructureDescriptor.descriptor()
+            let arena = CArena()
+            info.setGeometryDescriptors(NSArray.arrayWithObjects(arena.put(geometry.raw), count: 1).raw)
+            return info.asMTLAccelerationStructureDescriptor
+        }
+    }
+
+    // MTLAttributeFormatFloat3.
+    static var float3: CInt => 30
+
+    // A buffer a build reads or writes, which it may only where it was made
+    // to have an address, as on Vulkan.
+    fn addressed(_ buffer: BufferHandle, _ role: String) throws(GraphicsError) -> MetalBuffer {
+        let resolved = try resolve(buffer)
+        if !resolved.description.usage.contains(.ShaderDeviceAddress) {
+            throw .Invalid("The \(role) buffer '\(resolved.description.name)' was made without ShaderDeviceAddress, and a build reads it by its GPU address: the usage is declared when it is made, like every other.")
+        }
+
+        return resolved
+    }
+
+    fn requireRayTracing(_ what: String) throws(GraphicsError) {
+        if !features.hasRayTracing {
+            throw .Unsupported("\(what) asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+    }
+}

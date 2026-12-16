@@ -1,0 +1,251 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Native
+import Sable.Concurrency
+import Sable.Interop
+
+// The backend's own shaders, for what the interface has and Metal does not:
+// compiled the first time each is needed, and kept.
+final class BuiltInPipelines {
+    // How many items one group of a built-in compute shader takes.
+    static let groupSize: Int = 64
+
+    static var group: MTLSize => MTLSize(width: CUnsignedLong(groupSize), height: 1, depth: 1)
+
+    static fn groups(_ count: Int) -> MTLSize => MTLSize(width: CUnsignedLong((count + groupSize - 1) / groupSize), height: 1, depth: 1)
+
+    static let source: String = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        // Where from, where to and how many.
+        struct Copy { ulong source; ulong target; ulong size; };
+
+        kernel void copy_bytes(device const uchar* source [[buffer(0)]], device uchar* target [[buffer(1)]], constant Copy& copy [[buffer(2)]], uint id [[thread_position_in_grid]])
+        {
+            if (id < copy.size)
+                target[copy.target + id] = source[copy.source + id];
+        }
+
+        // A counted draw's arguments: the source's up to the count, then draws
+        // of nothing. The stride is in words.
+        struct Gather { uint stride; uint maximum; };
+
+        kernel void gather_draws(device const uint* source [[buffer(0)]], device const uint* count [[buffer(1)]], device uint* target [[buffer(2)]], constant Gather& gather [[buffer(3)]], uint id [[thread_position_in_grid]])
+        {
+            if (id >= gather.maximum)
+                return;
+
+            bool drawn = id < *count;
+            for (uint word = 0; word < 5; word++)
+                target[id * 5 + word] = drawn ? source[id * gather.stride + word] : 0;
+        }
+
+        // An instance as the interface has it, which is Vulkan's, to Metal's:
+        // the transform from rows to columns, and the two packed words apart.
+        // The flags are bit for bit the same.
+        kernel void convert_instances(device const uint* source [[buffer(0)]], device uint* target [[buffer(1)]], constant uint& count [[buffer(2)]], uint id [[thread_position_in_grid]])
+        {
+            if (id >= count)
+                return;
+
+            device const uint* from = source + id * 16;
+            device uint* to = target + id * 18;
+            for (uint column = 0; column < 4; column++)
+                for (uint row = 0; row < 3; row++)
+                    to[column * 3 + row] = from[row * 4 + column];
+
+            to[12] = from[13] >> 24;
+            to[13] = from[12] >> 24;
+            to[14] = from[13] & 0xFFFFFF;
+            to[15] = from[12] & 0xFFFFFF;
+            to[16] = from[14];
+            to[17] = from[15];
+        }
+        """
+
+    let frameworks: MetalFrameworks
+    let device: MTLDevice
+    let state: Mutex<BuiltInState> = Mutex(BuiltInState())
+
+    init(_ frameworks: MetalFrameworks, _ device: MTLDevice) {
+        self.frameworks = frameworks
+        self.device = device
+    }
+
+    // A compute shader of the backend's. In a pool.
+    fn compute(_ shader: BuiltInShader) -> MTLComputePipelineState {
+        return state.withLock { (s: inout BuiltInState) in
+            if let made = s.compute[shader] {
+                return made
+            }
+
+            let arena = CArena()
+            let failure = arena.put(NSError.null)
+            unsafe {
+                if s.library.isNull {
+                    s.library = compile(BuiltInPipelines.source)
+                }
+
+                let function = named(s.library, shader.name)
+                defer {
+                    frameworks.release(function.raw)
+                }
+
+                let info = MTLComputePipelineDescriptor(raw: frameworks.make(MTLComputePipelineDescriptor.objcClass))
+                defer {
+                    frameworks.release(info.raw)
+                }
+
+                info.setLabel(MetalFrameworks.text(shader.name))
+                info.setComputeFunction(function)
+                guard let made = device.newComputePipelineStateWithDescriptor(info, options: .MTLPipelineOptionNone, reflection: RawPtr<MTLComputePipelineReflection>.null, error: failure) else {
+                    fatalError("Metal would not make the backend's own '\(shader.name)': \(MetalFrameworks.reason(failure.load(), "it gave no reason"))")
+                }
+
+                s.compute[shader] = made
+                return made
+            }
+        }
+    }
+
+    // The pipeline that clears part of a pass's attachments. In a pool.
+    fn clear(_ key: ClearKey) -> ClearPipeline {
+        return state.withLock { (s: inout BuiltInState) in
+            if let made = s.clears[key] {
+                return made
+            }
+
+            let made = makeClear(key)
+            s.clears[key] = made
+            return made
+        }
+    }
+
+    fn makeClear(_ key: ClearKey) -> ClearPipeline {
+        let arena = CArena()
+        let failure = arena.put(NSError.null)
+        unsafe {
+            let library = compile(key.source)
+            let vertex = named(library, "clear_vertex")
+            let fragment = key.clearsColour ? named(library, "clear_fragment") : .null
+            let info = MTLRenderPipelineDescriptor(raw: frameworks.make(MTLRenderPipelineDescriptor.objcClass))
+            let depth = MTLDepthStencilDescriptor(raw: frameworks.make(MTLDepthStencilDescriptor.objcClass))
+            let stencil = MTLStencilDescriptor(raw: frameworks.make(MTLStencilDescriptor.objcClass))
+            defer {
+                for object in [library.raw, vertex.raw, fragment.raw, info.raw, depth.raw, stencil.raw] {
+                    frameworks.release(object)
+                }
+            }
+
+            info.setLabel(MetalFrameworks.text("clear part of a pass"))
+            info.setVertexFunction(vertex)
+            if !fragment.isNull {
+                info.setFragmentFunction(fragment)
+            }
+
+            info.setRasterSampleCount(CUnsignedLong(key.samples))
+            for index in 0..<key.colours.count {
+                let attachment = info.colorAttachments().objectAtIndexedSubscript(CUnsignedLong(index))
+                attachment.setPixelFormat(MetalFormats.toMetal(key.colours[index].format))
+                if !key.colours[index].clears {
+                    attachment.setWriteMask(.MTLColorWriteMaskNone)
+                }
+            }
+
+            if key.depthFormat.hasDepth {
+                info.setDepthAttachmentPixelFormat(MetalFormats.toMetal(key.depthFormat))
+            }
+
+            if key.depthFormat.hasStencil {
+                info.setStencilAttachmentPixelFormat(MetalFormats.toMetal(key.depthFormat))
+            }
+
+            guard let made = device.newRenderPipelineStateWithDescriptor(info, options: .MTLPipelineOptionNone, reflection: RawPtr<MTLRenderPipelineReflection>.null, error: failure) else {
+                fatalError("Metal would not make the backend's own clear: \(MetalFrameworks.reason(failure.load(), "it gave no reason"))")
+            }
+
+            depth.setDepthCompareFunction(.MTLCompareFunctionAlways)
+            depth.setDepthWriteEnabled(key.clearsDepth)
+            if key.clearsStencil {
+                stencil.setDepthStencilPassOperation(.MTLStencilOperationReplace)
+                depth.setFrontFaceStencil(stencil)
+                depth.setBackFaceStencil(stencil)
+            }
+
+            return ClearPipeline(state: made, depthStencil: device.newDepthStencilStateWithDescriptor(depth))
+        }
+    }
+
+    unsafe fn compile(_ source: String) -> MTLLibrary {
+        let arena = CArena()
+        let failure = arena.put(NSError.null)
+        let options = MTLCompileOptions(raw: frameworks.make(MTLCompileOptions.objcClass))
+        defer {
+            frameworks.release(options.raw)
+        }
+
+        unsafe {
+            options.setLanguageVersion(.MTLLanguageVersion3_2)
+            guard let library = device.newLibraryWithSource(MetalFrameworks.text(source), options: options, error: failure) else {
+                fatalError("The backend's own shaders do not compile: \(MetalFrameworks.reason(failure.load(), "Metal gave no reason"))")
+            }
+
+            return library
+        }
+    }
+
+    unsafe fn named(_ library: MTLLibrary, _ name: String) -> MTLFunction {
+        unsafe {
+            guard let function = library.newFunctionWithName(MetalFrameworks.text(name)) else {
+                fatalError("The backend's own shaders have no '\(name)'.")
+            }
+
+            return function
+        }
+    }
+
+    fn release() {
+        state.withLock { (s: inout BuiltInState) in
+            for (_, made) in s.compute {
+                frameworks.release(made.raw)
+            }
+
+            for (_, made) in s.clears {
+                frameworks.release(made.state.raw)
+                frameworks.release(made.depthStencil)
+            }
+
+            frameworks.release(s.library.raw)
+            s = BuiltInState()
+        }
+    }
+}
+
+// The backend's compute shaders.
+@derive(Equatable, Hashable)
+enum BuiltInShader {
+    CopyBytes
+    GatherDraws
+    ConvertInstances
+
+    var name: String => match self {
+        case .CopyBytes        => "copy_bytes"
+        case .GatherDraws      => "gather_draws"
+        case .ConvertInstances => "convert_instances"
+    }
+}
+
+// What has been made of them.
+struct BuiltInState {
+    var library: MTLLibrary = .null
+    var compute: [BuiltInShader: MTLComputePipelineState] = [:]
+    var clears: [ClearKey: ClearPipeline] = [:]
+}
+
+// A pipeline that clears part of a pass's attachments.
+struct ClearPipeline {
+    let state: MTLRenderPipelineState
+    let depthStencil: RawPtr<Opaque>
+}

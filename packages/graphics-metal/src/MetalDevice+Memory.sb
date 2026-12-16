@@ -1,0 +1,139 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Sable.Interop
+
+// The memory the backend itself uses: sets' descriptors, kept until the set
+// is destroyed, and transient memory, kept until a list's submission is done.
+extension MetalDevice {
+    // The smallest piece descriptors are kept in: 128 of them, as many as a
+    // set of single bindings declares with its padding, so that a shader's
+    // struct never runs past what it is bound to.
+    static var smallestArguments: Int => 1024
+
+    // The buffers small pieces are parts of.
+    static var argumentBufferSize: Int => 1 << 16
+
+    // Zeroed memory for a set's descriptors.
+    fn takeArguments(_ bytes: Int) throws(GraphicsError) -> ArgumentBlock {
+        var size = MetalDevice.smallestArguments
+        while size < bytes {
+            size *= 2
+        }
+
+        let whole = size > MetalDevice.argumentBufferSize / 4
+        let block = try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            if let found = MetalDevice.takeFree(&s, size) {
+                return found
+            }
+
+            let length = whole ? bytes : MetalDevice.argumentBufferSize
+            let buffer = try makeShared(length, "Descriptors")
+            keepResident(&s, buffer.raw)
+            unsafe {
+                let contents = buffer.contents().cast(to: U8.self)
+                let address = U64(buffer.gpuAddress())
+                if whole {
+                    return ArgumentBlock(buffer: buffer, offset: 0, size: length, contents: contents, address: address, whole: true)
+                }
+
+                s.argumentBuffers.append(buffer)
+                var offset = size
+                while offset < length {
+                    s.freeArguments[size, default: []].append(ArgumentBlock(buffer: buffer, offset: offset, size: size, contents: contents.advanced(by: offset), address: address + U64(offset), whole: false))
+                    offset += size
+                }
+
+                return ArgumentBlock(buffer: buffer, offset: 0, size: size, contents: contents, address: address, whole: false)
+            }
+        }
+
+        unsafe {
+            block.contents.initialize(repeating: 0, count: block.size)
+        }
+
+        return block
+    }
+
+    static fn takeFree(_ s: inout MetalDeviceState, _ size: Int) -> ArgumentBlock? {
+        guard var free = s.freeArguments[size] else {
+            return none
+        }
+
+        if free.isEmpty {
+            return none
+        }
+
+        let block = free.removeLast()
+        s.freeArguments[size] = free
+        return block
+    }
+
+    // Takes a set's memory back. The caller holds the lock.
+    fn returnArguments(_ s: inout MetalDeviceState, _ block: ArgumentBlock) {
+        if block.whole {
+            endResidency(&s, block.buffer.raw)
+            frameworks.release(block.buffer.raw)
+            return
+        }
+
+        s.freeArguments[block.size, default: []].append(block)
+    }
+
+    // Transient memory of at least so many bytes: a spare block, or a new
+    // one.
+    fn takeTransient(_ bytes: Int) -> TransientBlock {
+        if bytes <= TransientBlock.size {
+            let spare = state.withLock { (s: inout MetalDeviceState) in
+                return s.spareTransients.isEmpty ? none : s.spareTransients.removeLast()
+            }
+
+            if let block = spare {
+                return block
+            }
+        }
+
+        let length = bytes.max(other: TransientBlock.size)
+        return call { () in
+            do {
+                let buffer = try makeShared(length, "Transient")
+                state.withLock { (s: inout MetalDeviceState) in
+                    keepResident(&s, buffer.raw)
+                    s.transientCount += 1
+                }
+
+                unsafe {
+                    return TransientBlock(buffer: buffer, length: length, contents: buffer.contents().cast(to: U8.self))
+                }
+            } catch {
+                fatalError("Metal would not make \(length) bytes of transient memory: \(error.message)")
+            }
+        }
+    }
+
+    // Takes transient memory back; a block of more than the usual size is
+    // let go. The caller holds the lock.
+    fn returnTransient(_ s: inout MetalDeviceState, _ block: TransientBlock) {
+        if block.length == TransientBlock.size && !s.disposed {
+            s.spareTransients.append(block)
+            return
+        }
+
+        endResidency(&s, block.buffer.raw)
+        s.transientCount -= 1
+        frameworks.release(block.buffer.raw)
+    }
+
+    // A buffer of the backend's own, which the host writes and the GPU reads.
+    fn makeShared(_ length: Int, _ name: String) throws(GraphicsError) -> MTLBuffer {
+        unsafe {
+            guard let buffer = handle.newBufferWithLength(CUnsignedLong(length), options: .MTLResourceStorageModeShared) else {
+                throw .Refused("Metal would not make a buffer of \(length) bytes.")
+            }
+
+            MTLResource(raw: buffer.raw).setLabel(MetalFrameworks.text(name))
+            return buffer
+        }
+    }
+}

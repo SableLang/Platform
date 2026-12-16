@@ -1,0 +1,95 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Interop
+
+// Timestamps: Metal's sample buffers, and what is known of each query.
+//
+// Apple's GPUs read their clock only as an encoder begins and ends, so every
+// timestamp of one render pass written before its first draw is the pass's
+// start, and every other its end: one sample, which the queries share.
+// `samples` says which sample a query reads. A query is readable once the
+// submission that wrote it is done: `serials` has that submission's serial,
+// or zero where the query was reset and not written since. Both change as a
+// list is submitted, in the order it recorded them.
+final class MetalQueryPool {
+    // A sample buffer is at most 32 KiB: 4,096 timestamps of eight bytes.
+    static let perBuffer: Int = 4096
+
+    let count: Int
+    let buffers: MTLCounterSampleBuffer[>..]
+    let state: Mutex<MetalQueryState>
+
+    init(_ count: Int, _ buffers: MTLCounterSampleBuffer[>..]) {
+        self.count = count
+        self.buffers = buffers
+        state = Mutex(MetalQueryState(count))
+    }
+
+    fn buffer(of sample: Int) -> MTLCounterSampleBuffer => buffers[sample / MetalQueryPool.perBuffer]
+
+    fn index(of sample: Int) -> Int => sample % MetalQueryPool.perBuffer
+
+    // Makes what a list recorded so, its submission having the serial.
+    fn apply(_ change: MetalQueryChange, serial: U64) {
+        state.withLock { (s: inout MetalQueryState) in
+            for query in change.first..<(change.first + change.count) {
+                s.serials[query] = change.sample == none ? 0 : serial
+                s.samples[query] = change.sample ?? query
+            }
+        }
+    }
+
+    // The serial to wait for before the queries can be read; none where one
+    // of them was not written.
+    fn serial(of first: Int, _ count: Int) -> U64? {
+        return state.withLock { (s: inout MetalQueryState) in
+            var latest: U64 = 0
+            for query in first..<(first + count) {
+                if s.serials[query] == 0 {
+                    return none
+                }
+
+                latest = latest.max(other: s.serials[query])
+            }
+
+            return latest
+        }
+    }
+
+    // A query's timestamp, in a pool of the caller's.
+    fn value(_ query: Int) -> U64 {
+        let sample = state.withLock { $0.samples[query] }
+        unsafe {
+            guard let data = buffer(of: sample).resolveCounterRange(_NSRange(location: CUnsignedLong(index(of: sample)), length: 1)) else {
+                return 0
+            }
+
+            return data.length() < 8 ? 0 : data.bytes().cast(to: U64.self).load()
+        }
+    }
+}
+
+// What is known of each query.
+struct MetalQueryState {
+    var serials: U64[>..] = []
+    var samples: Int[>..] = []
+
+    init(_ count: Int) {
+        for query in 0..<count {
+            serials.append(0)
+            samples.append(query)
+        }
+    }
+}
+
+// What a list recorded of a pool's queries: that they were reset, or that
+// they read a sample.
+struct MetalQueryChange {
+    let pool: MetalQueryPool
+    let first: Int
+    let count: Int
+    let sample: Int?
+}

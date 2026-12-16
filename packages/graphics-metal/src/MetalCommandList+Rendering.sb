@@ -1,0 +1,502 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+import Sable.Math.Geometry
+
+// Render passes: recorded, then encoded as they end.
+extension MetalCommandList {
+    // A sample not to be taken (MTLCounterDontSample).
+    static var noSample: CUnsignedLong => .max
+
+    // How many sample buffers a pass can write.
+    static var sampleAttachments: Int => 4
+
+    public fn beginRenderPass(_ description: RenderPassDescription) {
+        refuseRecorded()
+        if pass != none {
+            fatalError("'\(description.name)' began while '\(name)' had a pass open. Passes do not nest.")
+        }
+
+        if !kind.canDraw {
+            fatalError("'\(description.name)' began on '\(name)', a \(kind) list, which cannot draw.")
+        }
+
+        if description.colourAttachments.isEmpty && description.depthStencil == none {
+            fatalError("Render pass '\(description.name)' has no attachments, so nothing could be rendered.")
+        }
+
+        var colours: PassAttachment[>..] = []
+        var first: MetalTextureView? = none
+        for attachment in description.colourAttachments {
+            let view = trapping { () throws(GraphicsError) in try device.resolve(attachment.view) }
+            first = first ?? view
+            colours.append(attached(view, attachment.store, attachment.resolveView))
+        }
+
+        var depth: PassAttachment? = none
+        if let target = description.depthStencil {
+            let view = trapping { () throws(GraphicsError) in try device.resolve(target.view) }
+            first = first ?? view
+            depth = attached(view, target.depthStore, target.resolveView)
+        }
+
+        let size = first!
+        pushDebugGroup(description.name)
+        let opened = RenderPassRecord(description, colours: colours, depthStencil: depth, width: size.width, height: size.height, samples: size.samples, area: MetalCommandList.area(description, width: size.width, height: size.height))
+        pass = opened
+        // An encoder knows nothing of the one before it, and what was bound
+        // before a pass holds in it, but for a pipeline.
+        graphics.forget()
+        graphics.pipelineUntold = pipeline != none && !pipeline!.isCompute
+        dirtyVertices = 0
+        for slot in 0..<vertices.count where vertices[slot] != none {
+            dirtyVertices = dirtyVertices | (1 << U32(slot))
+        }
+
+        opened.record(.BlendConstant(blendConstant))
+        opened.record(.StencilReference(stencilReference))
+        setViewport(Viewport(width: F32(size.width), height: F32(size.height)))
+        setScissor(ScissorRect(x: 0, y: 0, width: size.width, height: size.height))
+    }
+
+    fn attached(_ view: MetalTextureView, _ store: StoreAction, _ resolveView: TextureViewHandle) -> PassAttachment {
+        var target = MTLTexture.null
+        if store == .Resolve && resolveView.isValid {
+            target = (trapping { () throws(GraphicsError) in try device.resolve(resolveView) }).handle
+        }
+
+        return PassAttachment(texture: view.handle, format: view.format, resolve: target)
+    }
+
+    // The render area: the description's, clamped to the attachments, or
+    // all of them.
+    static fn area(_ description: RenderPassDescription, width: Int, height: Int) -> ScissorRect {
+        guard let area = description.renderArea else {
+            return ScissorRect(x: 0, y: 0, width: width, height: height)
+        }
+
+        let x = area.x.clamped(to: 0...width)
+        let y = area.y.clamped(to: 0...height)
+        return ScissorRect(x: x, y: y, width: area.width.clamped(to: 0...(width - x)), height: area.height.clamped(to: 0...(height - y)))
+    }
+
+    public fn endRenderPass() {
+        refuseRecorded()
+        guard let ended = pass else {
+            fatalError("'\(name)' ended a render pass it never began.")
+        }
+
+        device.call { () in
+            encode(ended)
+        }
+
+        pass = none
+        pipeline = none
+        graphics.forget()
+        popDebugGroup()
+    }
+
+    /// Where in the attachments the picture goes, its origin the top left. It
+    /// holds until the pass ends; a pass begins with all of its attachments.
+    public fn setViewport(_ viewport: Viewport) {
+        refuseRecorded()
+        pass?.record(.View(viewport))
+    }
+
+    /// The part of the attachments drawn into, clamped to the pass's area. It
+    /// holds until the pass ends; a pass begins with all of its attachments.
+    public fn setScissor(_ scissor: ScissorRect) {
+        refuseRecorded()
+        guard let open = pass else {
+            return
+        }
+
+        let area = open.area
+        let x0 = scissor.x.max(other: area.x)
+        let y0 = scissor.y.max(other: area.y)
+        let x1 = (scissor.x + scissor.width).min(other: area.x + area.width)
+        let y1 = (scissor.y + scissor.height).min(other: area.y + area.height)
+        // Metal has no empty scissor: the draws in one are left out.
+        open.scissorIsEmpty = x1 <= x0 || y1 <= y0
+        if !open.scissorIsEmpty {
+            open.record(.Scissor(ScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)))
+        }
+    }
+
+    public fn draw(vertexCount: Int, instanceCount: Int, firstVertex: Int, firstInstance: Int) {
+        let open = requireDraw("draw")
+        if vertexCount <= 0 || instanceCount <= 0 || open.scissorIsEmpty {
+            return
+        }
+
+        flush(open)
+        open.record(.Draw(vertexCount, instanceCount, firstVertex, firstInstance))
+    }
+
+    public fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
+        let open = requireDraw("drawIndexed")
+        let indices = requireIndices("drawIndexed")
+        if indexCount <= 0 || instanceCount <= 0 || open.scissorIsEmpty {
+            return
+        }
+
+        flush(open)
+        open.record(.DrawIndexed(IndexedDraw(indices: indices, indexCount: indexCount, instanceCount: instanceCount, firstIndex: firstIndex, vertexOffset: vertexOffset, firstInstance: firstInstance)))
+    }
+
+    public fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
+        let open = requireDraw("drawIndexedIndirect")
+        let indices = requireIndices("drawIndexedIndirect")
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
+        if drawCount <= 0 || open.scissorIsEmpty {
+            return
+        }
+
+        flush(open)
+        open.record(.DrawIndirect(IndirectDraw(indices: indices, arguments: resolved.handle, offset: offset, drawCount: drawCount, stride: stride)))
+    }
+
+    /// Draws as many of the arguments as the count says, at most
+    /// `maxDrawCount`. Metal's render encoder reads no count: the arguments
+    /// are worked out before the pass, by a compute shader of the backend's,
+    /// as a draw each, of nothing past the count.
+    public fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
+        let open = requireDraw("drawIndexedIndirectCount")
+        let indices = requireIndices("drawIndexedIndirectCount")
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
+        let counted = trapping { () throws(GraphicsError) in try device.resolve(count) }
+        if maxDrawCount <= 0 || open.scissorIsEmpty {
+            return
+        }
+
+        flush(open)
+        let target = takeTransient(maxDrawCount * MetalCommandList.drawSize)
+        open.gathered.append(GatheredDraws(source: resolved.handle, offset: offset, count: counted.handle, countOffset: countOffset, stride: stride, maximum: maxDrawCount, target: target))
+        open.record(.DrawIndirect(IndirectDraw(indices: indices, arguments: target.buffer, offset: target.offset, drawCount: maxDrawCount, stride: MetalCommandList.drawSize)))
+    }
+
+    // The bytes of one indexed draw's arguments, in Metal as in Vulkan.
+    static var drawSize: Int => 20
+
+    fn requireDraw(_ call: String) -> RenderPassRecord {
+        refuseRecorded()
+        guard let open = pass else {
+            fatalError("\(call) on '\(name)' outside a render pass.")
+        }
+
+        let bound = requirePipeline(call)
+        if bound.isCompute {
+            fatalError("\(call) on '\(name)' with '\(bound.name)' bound, a compute pipeline.")
+        }
+
+        open.hasDrawn = true
+        return open
+    }
+
+    fn requireIndices(_ call: String) -> BoundIndices {
+        guard let indices = indices else {
+            fatalError("\(call) on '\(name)' with no index buffer bound.")
+        }
+
+        return indices
+    }
+
+    // Records what a draw needs that changed since the last.
+    fn flush(_ open: RenderPassRecord) {
+        let bound = pipeline!
+        if graphics.pipelineUntold {
+            graphics.pipelineUntold = false
+            open.record(.Pipeline(bound))
+        }
+
+        for isFragment in [false, true] {
+            let stage = isFragment ? 1 : 0
+            let used = isFragment ? bound.used.1 : bound.used.0
+            for (slot, arguments) in graphics.take(stage, used) {
+                open.record(.Arguments(isFragment, slot, arguments))
+            }
+
+            if graphics.takeConstants(stage, used) {
+                let length = bound.layout.pushConstantLength
+                let start = open.constants.count
+                for i in 0..<length {
+                    open.constants.append(i < constants.count ? constants[i] : 0)
+                }
+
+                open.record(.Constants(isFragment, start, length))
+            }
+        }
+
+        if dirtyVertices != 0 {
+            for slot in 0..<vertices.count where (dirtyVertices & (1 << U32(slot))) != 0 && (bound.used.0 & (1 << U32(MetalBindings.vertexBufferIndex(slot)))) != 0 {
+                let (buffer, offset) = vertices[slot]!
+                open.record(.Vertices(slot, buffer, offset))
+                dirtyVertices = dirtyVertices & ~(1 << U32(slot))
+            }
+        }
+    }
+
+    // Encodes the pass, in a pool: first, in a compute encoder of their own,
+    // its counted draws' arguments.
+    fn encode(_ ended: RenderPassRecord) {
+        endEncoder()
+        if !ended.gathered.isEmpty {
+            gather(ended.gathered)
+        }
+
+        unsafe {
+            guard let target = buffer.renderCommandEncoderWithDescriptor(describe(ended)) else {
+                fatalError("Metal would not make an encoder for render pass '\(ended.name)'.")
+            }
+
+            target.asMTLCommandEncoder.setLabel(MetalFrameworks.text(ended.name.isEmpty ? MetalCommandList.unnamedGroup : ended.name))
+            for fence in waits {
+                target.waitForFence(fence, beforeStages: .MTLRenderStageVertex)
+            }
+
+            if ended.isPartial {
+                clearPart(ended, target)
+            }
+
+            replay(ended, target)
+            while ended.groups > 0 {
+                target.asMTLCommandEncoder.popDebugGroup()
+                ended.groups -= 1
+            }
+
+            target.updateFence(updates, afterStages: .MTLRenderStageFragment)
+            target.asMTLCommandEncoder.endEncoding()
+        }
+
+        encodersInEpoch += 1
+    }
+
+    // The pass as Metal has it. A pass over part of its attachments keeps the
+    // rest of them: they are loaded and stored whole, and the part is cleared
+    // by drawing over it.
+    unsafe fn describe(_ ended: RenderPassRecord) -> MTLRenderPassDescriptor {
+        unsafe {
+            let info = MTLRenderPassDescriptor.renderPassDescriptor()
+            let partial = ended.isPartial
+            for index in 0..<ended.colours.count {
+                let given = ended.description.colourAttachments[index]
+                let target = ended.colours[index]
+                let attachment = info.colorAttachments().objectAtIndexedSubscript(CUnsignedLong(index))
+                attach(attachment.asMTLRenderPassAttachmentDescriptor, target, given.load, given.store, partial: partial)
+                let clear = given.clearColour
+                attachment.setClearColor(MTLClearColor(red: CDouble(clear.x), green: CDouble(clear.y), blue: CDouble(clear.z), alpha: CDouble(clear.w)))
+            }
+
+            if let given = ended.description.depthStencil {
+                let target = ended.depthStencil!
+                if target.format.hasDepth {
+                    let attachment = info.depthAttachment()
+                    attach(attachment.asMTLRenderPassAttachmentDescriptor, target, given.depthLoad, given.isReadOnly && given.depthStore == .DontCare ? .Store : given.depthStore, partial: partial)
+                    attachment.setClearDepth(CDouble(given.clearDepth))
+                    if !target.resolve.isNull {
+                        attachment.setDepthResolveFilter(MetalEnums.toMetal(device.features.clampDepthResolveMode(given.resolveMode)))
+                    }
+                }
+
+                if target.format.hasStencil {
+                    let attachment = info.stencilAttachment()
+                    let alone = PassAttachment(texture: target.texture, format: target.format, resolve: .null)
+                    attach(attachment.asMTLRenderPassAttachmentDescriptor, alone, given.stencilLoad, given.isReadOnly && given.stencilStore == .DontCare ? .Store : given.stencilStore, partial: partial)
+                    attachment.setClearStencil(U32(given.clearStencil))
+                }
+            }
+
+            sample(ended, info)
+            return info
+        }
+    }
+
+    unsafe fn attach(_ attachment: MTLRenderPassAttachmentDescriptor, _ target: PassAttachment, _ load: LoadAction, _ store: StoreAction, partial: Bool) {
+        unsafe {
+            attachment.setTexture(target.texture)
+            attachment.setLoadAction(partial ? .MTLLoadActionLoad : MetalEnums.toMetal(load))
+            if !target.resolve.isNull {
+                attachment.setResolveTexture(target.resolve)
+            }
+
+            attachment.setStoreAction(MetalEnums.toMetal(partial && store == .DontCare ? .Store : store, resolves: !target.resolve.isNull))
+        }
+    }
+
+    // The samples of the GPU's clock the pass takes.
+    unsafe fn sample(_ ended: RenderPassRecord, _ info: MTLRenderPassDescriptor) {
+        unsafe {
+            var index = 0
+            for isEnd in [false, true] {
+                for taken in isEnd ? ended.ends : ended.starts {
+                    let attachment = info.sampleBufferAttachments().objectAtIndexedSubscript(CUnsignedLong(index))
+                    let sample = CUnsignedLong(taken.pool.index(of: taken.sample))
+                    attachment.setSampleBuffer(taken.pool.buffer(of: taken.sample))
+                    attachment.setStartOfVertexSampleIndex(isEnd ? MetalCommandList.noSample : sample)
+                    attachment.setEndOfVertexSampleIndex(MetalCommandList.noSample)
+                    attachment.setStartOfFragmentSampleIndex(MetalCommandList.noSample)
+                    attachment.setEndOfFragmentSampleIndex(isEnd ? sample : MetalCommandList.noSample)
+                    index += 1
+                }
+            }
+        }
+    }
+
+    // Clears the part of the attachments the pass is over, by drawing.
+    unsafe fn clearPart(_ ended: RenderPassRecord, _ target: MTLRenderCommandEncoder) {
+        let area = ended.area
+        if area.width == 0 || area.height == 0 {
+            return
+        }
+
+        var key = ClearKey(samples: ended.samples)
+        var colours: F32[>..] = []
+        for index in 0..<ended.colours.count {
+            let given = ended.description.colourAttachments[index]
+            key.add(ended.colours[index].format, clears: given.load == .Clear)
+            for value in [given.clearColour.x, given.clearColour.y, given.clearColour.z, given.clearColour.w] {
+                colours.append(value)
+            }
+        }
+
+        var depth: F32 = 0
+        var stencil: U32 = 0
+        if let given = ended.description.depthStencil {
+            key.depthFormat = ended.depthStencil!.format
+            key.clearsDepth = given.depthLoad == .Clear && key.depthFormat.hasDepth && !given.isReadOnly
+            key.clearsStencil = given.stencilLoad == .Clear && key.depthFormat.hasStencil && !given.isReadOnly
+            depth = given.clearDepth
+            stencil = U32(given.clearStencil)
+        }
+
+        if !key.clearsAnything {
+            return
+        }
+
+        colours.append(depth)
+        while colours.count % 4 != 0 {
+            colours.append(0)
+        }
+
+        let arena = CArena()
+        let pipeline = device.builtIns.clear(key)
+        unsafe {
+            target.setRenderPipelineState(pipeline.state)
+            target.setDepthStencilState(pipeline.depthStencil)
+            target.setStencilFrontReferenceValue(stencil, backReferenceValue: stencil)
+            target.setCullMode(.MTLCullModeNone)
+            target.setScissorRect(MTLScissorRect(x: CUnsignedLong(area.x), y: CUnsignedLong(area.y), width: CUnsignedLong(area.width), height: CUnsignedLong(area.height)))
+            target.setVertexBytes(arena.array(colours).cast(to: Opaque.self), length: CUnsignedLong(colours.count * 4), atIndex: 0)
+            target.setFragmentBytes(arena.array(colours).cast(to: Opaque.self), length: CUnsignedLong(colours.count * 4), atIndex: 0)
+            target.drawPrimitives(.MTLPrimitiveTypeTriangle, vertexStart: 0, vertexCount: 3, instanceCount: 1, baseInstance: 0)
+        }
+    }
+
+    unsafe fn replay(_ ended: RenderPassRecord, _ target: MTLRenderCommandEncoder) {
+        let arena = CArena()
+        unsafe {
+            let bytes = arena.array(ended.constants)
+            let encoder = target.asMTLCommandEncoder
+            var primitive = MTLPrimitiveType.MTLPrimitiveTypeTriangle
+            for command in ended.commands {
+                match command {
+                    case .Pipeline(let pipeline) => {
+                        primitive = pipeline.primitive
+                        target.setRenderPipelineState(pipeline.render)
+                        target.setDepthStencilState(pipeline.depthStencil)
+                        let rasterizer = pipeline.rasterizer
+                        target.setCullMode(MetalEnums.toMetal(rasterizer.cull))
+                        target.setFrontFacingWinding(MetalEnums.toMetal(rasterizer.frontFace))
+                        target.setTriangleFillMode(MetalEnums.toMetal(rasterizer.fill))
+                        target.setDepthClipMode(rasterizer.depthClamp ? .MTLDepthClipModeClamp : .MTLDepthClipModeClip)
+                        target.setDepthBias(rasterizer.depthBias, slopeScale: rasterizer.depthBiasSlope, clamp: 0)
+                    }
+                    case .Arguments(let isFragment, let slot, let arguments) => {
+                        if isFragment {
+                            target.setFragmentBuffer(arguments.buffer, offset: CUnsignedLong(arguments.offset), atIndex: CUnsignedLong(slot))
+                        } else {
+                            target.setVertexBuffer(arguments.buffer, offset: CUnsignedLong(arguments.offset), atIndex: CUnsignedLong(slot))
+                        }
+
+                        if !device.usesResidencySets {
+                            useHeld(arguments.descriptors, target)
+                        }
+                    }
+                    case .Constants(let isFragment, let start, let length) => {
+                        let from = bytes.advanced(by: start).cast(to: Opaque.self)
+                        if isFragment {
+                            target.setFragmentBytes(from, length: CUnsignedLong(length), atIndex: CUnsignedLong(MetalBindings.pushConstants))
+                        } else {
+                            target.setVertexBytes(from, length: CUnsignedLong(length), atIndex: CUnsignedLong(MetalBindings.pushConstants))
+                        }
+                    }
+                    case .Vertices(let slot, let buffer, let offset)                   => target.setVertexBuffer(buffer, offset: CUnsignedLong(offset), atIndex: CUnsignedLong(MetalBindings.vertexBufferIndex(slot)))
+                    case .View(let view)                                               => target.setViewport(MTLViewport(originX: CDouble(view.x), originY: CDouble(view.y), width: CDouble(view.width), height: CDouble(view.height), znear: CDouble(view.minDepth), zfar: CDouble(view.maxDepth)))
+                    case .Scissor(let rect)                                            => target.setScissorRect(MTLScissorRect(x: CUnsignedLong(rect.x), y: CUnsignedLong(rect.y), width: CUnsignedLong(rect.width), height: CUnsignedLong(rect.height)))
+                    case .BlendConstant(let colour)                                    => target.setBlendColorRed(colour.x, green: colour.y, blue: colour.z, alpha: colour.w)
+                    case .StencilReference(let reference)                              => target.setStencilFrontReferenceValue(reference, backReferenceValue: reference)
+                    case .Draw(let count, let instances, let first, let firstInstance) => target.drawPrimitives(primitive, vertexStart: CUnsignedLong(first), vertexCount: CUnsignedLong(count), instanceCount: CUnsignedLong(instances), baseInstance: CUnsignedLong(firstInstance))
+                    case .DrawIndexed(let draw) => {
+                        let offset = draw.indices.offset + draw.firstIndex * MetalEnums.indexSize(draw.indices.format)
+                        target.drawIndexedPrimitives(primitive, indexCount: CUnsignedLong(draw.indexCount), indexType: MetalEnums.toMetal(draw.indices.format), indexBuffer: draw.indices.buffer, indexBufferOffset: CUnsignedLong(offset),
+                            instanceCount: CUnsignedLong(draw.instanceCount), baseVertex: CLong(draw.vertexOffset), baseInstance: CUnsignedLong(draw.firstInstance))
+                    }
+                    case .DrawIndirect(let draw) => {
+                        for i in 0..<draw.drawCount {
+                            target.drawIndexedPrimitives(primitive, indexType: MetalEnums.toMetal(draw.indices.format), indexBuffer: draw.indices.buffer, indexBufferOffset: CUnsignedLong(draw.indices.offset),
+                                indirectBuffer: draw.arguments, indirectBufferOffset: CUnsignedLong(draw.offset + i * draw.stride))
+                        }
+                    }
+                    case .Group(let title)  => encoder.pushDebugGroup(MetalFrameworks.text(title))
+                    case .Ungroup           => encoder.popDebugGroup()
+                    case .Marker(let title) => encoder.insertDebugSignpost(MetalFrameworks.text(title))
+                }
+            }
+        }
+    }
+
+    unsafe fn useHeld(_ descriptors: MetalDescriptorSet, _ target: MTLRenderCommandEncoder) {
+        var reads: MTLResource[>..] = []
+        var writes: MTLResource[>..] = []
+        heldResources(descriptors, &reads, &writes)
+        let arena = CArena()
+        let stages = MTLRenderStages(rawValue: MTLRenderStages.MTLRenderStageVertex.rawValue | MTLRenderStages.MTLRenderStageFragment.rawValue)
+        unsafe {
+            if !reads.isEmpty {
+                target.useResources(arena.array(reads), count: CUnsignedLong(reads.count), usage: .MTLResourceUsageRead, stages: stages)
+            }
+
+            if !writes.isEmpty {
+                target.useResources(arena.array(writes), count: CUnsignedLong(writes.count), usage: MetalCommandList.readWrite, stages: stages)
+            }
+        }
+    }
+
+    static var readWrite: MTLResourceUsage => MTLResourceUsage(rawValue: MTLResourceUsage.MTLResourceUsageRead.rawValue | MTLResourceUsage.MTLResourceUsageWrite.rawValue)
+
+    // A timestamp in a pass: taken as it begins where nothing was drawn, and
+    // as it ends otherwise, as the GPU reads its clock nowhere else. Every one
+    // of a kind reads one sample.
+    fn sampleInPass(_ open: RenderPassRecord, _ pool: MetalQueryPool, _ index: Int) {
+        for taken in open.hasDrawn ? open.ends : open.starts where taken.pool === pool {
+            queryChanges.append(MetalQueryChange(pool: pool, first: index, count: 1, sample: taken.sample))
+            return
+        }
+
+        if open.starts.count + open.ends.count == MetalCommandList.sampleAttachments {
+            fatalError("Render pass '\(open.name)' wrote timestamps of more than \(MetalCommandList.sampleAttachments) pools, which is all a Metal pass can.")
+        }
+
+        let taken = PassSample(pool: pool, sample: index)
+        if open.hasDrawn {
+            open.ends.append(taken)
+        } else {
+            open.starts.append(taken)
+        }
+
+        queryChanges.append(MetalQueryChange(pool: pool, first: index, count: 1, sample: index))
+    }
+}

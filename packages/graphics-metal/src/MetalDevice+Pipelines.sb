@@ -1,0 +1,400 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+
+extension MetalDevice {
+    /// Makes a shader of Metal Shading Language source, compiled here as MSL
+    /// 3.2, or of a compiled Metal library, known by its magic
+    /// (`ShaderBytecode.isMetalLibrary`). The library holds one function of
+    /// the stage, of any name, and bindings are where `MetalBindings` has
+    /// them.
+    public fn createShader(_ stage: ShaderStage, _ bytecode: U8[:], name: String) throws(GraphicsError) -> ShaderHandle {
+        if bytecode.isEmpty {
+            throw .Invalid("The shader '\(name)' is 0 bytes.")
+        }
+
+        if ShaderBytecode.isSpirV(bytecode) {
+            throw .Unsupported("The shader '\(name)' is SPIR-V, and this device takes Metal Shading Language: pick by GraphicsDeviceFeatures.shaderDialects.")
+        }
+
+        let wanted: MTLFunctionType = match stage {
+            case .Vertex   => .MTLFunctionTypeVertex
+            case .Fragment => .MTLFunctionTypeFragment
+            case .Compute  => .MTLFunctionTypeKernel
+            case _         => throw .Unsupported("The shader '\(name)' is of stage \(stage). Metal has vertex, fragment and compute shaders here.")
+        }
+
+        return try call { () throws(GraphicsError) in
+            let library = try compile(bytecode, name)
+            defer {
+                frameworks.release(library.raw)
+            }
+
+            unsafe {
+                var found = MTLFunction.null
+                var count = 0
+                let names = NSArray(raw: library.functionNames())
+                for i in 0..<Int(names.count()) {
+                    guard let function = library.newFunctionWithName(NSString(raw: names.objectAtIndex(CUnsignedLong(i)))) else {
+                        continue
+                    }
+
+                    if function.functionType() == wanted {
+                        count += 1
+                        if found.isNull {
+                            found = function
+                            continue
+                        }
+                    }
+
+                    frameworks.release(function.raw)
+                }
+
+                if count != 1 {
+                    frameworks.release(found.raw)
+                    throw .Invalid("The shader '\(name)' has \(count) function(s) of its stage, \(stage), among \(names.count()); a shader here is the one function of its stage in its library, whatever its name.")
+                }
+
+                found.setLabel(MetalFrameworks.text(name))
+                let record = MetalShader(function: found, stage: stage, name: name)
+                return state.withLock { ShaderHandle($0.shaders.insert(record)) }
+            }
+        }
+    }
+
+    // The bytecode as a library: opened, or compiled. In a pool; owned.
+    fn compile(_ bytecode: U8[:], _ name: String) throws(GraphicsError) -> MTLLibrary {
+        let arena = CArena()
+        let failure = arena.put(NSError.null)
+        unsafe {
+            if ShaderBytecode.isMetalLibrary(bytecode) {
+                // Copied by libdispatch, which a null destructor asks for.
+                let wrap: ((RawPtr<Opaque>, CSize, RawPtr<Opaque>, RawPtr<Opaque>) -> RawPtr<Opaque>)? = DynamicLibrary.program.symbol("dispatch_data_create")
+                let data = wrap == none ? RawPtr<Opaque>.null : wrap!(arena.array(bytecode).cast(to: Opaque.self), CSize(bytecode.count), RawPtr<Opaque>.null, RawPtr<Opaque>.null)
+                defer {
+                    frameworks.release(data)
+                }
+
+                guard let library = handle.newLibraryWithData(data, error: failure) else {
+                    throw .Invalid("The Metal library '\(name)' would not open: \(MetalFrameworks.reason(failure.load(), "Metal gave no reason")).")
+                }
+
+                return library
+            }
+
+            var text: U8[>..] = []
+            text.append(contentsOf: bytecode)
+            text.append(0)
+            guard let source = NSString.stringWithUTF8String(arena.array(text).cast(to: CChar.self)) else {
+                throw .Invalid("The shader '\(name)' is neither a Metal library nor source in UTF-8.")
+            }
+
+            let options = MTLCompileOptions(raw: frameworks.make(MTLCompileOptions.objcClass))
+            defer {
+                frameworks.release(options.raw)
+            }
+
+            options.setLanguageVersion(.MTLLanguageVersion3_2)
+            options.setMathMode(fastMath ? .MTLMathModeFast : .MTLMathModeSafe)
+            guard let library = handle.newLibraryWithSource(source, options: options, error: failure) else {
+                throw .Invalid("The shader '\(name)' does not compile: \(MetalFrameworks.reason(failure.load(), "Metal gave no reason"))")
+            }
+
+            return library
+        }
+    }
+
+    /// Makes a graphics pipeline, its shaders held to its layout.
+    public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        let layout = try resolve(description.layout)
+        let vertex = try shader(description.vertex, .Vertex, description.name)
+        var fragment: MetalShader? = none
+        if description.fragment.isValid {
+            fragment = try shader(description.fragment, .Fragment, description.name)
+        }
+
+        if description.vertexBuffers.count > features.maxVertexBuffers {
+            throw .Invalid("Pipeline '\(description.name)' has \(description.vertexBuffers.count) vertex buffers, past this device's limit of \(features.maxVertexBuffers).")
+        }
+
+        if description.colourTargets.count > features.maxColourAttachments {
+            throw .Invalid("Pipeline '\(description.name)' has \(description.colourTargets.count) colour targets, past this device's limit of \(features.maxColourAttachments).")
+        }
+
+        if !capabilities.sampleCounts.contains(description.sampleCount) {
+            throw .Unsupported("Pipeline '\(description.name)' draws \(description.sampleCount) samples, which this GPU has no textures of.")
+        }
+
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                let info = MTLRenderPipelineDescriptor(raw: frameworks.make(MTLRenderPipelineDescriptor.objcClass))
+                defer {
+                    frameworks.release(info.raw)
+                }
+
+                info.setLabel(MetalFrameworks.text(description.name))
+                info.setVertexFunction(vertex.function)
+                if let shader = fragment {
+                    info.setFragmentFunction(shader.function)
+                }
+
+                info.setVertexDescriptor(vertexInput(description))
+                info.setInputPrimitiveTopology(MetalEnums.topologyClass(description.topology))
+                info.setRasterSampleCount(CUnsignedLong(description.sampleCount))
+                info.setRasterizationEnabled(true)
+                for index in 0..<description.colourTargets.count {
+                    let target = description.colourTargets[index]
+                    let blend = target.blend
+                    let attachment = info.colorAttachments().objectAtIndexedSubscript(CUnsignedLong(index))
+                    attachment.setPixelFormat(MetalFormats.toMetal(target.format))
+                    attachment.setWriteMask(MetalEnums.toMetal(blend.writeMask))
+                    attachment.setBlendingEnabled(blend.enabled)
+                    attachment.setSourceRGBBlendFactor(MetalEnums.toMetal(blend.sourceColour))
+                    attachment.setDestinationRGBBlendFactor(MetalEnums.toMetal(blend.destinationColour))
+                    attachment.setRgbBlendOperation(MetalEnums.toMetal(blend.colourOperation))
+                    attachment.setSourceAlphaBlendFactor(MetalDevice.alpha(blend.sourceAlpha))
+                    attachment.setDestinationAlphaBlendFactor(MetalDevice.alpha(blend.destinationAlpha))
+                    attachment.setAlphaBlendOperation(MetalEnums.toMetal(blend.alphaOperation))
+                }
+
+                if description.depthFormat.hasDepth {
+                    info.setDepthAttachmentPixelFormat(MetalFormats.toMetal(description.depthFormat))
+                }
+
+                if description.depthFormat.hasStencil {
+                    info.setStencilAttachmentPixelFormat(MetalFormats.toMetal(description.depthFormat))
+                }
+
+                if !archive.isNull {
+                    info.setBinaryArchives(archives())
+                }
+
+                let arena = CArena()
+                let failure = arena.put(NSError.null)
+                let reflection = arena.put(MTLRenderPipelineReflection.null)
+                guard let made = handle.newRenderPipelineStateWithDescriptor(info, options: MetalDevice.reflects, reflection: reflection, error: failure) else {
+                    throw .Invalid("Metal would not make pipeline '\(description.name)': \(MetalFrameworks.reason(failure.load(), "it gave no reason"))")
+                }
+
+                let seen = reflection.load()
+                var reason = ShaderInterface.refusal(seen.vertexBindings(), layout, vertexBuffers: description.vertexBuffers.count, shader: vertex.name)
+                if reason == none && fragment != none {
+                    reason = ShaderInterface.refusal(seen.fragmentBindings(), layout, vertexBuffers: 0, shader: fragment!.name)
+                }
+
+                if let why = reason {
+                    frameworks.release(made.raw)
+                    throw .Invalid("Pipeline '\(description.name)': \(why).")
+                }
+
+                if !archive.isNull {
+                    _ = archive.addRenderPipelineFunctionsWithDescriptor(info, error: failure)
+                }
+
+                let record = MetalPipeline(description.name, layout, render: made, depthStencil: depthStencil(description),
+                    used: (ShaderInterface.used(seen.vertexBindings()), fragment == none ? 0 : ShaderInterface.used(seen.fragmentBindings())), description)
+                return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
+            }
+        }
+    }
+
+    // The bindings and the types in them, of a pipeline as it is made.
+    static var reflects: MTLPipelineOption => MTLPipelineOption(rawValue: MTLPipelineOption.MTLPipelineOptionBindingInfo.rawValue | MTLPipelineOption.MTLPipelineOptionBufferTypeInfo.rawValue)
+
+    // A blend factor of alpha: the constant's alpha is a factor of its own
+    // in Metal, where Vulkan takes it from CONSTANT_COLOR.
+    static fn alpha(_ factor: BlendFactor) -> MTLBlendFactor {
+        return match factor {
+            case .Constant         => .MTLBlendFactorBlendAlpha
+            case .OneMinusConstant => .MTLBlendFactorOneMinusBlendAlpha
+            case _                 => MetalEnums.toMetal(factor)
+        }
+    }
+
+    unsafe fn vertexInput(_ description: GraphicsPipelineDescription) -> MTLVertexDescriptor {
+        unsafe {
+            let input = MTLVertexDescriptor.vertexDescriptor()
+            for slot in 0..<description.vertexBuffers.count {
+                let buffer = description.vertexBuffers[slot]
+                let index = CUnsignedLong(MetalBindings.vertexBufferIndex(slot))
+                if buffer.attributes.isEmpty {
+                    continue
+                }
+
+                let layout = input.layouts().objectAtIndexedSubscript(index)
+                if buffer.stride == 0 {
+                    // One value for every vertex. Metal has that as a step of
+                    // its own, and wants the stride to hold the attributes.
+                    var end = 0
+                    for element in buffer.attributes {
+                        end = end.max(other: element.offset + 16)
+                    }
+
+                    layout.setStride(CUnsignedLong(end))
+                    layout.setStepFunction(.MTLVertexStepFunctionConstant)
+                    layout.setStepRate(0)
+                } else {
+                    layout.setStride(CUnsignedLong(buffer.stride))
+                    layout.setStepFunction(MetalEnums.toMetal(buffer.stepMode))
+                }
+
+                for element in buffer.attributes {
+                    let attribute = input.attributes().objectAtIndexedSubscript(CUnsignedLong(element.location))
+                    attribute.setFormat(MetalEnums.toMetal(element.format))
+                    attribute.setOffset(CUnsignedLong(element.offset))
+                    attribute.setBufferIndex(index)
+                }
+            }
+
+            return input
+        }
+    }
+
+    // The depth and stencil state, owned: no test and no write where the
+    // pipeline has no depth format, or asks for no test, which turns writing
+    // off too, as on Vulkan.
+    unsafe fn depthStencil(_ description: GraphicsPipelineDescription) -> RawPtr<Opaque> {
+        unsafe {
+            let info = MTLDepthStencilDescriptor(raw: frameworks.make(MTLDepthStencilDescriptor.objcClass))
+            defer {
+                frameworks.release(info.raw)
+            }
+
+            let state = description.depthStencil
+            let tests = state.depthTest && description.depthFormat.hasDepth
+            info.setDepthCompareFunction(tests ? MetalEnums.toMetal(state.depthCompare) : .MTLCompareFunctionAlways)
+            info.setDepthWriteEnabled(tests && state.depthWrite)
+            if state.stencilTest && description.depthFormat.hasStencil {
+                let front = stencil(state.front, state)
+                let back = stencil(state.back, state)
+                info.setFrontFaceStencil(front)
+                info.setBackFaceStencil(back)
+                frameworks.release(front.raw)
+                frameworks.release(back.raw)
+            }
+
+            info.setLabel(MetalFrameworks.text(description.name))
+            return handle.newDepthStencilStateWithDescriptor(info)
+        }
+    }
+
+    unsafe fn stencil(_ face: StencilFaceState, _ state: DepthStencilState) -> MTLStencilDescriptor {
+        unsafe {
+            let info = MTLStencilDescriptor(raw: frameworks.make(MTLStencilDescriptor.objcClass))
+            info.setStencilCompareFunction(MetalEnums.toMetal(face.compare))
+            info.setStencilFailureOperation(MetalEnums.toMetal(face.fail))
+            info.setDepthFailureOperation(MetalEnums.toMetal(face.depthFail))
+            info.setDepthStencilPassOperation(MetalEnums.toMetal(face.pass))
+            info.setReadMask(U32(state.stencilReadMask))
+            info.setWriteMask(U32(state.stencilWriteMask))
+            return info
+        }
+    }
+
+    /// Makes a compute pipeline. `workgroupSize` is needed here: Metal has it
+    /// from the dispatch, not from the shader.
+    public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        try description.validate()
+        let layout = try resolve(description.layout)
+        let shader = try shader(description.compute, .Compute, description.name)
+        guard let workgroup = description.workgroupSize else {
+            throw .Invalid("Compute pipeline '\(description.name)' gives no workgroupSize. A Metal shader cannot say it, so it is ComputePipelineDescription.workgroupSize: the local size its source was compiled from.")
+        }
+
+        let limit = features.maxComputeWorkgroupSize
+        if workgroup.x > limit.x || workgroup.y > limit.y || workgroup.z > limit.z {
+            throw .Invalid("Compute pipeline '\(description.name)' has a workgroup of \(workgroup.x) by \(workgroup.y) by \(workgroup.z) threads, past this device's limit of \(limit.x) by \(limit.y) by \(limit.z).")
+        }
+
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                let info = MTLComputePipelineDescriptor(raw: frameworks.make(MTLComputePipelineDescriptor.objcClass))
+                defer {
+                    frameworks.release(info.raw)
+                }
+
+                info.setLabel(MetalFrameworks.text(description.name))
+                info.setComputeFunction(shader.function)
+                if !archive.isNull {
+                    info.setBinaryArchives(archives())
+                }
+
+                let arena = CArena()
+                let failure = arena.put(NSError.null)
+                let reflection = arena.put(MTLComputePipelineReflection.null)
+                guard let made = handle.newComputePipelineStateWithDescriptor(info, options: MetalDevice.reflects, reflection: reflection, error: failure) else {
+                    throw .Invalid("Metal would not make pipeline '\(description.name)': \(MetalFrameworks.reason(failure.load(), "it gave no reason"))")
+                }
+
+                let threads = Int(workgroup.x) * Int(workgroup.y) * Int(workgroup.z)
+                var reason = ShaderInterface.refusal(reflection.load().bindings(), layout, vertexBuffers: 0, shader: shader.name)
+                if reason == none && threads > Int(made.maxTotalThreadsPerThreadgroup()) {
+                    reason = "a workgroup of \(threads) threads is past the limit of \(made.maxTotalThreadsPerThreadgroup()) this shader has on this device"
+                }
+
+                if let why = reason {
+                    frameworks.release(made.raw)
+                    throw .Invalid("Compute pipeline '\(description.name)': \(why).")
+                }
+
+                if !archive.isNull {
+                    _ = archive.addComputePipelineFunctionsWithDescriptor(info, error: failure)
+                }
+
+                let record = MetalPipeline(description.name, layout, compute: made, used: ShaderInterface.used(reflection.load().bindings()), workgroup: workgroup, dispatchBase: description.dispatchBase)
+                return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
+            }
+        }
+    }
+
+    fn shader(_ handle: ShaderHandle, _ stage: ShaderStage, _ pipeline: String) throws(GraphicsError) -> MetalShader {
+        let found = try resolve(handle)
+        if found.stage != stage {
+            throw .Invalid("Pipeline '\(pipeline)' takes '\(found.name)' as its \(stage) shader, and it was made as \(found.stage).")
+        }
+
+        return found
+    }
+
+    unsafe fn archives() -> NSArray {
+        let arena = CArena()
+        unsafe {
+            return .arrayWithObjects(arena.put(archive.raw), count: 1)
+        }
+    }
+
+    /// Makes a swapchain: over the surface's layer, or, for a surface that is
+    /// nothing, offscreen.
+    public fn createSwapChain(_ description: SwapChainDescription) throws(GraphicsError) -> any SwapChain {
+        precondition(!isDisposed, "The Metal device was used after it was disposed.")
+        if description.surface.kind == .None {
+            return MetalOffscreenSwapChain(self, description)
+        }
+
+        let chain = try MetalSwapChain(self, description)
+        adopt(chain)
+        return chain
+    }
+
+    public fn destroy(_ handle: PipelineHandle) {
+        if let pipeline = state.withLock({ $0.pipelines.remove(handle.slot(of: MetalPipeline.self)) }) {
+            retire(MetalDevice.retired(pipeline))
+        }
+    }
+
+    fn resolve(_ handle: PipelineHandle) throws(GraphicsError) -> MetalPipeline {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalPipeline.self)
+            if !s.pipelines.contains(slot) {
+                throw .Invalid("The pipeline does not exist, or has been destroyed.")
+            }
+
+            return s.pipelines[slot]
+        }
+    }
+}

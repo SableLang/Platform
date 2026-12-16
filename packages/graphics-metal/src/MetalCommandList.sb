@@ -1,0 +1,551 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// `CommandList` on Metal: a command buffer of its own, of its queue's.
+///
+/// A call out of order is a mistake in the caller's code, and traps, naming
+/// it, as it does on Vulkan: drawing outside a render pass or with no
+/// pipeline bound, dispatching or placing a barrier inside one, recording
+/// after `finish`.
+///
+/// Y is up in clip space and the viewport's origin is the picture's top left,
+/// which is Metal's own convention. Each render pass is a debug group of its
+/// name, where validation is on.
+///
+/// ## Order
+///
+/// Metal orders the encoders that use a resource it was given directly, but
+/// knows nothing of one reached through an argument buffer, which here is
+/// every descriptor. So the interface's barriers order the work, with two
+/// fences of the queue's, used in turn. The work between two barriers is an
+/// epoch: epoch `n` waits for fence `n - 1` and updates fence `n`, by parity,
+/// and a list's first epoch waits for both, so for all that was submitted to
+/// the queue before it. Work within an epoch may overlap, as Vulkan lets it.
+/// A barrier between two dispatches is one inside their encoder, where
+/// nothing else is of its epoch.
+///
+/// ```sable
+/// if let device = try? MetalDevice.create() {
+///     let commands = device.beginCommandList(.Graphics, name: "nothing")
+///     commands.pushDebugGroup("empty")
+///     commands.popDebugGroup()
+///     commands.finish()
+///     device.graphicsQueue.submit([commands])
+///     device.waitIdle()
+///     device.dispose()
+/// }
+/// ```
+public final class MetalCommandList: CommandList {
+    /// What a debug group of no name is called.
+    public static let unnamedGroup: String = "(unnamed)"
+
+    // How transient memory is aligned: what any GPU wants of the offset of a
+    // buffer of constants.
+    static let transientAlignment: Int = 256
+
+    let device: MetalDevice
+    let queue: MetalQueue
+
+    // The frame slot it was begun in.
+    let slot: Int
+
+    /// The command buffer recorded into; null once the list was disposed
+    /// unsubmitted.
+    public private(set) var buffer: MTLCommandBuffer
+
+    /// Which queue it is for.
+    public let kind: QueueKind
+
+    /// Its name, in messages and captures.
+    public let name: String
+
+    /// Whether `finish` was called.
+    public private(set) var isRecorded: Bool = false
+
+    // Whether it was submitted, so that its command buffer is the device's
+    // to let go of, or disposed.
+    var isSpent: Bool = false
+
+    // Transient memory: the blocks taken, and how much of the last is used.
+    var transients: TransientBlock[>..] = []
+    var transientUsed: Int = 0
+
+    // Where in the order it is (the type's comment): the epoch, how many
+    // encoders of it there were, and whether a barrier ended it while an
+    // encoder stays open.
+    var epoch: Int = 0
+    var encodersInEpoch: Int = 0
+    var epochEnded: Bool = false
+    var encoder: OpenEncoder = .Nothing
+
+    // What is bound.
+    var pipeline: MetalPipeline? = none
+    var graphics: BindingState = BindingState()
+    var compute: BindingState = BindingState()
+    var constants: U8[>..] = []
+    var vertices: (MTLBuffer, Int)?[>..] = []
+    var dirtyVertices: U32 = 0
+    var indices: BoundIndices? = none
+    var blendConstant: Vector4 = Vector4(repeating: 0)
+    var stencilReference: U32 = 0
+    var baseIsZero: Bool = true
+
+    // The render pass open, and what it recorded.
+    var pass: RenderPassRecord? = none
+
+    // What became of queries, for when the list is submitted.
+    var queryChanges: MetalQueryChange[>..] = []
+
+    // The debug groups open outside a pass.
+    var outerGroups: Int = 0
+
+    init(_ device: MetalDevice, _ queue: MetalQueue, name: String, slot: Int) {
+        self.device = device
+        self.queue = queue
+        self.slot = slot
+        self.name = name
+        kind = queue.kind
+        buffer = device.makeCommandBuffer(queue, name)
+        for _ in 0..<MetalBindings.maxVertexBuffers {
+            vertices.append(none)
+        }
+    }
+
+    deinit {
+        dispose()
+    }
+
+    /// How deep the debug groups are nested.
+    public var debugGroupDepth: Int => outerGroups + (pass == none ? 0 : pass!.groups)
+
+    public fn finish() {
+        if isRecorded {
+            return
+        }
+
+        if pass != none {
+            fatalError("Command list '\(name)' finished with a render pass open. A pass ends in the list it began in.")
+        }
+
+        refuseDisposed()
+        device.call { () in
+            endEncoder()
+            unsafe {
+                while outerGroups > 0 {
+                    buffer.popDebugGroup()
+                    outerGroups -= 1
+                }
+            }
+        }
+
+        isRecorded = true
+    }
+
+    /// Lets go of the list without submitting it, and of its command buffer
+    /// and transient memory. Does nothing once it was submitted.
+    public fn dispose() {
+        if isSpent {
+            return
+        }
+
+        isSpent = true
+        device.call { () in
+            pass = none
+            endEncoder()
+            device.state.withLock { (s: inout MetalDeviceState) in
+                for block in transients {
+                    device.returnTransient(&s, block)
+                }
+            }
+
+            device.frameworks.release(buffer.raw)
+        }
+
+        transients = []
+        buffer = .null
+    }
+
+    // Gives the command buffer and the transient memory to the submission.
+    fn spend() -> (buffer: MTLCommandBuffer, transients: TransientBlock[>..]) {
+        isSpent = true
+        let spent = (buffer: buffer, transients: transients)
+        transients = []
+        return spent
+    }
+
+    public fn bindPipeline(_ pipeline: PipelineHandle) {
+        refuseRecorded()
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(pipeline) }
+        if !resolved.isCompute && !kind.canDraw {
+            fatalError("A graphics pipeline was bound on '\(name)', a \(kind) list, which cannot draw.")
+        }
+
+        self.pipeline = resolved
+        if resolved.isCompute {
+            compute.pipelineUntold = true
+        } else {
+            graphics.pipelineUntold = true
+        }
+    }
+
+    public fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets: U32[:]) {
+        refuseRecorded()
+        let pipeline = requirePipeline("bindDescriptorSet")
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(descriptors) }
+        let index = MetalBindings.bufferIndex(of: slot)
+        if index >= pipeline.layout.sets.count {
+            fatalError("'\(name)' bound set \(slot) for pipeline '\(pipeline.name)', whose layout has \(pipeline.layout.sets.count) set(s).")
+        }
+
+        let dynamics = resolved.layout.dynamicIds
+        if dynamicOffsets.count != dynamics.count {
+            fatalError("'\(name)' bound set \(slot) with \(dynamicOffsets.count) dynamic offset(s), and its layout '\(resolved.layout.name)' has \(dynamics.count) dynamic buffer(s).")
+        }
+
+        var arguments = BoundArguments(buffer: resolved.memory.buffer, offset: resolved.memory.offset, descriptors: resolved)
+        if !dynamics.isEmpty {
+            // The set's descriptors, with the offsets added to its dynamic
+            // buffers' addresses: a copy of the list's own, as the same set
+            // may be bound again with others.
+            let copy = takeTransient(resolved.layout.slots * MetalBindings.descriptorSize)
+            unsafe {
+                let source = resolved.memory.contents.cast(to: U64.self)
+                let target = copy.contents.cast(to: U64.self)
+                for id in 0..<resolved.layout.slots {
+                    target.store(source.load(at: id), at: id)
+                }
+
+                for i in 0..<dynamics.count {
+                    target.store(source.load(at: dynamics[i]) + U64(dynamicOffsets[i]), at: dynamics[i])
+                }
+            }
+
+            arguments = BoundArguments(buffer: copy.buffer, offset: copy.offset, descriptors: resolved)
+        }
+
+        if pipeline.isCompute {
+            compute.bind(index, arguments)
+        } else {
+            graphics.bind(index, arguments)
+        }
+    }
+
+    public fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
+        refuseRecorded()
+        let pipeline = requirePipeline("pushConstants")
+        if offset < 0 || offset + data.count > pipeline.layout.pushConstantBytes {
+            fatalError("'\(name)' pushed \(data.count) bytes of constants at \(offset), and the layout of pipeline '\(pipeline.name)' has \(pipeline.layout.pushConstantBytes).")
+        }
+
+        while constants.count < offset + data.count {
+            constants.append(0)
+        }
+
+        for i in 0..<data.count {
+            constants[offset + i] = data[i]
+        }
+
+        graphics.pushed()
+        compute.pushed()
+    }
+
+    public fn bindVertexBuffer(_ slot: Int, _ vertices: BufferHandle, offset: Int) {
+        refuseRecorded()
+        if slot < 0 || slot >= MetalBindings.maxVertexBuffers {
+            fatalError("'\(name)' bound vertex buffer \(slot), past this device's limit of \(MetalBindings.maxVertexBuffers).")
+        }
+
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(vertices) }
+        self.vertices[slot] = (resolved.handle, offset)
+        dirtyVertices = dirtyVertices | (1 << U32(slot))
+    }
+
+    public fn bindIndexBuffer(_ indices: BufferHandle, format: IndexFormat, offset: Int) {
+        refuseRecorded()
+        let resolved = trapping { () throws(GraphicsError) in try device.resolve(indices) }
+        self.indices = BoundIndices(buffer: resolved.handle, offset: offset, format: format)
+    }
+
+    public fn setBlendConstant(_ colour: Vector4) {
+        refuseRecorded()
+        blendConstant = colour
+        pass?.record(.BlendConstant(colour))
+    }
+
+    public fn setStencilReference(_ reference: U32) {
+        refuseRecorded()
+        stencilReference = reference
+        pass?.record(.StencilReference(reference))
+    }
+
+    public fn barrier(_ barriers: BarrierGroup) {
+        refuseRecorded()
+        if barriers.isEmpty {
+            return
+        }
+
+        refuseInPass("recorded a barrier")
+        var indirect = false
+        for barrier in barriers.buffers {
+            let resolved = trapping { () throws(GraphicsError) in try device.resolve(barrier.buffer) }
+            checkOwnership(barrier.sourceQueue, barrier.destinationQueue, resolved.description.name)
+            indirect = indirect || barrier.after.contains(.IndirectArgument)
+        }
+
+        for barrier in barriers.textures {
+            let resolved = trapping { () throws(GraphicsError) in try device.resolve(barrier.texture) }
+            checkOwnership(barrier.sourceQueue, barrier.destinationQueue, resolved.description.name)
+        }
+
+        device.call { () in
+            endEpoch(readsArguments: indirect)
+        }
+    }
+
+    // Orders what follows after what came before. An encoder of dispatches
+    // stays open, with a barrier inside it, where it is all there is of its
+    // epoch; not where a dispatch reads its arguments from what was written,
+    // which is not a read of a shader's.
+    fn endEpoch(readsArguments: Bool) {
+        if case .Compute(let open) = encoder, !readsArguments && encodersInEpoch == 1 {
+            unsafe {
+                open.memoryBarrierWithScope(MTLBarrierScope(rawValue: MTLBarrierScope.MTLBarrierScopeBuffers.rawValue | MTLBarrierScope.MTLBarrierScopeTextures.rawValue))
+            }
+
+            epochEnded = true
+            return
+        }
+
+        endEncoder()
+        nextEpoch()
+    }
+
+    fn nextEpoch() {
+        if encodersInEpoch > 0 {
+            epoch += 1
+            encodersInEpoch = 0
+        }
+    }
+
+    // The fences an encoder begun now waits for, and the one it updates.
+    var waits: MTLFence[>..] {
+        get {
+            if epoch == 0 {
+                return [queue.fences[0], queue.fences[1]]
+            }
+
+            return [queue.fences[(epoch - 1) & 1]]
+        }
+    }
+
+    var updates: MTLFence => queue.fences[epoch & 1]
+
+    // Ends the encoder open between passes, if one is.
+    fn endEncoder() {
+        unsafe {
+            match encoder {
+                case .Nothing => return
+                case .Compute(let open) => {
+                    open.updateFence(updates)
+                    open.asMTLCommandEncoder.endEncoding()
+                    device.frameworks.release(open.raw)
+                }
+                case .Blit(let open) => {
+                    open.updateFence(updates)
+                    open.asMTLCommandEncoder.endEncoding()
+                    device.frameworks.release(open.raw)
+                }
+            }
+        }
+
+        encoder = .Nothing
+        if epochEnded {
+            epochEnded = false
+            nextEpoch()
+        }
+    }
+
+    // The encoder of copies, opened if it is not.
+    fn blitEncoder() -> MTLBlitCommandEncoder {
+        if case .Blit(let open) = encoder {
+            return open
+        }
+
+        endEncoder()
+        unsafe {
+            guard let made = buffer.blitCommandEncoder() else {
+                fatalError("Metal would not make an encoder for the copies of '\(name)'.")
+            }
+
+            for fence in waits {
+                made.waitForFence(fence)
+            }
+
+            // Open past the pool it was made in.
+            device.frameworks.keep(made.raw)
+            label(made.asMTLCommandEncoder, "copies")
+            encodersInEpoch += 1
+            encoder = .Blit(made)
+            return made
+        }
+    }
+
+    fn label(_ encoder: MTLCommandEncoder, _ what: String) {
+        unsafe {
+            encoder.setLabel(MetalFrameworks.text(name.isEmpty ? what : "\(name): \(what)"))
+        }
+    }
+
+    // Memory of the list's own, until it is done on the GPU.
+    fn takeTransient(_ bytes: Int) -> TransientSlice {
+        let alignment = MetalCommandList.transientAlignment
+        if transients.isEmpty || transientUsed + bytes > transients[transients.count - 1].length {
+            transients.append(device.takeTransient(bytes))
+            transientUsed = 0
+        }
+
+        let block = transients[transients.count - 1]
+        let offset = transientUsed
+        transientUsed = (offset + bytes + alignment - 1) / alignment * alignment
+        unsafe {
+            return TransientSlice(buffer: block.buffer, offset: offset, contents: block.contents.advanced(by: offset))
+        }
+    }
+
+    // What an encoder is told it may touch, where there are no residency
+    // sets: what the set's descriptors point at and that is still alive, or,
+    // for an unbounded table, whose elements change under a list, and for a
+    // ray tracer's structures, which name others, all there is.
+    fn heldResources(_ descriptors: MetalDescriptorSet, _ reads: inout MTLResource[>..], _ writes: inout MTLResource[>..]) {
+        device.state.withLock { (s: inout MetalDeviceState) in
+            if descriptors.layout.isBindless || descriptors.layout.tracesRays {
+                for (address, _) in s.alive {
+                    reads.append(MTLResource(raw: RawPtr(address: address)))
+                }
+            }
+
+            for (_, held) in descriptors.held where s.alive[held.resource.raw.address] != none {
+                if held.isWritten {
+                    writes.append(held.resource)
+                } else {
+                    reads.append(held.resource)
+                }
+            }
+        }
+    }
+
+    /// Opens a named group in a capture, where validation is on.
+    public fn pushDebugGroup(_ name: String) {
+        if !device.validationEnabled || isRecorded || isSpent {
+            return
+        }
+
+        let title = name.isEmpty ? MetalCommandList.unnamedGroup : name
+        if pass != none {
+            pass!.groups += 1
+            pass!.record(.Group(title))
+            return
+        }
+
+        outerGroups += 1
+        device.call { () in
+            endEncoder()
+            unsafe {
+                buffer.pushDebugGroup(MetalFrameworks.text(title))
+            }
+        }
+    }
+
+    /// Closes the group opened last; nothing where none is open, or where the
+    /// one open was opened before the render pass that is.
+    public fn popDebugGroup() {
+        if !device.validationEnabled || isRecorded || isSpent {
+            return
+        }
+
+        if pass != none {
+            if pass!.groups > 0 {
+                pass!.groups -= 1
+                pass!.record(.Ungroup)
+            }
+
+            return
+        }
+
+        if outerGroups == 0 {
+            return
+        }
+
+        outerGroups -= 1
+        device.call { () in
+            endEncoder()
+            unsafe {
+                buffer.popDebugGroup()
+            }
+        }
+    }
+
+    /// Marks a point in a capture, where validation is on.
+    public fn insertDebugMarker(_ name: String) {
+        if !device.validationEnabled || name.isEmpty || isRecorded || isSpent {
+            return
+        }
+
+        if pass != none {
+            pass!.record(.Marker(name))
+            return
+        }
+
+        // A command buffer has no markers of its own: an empty group is one.
+        pushDebugGroup(name)
+        popDebugGroup()
+    }
+
+    fn checkOwnership(_ source: QueueKind, _ destination: QueueKind, _ resource: String) {
+        if source != destination && kind != source && kind != destination {
+            fatalError("'\(name)' is a \(kind) list and recorded a transfer of '\(resource)' from \(source) to \(destination). A transfer is two barriers, the release on the source queue's list and the acquire on the destination's, and this list is at neither end of it.")
+        }
+    }
+
+    fn requirePipeline(_ call: String) -> MetalPipeline {
+        guard let pipeline = pipeline else {
+            fatalError("\(call) on '\(name)' with no pipeline bound.")
+        }
+
+        return pipeline
+    }
+
+    fn refuseInPass(_ what: String) {
+        if pass != none {
+            fatalError("'\(name)' \(what) inside a render pass. End the pass first.")
+        }
+    }
+
+    fn refuseRecorded() {
+        if isRecorded {
+            fatalError("'\(name)' was recorded into after finish(). A finished list does not change.")
+        }
+
+        refuseDisposed()
+    }
+
+    fn refuseDisposed() {
+        if isSpent {
+            fatalError("'\(name)' was recorded into after dispose().")
+        }
+    }
+
+    // A handle that names nothing, in a call that cannot throw: a mistake
+    // in the caller's code, trapped with what was wrong.
+    fn trapping<T>(_ body: () throws(GraphicsError) -> T) -> T {
+        do {
+            return try body()
+        } catch {
+            fatalError("'\(name)': \(error.message)")
+        }
+    }
+}

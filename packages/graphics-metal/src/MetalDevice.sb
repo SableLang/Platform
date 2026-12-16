@@ -1,0 +1,805 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform
+import Platform.Graphics
+import Platform.Native
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.IO
+
+/// `GraphicsDevice` on Metal.
+///
+/// Made by `create`, which chooses the adapter (`MetalAdapter.select`) and
+/// makes its queues. It is used as `VulkanDevice` is: every object is named
+/// by a handle into the device's tables and freed `framesInFlight` frames
+/// after it is destroyed, once no submission that could still read it is
+/// running; a frame is `beginFrame`, which waits for the frame
+/// `framesInFlight` ago, then recording and submitting, then `endFrame`; and
+/// lists may be recorded on many threads at once.
+///
+/// What Metal does its own way is kept inside: a descriptor set is an
+/// argument buffer, whose layout the shaders are written to
+/// (`MetalBindings`); what descriptors point at is kept resident by the
+/// device; and work is ordered as the interface's barriers say
+/// (`MetalCommandList`).
+///
+/// Work the GPU gives up on is a lost device, as on Vulkan: where the device
+/// next waits or submits it traps, naming what Metal said; a swapchain's
+/// acquire and present say `.DeviceLost`; and what can throw does.
+///
+/// The device's swapchains are disposed with it, first, where they were not
+/// already.
+///
+/// ```sable
+/// if let device = try? MetalDevice.create() {
+///     let buffer = try! device.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+///     var bytes: U8[>..] = [1, 2, 3]
+///     try! device.read(buffer, offset: 0, into: &bytes)
+///     device.destroy(buffer)
+///     device.dispose()
+///     assert(device.diagnostics.isClean)
+/// }
+/// ```
+public final class MetalDevice: GraphicsDevice {
+    // How many command buffers a queue may have begun and not finished.
+    static let commandBuffers: Int = 1024
+
+    let state: Mutex<MetalDeviceState> = Mutex(MetalDeviceState())
+    let frameworks: MetalFrameworks
+    let capabilities: MetalCapabilities
+    let refusedCall: String?
+    let fastMath: Bool
+    let logger: Logger?
+    let builtIns: BuiltInPipelines
+    let graphics: MetalQueue
+    let compute: MetalQueue
+    let transfer: MetalQueue
+    let usesResidencySets: Bool
+
+    /// The GPU it was made on.
+    public let metalAdapter: MetalAdapter
+
+    /// The MTLDevice.
+    public let handle: MTLDevice
+
+    /// The surface it presents to, as the window gave it.
+    public let presenting: SurfaceHandle
+
+    /// How many frames the GPU may be behind the host.
+    public let framesInFlight: Int
+
+    /// What the device can do.
+    public let features: GraphicsDeviceFeatures
+
+    /// Whether Metal's API validation is on.
+    public let validationEnabled: Bool
+
+    /// What Metal's validation has said in this device's calls.
+    public let diagnostics: MetalDiagnostics = MetalDiagnostics()
+
+    var archive: MTLBinaryArchive = .null
+    var archivePath: String = ""
+
+    /// How many bytes of saved pipelines the device was seeded with; zero
+    /// where there were none, or they were of another GPU or macOS.
+    public private(set) var pipelineCacheSeedBytes: Int = 0
+
+    init(_ adapter: MetalAdapter, _ options: MetalDeviceOptions, graphics: MetalQueue, compute: MetalQueue, transfer: MetalQueue) {
+        frameworks = adapter.frameworks
+        capabilities = adapter.capabilities
+        metalAdapter = adapter
+        handle = adapter.handle
+        features = adapter.features
+        presenting = options.surface
+        refusedCall = options.refusedCall
+        fastMath = options.fastMath
+        logger = options.logger
+        framesInFlight = options.framesInFlight.max(other: 1)
+        validationEnabled = MetalValidation.isOn(adapter.handle, adapter.frameworks)
+        usesResidencySets = options.preferResidencySets && adapter.capabilities.residencySets
+        builtIns = BuiltInPipelines(adapter.frameworks, adapter.handle)
+        self.graphics = graphics
+        self.compute = compute
+        self.transfer = transfer
+    }
+
+    /// The GPU the device was made on.
+    public var adapter: any GraphicsAdapter => metalAdapter
+
+    /// `CommandList.dispatchBase` works here: the base is the kernel's
+    /// `[[grid_origin]]`.
+    public var supportsDispatchBase: Bool => true
+
+    /// The queue that draws, dispatches and copies.
+    public var graphicsQueue: any CommandSubmitter => graphics
+
+    /// The compute queue, one of its own.
+    public var computeQueue: any CommandSubmitter => compute
+
+    /// The transfer queue, one of its own.
+    public var transferQueue: any CommandSubmitter => transfer
+
+    /// How many frames have begun.
+    public var frameCount: Int => state.withLock { $0.frame }
+
+    /// Whether a frame has begun and not ended.
+    public var isFrameOpen: Bool => state.withLock { $0.recording }
+
+    /// How many objects are alive, of every kind: what a test of a leak
+    /// counts.
+    public var liveResourceCount: Int => state.withLock { $0.liveCount }
+
+    /// How much memory the GPU's resources take, as Metal counts it: every
+    /// device's of this process together.
+    public var allocatedBytes: Int {
+        get {
+            unsafe {
+                return Int(handle.currentAllocatedSize())
+            }
+        }
+    }
+
+    /// The Objective-C objects under the device.
+    public var nativeHandles: MetalNativeHandles => MetalNativeHandles(device: handle.raw.address, graphicsQueue: graphics.handle.raw.address, computeQueue: compute.handle.raw.address, transferQueue: transfer.handle.raw.address)
+
+    /// The serial of the last submission to any of the device's queues.
+    public var submittedSerial: U64 => state.withLock { $0.issued }
+
+    /// The serial up to which every submission is known to be done.
+    public var completedSerial: U64 => state.withLock { $0.completed }
+
+    /// Why the GPU's work was lost; none while the device is well.
+    public var lossReason: String? => state.withLock { $0.lost }
+
+    /// Makes a device as the options say; or `GraphicsError.Unsupported`
+    /// saying why not: no Metal, no GPU this backend can use, or a surface
+    /// that is no Metal layer. The device made is logged to the options'
+    /// logger at Info (`MetalLog.deviceCreated`).
+    public static fn create(_ options: MetalDeviceOptions = MetalDeviceOptions()) throws(GraphicsError) -> MetalDevice {
+        guard let frameworks = MetalFrameworks.shared else {
+            throw .Unsupported("There is no Metal here, which is macOS's.")
+        }
+
+        if options.surface.canPresent && options.surface.kind != .Metal {
+            throw .Unsupported("Metal presents to a CAMetalLayer, and the surface given is \(options.surface.kind).")
+        }
+
+        if options.enableValidation {
+            MetalValidation.prepare(frameworks)
+        }
+
+        return try frameworks.pool { () throws(GraphicsError) in
+            let adapter = try MetalAdapter.select(MetalAdapter.enumerate(), preferred: options.preferredAdapter, denied: options.denyList)
+            let device = try make(frameworks, adapter, options)
+            if options.enableValidation && !device.validationEnabled {
+                MetalLog.validationUnavailable(options.logger)
+            }
+
+            MetalLog.deviceCreated(options.logger, adapter: adapter.name, kind: adapter.kind, system: adapter.driverVersion, residencySets: device.usesResidencySets, validation: device.validationEnabled)
+            return device
+        }
+    }
+
+    static fn make(_ frameworks: MetalFrameworks, _ adapter: MetalAdapter, _ options: MetalDeviceOptions) throws(GraphicsError) -> MetalDevice {
+        var queues: MetalQueue[>..] = []
+        do {
+            for kind in [QueueKind.Graphics, .Compute, .Transfer] {
+                queues.append(try makeQueue(frameworks, adapter, kind, options))
+            }
+        } catch {
+            for queue in queues {
+                queue.release(frameworks)
+            }
+
+            throw error
+        }
+
+        let device = MetalDevice(adapter, options, graphics: queues[0], compute: queues[1], transfer: queues[2])
+        for queue in queues {
+            queue.owner = device
+        }
+
+        if device.validationEnabled {
+            MetalValidation.listen(device.diagnostics)
+        }
+
+        device.state.withLock { (s: inout MetalDeviceState) in
+            for _ in 0..<device.framesInFlight {
+                s.retiring.append([])
+                s.slotSerials.append(0)
+            }
+        }
+
+        do {
+            try device.prepareResidency(queues)
+            try device.openArchive(options.pipelineCachePath == none ? "" : "\(options.pipelineCachePath!)")
+        } catch {
+            device.dispose()
+            throw error
+        }
+
+        return device
+    }
+
+    static fn makeQueue(_ frameworks: MetalFrameworks, _ adapter: MetalAdapter, _ kind: QueueKind, _ options: MetalDeviceOptions) throws(GraphicsError) -> MetalQueue {
+        unsafe {
+            let made = options.refusedCall == "newCommandQueue" ? none : adapter.handle.newCommandQueueWithMaxCommandBufferCount(CUnsignedLong(commandBuffers))
+            guard let queue = made else {
+                throw .Refused("Metal would not make the \(kind) queue.")
+            }
+
+            queue.setLabel(MetalFrameworks.text("\(kind) queue"))
+            var fences: MTLFence[>..] = []
+            for _ in 0..<2 {
+                if let fence = adapter.handle.newFence() {
+                    fences.append(fence)
+                }
+            }
+
+            let event = adapter.handle.newSharedEvent() ?? .null
+            let result = MetalQueue(kind, queue, timeline: event, fences: fences)
+            if event.isNull || fences.count < 2 {
+                result.release(frameworks)
+                throw .Refused("Metal would not make the \(kind) queue's fences and event.")
+            }
+
+            return result
+        }
+    }
+
+    // The set of what descriptors may point at, on every queue, where the
+    // GPU has residency sets.
+    fn prepareResidency(_ queues: MetalQueue[:]) throws(GraphicsError) {
+        if !usesResidencySets {
+            return
+        }
+
+        unsafe {
+            let description = MTLResidencySetDescriptor(raw: frameworks.make(MTLResidencySetDescriptor.objcClass))
+            defer {
+                frameworks.release(description.raw)
+            }
+
+            description.setLabel(MetalFrameworks.text("Platform.Graphics.Metal resources"))
+            let arena = CArena()
+            let failure = arena.put(NSError.null)
+            let made = refuses("newResidencySetWithDescriptor") ? none : handle.newResidencySetWithDescriptor(description, error: failure)
+            guard let set = made else {
+                throw .Refused("Metal would not make a residency set: \(MetalFrameworks.reason(failure.load(), "it gave no reason")).")
+            }
+
+            state.withLock { $0.residency = set }
+            for queue in queues {
+                queue.handle.addResidencySet(set)
+            }
+        }
+    }
+
+    // Whether the options name the call as one to refuse.
+    fn refuses(_ call: String) -> Bool => refusedCall == call
+
+    // Runs the body as a call of this device's: in an autorelease pool, and
+    // with what Metal's validation says in it recorded as the device's.
+    fn call<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        if !validationEnabled {
+            return try frameworks.pool(body)
+        }
+
+        return try MetalValidation.attributing(diagnostics) { () throws(E) in
+            return try frameworks.pool(body)
+        }
+    }
+
+    /// Begins a frame: waits until everything submitted up to the end of the
+    /// frame `framesInFlight` ago is done, and frees what was destroyed then.
+    public fn beginFrame() {
+        let (slot, serial) = state.withLock { (s: inout MetalDeviceState) in
+            requireAlive(s)
+            // The slot being left has seen everything submitted so far.
+            s.slotSerials[s.slot] = s.slotSerials[s.slot].max(other: s.issued)
+            let next = s.frame % framesInFlight
+            return (next, s.slotSerials[next])
+        }
+
+        waitUntilComplete(serial)
+        requireNotLost()
+        let freed = state.withLock { (s: inout MetalDeviceState) in
+            let objects = s.retiring[slot]
+            s.retiring[slot] = []
+            s.slot = slot
+            s.recording = true
+            return objects
+        }
+
+        free(freed)
+    }
+
+    /// Ends the frame. What it submitted, and what is submitted before the
+    /// next begins, is waited for `framesInFlight` frames on.
+    public fn endFrame() {
+        state.withLock { (s: inout MetalDeviceState) in
+            s.recording = false
+            s.frame += 1
+        }
+    }
+
+    /// Waits until the GPU has finished everything, and frees what was
+    /// destroyed in every frame but the one being recorded.
+    public fn waitIdle() {
+        if isDisposed {
+            return
+        }
+
+        waitForQueues()
+        let freed = state.withLock { (s: inout MetalDeviceState) in
+            var objects: RetiredObject[>..] = []
+            for slot in 0..<s.retiring.count {
+                if s.recording && slot == s.slot {
+                    continue
+                }
+
+                objects.append(contentsOf: s.retiring[slot])
+                s.retiring[slot] = []
+            }
+
+            return objects
+        }
+
+        free(freed)
+    }
+
+    // Waits for every submission so far.
+    fn waitForQueues() {
+        waitUntilComplete(submittedSerial)
+        requireNotLost()
+    }
+
+    /// Begins a command list for a queue. A list may be recorded on any
+    /// thread, one thread at a time.
+    public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
+        let slot = state.withLock { (s: inout MetalDeviceState) in
+            requireAlive(s)
+            return s.slot
+        }
+
+        return MetalCommandList(self, queue(for: kind), name: name, slot: slot)
+    }
+
+    // A command buffer of the queue's, owned.
+    fn makeCommandBuffer(_ queue: MetalQueue, _ name: String) -> MTLCommandBuffer {
+        return call { () in
+            unsafe {
+                let description = MTLCommandBufferDescriptor(raw: frameworks.make(MTLCommandBufferDescriptor.objcClass))
+                defer {
+                    frameworks.release(description.raw)
+                }
+
+                if validationEnabled {
+                    description.setErrorOptions(.MTLCommandBufferErrorOptionEncoderExecutionStatus)
+                }
+
+                guard let buffer = queue.handle.commandBufferWithDescriptor(description) else {
+                    fatalError("Metal would not make a command buffer for '\(name)'.")
+                }
+
+                frameworks.keep(buffer.raw)
+                if !name.isEmpty {
+                    buffer.setLabel(MetalFrameworks.text(name))
+                }
+
+                return buffer
+            }
+        }
+    }
+
+    /// Lets go of the device and everything made on it: its swapchains
+    /// first, where they were not disposed already. A second call does
+    /// nothing.
+    public fn dispose() {
+        let chains = state.withLock { (s: inout MetalDeviceState) in
+            let links = s.swapChains
+            s.swapChains = []
+            return links
+        }
+
+        for link in chains {
+            if let chain = link.chain {
+                chain.dispose()
+            }
+        }
+
+        // A lost device is let go of all the same.
+        waitUntilComplete(submittedSerial)
+        let disposedAlready = state.withLock { (s: inout MetalDeviceState) in
+            let was = s.disposed
+            s.disposed = true
+            return was
+        }
+
+        if disposedAlready {
+            return
+        }
+
+        saveArchive()
+        var everything: RetiredObject[>..] = []
+        var rest: RawPtr<Opaque>[>..] = []
+        state.withLock { (s: inout MetalDeviceState) in
+            for frame in s.retiring {
+                everything.append(contentsOf: frame)
+            }
+
+            s.retiring = []
+            everything.append(contentsOf: MetalDevice.everythingIn(&s))
+        }
+
+        free(everything)
+        state.withLock { (s: inout MetalDeviceState) in
+            for buffer in s.argumentBuffers {
+                rest.append(buffer.raw)
+            }
+
+            for block in s.spareTransients {
+                rest.append(block.buffer.raw)
+            }
+
+            s.argumentBuffers = []
+            s.freeArguments = [:]
+            s.spareTransients = []
+            rest.append(s.residency.raw)
+            s.residency = .null
+        }
+
+        call { () in
+            builtIns.release()
+            for object in rest {
+                frameworks.release(object)
+            }
+
+            frameworks.release(archive.raw)
+            archive = .null
+            for queue in [graphics, compute, transfer] {
+                queue.release(frameworks)
+            }
+        }
+
+        if validationEnabled {
+            MetalValidation.stopListening(diagnostics)
+        }
+    }
+
+    // Every object in the tables, taken out of them: what dispose frees.
+    static fn everythingIn(_ s: inout MetalDeviceState) -> RetiredObject[>..] {
+        var all: RetiredObject[>..] = []
+        for (_, structure) in s.structures {
+            all.append(.Resource(structure.handle.raw))
+        }
+
+        for (_, pool) in s.queryPools {
+            for buffer in pool.buffers {
+                all.append(.Object(buffer.raw))
+            }
+        }
+
+        for (_, pipeline) in s.pipelines {
+            all.append(contentsOf: retired(pipeline))
+        }
+
+        for (_, descriptorSet) in s.sets {
+            all.append(.Arguments(descriptorSet.memory))
+        }
+
+        for (_, shader) in s.shaders {
+            all.append(.Object(shader.function.raw))
+        }
+
+        for (_, sampler) in s.samplers {
+            all.append(.Object(sampler.handle.raw))
+        }
+
+        for (_, view) in s.views {
+            all.append(.Object(view.handle.raw))
+        }
+
+        for (_, texture) in s.textures {
+            all.append(texture.owned ? .Resource(texture.handle.raw) : .Drawable(texture.handle.raw))
+        }
+
+        for (_, buffer) in s.buffers {
+            all.append(.Resource(buffer.handle.raw))
+        }
+
+        s.structures.removeAll()
+        s.queryPools.removeAll()
+        s.pipelines.removeAll()
+        s.pipelineLayouts.removeAll()
+        s.sets.removeAll()
+        s.setLayouts.removeAll()
+        s.shaders.removeAll()
+        s.samplers.removeAll()
+        s.views.removeAll()
+        s.textures.removeAll()
+        s.buffers.removeAll()
+        return all
+    }
+
+    static fn retired(_ pipeline: MetalPipeline) -> RetiredObject[>..] {
+        return pipeline.isCompute ? [.Object(pipeline.compute.raw)] : [.Object(pipeline.render.raw), .Object(pipeline.depthStencil)]
+    }
+
+    // Keeps objects until no submission that could read them is running:
+    // with the frame being recorded, or, between frames, the last one, whose
+    // slot is waited for before it is used again.
+    fn retire(_ objects: RetiredObject[>..]) {
+        let now = state.withLock { (s: inout MetalDeviceState) in
+            if s.disposed {
+                return true
+            }
+
+            s.retiring[s.slot].append(contentsOf: objects)
+            return false
+        }
+
+        if now {
+            free(objects)
+        }
+    }
+
+    // Lets go of objects whose submissions are done.
+    fn free(_ objects: RetiredObject[:]) {
+        if objects.isEmpty {
+            return
+        }
+
+        call { () in
+            for object in objects {
+                match object {
+                    case .Object(let raw) => frameworks.release(raw)
+                    case .Resource(let raw) => {
+                        state.withLock { endResidency(&$0, raw) }
+                        frameworks.release(raw)
+                    }
+                    case .Drawable(let raw) => {
+                        state.withLock { $0.alive[raw.address] = none }
+                        frameworks.release(raw)
+                    }
+                    case .Arguments(let block) => state.withLock { returnArguments(&$0, block) }
+                }
+            }
+        }
+    }
+
+    // Makes an allocation resident from the next submission on. The caller
+    // holds the lock.
+    fn keepResident(_ s: inout MetalDeviceState, _ allocation: RawPtr<Opaque>) {
+        if s.residency.isNull {
+            s.alive[allocation.address] = true
+            return
+        }
+
+        unsafe {
+            s.residency.addAllocation(allocation)
+        }
+
+        s.residencyChanged = true
+    }
+
+    // Takes an allocation out again, before it is released. The caller holds
+    // the lock.
+    fn endResidency(_ s: inout MetalDeviceState, _ allocation: RawPtr<Opaque>) {
+        if s.residency.isNull {
+            s.alive[allocation.address] = none
+            return
+        }
+
+        unsafe {
+            s.residency.removeAllocation(allocation)
+        }
+
+        s.residencyChanged = true
+    }
+
+    // Submits lists to their queue, after the points of other queues: first,
+    // in a command buffer of their own, the waits, which hold back all that
+    // the queue is given after them; then the lists, the last of which
+    // signals the queue's timeline.
+    fn submit(to queue: MetalQueue, _ lists: MetalCommandList[:], waitingFor waits: TimelinePoint[:]) -> TimelinePoint {
+        requireNotLost()
+        var foreign: TimelinePoint[>..] = []
+        for point in waits where !point.isEmpty && self.queue(for: point.queue) !== queue {
+            foreign.append(point)
+        }
+
+        var buffers: MTLCommandBuffer[>..] = []
+        var transients: TransientBlock[>..] = []
+        if !foreign.isEmpty {
+            let prelude = makeCommandBuffer(queue, "Waits for other queues")
+            unsafe {
+                for point in foreign {
+                    prelude.encodeWaitForEvent(self.queue(for: point.queue).timeline.raw, value: point.value)
+                }
+            }
+
+            buffers.append(prelude)
+        }
+
+        for list in lists {
+            let spent = list.spend()
+            buffers.append(spent.buffer)
+            transients.append(contentsOf: spent.transients)
+        }
+
+        return call { () in
+            state.withLock { (s: inout MetalDeviceState) in
+                requireAlive(s)
+                reap(&s)
+                commitResidency(&s)
+                let serial = s.issued + 1
+                for list in lists {
+                    for change in list.queryChanges {
+                        change.pool.apply(change, serial: serial)
+                    }
+
+                    s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
+                }
+
+                queue.issued += 1
+                let reached = queue.issued
+                unsafe {
+                    buffers[buffers.count - 1].encodeSignalEvent(queue.timeline.raw, value: reached)
+                    for buffer in buffers {
+                        buffer.commit()
+                    }
+                }
+
+                issue(&s, buffers, transients)
+                return TimelinePoint(queue: queue.kind, value: reached)
+            }
+        }
+    }
+
+    // Counts committed command buffers as the next submission. The caller
+    // holds the lock.
+    fn issue(_ s: inout MetalDeviceState, _ buffers: MTLCommandBuffer[>..], _ transients: TransientBlock[>..]) {
+        s.issued += 1
+        s.inFlight.append(InFlightSubmission(serial: s.issued, buffers: buffers, transients: transients))
+        s.slotSerials[s.slot] = s.issued
+    }
+
+    fn commitResidency(_ s: inout MetalDeviceState) {
+        if s.residencyChanged {
+            s.residencyChanged = false
+            unsafe {
+                s.residency.commit()
+            }
+        }
+    }
+
+    // Marks the submissions that are done, oldest first, up to the first
+    // that is not, and takes back what they used. The caller holds the lock.
+    fn reap(_ s: inout MetalDeviceState) {
+        var done = 0
+        while done < s.inFlight.count {
+            let submission = s.inFlight[done]
+            unsafe {
+                let last = submission.buffers[submission.buffers.count - 1].status()
+                if last != .MTLCommandBufferStatusCompleted && last != .MTLCommandBufferStatusError {
+                    break
+                }
+
+                for buffer in submission.buffers {
+                    hearResult(&s, buffer)
+                    frameworks.release(buffer.raw)
+                }
+            }
+
+            for block in submission.transients {
+                returnTransient(&s, block)
+            }
+
+            s.completed = submission.serial
+            done += 1
+        }
+
+        if done > 0 {
+            var rest: InFlightSubmission[>..] = []
+            for index in done..<s.inFlight.count {
+                rest.append(s.inFlight[index])
+            }
+
+            s.inFlight = rest
+        }
+    }
+
+    // What became of a command buffer: work the GPU gave up on loses the
+    // device, and what Metal's shader validation found, where it is on, is
+    // recorded as its validation's errors are.
+    fn hearResult(_ s: inout MetalDeviceState, _ buffer: MTLCommandBuffer) {
+        unsafe {
+            if s.lost == none {
+                if let error = buffer.error() {
+                    s.lost = "the GPU gave up on work it was given: \(MetalFrameworks.string(error.localizedDescription()))"
+                } else if refuses("commit") {
+                    s.lost = "the options refused 'commit'"
+                }
+            }
+
+            if validationEnabled && MetalDevice.validatesShaders {
+                let logs = buffer.logs()
+                if !logs.isNull {
+                    let said = frameworks.description(logs)
+                    if said.contains("Invalid") || said.contains("error") {
+                        diagnostics.record(isError: true, said)
+                    }
+                }
+            }
+        }
+    }
+
+    static let validatesShaders: Bool = (Environment.variable("MTL_SHADER_VALIDATION") ?? "0") != "0"
+
+    // Waits until every submission up to the serial is done. Other threads
+    // go on recording and submitting meanwhile.
+    fn waitUntilComplete(_ serial: U64) {
+        call { () in
+            var waiting: MTLCommandBuffer[>..] = []
+            state.withLock { (s: inout MetalDeviceState) in
+                reap(&s)
+                for submission in s.inFlight where submission.serial <= serial {
+                    let last = submission.buffers[submission.buffers.count - 1]
+                    frameworks.keep(last.raw)
+                    waiting.append(last)
+                }
+            }
+
+            if waiting.isEmpty {
+                return
+            }
+
+            unsafe {
+                for buffer in waiting {
+                    buffer.waitUntilCompleted()
+                    frameworks.release(buffer.raw)
+                }
+            }
+
+            state.withLock { reap(&$0) }
+        }
+    }
+
+    fn requireAlive(_ s: MetalDeviceState) {
+        precondition(!s.disposed, "The Metal device was used after it was disposed.")
+    }
+
+    fn requireNotLost() {
+        if let reason = lossReason {
+            fatalError("The Metal device was lost: \(reason).")
+        }
+    }
+
+    // Whether the device has been disposed.
+    var isDisposed: Bool => state.withLock { $0.disposed }
+
+    // Keeps a swapchain, weakly, to dispose of before the device.
+    fn adopt(_ chain: MetalSwapChain) {
+        state.withLock { (s: inout MetalDeviceState) in
+            var kept: SwapChainLink[>..] = []
+            for link in s.swapChains where link.chain != none {
+                kept.append(link)
+            }
+
+            kept.append(SwapChainLink(chain))
+            s.swapChains = kept
+        }
+    }
+
+    // The queue of a kind.
+    fn queue(for kind: QueueKind) -> MetalQueue {
+        return match kind {
+            case .Compute  => compute
+            case .Transfer => transfer
+            case _         => graphics
+        }
+    }
+}

@@ -1,0 +1,471 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+
+extension MetalDevice {
+    /// Makes a buffer. Host memory is shared with the GPU; device-local
+    /// memory is private to it, and can always be copied into.
+    public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
+        try description.validate()
+        if description.size > capabilities.maxBufferLength {
+            throw .Invalid("Buffer '\(description.name)' is \(description.size) bytes, past this device's \(capabilities.maxBufferLength).")
+        }
+
+        let options: MTLResourceOptions = match description.access {
+            case .DeviceLocal  => .MTLResourceStorageModePrivate
+            case .HostUpload   => .MTLResourceCPUCacheModeWriteCombined
+            case .HostReadback => .MTLResourceStorageModeShared
+        }
+
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                let made = refuses("newBufferWithLength") ? none : handle.newBufferWithLength(CUnsignedLong(description.size), options: options)
+                guard let buffer = made else {
+                    throw .Refused("Metal would not make buffer '\(description.name)' of \(description.size) bytes: the device is out of memory.")
+                }
+
+                name(buffer.raw, description.name)
+                let contents = description.access == .DeviceLocal ? RawPtr<U8>.null : buffer.contents().cast(to: U8.self)
+                let record = MetalBuffer(handle: buffer, address: U64(buffer.gpuAddress()), contents: contents, description: description)
+                return state.withLock { (s: inout MetalDeviceState) in
+                    requireAlive(s)
+                    keepResident(&s, buffer.raw)
+                    return BufferHandle(s.buffers.insert(record))
+                }
+            }
+        }
+    }
+
+    /// Makes a texture, in memory private to the GPU.
+    public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
+        try description.validate()
+        let limit = description.dimension == .Texture3D ? MetalDevice.max3D : features.maxTextureSize
+        if description.width > limit || description.height > limit || description.depth > limit {
+            throw .Invalid("Texture '\(description.name)' is \(description.width)×\(description.height)×\(description.depth), larger than this device's \(limit) limit.")
+        }
+
+        if description.arrayLayers > features.maxTextureArrayLayers {
+            throw .Invalid("Texture '\(description.name)' has \(description.arrayLayers) layers, more than this device's \(features.maxTextureArrayLayers).")
+        }
+
+        if let reason = MetalFormats.refusal(description, capabilities) {
+            throw .Unsupported("Texture '\(description.name)' is \(description.format) of a usage which '\(metalAdapter.name)' cannot make: \(reason).")
+        }
+
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                let info = MTLTextureDescriptor(raw: frameworks.make(MTLTextureDescriptor.objcClass))
+                defer {
+                    frameworks.release(info.raw)
+                }
+
+                let isCube = description.dimension == .TextureCube
+                info.setTextureType(MetalEnums.textureType(description.dimension, layers: description.arrayLayers, samples: description.sampleCount))
+                info.setPixelFormat(MetalFormats.toMetal(description.format))
+                info.setWidth(CUnsignedLong(description.width))
+                info.setHeight(CUnsignedLong(description.height))
+                info.setDepth(CUnsignedLong(description.depth))
+                info.setMipmapLevelCount(CUnsignedLong(description.effectiveMipLevels))
+                info.setArrayLength(CUnsignedLong(isCube ? description.arrayLayers / 6 : description.arrayLayers))
+                info.setSampleCount(CUnsignedLong(description.sampleCount))
+                info.setStorageMode(.MTLStorageModePrivate)
+                info.setUsage(MetalDevice.usage(description, capabilities))
+                let made = refuses("newTextureWithDescriptor") ? none : handle.newTextureWithDescriptor(info)
+                guard let texture = made else {
+                    throw .Refused("Metal would not make texture '\(description.name)': the device is out of memory.")
+                }
+
+                name(texture.raw, description.name)
+                let record = MetalTexture(handle: texture, description: description, owned: true)
+                return state.withLock { (s: inout MetalDeviceState) in
+                    requireAlive(s)
+                    keepResident(&s, texture.raw)
+                    return TextureHandle(s.textures.insert(record))
+                }
+            }
+        }
+    }
+
+    // The longest side of a 3D texture, on every Metal GPU.
+    static var max3D: Int => 2048
+
+    static fn usage(_ description: TextureDescription, _ capabilities: MetalCapabilities) -> MTLTextureUsage {
+        var bits: CUnsignedLong = 0
+        if description.usage.contains(.Sampled) || description.usage.contains(.Storage) {
+            bits += MTLTextureUsage.MTLTextureUsageShaderRead.rawValue
+        }
+
+        if description.usage.contains(.Storage) {
+            bits += MTLTextureUsage.MTLTextureUsageShaderWrite.rawValue
+            // Atomic operations on a texture are for the formats and GPUs
+            // that have them, and asked for as it is made.
+            if description.format == .R32UInt && (capabilities.metal3 || capabilities.apple >= 6) {
+                bits += MTLTextureUsage.MTLTextureUsageShaderAtomic.rawValue
+            }
+        }
+
+        if description.usage.contains(.ColourTarget) || description.usage.contains(.DepthStencilTarget) {
+            bits += MTLTextureUsage.MTLTextureUsageRenderTarget.rawValue
+        }
+
+        return MTLTextureUsage(rawValue: bits)
+    }
+
+    /// Makes a view of a texture. The format is the texture's, or differs
+    /// from it in being sRGB or not.
+    public fn createTextureView(_ texture: TextureHandle, format: PixelFormat, baseMipLevel: Int, mipLevelCount: Int, baseArrayLayer: Int, arrayLayerCount: Int) throws(GraphicsError) -> TextureViewHandle {
+        let owner = try resolve(texture)
+        let description = owner.description
+        let viewFormat = format == .Undefined ? description.format : format
+        let levels = mipLevelCount > 0 ? mipLevelCount : description.effectiveMipLevels - baseMipLevel
+        let layers = arrayLayerCount > 0 ? arrayLayerCount : description.arrayLayers - baseArrayLayer
+        if baseMipLevel < 0 || baseArrayLayer < 0 || levels <= 0 || layers <= 0 || baseMipLevel + levels > description.effectiveMipLevels || baseArrayLayer + layers > description.arrayLayers {
+            throw .Invalid("A view of '\(description.name)' from level \(baseMipLevel) and layer \(baseArrayLayer) covering \(levels) level(s) and \(layers) layer(s) is outside a texture of \(description.effectiveMipLevels) level(s) and \(description.arrayLayers) layer(s).")
+        }
+
+        if MetalDevice.linear(viewFormat) != MetalDevice.linear(description.format) {
+            throw .Invalid("A view of '\(description.name)' asked for \(viewFormat) of a texture of \(description.format). A view's format may differ only in being sRGB.")
+        }
+
+        // A cube is whole faces: a view of fewer is a 2D one, to draw into.
+        let dimension = description.dimension == .TextureCube && layers % 6 != 0 ? .Texture2D : description.dimension
+        let type = MetalEnums.textureType(dimension, layers: layers, samples: description.sampleCount)
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                var view = owner.handle
+                let whole = levels == description.effectiveMipLevels && layers == description.arrayLayers && viewFormat == description.format
+                if whole {
+                    frameworks.keep(view.raw)
+                } else {
+                    guard let made = owner.handle.newTextureViewWithPixelFormat(MetalFormats.toMetal(viewFormat), textureType: type,
+                        levels: _NSRange(location: CUnsignedLong(baseMipLevel), length: CUnsignedLong(levels)), slices: _NSRange(location: CUnsignedLong(baseArrayLayer), length: CUnsignedLong(layers))) else {
+                        throw .Refused("Metal would not make a view of '\(description.name)'.")
+                    }
+
+                    view = made
+                    name(view.raw, description.name.isEmpty ? "" : "\(description.name) view")
+                }
+
+                let record = MetalTextureView(handle: view, root: owner.handle, resource: view.gpuResourceID()._impl, format: viewFormat,
+                    width: (description.width >> baseMipLevel).max(other: 1), height: (description.height >> baseMipLevel).max(other: 1), samples: description.sampleCount)
+                return state.withLock { TextureViewHandle($0.views.insert(record)) }
+            }
+        }
+    }
+
+    // The format without its being sRGB.
+    static fn linear(_ format: PixelFormat) -> PixelFormat {
+        return match format {
+            case .Rgba8UNormSrgb   => .Rgba8UNorm
+            case .Bgra8UNormSrgb   => .Bgra8UNorm
+            case .Bc1RgbaUNormSrgb => .Bc1RgbaUNorm
+            case .Bc3RgbaUNormSrgb => .Bc3RgbaUNorm
+            case .Bc7RgbaUNormSrgb => .Bc7RgbaUNorm
+            case .Astc4X4UNormSrgb => .Astc4X4UNorm
+            case .Astc8X8UNormSrgb => .Astc8X8UNorm
+            case _                 => format
+        }
+    }
+
+    /// Makes a sampler. A bias of the level of detail needs macOS 26, whose
+    /// samplers first have one.
+    public fn createSampler(_ description: SamplerDescription) throws(GraphicsError) -> SamplerHandle {
+        if description.lodBias != 0 && !capabilities.lodBias {
+            throw .Unsupported("Sampler '\(description.name)' has a level-of-detail bias of \(description.lodBias), which Metal's samplers have from macOS 26. Give it in the shader, as bias(), on one before.")
+        }
+
+        return try call { () throws(GraphicsError) in
+            unsafe {
+                let info = MTLSamplerDescriptor(raw: frameworks.make(MTLSamplerDescriptor.objcClass))
+                defer {
+                    frameworks.release(info.raw)
+                }
+
+                info.setMinFilter(MetalEnums.toMetal(description.minFilter))
+                info.setMagFilter(MetalEnums.toMetal(description.magFilter))
+                info.setMipFilter(MetalEnums.mipFilter(description.mipFilter))
+                info.setSAddressMode(MetalEnums.toMetal(description.addressU))
+                info.setTAddressMode(MetalEnums.toMetal(description.addressV))
+                info.setRAddressMode(MetalEnums.toMetal(description.addressW))
+                info.setBorderColor(MetalEnums.toMetal(description.border))
+                info.setMaxAnisotropy(CUnsignedLong(Int(description.anisotropy.max(other: 1).min(other: features.maxAnisotropy))))
+                info.setLodMinClamp(description.minLod)
+                info.setLodMaxClamp(description.maxLod)
+                if description.lodBias != 0 {
+                    info.setLodBias(description.lodBias)
+                }
+
+                if let compare = description.compare {
+                    info.setCompareFunction(MetalEnums.toMetal(compare))
+                }
+
+                info.setSupportArgumentBuffers(true)
+                if !description.name.isEmpty {
+                    info.setLabel(MetalFrameworks.text(description.name))
+                }
+
+                let made = refuses("newSamplerStateWithDescriptor") ? none : handle.newSamplerStateWithDescriptor(info)
+                guard let sampler = made else {
+                    throw .Refused("Metal would not make sampler '\(description.name)'.")
+                }
+
+                let record = MetalSampler(handle: sampler, resource: sampler.gpuResourceID()._impl, compares: description.compare != none, name: description.name)
+                return state.withLock { SamplerHandle($0.samplers.insert(record)) }
+            }
+        }
+    }
+
+    /// Writes a buffer the host sees and the GPU reads.
+    public fn write(_ buffer: BufferHandle, offset: Int, _ data: U8[:]) throws(GraphicsError) {
+        let target = try resolve(buffer)
+        if target.description.access == .DeviceLocal {
+            throw .Invalid("Buffer '\(target.description.name)' is device-local and cannot be written by the host. Write a HostUpload buffer and copy, which is what a staging buffer is.")
+        }
+
+        try MetalDevice.checkRange(target.description, offset, data.count, "written")
+        unsafe {
+            let destination = target.contents.advanced(by: offset)
+            for i in 0..<data.count {
+                destination.store(data[i], at: i)
+            }
+        }
+    }
+
+    /// Reads a buffer the GPU wrote, once its work is done.
+    public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
+        let target = try resolve(buffer)
+        if target.description.access != .HostReadback {
+            throw .Invalid("Buffer '\(target.description.name)' is \(target.description.access), not HostReadback. Upload memory is write-combined, many times slower to read than cached memory, so the interface declines it.")
+        }
+
+        try MetalDevice.checkRange(target.description, offset, destination.count, "read")
+        unsafe {
+            let source = target.contents.advanced(by: offset)
+            for i in 0..<destination.count {
+                destination[i] = source.load(at: i)
+            }
+        }
+    }
+
+    /// Makes a pool of timestamp queries.
+    public fn createQueryPool(_ description: QueryPoolDescription) throws(GraphicsError) -> QueryPoolHandle {
+        if !features.hasTimestampQueries {
+            throw .Unsupported("Query pool '\(description.name)' was asked for on a device that samples no timestamps. Ask features.hasTimestampQueries first.")
+        }
+
+        if description.count <= 0 {
+            throw .Invalid("Query pool '\(description.name)' asked for \(description.count) queries.")
+        }
+
+        return try call { () throws(GraphicsError) in
+            var buffers: MTLCounterSampleBuffer[>..] = []
+            var left = description.count
+            unsafe {
+                let info = MTLCounterSampleBufferDescriptor(raw: frameworks.make(MTLCounterSampleBufferDescriptor.objcClass))
+                defer {
+                    frameworks.release(info.raw)
+                }
+
+                info.setCounterSet(MetalCapabilities.timestampSet(handle))
+                info.setStorageMode(.MTLStorageModeShared)
+                info.setLabel(MetalFrameworks.text(description.name))
+                let arena = CArena()
+                let failure = arena.put(NSError.null)
+                while left > 0 {
+                    let size = left.min(other: MetalQueryPool.perBuffer)
+                    info.setSampleCount(CUnsignedLong(size))
+                    guard let made = handle.newCounterSampleBufferWithDescriptor(info, error: failure) else {
+                        for buffer in buffers {
+                            frameworks.release(buffer.raw)
+                        }
+
+                        throw .Refused("Metal would not make query pool '\(description.name)': \(MetalFrameworks.reason(failure.load(), "it gave no reason")).")
+                    }
+
+                    buffers.append(made)
+                    left -= size
+                }
+            }
+
+            let record = MetalQueryPool(description.count, buffers)
+            return state.withLock { QueryPoolHandle($0.queryPools.insert(record)) }
+        }
+    }
+
+    /// Reads queries, in nanoseconds, where every one of them has been
+    /// written and the work that wrote it is done; false where one has not.
+    public fn resolveQueries(_ pool: QueryPoolHandle, first: Int, into results: inout U64[:]) throws(GraphicsError) -> Bool {
+        if first < 0 {
+            throw .Invalid("Queries cannot be read from \(first).")
+        }
+
+        if results.isEmpty {
+            return true
+        }
+
+        let target = try resolve(pool)
+        if first + results.count > target.count {
+            throw .Invalid("Reading \(results.count) queries from \(first) runs off the end of a pool of \(target.count).")
+        }
+
+        guard let serial = target.serial(of: first, results.count) else {
+            return false
+        }
+
+        call { () in
+            state.withLock { reap(&$0) }
+        }
+
+        if completedSerial < serial {
+            return false
+        }
+
+        call { () in
+            for i in 0..<results.count {
+                results[i] = target.value(first + i)
+            }
+        }
+
+        return true
+    }
+
+    public fn destroy(_ handle: BufferHandle) {
+        if let buffer = state.withLock({ $0.buffers.remove(handle.slot(of: MetalBuffer.self)) }) {
+            retire([.Resource(buffer.handle.raw)])
+        }
+    }
+
+    public fn destroy(_ handle: TextureHandle) {
+        if let texture = state.withLock({ $0.textures.remove(handle.slot(of: MetalTexture.self)) }) {
+            retire([texture.owned ? .Resource(texture.handle.raw) : .Drawable(texture.handle.raw)])
+        }
+    }
+
+    public fn destroy(_ handle: TextureViewHandle) {
+        if let view = state.withLock({ $0.views.remove(handle.slot(of: MetalTextureView.self)) }) {
+            retire([.Object(view.handle.raw)])
+        }
+    }
+
+    public fn destroy(_ handle: SamplerHandle) {
+        if let sampler = state.withLock({ $0.samplers.remove(handle.slot(of: MetalSampler.self)) }) {
+            retire([.Object(sampler.handle.raw)])
+        }
+    }
+
+    public fn destroy(_ handle: ShaderHandle) {
+        if let shader = state.withLock({ $0.shaders.remove(handle.slot(of: MetalShader.self)) }) {
+            retire([.Object(shader.function.raw)])
+        }
+    }
+
+    public fn destroy(_ handle: QueryPoolHandle) {
+        if let pool = state.withLock({ $0.queryPools.remove(handle.slot(of: MetalQueryPool.self)) }) {
+            var objects: RetiredObject[>..] = []
+            for buffer in pool.buffers {
+                objects.append(.Object(buffer.raw))
+            }
+
+            retire(objects)
+        }
+    }
+
+    // A layer's texture, named by a handle the swapchain owns; kept.
+    fn adoptDrawable(_ texture: MTLTexture, _ description: TextureDescription) -> TextureHandle {
+        frameworks.keep(texture.raw)
+        return state.withLock { (s: inout MetalDeviceState) in
+            if s.residency.isNull {
+                s.alive[texture.raw.address] = true
+            }
+
+            return TextureHandle(s.textures.insert(MetalTexture(handle: texture, description: description, owned: false)))
+        }
+    }
+
+    fn resolve(_ handle: BufferHandle) throws(GraphicsError) -> MetalBuffer {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalBuffer.self)
+            if !s.buffers.contains(slot) {
+                throw .Invalid("The buffer does not exist, or has been destroyed.")
+            }
+
+            return s.buffers[slot]
+        }
+    }
+
+    fn resolve(_ handle: TextureHandle) throws(GraphicsError) -> MetalTexture {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalTexture.self)
+            if !s.textures.contains(slot) {
+                throw .Invalid("The texture does not exist, or has been destroyed.")
+            }
+
+            return s.textures[slot]
+        }
+    }
+
+    fn resolve(_ handle: TextureViewHandle) throws(GraphicsError) -> MetalTextureView {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalTextureView.self)
+            if !s.views.contains(slot) {
+                throw .Invalid("The texture view does not exist, or has been destroyed.")
+            }
+
+            return s.views[slot]
+        }
+    }
+
+    fn resolve(_ handle: SamplerHandle) throws(GraphicsError) -> MetalSampler {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalSampler.self)
+            if !s.samplers.contains(slot) {
+                throw .Invalid("The sampler does not exist, or has been destroyed.")
+            }
+
+            return s.samplers[slot]
+        }
+    }
+
+    fn resolve(_ handle: ShaderHandle) throws(GraphicsError) -> MetalShader {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalShader.self)
+            if !s.shaders.contains(slot) {
+                throw .Invalid("The shader does not exist, or has been destroyed.")
+            }
+
+            return s.shaders[slot]
+        }
+    }
+
+    fn resolve(_ handle: QueryPoolHandle) throws(GraphicsError) -> MetalQueryPool {
+        return try state.withLock { (s: inout MetalDeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: MetalQueryPool.self)
+            if !s.queryPools.contains(slot) {
+                throw .Invalid("The query pool does not exist, or has been destroyed.")
+            }
+
+            return s.queryPools[slot]
+        }
+    }
+
+    // Names a resource for validation's messages and a capture: always, as
+    // a label costs nothing where nobody looks. In a pool.
+    fn name(_ resource: RawPtr<Opaque>, _ name: String) {
+        if name.isEmpty {
+            return
+        }
+
+        unsafe {
+            MTLResource(raw: resource).setLabel(MetalFrameworks.text(name))
+        }
+    }
+
+    static fn checkRange(_ description: BufferDescription, _ offset: Int, _ length: Int, _ verb: String) throws(GraphicsError) {
+        if offset < 0 || length < 0 || offset + length > description.size {
+            throw .Invalid("\(length) bytes at offset \(offset) cannot be \(verb) in '\(description.name)', which is \(description.size) bytes.")
+        }
+    }
+}
