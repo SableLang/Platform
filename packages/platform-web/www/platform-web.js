@@ -259,6 +259,15 @@ function modifiersOf(event) {
     return mask;
 }
 
+/**
+ * The modifiers held, as KeyModifiers' bits: what the last key or pointer event anywhere in the
+ * page said. A page has no way to ask the keyboard, and a focus event says nothing of it, so the
+ * window's listeners (attachDocumentListeners) keep this while no canvas has the focus.
+ */
+export function modifiers() {
+    return state.modifiers;
+}
+
 // ── Canvases ─────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -1061,6 +1070,14 @@ export function refreshRate() {
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Whether the page was served with the headers (COOP and COEP) that isolate it, without which a
+ * browser gives it no SharedArrayBuffer, and so no threads.
+ */
+export function isCrossOriginIsolated() {
+    return globalThis.crossOriginIsolated === true;
+}
+
 function attachDocumentListeners() {
     document.addEventListener("visibilitychange", () => {
         push(document.visibilityState === "hidden" ? Kind.pageHidden : Kind.pageVisible,
@@ -1072,6 +1089,18 @@ function attachDocumentListeners() {
     // pagehide fires in the cases that actually happen, including bfcache.
     globalThis.addEventListener("pagehide", () => {
         push(Kind.pageUnloading, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    });
+
+    // The modifiers, wherever in the page the focus is: Shift+Tab into a canvas, or a Ctrl-press of
+    // a button that focuses it, is heard by no canvas, and the focus event that follows carries no
+    // modifiers. Capturing, so that an element that stops its events hides nothing from this.
+    for (const type of ["keydown", "keyup", "pointerdown"]) {
+        globalThis.addEventListener(type, modifiersOf, { capture: true, passive: true });
+    }
+
+    // The page itself losing the focus: a key released in another window is never heard of here.
+    globalThis.addEventListener("blur", () => {
+        state.modifiers = 0;
     });
 
     // The one memory signal a page gets, and only in Chromium. `performance.memory` is a

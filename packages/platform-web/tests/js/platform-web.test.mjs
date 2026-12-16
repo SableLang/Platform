@@ -111,7 +111,8 @@ globalThis.ResizeObserver = class {
     disconnect() { this.disconnected = true; }
 };
 const observe = element => observers.filter(o => o.element === element && !o.disconnected).forEach(o => o.callback([]));
-globalThis.addEventListener = () => { };
+globalThis.__id = -1;
+globalThis.addEventListener = document.addEventListener;
 globalThis.requestAnimationFrame = () => 1;
 globalThis.cancelAnimationFrame = () => { };
 globalThis.innerWidth = 800;
@@ -252,6 +253,8 @@ const calls = {
     droppedEvents: ["droppedEvents"],
     now: ["now"],
     colorScheme: ["colorScheme"],
+    isCrossOriginIsolated: ["isCrossOriginIsolated"],
+    modifiers: ["modifiers"],
     takeString: ["takeString"],
     createCanvas: ["createCanvas"],
     destroyCanvas: ["destroyCanvas"],
@@ -670,6 +673,35 @@ check(!platform.readClipboardImage(new Uint8Array(15)), "…and a view one byte 
 
 platform.clearClipboard();
 equal(platform.clipboardText(), "", "clearing forgets the paste");
+
+// ── The modifiers held as the canvas gains the focus ─────────────────────────────────────────
+//
+// A focus event carries none, so the window's own listeners keep what the rest of the page heard.
+
+equal(platform.modifiers(), 0, "no modifiers once the focus is lost");
+platform.drainEvents(buffer);
+fire(globalThis, "keydown", { code: "Tab", shiftKey: true, getModifierState: () => false });
+equal(platform.modifiers(), Mod.leftShift, "a key pressed elsewhere in the page says what is held");
+fire(canvasElement, "focus", {});
+platform.drainEvents(buffer);
+equal(buffer[0], Kind.windowFocusGained, "Shift+Tab into the canvas");
+equal(buffer[3], Mod.leftShift, "…with the Shift still held");
+equal(platform.modifiers(), Mod.leftShift, "…which the program can ask for");
+fire(globalThis, "keyup", { code: "ShiftLeft", shiftKey: false, getModifierState: () => false });
+equal(platform.modifiers(), 0, "…until it is let go");
+fire(globalThis, "pointerdown", { ctrlKey: true, getModifierState: () => false });
+equal(platform.modifiers(), Mod.leftControl, "a press elsewhere in the page says so too");
+fire(globalThis, "blur", {});
+equal(platform.modifiers(), 0, "the page losing the focus forgets them");
+fire(canvasElement, "blur", {});
+platform.drainEvents(buffer);
+
+// ── Threads ──────────────────────────────────────────────────────────────────────────────────
+
+equal(platform.isCrossOriginIsolated(), false, "a page whose browser says nothing is not isolated");
+globalThis.crossOriginIsolated = true;
+equal(platform.isCrossOriginIsolated(), true, "…and one that is says so");
+delete globalThis.crossOriginIsolated;
 
 // ── The screen, the battery, the frame loop ──────────────────────────────────────────────────
 
