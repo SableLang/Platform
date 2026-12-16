@@ -1,0 +1,217 @@
+module WebAudioDeviceTests
+
+// WebAudioDevice (Platform.Audio.WebAudio), on FakeWebAudioHost, whose
+// speaker plays only the frames a test says: the queue, the silence before
+// the person touches the page, and the AudioDevice contract.
+
+import Sable.Testing
+import Platform.Audio
+import Platform.Audio.WebAudio
+import Platform.Audio.WebAudio.Testing
+
+// A source that counts up, so what is heard says in what order it was
+// rendered.
+final class Ramp: AudioRenderSource {
+    var next: F32 = 0
+    var preparedFormat: AudioFormat? = none
+    var preparedFrames: Int = 0
+    var calls: Int = 0
+    var rendering: (() -> Void)? = none
+
+    fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        preparedFormat = format
+        preparedFrames = maxFrames
+    }
+
+    fn render(_ destination: inout F32[:], frameCount: Int) {
+        calls += 1
+        for i in 0..<destination.count {
+            destination[i] = next
+            next += 1
+        }
+
+        if let also = rendering {
+            also()
+        }
+    }
+}
+
+fn open(_ host: FakeWebAudioHost, channels: Int = 1, bufferCount: Int = 4) throws -> WebAudioDevice {
+    return try WebAudioBackend(host).openWebAudioDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 48000, channels: channels), bufferFrames: 4, bufferCount: bufferCount))
+}
+
+// A browser the person has touched, so that a device sounds as it starts.
+fn touched() -> FakeWebAudioHost {
+    let host = FakeWebAudioHost()
+    host.gesture()
+    return host
+}
+
+@test
+fn theSourceIsPreparedForWhatWasGranted() throws {
+    let host = touched()
+    host.grantedRate = 44100
+    let device = try open(host, channels: 2)
+    let source = Ramp()
+    try device.start(source)
+    expect(source.preparedFormat == AudioFormat(sampleRate: 44100, channels: 2))
+    expect(source.preparedFrames == 4)
+    expect(source.calls == 0)
+}
+
+@test
+fn whatIsRenderedIsHeardInOrder() throws {
+    let host = touched()
+    let device = try open(host, channels: 2)
+    try device.start(Ramp())
+    expect(device.isRunning)
+    expect(host.play(1, frames: 3) == [0, 1, 2, 3, 4, 5])
+    expect(host.play(1, frames: 2) == [6, 7, 8, 9])
+    expect(device.underruns == 0)
+}
+
+// The queue is topped up as it is played, however long that goes on.
+@test
+fn theQueueIsKeptAheadOfTheSpeaker() throws {
+    let host = touched()
+    let device = try open(host, bufferCount: 3)
+    try device.start(Ramp())
+    var expected: F32 = 0
+    for _ in 0..<100 {
+        for sample in host.play(1, frames: 5) {
+            require(sample == expected)
+            expected += 1
+        }
+
+        require(host.queuedFrames(1) >= 12)
+    }
+
+    expect(expected == 500)
+    expect(device.renderedFrames == 500 + host.queuedFrames(1))
+    expect(device.underruns == 0)
+}
+
+// Until the person touches the page the source is rendered and thrown away:
+// a sound that was started finishes, and nothing is heard late.
+@test
+fn beforeAGestureTheSourceRunsInSilence() throws {
+    let host = FakeWebAudioHost()
+    let device = try open(host)
+    let source = Ramp()
+    try device.start(source)
+    expect(!device.isRunning)
+    device.resume()
+    expect(!device.isRunning)
+    host.playSilently(1, blocks: 3)
+    expect(source.calls == 3 && device.renderedFrames == 12)
+    expect(host.play(1, frames: 4).isEmpty)
+    expect(host.queuedFrames(1) == 0)
+
+    host.gesture()
+    expect(!device.isRunning)
+    device.resume()
+    expect(device.isRunning)
+    expect(host.play(1, frames: 2) == [12, 13])
+    expect(device.underruns == 0)
+}
+
+@test
+fn aBrowserThatSuspendsItIsResumed() throws {
+    let host = touched()
+    let device = try open(host)
+    try device.start(Ramp())
+    expect(host.play(1, frames: 2) == [0, 1])
+    host.suspend(1)
+    expect(!device.isRunning)
+    expect(host.play(1, frames: 2).isEmpty)
+    device.resume()
+    expect(device.isRunning)
+    expect(host.play(1, frames: 2) == [2, 3])
+}
+
+@test
+fn startingTwiceIsRefused() throws {
+    // Not yet sounding, and started all the same.
+    let device = try open(FakeWebAudioHost())
+    try device.start(Ramp())
+    let error = expectThrows(AudioError.self) { try device.start(Ramp()) }
+    expect(error == AudioError.Refused("The device is already running."))
+}
+
+@test
+fn stoppingSilencesTheQueueAndStartingBeginsAfresh() throws {
+    let host = touched()
+    let device = try open(host)
+    let first = Ramp()
+    try device.start(first)
+    _ = host.play(1, frames: 2)
+    device.stop()
+    device.stop()
+    expect(!device.isRunning)
+    expect(host.queuedFrames(1) == 0)
+    let calls = first.calls
+    expect(host.play(1, frames: 2).isEmpty)
+    expect(first.calls == calls)
+    try device.start(Ramp())
+    expect(device.isRunning)
+    expect(host.play(1, frames: 2) == [0, 1])
+    expect(device.underruns == 0)
+}
+
+// The render runs on the page's one thread, as whatever it calls does: a
+// source that stops the device is not asked for the blocks still due.
+@test
+fn aSourceThatStopsTheDeviceIsAskedNoMore() throws {
+    let host = touched()
+    let device = try open(host)
+    let source = Ramp()
+    source.rendering = { device.stop() }
+    try device.start(source)
+    expect(host.play(1, frames: 8).isEmpty)
+    expect(source.calls == 1)
+    source.rendering = none
+}
+
+@test
+fn disposingClosesTheContext() throws {
+    let host = touched()
+    let device = try open(host)
+    let source = Ramp()
+    try device.start(source)
+    expect(host.openOutputs == 1)
+    device.dispose()
+    device.dispose()
+    expect(host.openOutputs == 0)
+    expect(!device.isRunning)
+    expect(device.underruns == 0)
+    device.resume()
+    device.stop()
+    let error = expectThrows(AudioError.self) { try device.start(source) }
+    expect(error == AudioError.Refused("The WebAudio device was disposed."))
+}
+
+@test
+fn underrunsAreTheBrowsers() throws {
+    let host = touched()
+    let device = try open(host)
+    expect(device.underruns == 0)
+    // Started behind the device's back, with a pump that renders nothing: the
+    // queue runs dry, which a device whose source renders cannot show here.
+    host.start(1) { _ in }
+    expect(host.play(1, frames: 1).isEmpty)
+    expect(device.underruns == 1)
+}
+
+// The contract, through the interface: what any backend's device promises.
+@test
+fn theContractHoldsThroughTheInterface() throws {
+    let device: any AudioDevice = try WebAudioBackend(touched()).openDevice(AudioDeviceOptions())
+    expect(device.info.isDefault)
+    expect(device.bufferFrames == 480)
+    expect(!device.isRunning)
+    try device.start(Ramp())
+    expect(device.isRunning)
+    device.stop()
+    expect(!device.isRunning)
+    device.dispose()
+}

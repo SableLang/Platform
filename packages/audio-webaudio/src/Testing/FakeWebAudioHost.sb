@@ -1,0 +1,343 @@
+module Platform.Audio.WebAudio.Testing
+
+import Platform.Audio
+import Platform.Audio.WebAudio
+
+// An output the page opened: the frames queued, and what `start` was given.
+struct FakeOutput {
+    var sampleRate: Int
+    var channels: Int
+    var blockFrames: Int
+    var blockCount: Int
+    var running: Bool = false
+    var underruns: Int = 0
+    var pump: ((Int) -> Void)? = none
+    var queued: F32[>..] = []
+}
+
+// A microphone the page opened: whether the person was asked, whether they
+// allowed it, and what it heard.
+struct FakeMicrophone {
+    var sampleRate: Int
+    var channels: Int
+    var bufferedFrames: Int
+    var asking: Bool = false
+    var running: Bool = false
+    var overruns: Int = 0
+    var held: F32[>..] = []
+}
+
+/// The JavaScript side, faked: a page whose speaker is the test, and whose
+/// microphone hears what the test gives it.
+///
+/// It answers as `web-audio.js` does, with the clock taken out. The script's
+/// timer tops the queue up as the speaker plays it; here `play` does, for the
+/// frames the test says were played. While the browser allows no sound the
+/// script renders by the clock and throws the blocks away; here
+/// `playSilently` does, for the blocks the test says had their time. Handles
+/// count from 1, outputs and microphones apart.
+///
+/// ```sable
+/// let host = FakeWebAudioHost()
+/// let output = host.create(sampleRate: 48000, channels: 1, blockFrames: 2, blockCount: 2)
+/// host.gesture()
+/// host.start(output) { blocks in
+///     for _ in 0..<blocks {
+///         host.enqueue(output, [0.5, -0.5])
+///     }
+/// }
+///
+/// assert(host.play(output, frames: 3) == [0.5, -0.5, 0.5])
+/// host.close(output)
+/// assert(host.openOutputs == 0)
+/// ```
+public final class FakeWebAudioHost: WebAudioHost {
+    var outputs: [Int: FakeOutput] = [:]
+    var microphones: [Int: FakeMicrophone] = [:]
+    var nextOutput: Int = 1
+    var nextMicrophone: Int = 1
+    var touched: Bool = false
+
+    /// A browser with Web Audio and a microphone, which the person has not
+    /// touched yet.
+    public init() { }
+
+    // What the browser is: set by a test.
+
+    /// Whether the browser has Web Audio.
+    public var hasWebAudio: Bool = true
+
+    /// Whether the page may ask for a microphone.
+    public var hasGetUserMedia: Bool = true
+
+    /// Whether an AudioContext is made when one is asked for: a browser
+    /// stops at some number of them.
+    public var opensContexts: Bool = true
+
+    /// The rate every AudioContext runs at, whatever was asked for; none
+    /// where the one asked for is granted.
+    public var grantedRate: Int? = none
+
+    // What the test does to it.
+
+    /// The person clicks or presses something: from now on `resume`, and a
+    /// `start`, are allowed to sound. What is already started stays silent
+    /// until it is resumed.
+    public fn gesture() {
+        touched = true
+    }
+
+    /// The browser suspends an output's AudioContext, as a phone call does:
+    /// silent until it is resumed, with what was queued kept.
+    public fn suspend(_ output: Int) {
+        outputs[output]?.running = false
+    }
+
+    /// The speaker plays an output's next frames, the queue topped up a block
+    /// at a time as it does, and they are returned, interleaved. Fewer, and
+    /// an underrun, where the queue runs dry; none where it is silent or
+    /// stopped.
+    public fn play(_ output: Int, frames: Int) -> F32[>..] {
+        var heard: F32[>..] = []
+        refill(output)
+        while true {
+            guard let found = outputs[output] else {
+                return heard
+            }
+
+            if !found.running || found.pump == none || heard.count >= frames * found.channels {
+                return heard
+            }
+
+            if found.queued.isEmpty {
+                outputs[output]?.underruns += 1
+                return heard
+            }
+
+            let wanted = (frames * found.channels - heard.count).min(other: found.blockFrames * found.channels)
+            let taken = wanted.min(other: found.queued.count)
+            heard.append(contentsOf: found.queued[0..<taken])
+            outputs[output]?.queued = found.queued[taken..<found.queued.count].toArray()
+            refill(output)
+        }
+    }
+
+    /// The time of `blocks` blocks goes by while the browser allows no
+    /// sound: they are asked for, and thrown away. Nothing where the output
+    /// is sounding.
+    public fn playSilently(_ output: Int, blocks: Int) {
+        guard let found = outputs[output] else { return }
+        if found.running {
+            return
+        }
+
+        if let pump = found.pump {
+            pump(blocks)
+        }
+    }
+
+    /// How many frames are queued ahead of an output's speaker.
+    public fn queuedFrames(_ output: Int) -> Int {
+        guard let found = outputs[output] else { return 0 }
+        return found.queued.count / found.channels
+    }
+
+    /// How many outputs are open.
+    public var openOutputs: Int => outputs.count
+
+    /// How many microphones are open.
+    public var openMicrophones: Int => microphones.count
+
+    /// Whether the person is being asked for a microphone.
+    public fn isAsking(_ microphone: Int) -> Bool {
+        return microphones[microphone]?.asking ?? false
+    }
+
+    /// The person allows the microphone they were asked for, or refuses it.
+    /// Nothing where they are not being asked.
+    public fn answerMicrophone(_ microphone: Int, allow: Bool) {
+        guard var found = microphones[microphone] else { return }
+        if found.asking {
+            found.asking = false
+            found.running = allow
+            microphones[microphone] = found
+        }
+    }
+
+    /// A microphone hears `samples`, interleaved: kept while it captures and
+    /// there is room, and counted as lost where there is none.
+    public fn hear(_ microphone: Int, _ samples: F32[:]) {
+        guard var found = microphones[microphone] else { return }
+        if !found.running {
+            return
+        }
+
+        let room = found.bufferedFrames * found.channels - found.held.count
+        let taken = room.min(other: samples.count)
+        found.held.append(contentsOf: samples[0..<taken])
+        found.overruns += (samples.count - taken) / found.channels
+        microphones[microphone] = found
+    }
+
+    // What the backend calls: the output.
+
+    /// `hasWebAudio`.
+    public fn isAvailable() -> Bool {
+        return hasWebAudio
+    }
+
+    /// Opens an output, at `grantedRate` where that is set; 0 where
+    /// `opensContexts` is not.
+    public fn create(sampleRate: Int, channels: Int, blockFrames: Int, blockCount: Int) -> Int {
+        if !hasWebAudio || !opensContexts {
+            return 0
+        }
+
+        let output = nextOutput
+        nextOutput += 1
+        outputs[output] = FakeOutput(sampleRate: grantedRate ?? sampleRate, channels: channels, blockFrames: blockFrames, blockCount: blockCount)
+        return output
+    }
+
+    /// The rate it was opened at.
+    public fn sampleRate(_ output: Int) -> Int {
+        return outputs[output]?.sampleRate ?? 0
+    }
+
+    /// Whether it is allowed to sound.
+    public fn isRunning(_ output: Int) -> Bool {
+        return outputs[output]?.running ?? false
+    }
+
+    /// How many times `play` found its queue dry.
+    public fn underruns(_ output: Int) -> Int {
+        return outputs[output]?.underruns ?? 0
+    }
+
+    /// Lets it sound, where there was a `gesture`.
+    public fn resume(_ output: Int) {
+        if touched {
+            outputs[output]?.running = true
+        }
+    }
+
+    /// Keeps the pump for `play` to call, and resumes; a second start while
+    /// one is kept does nothing.
+    public fn start(_ output: Int, _ pump: @escaping (Int) -> Void) {
+        guard let found = outputs[output] else { return }
+        if found.pump != none {
+            return
+        }
+
+        outputs[output]?.pump = pump
+        resume(output)
+    }
+
+    /// Queues a block where the output sounds, and throws it away where it
+    /// does not. Nothing, unless it is started.
+    public fn enqueue(_ output: Int, _ samples: F32[:]) {
+        guard let found = outputs[output] else { return }
+        if found.running && found.pump != none {
+            outputs[output]?.queued.append(contentsOf: samples)
+        }
+    }
+
+    /// Forgets the pump and what was queued.
+    public fn stop(_ output: Int) {
+        outputs[output]?.pump = none
+        outputs[output]?.queued = []
+    }
+
+    /// Forgets the output.
+    public fn close(_ output: Int) {
+        outputs[output] = none
+    }
+
+    // What the backend calls: the microphone.
+
+    /// `hasGetUserMedia`.
+    public fn captureIsAvailable() -> Bool {
+        return hasGetUserMedia
+    }
+
+    /// Opens a microphone, as `create` opens an output.
+    public fn captureCreate(sampleRate: Int, channels: Int, bufferedFrames: Int) -> Int {
+        if !hasGetUserMedia || !opensContexts {
+            return 0
+        }
+
+        let microphone = nextMicrophone
+        nextMicrophone += 1
+        microphones[microphone] = FakeMicrophone(sampleRate: grantedRate ?? sampleRate, channels: channels, bufferedFrames: bufferedFrames)
+        return microphone
+    }
+
+    /// The rate it was opened at.
+    public fn captureSampleRate(_ microphone: Int) -> Int {
+        return microphones[microphone]?.sampleRate ?? 0
+    }
+
+    /// Whether it was allowed, and not stopped since.
+    public fn captureIsRunning(_ microphone: Int) -> Bool {
+        return microphones[microphone]?.running ?? false
+    }
+
+    /// How many frames it holds.
+    public fn captureAvailable(_ microphone: Int) -> Int {
+        guard let found = microphones[microphone] else { return 0 }
+        return found.held.count / found.channels
+    }
+
+    /// How many frames it had no room for.
+    public fn captureOverruns(_ microphone: Int) -> Int {
+        return microphones[microphone]?.overruns ?? 0
+    }
+
+    /// Asks the person, unless it is running; `answerMicrophone` is their
+    /// answer.
+    public fn captureStart(_ microphone: Int) {
+        guard let found = microphones[microphone] else { return }
+        microphones[microphone]?.asking = !found.running
+    }
+
+    /// Hands over what was heard, oldest first.
+    public fn captureRead(_ microphone: Int, into destination: inout F32[:]) -> Int {
+        guard var found = microphones[microphone] else { return 0 }
+        let frames = (destination.count / found.channels).min(other: found.held.count / found.channels)
+        let taken = frames * found.channels
+        for i in 0..<taken {
+            destination[i] = found.held[i]
+        }
+
+        found.held = found.held[taken..<found.held.count].toArray()
+        microphones[microphone] = found
+        return frames
+    }
+
+    /// Stops it, and withdraws the question.
+    public fn captureStop(_ microphone: Int) {
+        microphones[microphone]?.asking = false
+        microphones[microphone]?.running = false
+    }
+
+    /// Forgets the microphone.
+    public fn captureClose(_ microphone: Int) {
+        microphones[microphone] = none
+    }
+
+    // The timer's turn: asks a sounding output for the blocks that bring its
+    // queue back to `blockCount`.
+    fn refill(_ output: Int) {
+        guard let found = outputs[output] else { return }
+        guard let pump = found.pump else { return }
+        if !found.running {
+            return
+        }
+
+        let block = found.blockFrames * found.channels
+        let due = (found.blockCount * block - found.queued.count + block - 1) / block
+        if due > 0 {
+            pump(due)
+        }
+    }
+}

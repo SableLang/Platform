@@ -1,0 +1,618 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+//
+// The browser half of audio-webaudio (www/web-audio.js), under Node against a
+// stub of Web Audio: from Vixen's vixen-audio.test.mjs, which held the block's
+// deinterleaving and the microphone's ring, and here the queue, the silence
+// before a gesture, the rate the browser grants, and letting go as well.
+//
+//     node packages/audio-webaudio/tests/js/web-audio.test.mjs
+//
+// The stub's clocks (the context's, the page's) and its timer move only when a
+// test moves them. What a real browser does with it is browser-audio-page.mjs's.
+// No network, no dependencies.
+
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+// ── The stub ─────────────────────────────────────────────────────────────────────────────────
+
+let contexts = [];
+let timers = new Map();
+let nextTimer = 1;
+let clock = 0;
+
+/** What a browser's settings decide: changed by a test, put back before each. */
+let browser;
+
+class AudioBuffer {
+    constructor(channels, frames, sampleRate) {
+        this.length = frames;
+        this.sampleRate = sampleRate;
+        this.planes = Array.from({ length: channels }, () => new Float32Array(frames));
+    }
+
+    getChannelData(channel) {
+        return this.planes[channel];
+    }
+}
+
+class Node {
+    constructor(kind) {
+        this.kind = kind;
+        this.outputs = [];
+    }
+
+    connect(target) { this.outputs.push(target); }
+    disconnect() { this.outputs = []; }
+}
+
+class AudioContext {
+    constructor(options) {
+        if (options?.sampleRate && browser.refusesRates) {
+            throw new Error("NotSupportedError");
+        }
+
+        if (browser.contextsLeft === 0) {
+            throw new Error("too many contexts");
+        }
+
+        browser.contextsLeft--;
+        this.sampleRate = options?.sampleRate ?? browser.hardwareRate;
+        this.currentTime = 0;
+        this.state = "suspended";
+        this.destination = new Node("destination");
+        this.nodes = [];
+        contexts.push(this);
+    }
+
+    /** The audio thread plays `frames` frames, and the nodes that are over say so. */
+    play(frames) {
+        if (this.state !== "running") {
+            return;
+        }
+
+        this.frame = (this.frame ?? 0) + frames;
+        this.currentTime = this.frame / this.sampleRate;
+
+        for (const node of this.nodes.filter(node => !node.over && node.when + node.buffer.length / this.sampleRate <= this.currentTime)) {
+            node.over = true;
+            node.onended?.();
+        }
+    }
+
+    createBuffer(channels, frames, sampleRate) {
+        return new AudioBuffer(channels, frames, sampleRate);
+    }
+
+    createBufferSource() {
+        const node = new Node("source");
+        node.start = when => { node.when = when; this.nodes.push(node); };
+        node.stop = () => { node.stopped = true; };
+        return node;
+    }
+
+    createMediaStreamSource(stream) {
+        if (browser.refusesMicrophoneRate) {
+            throw new Error("NotSupportedError");
+        }
+
+        this.microphone = new Node("microphone");
+        this.microphone.stream = stream;
+        return this.microphone;
+    }
+
+    createScriptProcessor(frames, inputs, outputs) {
+        this.processor = Object.assign(new Node("processor"), { frames, heard: inputs, said: outputs, onaudioprocess: null });
+        return this.processor;
+    }
+
+    resume() {
+        if (browser.allowsSound) {
+            this.state = "running";
+            return Promise.resolve();
+        }
+
+        return Promise.reject(new Error("NotAllowedError"));
+    }
+
+    close() {
+        this.state = "closed";
+        return browser.closes ? Promise.resolve() : undefined;
+    }
+}
+
+/** The questions getUserMedia put to the person, with the answers a test gives. */
+let questions = [];
+
+function stream() {
+    const track = { stopped: false, onended: null, stop() { this.stopped = true; } };
+    return { track, getTracks: () => [track] };
+}
+
+Object.defineProperty(globalThis, "navigator", {
+    value: {
+        mediaDevices: {
+            getUserMedia: constraints => new Promise((allow, refuse) => questions.push({ constraints, allow, refuse }))
+        }
+    },
+    configurable: true,
+    writable: true
+});
+
+globalThis.AudioContext = AudioContext;
+Object.defineProperty(performance, "now", { value: () => clock, configurable: true });
+globalThis.setInterval = (callback, period) => { timers.set(nextTimer, { callback, period }); return nextTimer++; };
+globalThis.clearInterval = timer => timers.delete(timer);
+
+/** Every timer that is set fires once. */
+const tick = () => [...timers.values()].forEach(timer => timer.callback());
+
+/** The promises that are settled are heard of. */
+const settled = () => new Promise(done => setImmediate(done));
+
+const here = dirname(fileURLToPath(import.meta.url));
+const audio = await import(pathToFileURL(join(here, "../../www/web-audio.js")).href);
+
+const rejections = [];
+process.on("unhandledRejection", error => rejections.push(error));
+
+beforeEach(() => {
+    browser = { allowsSound: true, refusesRates: false, hardwareRate: 44100, contextsLeft: 100, refusesMicrophoneRate: false, closes: true };
+    contexts = [];
+    timers = new Map();
+    questions = [];
+    clock = 0;
+});
+
+/** An output of `blocks` blocks of `frames` mono frames, started: the samples count up. */
+function started({ rate = 48000, frames = 4, blocks = 4 } = {}) {
+    const handle = audio.create(rate, 1, frames, blocks);
+    const output = { handle, context: contexts.at(-1), asked: [], next: 0 };
+
+    audio.start(handle, count => {
+        output.asked.push(count);
+
+        for (let i = 0; i < count; i++) {
+            audio.enqueue(handle, Float32Array.from({ length: frames }, () => output.next++));
+        }
+    });
+
+    return output;
+}
+
+/** The frame each block was started at: whole, but for what dividing by the rate and back loses. */
+const startFrames = context => context.nodes.map(node => {
+    const frame = node.when * context.sampleRate;
+    assert.ok(Math.abs(frame - Math.round(frame)) < 1e-6, `a block starts at frame ${frame}`);
+    return Math.round(frame);
+});
+
+// ── The output ───────────────────────────────────────────────────────────────────────────────
+
+test("a browser with no Web Audio says so, and opens nothing", () => {
+    assert.equal(audio.isAvailable(), true);
+    delete globalThis.AudioContext;
+
+    try {
+        assert.equal(audio.isAvailable(), false);
+        assert.equal(audio.create(48000, 2, 480, 4), 0);
+        assert.equal(audio.captureCreate(48000, 1, 4096), 0);
+
+        // An old WebKit's name for it, whose resume and close return no promise.
+        globalThis.webkitAudioContext = AudioContext;
+        browser.closes = false;
+        assert.equal(audio.isAvailable(), true);
+        const handle = audio.create(48000, 2, 480, 4);
+        assert.ok(handle > 0);
+        audio.close(handle);
+    } finally {
+        globalThis.AudioContext = AudioContext;
+        delete globalThis.webkitAudioContext;
+    }
+});
+
+test("the rate asked for is granted, or the hardware's is, and said", () => {
+    assert.equal(audio.sampleRate(audio.create(48000, 2, 480, 4)), 48000);
+    browser.refusesRates = true;
+    assert.equal(audio.sampleRate(audio.create(48000, 2, 480, 4)), 44100);
+    assert.equal(audio.captureSampleRate(audio.captureCreate(48000, 1, 4096)), 44100);
+});
+
+test("a browser that makes no more contexts opens nothing", () => {
+    browser.contextsLeft = 0;
+    assert.equal(audio.create(48000, 2, 480, 4), 0);
+    assert.equal(audio.captureCreate(48000, 1, 4096), 0);
+});
+
+test("a block is deinterleaved, and copied", () => {
+    const handle = audio.create(48000, 2, 4, 2);
+    const block = new Float32Array([1, -1, 2, -2, 3, -3, 4, -4]);
+    let given = false;
+    audio.start(handle, () => {
+        if (!given) {
+            given = true;
+            audio.enqueue(handle, block);
+            block.fill(9);
+        }
+    });
+    tick();
+
+    const [node] = contexts[0].nodes;
+    assert.deepEqual([...node.buffer.getChannelData(0)], [1, 2, 3, 4]);
+    assert.deepEqual([...node.buffer.getChannelData(1)], [-1, -2, -3, -4]);
+    assert.equal(node.buffer.sampleRate, 48000);
+    assert.deepEqual(node.outputs, [contexts[0].destination]);
+});
+
+test("the queue is filled a block ahead of now, each block where the last ends", () => {
+    const output = started();
+    assert.deepEqual(output.asked, [], "start returns before the pump is called");
+    tick();
+    assert.deepEqual(output.asked, [3]);
+    assert.deepEqual(startFrames(output.context), [4, 8, 12]);
+    tick();
+    assert.deepEqual(output.asked, [3], "a full queue asks for nothing");
+});
+
+test("the queue is refilled as it plays, with no gap, no overlap and no underrun", () => {
+    const output = started({ rate: 44100, frames: 441 });
+
+    for (let i = 0; i < 1000; i++) {
+        tick();
+        output.context.play(220);
+    }
+
+    const at = startFrames(output.context);
+    assert.ok(at.length > 490, `${at.length} blocks were scheduled`);
+    at.forEach((frame, index) => assert.equal(frame, (index + 1) * 441));
+    assert.equal(audio.underruns(output.handle), 0);
+
+    // What was played is let go of, or a page that plays for hours holds them all: the four
+    // queued, and the one the speaker is in the middle of.
+    const held = output.context.nodes.filter(node => !node.over).length;
+    assert.ok(held <= 5, `${held} blocks are held`);
+    audio.stop(output.handle);
+    assert.equal(output.context.nodes.filter(node => node.stopped).length, held);
+});
+
+test("a queue that ran dry is counted once, and begun again ahead of now", () => {
+    const output = started();
+    tick();
+    output.context.play(100);
+    tick();
+    assert.equal(audio.underruns(output.handle), 1);
+    assert.deepEqual(startFrames(output.context).slice(3), [104, 108, 112]);
+    tick();
+    assert.equal(audio.underruns(output.handle), 1);
+});
+
+test("starting is no underrun, however late the first tick is", () => {
+    const handle = audio.create(48000, 1, 4, 4);
+    audio.resume(handle);
+    contexts[0].play(100);
+    audio.start(handle, () => { });
+    contexts[0].play(100);
+    tick();
+    assert.equal(audio.underruns(handle), 0);
+});
+
+test("the timer fires twice a block, and no faster than 4 ms", () => {
+    started({ frames: 480 });
+    assert.equal([...timers.values()][0].period, 5);
+    timers.clear();
+    started({ frames: 64 });
+    assert.equal([...timers.values()][0].period, 4);
+});
+
+// ── The browser's leave to sound ─────────────────────────────────────────────────────────────
+
+test("until a gesture the blocks are rendered when they are due, and thrown away", async () => {
+    browser.allowsSound = false;
+    const output = started({ frames: 480 });
+    assert.equal(audio.isRunning(output.handle), false);
+    tick();
+    assert.deepEqual(output.asked, [], "no time has gone by");
+    clock = 25;
+    tick();
+    assert.deepEqual(output.asked, [2]);
+    clock = 30;
+    tick();
+    assert.deepEqual(output.asked, [2, 1], "the half block it owed is kept");
+    assert.equal(output.context.nodes.length, 0, "nothing is scheduled");
+
+    // The person clicks, and the program resumes.
+    browser.allowsSound = true;
+    audio.resume(output.handle);
+    assert.equal(audio.isRunning(output.handle), true);
+    tick();
+    assert.deepEqual(output.asked, [2, 1, 3]);
+    assert.equal(output.context.nodes[0].buffer.getChannelData(0)[0], 3 * 480, "the source goes on from where it was");
+    assert.equal(audio.underruns(output.handle), 0);
+
+    await settled();
+    assert.deepEqual(rejections, [], "a resume the browser refused is no error in the console");
+});
+
+test("a context suspended as it plays keeps its queue, and goes on from it", () => {
+    const output = started({ frames: 480 });
+    tick();
+    output.context.play(240);
+    output.context.state = "interrupted";
+    clock = 1000;
+    tick();
+    assert.deepEqual(output.asked, [3], "silence is counted from when it was first seen");
+    clock = 1010;
+    tick();
+    assert.deepEqual(output.asked, [3, 1]);
+    assert.equal(output.context.nodes.length, 3);
+
+    audio.resume(output.handle);
+    tick();
+    assert.equal(audio.underruns(output.handle), 0);
+    assert.deepEqual(startFrames(output.context), [480, 960, 1440, 1920]);
+});
+
+test("a page that slept is caught up by a second and no more", () => {
+    browser.allowsSound = false;
+    const output = started({ frames: 480 });
+    clock = 3600000;
+    tick();
+    assert.deepEqual(output.asked, [100]);
+    tick();
+    assert.deepEqual(output.asked, [100]);
+});
+
+// ── Stopping, and letting go ─────────────────────────────────────────────────────────────────
+
+test("stop silences what is queued, and start begins afresh", () => {
+    const output = started();
+    tick();
+    audio.stop(output.handle);
+    assert.equal(timers.size, 0);
+    assert.ok(output.context.nodes.every(node => node.stopped && node.outputs.length === 0));
+    audio.enqueue(output.handle, new Float32Array(4));
+    assert.equal(output.context.nodes.length, 3, "a block after the stop is not played");
+
+    output.context.play(1000);
+    let asked = 0;
+    audio.start(output.handle, count => { asked += count; });
+    tick();
+    assert.equal(asked, 3);
+    assert.equal(audio.underruns(output.handle), 0);
+});
+
+test("a second start does nothing", () => {
+    const output = started();
+    audio.start(output.handle, () => assert.fail("the second pump is not called"));
+    assert.equal(timers.size, 1);
+    tick();
+    assert.deepEqual(output.asked, [3]);
+});
+
+test("a source that stops the output as it renders is asked no more", () => {
+    const handle = audio.create(48000, 1, 4, 4);
+    audio.start(handle, count => {
+        audio.enqueue(handle, new Float32Array(4));
+        audio.stop(handle);
+        audio.enqueue(handle, new Float32Array(4));
+    });
+    tick();
+    assert.equal(contexts[0].nodes.length, 1);
+    assert.equal(contexts[0].nodes[0].stopped, true);
+    assert.equal(timers.size, 0);
+});
+
+test("a program that stopped is not asked again", () => {
+    const handle = audio.create(48000, 1, 4, 4);
+    audio.start(handle, () => { throw new Error("unreachable executed"); });
+    assert.throws(tick, /unreachable/);
+    assert.equal(timers.size, 0);
+});
+
+test("close stops, closes the context, and forgets the handle", async () => {
+    const output = started();
+    tick();
+    audio.close(output.handle);
+    assert.equal(output.context.state, "closed");
+    assert.equal(timers.size, 0);
+    assert.ok(output.context.nodes.every(node => node.stopped));
+
+    audio.close(output.handle);
+    audio.resume(output.handle);
+    audio.stop(output.handle);
+    audio.start(output.handle, () => { });
+    audio.enqueue(output.handle, new Float32Array(4));
+    assert.equal(timers.size, 0);
+    assert.equal(audio.isRunning(output.handle), false);
+    assert.equal(audio.sampleRate(output.handle), 0);
+    assert.equal(audio.underruns(output.handle), 0);
+    await settled();
+    assert.deepEqual(rejections, []);
+});
+
+// ── The microphone ───────────────────────────────────────────────────────────────────────────
+
+/** A microphone, asked for and allowed. */
+async function capturing({ channels = 1, buffered = 16 } = {}) {
+    const handle = audio.captureCreate(48000, channels, buffered);
+    audio.captureStart(handle);
+    const allowed = stream();
+    questions.at(-1).allow(allowed);
+    await settled();
+    return { handle, context: contexts.at(-1), track: allowed.track };
+}
+
+/** The browser delivers `frames` frames: channel 0 counts up from `first`, channel 1 down. */
+function deliver(context, frames, first = 1) {
+    const inputBuffer = new AudioBuffer(2, frames);
+
+    for (let frame = 0; frame < frames; frame++) {
+        inputBuffer.planes[0][frame] = first + frame;
+        inputBuffer.planes[1][frame] = -(first + frame);
+    }
+
+    context.processor.onaudioprocess({ inputBuffer });
+}
+
+test("a page that is not secure has no microphone", () => {
+    const { mediaDevices } = navigator;
+    delete navigator.mediaDevices;
+
+    try {
+        assert.equal(audio.captureIsAvailable(), false);
+        assert.equal(audio.captureCreate(48000, 1, 4096), 0);
+        assert.equal(contexts.length, 0, "no context is opened for nothing");
+    } finally {
+        navigator.mediaDevices = mediaDevices;
+    }
+
+    assert.equal(audio.captureIsAvailable(), true);
+});
+
+test("it runs once the person allows it, and not before", async () => {
+    const handle = audio.captureCreate(48000, 2, 64);
+    audio.captureStart(handle);
+    audio.captureStart(handle);
+    assert.equal(questions.length, 1, "asked once, while the answer is open");
+    assert.deepEqual(questions[0].constraints, { audio: true, video: false });
+    assert.equal(audio.captureIsRunning(handle), false);
+
+    questions[0].allow(stream());
+    await settled();
+    assert.equal(audio.captureIsRunning(handle), true);
+    audio.captureStart(handle);
+    assert.equal(questions.length, 1, "nor again while it runs");
+
+    const { microphone, processor, destination } = contexts[0];
+    assert.deepEqual([processor.frames, processor.heard, processor.said], [2048, 2, 2]);
+    assert.deepEqual(microphone.outputs, [processor]);
+    assert.deepEqual(processor.outputs, [destination]);
+});
+
+test("what is delivered is read, interleaved, oldest first", async () => {
+    const { handle, context } = await capturing({ channels: 2, buffered: 8 });
+    assert.equal(audio.captureAvailable(handle), 0);
+    deliver(context, 6);
+    assert.equal(audio.captureAvailable(handle), 6);
+
+    const some = new Float32Array(9);
+    assert.equal(audio.captureRead(handle, some), 4, "whole frames alone");
+    assert.deepEqual([...some], [1, -1, 2, -2, 3, -3, 4, -4, 0]);
+
+    // Past the ring's end and round to its beginning.
+    deliver(context, 6, 7);
+    const rest = new Float32Array(32);
+    assert.equal(audio.captureRead(handle, rest), 8);
+    assert.deepEqual([...rest.subarray(0, 16)], [5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10, 11, -11, 12, -12]);
+    assert.equal(audio.captureRead(handle, rest), 0);
+    assert.equal(audio.captureOverruns(handle), 0);
+});
+
+test("a reader that is late loses the newest, and is told how much", async () => {
+    const { handle, context } = await capturing({ buffered: 8 });
+    deliver(context, 6);
+    deliver(context, 6, 7);
+    assert.equal(audio.captureOverruns(handle), 4);
+    const heard = new Float32Array(8);
+    assert.equal(audio.captureRead(handle, heard), 8);
+    assert.deepEqual([...heard], [1, 2, 3, 4, 5, 6, 7, 8]);
+});
+
+test("refused, it is not running, and may be asked for again", async () => {
+    const handle = audio.captureCreate(48000, 1, 16);
+    audio.captureStart(handle);
+    questions[0].refuse(new Error("NotAllowedError"));
+    await settled();
+    assert.equal(audio.captureIsRunning(handle), false);
+    audio.captureStart(handle);
+    assert.equal(questions.length, 2);
+    assert.deepEqual(rejections, []);
+});
+
+test("stop lets the microphone go, and keeps what it heard", async () => {
+    const { handle, context, track } = await capturing();
+    deliver(context, 3);
+    const { microphone, processor } = context;
+    audio.captureStop(handle);
+    assert.equal(track.stopped, true);
+    assert.equal(audio.captureIsRunning(handle), false);
+    assert.equal(processor.onaudioprocess, null);
+    assert.equal(microphone.outputs.length, 0);
+    assert.equal(audio.captureRead(handle, new Float32Array(16)), 3);
+    audio.captureStart(handle);
+    assert.equal(questions.length, 2, "and may be started again");
+});
+
+test("an answer that comes after a stop opens no microphone", async () => {
+    const handle = audio.captureCreate(48000, 1, 16);
+    audio.captureStart(handle);
+    audio.captureStop(handle);
+    audio.captureStart(handle);
+    const [late, wanted] = [stream(), stream()];
+    questions[0].allow(late);
+    await settled();
+    assert.equal(late.track.stopped, true);
+    assert.equal(audio.captureIsRunning(handle), false);
+    questions[1].allow(wanted);
+    await settled();
+    assert.equal(wanted.track.stopped, false);
+    assert.equal(audio.captureIsRunning(handle), true);
+
+    // A refusal late the same way leaves the open question open.
+    const other = audio.captureCreate(48000, 1, 16);
+    audio.captureStart(other);
+    audio.captureStop(other);
+    audio.captureStart(other);
+    questions[2].refuse(new Error("NotAllowedError"));
+    await settled();
+    audio.captureStart(other);
+    assert.equal(questions.length, 4);
+});
+
+test("a microphone that is unplugged stops, and one no context takes is let go", async () => {
+    const { handle, track } = await capturing();
+    track.onended();
+    assert.equal(audio.captureIsRunning(handle), false);
+
+    browser.refusesMicrophoneRate = true;
+    const refused = await capturing();
+    assert.equal(audio.captureIsRunning(refused.handle), false);
+    assert.equal(refused.track.stopped, true);
+    assert.deepEqual(rejections, []);
+});
+
+test("a suspended microphone is not running, and starting it resumes it", async () => {
+    const { handle, context } = await capturing();
+    context.state = "suspended";
+    assert.equal(audio.captureIsRunning(handle), false);
+    audio.captureStart(handle);
+    assert.equal(audio.captureIsRunning(handle), true);
+    assert.equal(questions.length, 1);
+});
+
+test("close lets the microphone and its context go, an open question too", async () => {
+    const { handle, context, track } = await capturing();
+    audio.captureClose(handle);
+    assert.equal(track.stopped, true);
+    assert.equal(context.state, "closed");
+
+    const asking = audio.captureCreate(48000, 1, 16);
+    audio.captureStart(asking);
+    audio.captureClose(asking);
+    const late = stream();
+    questions.at(-1).allow(late);
+    await settled();
+    assert.equal(late.track.stopped, true);
+
+    audio.captureClose(handle);
+    audio.captureStart(handle);
+    audio.captureStop(handle);
+    assert.equal(audio.captureIsRunning(handle), false);
+    assert.equal(audio.captureAvailable(handle), 0);
+    assert.equal(audio.captureOverruns(handle), 0);
+    assert.equal(audio.captureSampleRate(handle), 0);
+    assert.equal(audio.captureRead(handle, new Float32Array(4)), 0);
+});

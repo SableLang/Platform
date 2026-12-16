@@ -1,0 +1,142 @@
+module Platform.Audio.WebAudio
+
+import Platform.Audio
+
+/// The browser's audio, as an `AudioBackend`.
+///
+/// Making one never fails: where the browser has no Web Audio, `isAvailable`
+/// is false, and a caller choosing among backends moves on to the next.
+///
+/// **A browser makes no sound until the person has clicked or pressed
+/// something.** That is its autoplay policy, and there is no way around it:
+/// a program calls `WebAudioDevice.resume` for its first click or key. Until
+/// then the source is rendered at the rate it would be played and thrown
+/// away, so a sound that was started finishes, as on `audio-null`, and
+/// nothing above is special-cased for it.
+///
+/// ```sable
+/// import Platform.Audio.WebAudio.Testing
+///
+/// // In a page, the host is a BrowserWebAudioHost.
+/// let host = FakeWebAudioHost()
+/// let backend = WebAudioBackend(host)
+/// assert(backend.isAvailable && backend.enumerateDevices().count == 1)
+///
+/// // Safari, and some sound cards, run at their own rate.
+/// host.grantedRate = 44100
+/// let device = try! backend.openWebAudioDevice()
+/// assert(device.format == AudioFormat(sampleRate: 44100, channels: 2))
+/// device.dispose()
+/// ```
+public final class WebAudioBackend: AudioBackend {
+    /// The one output: whichever the person chose, which a page is not told.
+    public static let device: AudioDeviceInfo = AudioDeviceInfo(id: "default", name: "Browser output", isDefault: true, preferredFormat: .stereo48k)
+
+    /// The one microphone, the same way. The browser's own list has no names
+    /// in it until the person has allowed a microphone once, so a picker
+    /// shown before would be a list of blanks.
+    public static let microphone: AudioDeviceInfo = AudioDeviceInfo(id: "default", name: "Default microphone", isDefault: true, preferredFormat: .mono48k)
+
+    // The least a microphone holds. The browser delivers 2,048 frames at a
+    // time, so a buffer of fewer would lose part of every delivery, and one
+    // of just that many loses all of the next one a reader is late for.
+    static let leastBufferedFrames: Int = 4096
+
+    let host: any WebAudioHost
+
+    /// The backend over a page's Web Audio.
+    public init(_ host: any WebAudioHost) {
+        self.host = host
+    }
+
+    /// `WebAudio`.
+    public var name: String => "WebAudio"
+
+    /// Whether the browser has Web Audio.
+    public var isAvailable: Bool => host.isAvailable()
+
+    /// The one output, where there is Web Audio.
+    public fn enumerateDevices() -> AudioDeviceInfo[>..] {
+        return isAvailable ? [WebAudioBackend.device] : []
+    }
+
+    /// Opens the output, at the rate the browser grants, in mono or stereo:
+    /// asked for more, it would make an output of two and mix them down
+    /// itself, so the source is told two and mixes what is heard.
+    ///
+    /// Refuses a `deviceId` that is not the one output's rather than quietly
+    /// play somewhere else.
+    public fn openDevice(_ options: AudioDeviceOptions) throws(AudioError) -> any AudioDevice {
+        return try openWebAudioDevice(options)
+    }
+
+    /// `openDevice`, as the Web Audio device it is, for its `resume`.
+    public fn openWebAudioDevice(_ options: AudioDeviceOptions = AudioDeviceOptions()) throws(AudioError) -> WebAudioDevice {
+        if !isAvailable {
+            throw .Unavailable("This browser has no Web Audio.")
+        }
+
+        if let id = WebAudioBackend.unknown(options.deviceId, besides: WebAudioBackend.device) {
+            throw .Unavailable("There is no output '\(id)': a browser has the one, 'default'.")
+        }
+
+        let requested = WebAudioBackend.requested(options.format, fallback: .stereo48k)
+        let frames = options.bufferFrames > 0 ? options.bufferFrames : 480
+        let count = options.bufferCount.max(other: 2)
+        let output = host.create(sampleRate: requested.sampleRate, channels: requested.channels, blockFrames: frames, blockCount: count)
+        if output == 0 {
+            throw .Unavailable("The browser opened no AudioContext.")
+        }
+
+        let format = AudioFormat(sampleRate: host.sampleRate(output), channels: requested.channels)
+        return WebAudioDevice(host, output: output, info: WebAudioBackend.device, format: format, bufferFrames: frames, bufferCount: count)
+    }
+
+    /// Whether the browser could open a microphone, which it lets only a
+    /// secure page do (https, or localhost). Whether the person allows it is
+    /// asked when one is started, and answered later.
+    public var supportsCapture: Bool => isAvailable && host.captureIsAvailable()
+
+    /// The one microphone, where a page may ask for it.
+    public fn enumerateCaptureDevices() -> AudioDeviceInfo[>..] {
+        return supportsCapture ? [WebAudioBackend.microphone] : []
+    }
+
+    /// Opens the microphone, at the rate the browser grants, in mono or
+    /// stereo. The person is asked when it is started, not here.
+    public fn openCaptureDevice(_ options: AudioCaptureOptions) throws(AudioError) -> any AudioCaptureDevice {
+        if !supportsCapture {
+            throw .Unavailable("This browser lets this page open no microphone: it takes getUserMedia, which only a secure page (https, or localhost) has.")
+        }
+
+        if let id = WebAudioBackend.unknown(options.deviceId, besides: WebAudioBackend.microphone) {
+            throw .Unavailable("There is no microphone '\(id)': a browser has the one, 'default'.")
+        }
+
+        let requested = WebAudioBackend.requested(options.format, fallback: .mono48k)
+        let buffered = options.bufferedFrames.max(other: WebAudioBackend.leastBufferedFrames)
+        let microphone = host.captureCreate(sampleRate: requested.sampleRate, channels: requested.channels, bufferedFrames: buffered)
+        if microphone == 0 {
+            throw .Unavailable("The browser opened no AudioContext for the microphone.")
+        }
+
+        let format = AudioFormat(sampleRate: host.captureSampleRate(microphone), channels: requested.channels)
+        return WebAudioCaptureDevice(host, microphone: microphone, info: WebAudioBackend.microphone, format: format)
+    }
+
+    // The format to ask for: the one given, or the fallback where that is not
+    // a format, with mono or stereo.
+    static fn requested(_ format: AudioFormat, fallback: AudioFormat) -> AudioFormat {
+        let valid = format.isValid ? format : fallback
+        return AudioFormat(sampleRate: valid.sampleRate, channels: valid.channels.clamped(to: 1...2))
+    }
+
+    // The id asked for, where it names neither the default nor `device`.
+    static fn unknown(_ id: String?, besides device: AudioDeviceInfo) -> String? {
+        guard let named = id else {
+            return none
+        }
+
+        return named.isEmpty || named == device.id ? none : named
+    }
+}

@@ -1,0 +1,503 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-License-Identifier: Apache-2.0
+//
+// The browser half of audio-webaudio, ported from Vixen's vixen-audio.js.
+//
+// The mix is made in software, so none of Web Audio's graph is used: no
+// PannerNode, no ConvolverNode, no gain automation. What arrives here is
+// finished interleaved frames, and the whole job is to get them to the
+// speakers at the right time.
+//
+// The mechanism is a scheduled queue of AudioBufferSourceNodes, which works in
+// every browser without SharedArrayBuffer, without cross-origin isolation
+// headers and without threads. An AudioWorklet would be lower latency and
+// would need all three, because the worklet runs on the audio thread and
+// cannot call into a single-threaded program.
+//
+// The cost is latency: a block cannot be scheduled later than "now", so the
+// queue has to run ahead. Four blocks of 480 frames at 48 kHz is 40 ms.
+//
+// Time is counted in whole frames and not in seconds: a block starts on the
+// frame the one before it ends on, where sums of seconds would drift off the
+// frame and have the browser interpolate between samples.
+//
+// Nothing here knows of WebAssembly: samples are Float32Arrays, and the pump a
+// function. browser-web-audio-host.js is what stands between this and a
+// program.
+
+const outputs = new Map();
+let nextOutput = 1;
+
+const contextConstructor = () => globalThis.AudioContext || globalThis.webkitAudioContext;
+
+/** An AudioContext at `sampleRate` if the browser will, else at its own rate, else null. */
+function openContext(sampleRate) {
+    const Constructor = contextConstructor();
+
+    if (!Constructor) {
+        return null;
+    }
+
+    try {
+        // Safari refuses rates it does not like rather than resampling, so a
+        // rate is a request: the fallback is whatever the hardware runs at,
+        // which the caller reads back through sampleRate().
+        return new Constructor({ sampleRate });
+    } catch {
+        // Below, without one.
+    }
+
+    try {
+        return new Constructor();
+    } catch {
+        // A browser makes only so many of them.
+        return null;
+    }
+}
+
+/**
+ * Lets a promise of the context's go. What it would say is what the context's
+ * state says (a resume the browser did not allow, a close of one closed), and
+ * a rejection nobody takes is an error in the page's console. An old WebKit
+ * returns no promise.
+ */
+function letGo(promise) {
+    Promise.resolve(promise).catch(() => { });
+}
+
+/** Whether this browser has Web Audio at all. */
+export function isAvailable() {
+    return !!contextConstructor();
+}
+
+/** Opens an AudioContext, stopped. Returns a handle, or 0 if the browser opened none. */
+export function create(sampleRate, channels, blockFrames, blockCount) {
+    const context = openContext(sampleRate);
+
+    if (!context) {
+        return 0;
+    }
+
+    const handle = nextOutput++;
+
+    outputs.set(handle, {
+        context,
+        channels,
+        blockFrames,
+        blockCount,
+        // The frame the next block starts on, in the context's time.
+        nextFrame: 0,
+        // Whether anything was queued since the start: before that a queue
+        // behind the speaker is not one that ran dry.
+        primed: false,
+        // While the browser allows no sound: when, by the page's clock, the
+        // next silent block begins; null while it does.
+        silentFrom: null,
+        underruns: 0,
+        timer: null,
+        scheduled: []
+    });
+
+    return handle;
+}
+
+export function sampleRate(handle) {
+    const state = outputs.get(handle);
+    return state ? Math.round(state.context.sampleRate) : 0;
+}
+
+export function isRunning(handle) {
+    const state = outputs.get(handle);
+    return !!state && state.context.state === "running";
+}
+
+export function underruns(handle) {
+    const state = outputs.get(handle);
+    return state ? state.underruns : 0;
+}
+
+/** Resumes the context. A browser starts it suspended until a user gesture. */
+export function resume(handle) {
+    const state = outputs.get(handle);
+
+    if (state) {
+        letGo(state.context.resume());
+    }
+}
+
+/**
+ * Starts the timer. `pump(count)` renders `count` blocks and calls enqueue()
+ * with each of them.
+ */
+export function start(handle, pump) {
+    const state = outputs.get(handle);
+
+    if (!state || state.timer !== null) {
+        return;
+    }
+
+    letGo(state.context.resume());
+    state.nextFrame = 0;
+    state.primed = false;
+    state.silentFrom = performance.now();
+
+    // Half a block, so the timer fires at least twice inside every block it has
+    // to fill. A background tab's is throttled hard, which is when an underrun
+    // does not matter, and the queue catches up on the next tick.
+    const period = Math.max(4, (state.blockFrames * 500) / state.context.sampleRate);
+
+    state.timer = setInterval(() => {
+        try {
+            const due = isRunning(handle) ? dueToSound(state) : dueInSilence(state);
+
+            if (due > 0) {
+                pump(due);
+            }
+        } catch (error) {
+            // A program that stopped cannot be asked again: say so once, not
+            // at every tick.
+            stop(handle);
+            throw error;
+        }
+    }, period);
+}
+
+/** How many blocks bring the queue back to its length. */
+function dueToSound(state) {
+    const now = Math.round(state.context.currentTime * state.context.sampleRate);
+    state.silentFrom = null;
+
+    if (state.nextFrame <= now) {
+        // Nothing is queued. Unless that is because nothing was yet, the
+        // speakers ran dry.
+        if (state.primed) {
+            state.underruns++;
+        }
+
+        // A block ahead of now, not at it: the audio thread is past `now` by
+        // the time it hears of a node, plays a late one whole, and so would
+        // play its end over the next one's beginning.
+        state.nextFrame = now + state.blockFrames;
+    }
+
+    state.primed = true;
+    return Math.ceil((now + state.blockFrames * state.blockCount - state.nextFrame) / state.blockFrames);
+}
+
+/**
+ * How many blocks would have been played, by the page's clock, since the last
+ * tick. A suspended context's own clock stands still, and a source nobody asks
+ * would stand still with it: a sound that was started before the first click
+ * would never finish. So the blocks are rendered when they are due, and
+ * enqueue() throws them away.
+ */
+function dueInSilence(state) {
+    const now = performance.now();
+    const block = (state.blockFrames * 1000) / state.context.sampleRate;
+
+    if (state.silentFrom === null) {
+        state.silentFrom = now;
+    } else if (now - state.silentFrom > 1000) {
+        // The page was asleep: a second is caught up on, not the night.
+        state.silentFrom = now - 1000;
+    }
+
+    const due = Math.floor((now - state.silentFrom) / block);
+    state.silentFrom += due * block;
+    return due;
+}
+
+/** Stops the timer, and what was scheduled. */
+export function stop(handle) {
+    const state = outputs.get(handle);
+
+    if (!state) {
+        return;
+    }
+
+    if (state.timer !== null) {
+        clearInterval(state.timer);
+        state.timer = null;
+    }
+
+    for (const node of state.scheduled.splice(0)) {
+        node.onended = null;
+        node.stop();
+        node.disconnect();
+    }
+}
+
+/**
+ * Takes one interleaved block and schedules it at the end of the queue.
+ *
+ * `samples` is a view of the program's memory, good for this call alone; it is
+ * copied into the AudioBuffer before this returns.
+ */
+export function enqueue(handle, samples) {
+    const state = outputs.get(handle);
+
+    // Stopped, by what rendered this block perhaps; or silent, and the block
+    // had its time.
+    if (!state || state.timer === null || state.silentFrom !== null) {
+        return;
+    }
+
+    const { context, channels } = state;
+    const frames = Math.floor(samples.length / channels);
+    const buffer = context.createBuffer(channels, frames, context.sampleRate);
+
+    // Deinterleave: Web Audio is the one audio API here that wants planar.
+    for (let channel = 0; channel < channels; channel++) {
+        const target = buffer.getChannelData(channel);
+
+        for (let frame = 0; frame < frames; frame++) {
+            target[frame] = samples[frame * channels + channel];
+        }
+    }
+
+    const node = context.createBufferSource();
+    node.buffer = buffer;
+    node.connect(context.destination);
+    node.onended = () => {
+        const index = state.scheduled.indexOf(node);
+
+        if (index >= 0) {
+            state.scheduled.splice(index, 1);
+        }
+    };
+
+    node.start(state.nextFrame / context.sampleRate);
+    state.scheduled.push(node);
+    state.nextFrame += frames;
+}
+
+/** Stops, and closes the context. */
+export function close(handle) {
+    const state = outputs.get(handle);
+
+    if (state) {
+        stop(handle);
+        outputs.delete(handle);
+        letGo(state.context.close());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Capture.
+//
+// getUserMedia is asynchronous and gated on a permission prompt, so
+// captureStart returns before anything is running and captureIsRunning is what
+// says whether it did. A caller that treats "no audio yet" as a failure will
+// be wrong on exactly the platform where the delay is longest.
+//
+// A ScriptProcessorNode and not an AudioWorklet, for the reason the output side
+// schedules AudioBufferSourceNodes. ScriptProcessorNode is deprecated and works
+// everywhere, which for now beats correct and unavailable.
+
+const captures = new Map();
+let nextCapture = 1;
+
+// How many frames the browser delivers at a time: about 43 ms at 48 kHz.
+// Smaller buffers are permitted, and are where a ScriptProcessorNode starts
+// glitching on a busy page's thread.
+const captureFrames = 2048;
+
+/** Whether this browser lets this page ask for a microphone: a secure page's alone. */
+export function captureIsAvailable() {
+    return !!globalThis.navigator?.mediaDevices?.getUserMedia;
+}
+
+/** Opens a capture slot, stopped. Returns a handle, or 0 if the browser opened no context. */
+export function captureCreate(sampleRate, channels, bufferedFrames) {
+    const context = captureIsAvailable() ? openContext(sampleRate) : null;
+
+    if (!context) {
+        return 0;
+    }
+
+    const handle = nextCapture++;
+
+    captures.set(handle, {
+        context,
+        channels,
+        // Interleaved, like everything else that crosses.
+        ring: new Float32Array(bufferedFrames * channels),
+        read: 0,
+        written: 0,
+        overruns: 0,
+        // The question to the person that is open, if one is: an answer to any
+        // other comes after a stop, and is not wanted.
+        request: null,
+        stream: null,
+        source: null,
+        processor: null
+    });
+
+    return handle;
+}
+
+export function captureSampleRate(handle) {
+    const state = captures.get(handle);
+    return state ? Math.round(state.context.sampleRate) : 0;
+}
+
+export function captureIsRunning(handle) {
+    const state = captures.get(handle);
+    return !!state && state.processor !== null && state.context.state === "running";
+}
+
+export function captureAvailable(handle) {
+    const state = captures.get(handle);
+    return state ? (state.written - state.read) / state.channels : 0;
+}
+
+export function captureOverruns(handle) {
+    const state = captures.get(handle);
+    return state ? state.overruns : 0;
+}
+
+/** Stops a stream's tracks, which is what puts the browser's microphone light out. */
+function release(stream) {
+    for (const track of stream.getTracks()) {
+        track.stop();
+    }
+}
+
+export function captureStart(handle) {
+    const state = captures.get(handle);
+
+    if (!state) {
+        return;
+    }
+
+    letGo(state.context.resume());
+
+    // Open already, or the person still being asked.
+    if (state.stream || state.request) {
+        return;
+    }
+
+    const request = {};
+    state.request = request;
+
+    navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
+        // Stopped or closed while the person was deciding.
+        if (state.request !== request) {
+            release(stream);
+            return;
+        }
+
+        state.request = null;
+        state.stream = stream;
+
+        try {
+            connectCapture(handle, state);
+        } catch {
+            // Firefox connects no microphone to a context of another rate. Let
+            // go of it, or the browser shows it in use with nobody listening.
+            captureStop(handle);
+        }
+    }, () => {
+        // Refused, or no microphone: captureIsRunning stays false, and another
+        // start asks again.
+        if (state.request === request) {
+            state.request = null;
+        }
+    });
+}
+
+function connectCapture(handle, state) {
+    const { context, channels, ring } = state;
+
+    for (const track of state.stream.getTracks()) {
+        // Unplugged, or the permission withdrawn. A track we stop says nothing.
+        track.onended = () => captureStop(handle);
+    }
+
+    state.source = context.createMediaStreamSource(state.stream);
+    state.processor = context.createScriptProcessor(captureFrames, channels, channels);
+
+    state.processor.onaudioprocess = event => {
+        const input = event.inputBuffer;
+        const frames = input.length;
+        const room = (ring.length - (state.written - state.read)) / channels;
+        const taking = Math.min(frames, room);
+        state.overruns += frames - taking;
+
+        for (let channel = 0; channel < channels; channel++) {
+            const heard = input.getChannelData(channel);
+
+            for (let frame = 0; frame < taking; frame++) {
+                ring[(state.written + frame * channels + channel) % ring.length] = heard[frame];
+            }
+        }
+
+        state.written += taking * channels;
+    };
+
+    // Connected to the destination because a ScriptProcessorNode with no
+    // consumer is not pulled by some browsers. It writes nothing to its output,
+    // so what reaches the speakers is silence: this is not monitoring.
+    state.source.connect(state.processor);
+    state.processor.connect(context.destination);
+}
+
+/**
+ * Copies whole frames, oldest first, into `samples`, as many as there are or as
+ * it holds. Returns how many.
+ */
+export function captureRead(handle, samples) {
+    const state = captures.get(handle);
+
+    if (!state) {
+        return 0;
+    }
+
+    const frames = Math.min(Math.floor(samples.length / state.channels), captureAvailable(handle));
+    const count = frames * state.channels;
+
+    for (let i = 0; i < count; i++) {
+        samples[i] = state.ring[(state.read + i) % state.ring.length];
+    }
+
+    state.read += count;
+    return frames;
+}
+
+/** Stops capturing and lets the microphone go. What was captured stays to be read. */
+export function captureStop(handle) {
+    const state = captures.get(handle);
+
+    if (!state) {
+        return;
+    }
+
+    state.request = null;
+
+    if (state.processor) {
+        state.processor.onaudioprocess = null;
+        state.processor.disconnect();
+        state.processor = null;
+    }
+
+    if (state.source) {
+        state.source.disconnect();
+        state.source = null;
+    }
+
+    if (state.stream) {
+        release(state.stream);
+        state.stream = null;
+    }
+}
+
+/** Stops, and closes the context. */
+export function captureClose(handle) {
+    const state = captures.get(handle);
+
+    if (state) {
+        captureStop(handle);
+        captures.delete(handle);
+        letGo(state.context.close());
+    }
+}
