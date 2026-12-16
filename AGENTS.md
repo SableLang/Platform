@@ -13,7 +13,8 @@ commands; this file is what to hold to while changing things.
   interfaces and depends on nothing but the toolchain. A backend depends on
   `platform`, and on its API's binding where that is a package of its own
   (`vulkan`), and on nothing else here — never on another backend. A
-  consumer builds only the backends it names.
+  consumer builds only the backends it names. `platform-ui-desktop` is such a
+  consumer, and not a backend: it names those a desktop application runs on.
 - **Each API is called through C** (`sable bindgen`, Rikarin/Sable#314), not
   through a managed wrapper. A binding is generated, not written by hand;
   what bindgen cannot do yet is a gap in Sable, not a reason to write C.
