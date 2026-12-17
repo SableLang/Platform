@@ -388,3 +388,155 @@ fn thePictureIsTheOneEveryBackendDraws(_ residencySets: Bool) throws {
         }
     }
 }
+
+// A shader that says, for each thread, where it ran: the group, from the
+// dispatch's base, and the thread in it.
+struct Where {
+    let pipeline: PipelineHandle
+    let descriptors: DescriptorSetHandle
+    let output: BufferHandle
+    let readback: BufferHandle
+
+    init(_ device: MetalDevice, dispatchBase: Bool) throws(GraphicsError) {
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            struct Set0 { device atomic_uint* output [[id(0)]]; };
+            kernel void where_am_i(constant Set0& set [[buffer(0)]], uint3 at [[thread_position_in_grid]], uint3 base [[grid_origin]])
+            {
+                const uint3 place = at + base;
+                atomic_fetch_add_explicit(&set.output[place.y * 16 + place.x], 1 + at.z, memory_order_relaxed);
+            }
+            """), name: "where")
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "where"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "where"))
+        pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "where", dispatchBase: dispatchBase, workgroupSize: Int3(4, 2, 1)))
+        output = try device.createBuffer(BufferDescription(size: 1024, usage: [.Storage, .CopySource], name: "where"))
+        readback = try device.createBuffer(BufferDescription(size: 1024, usage: .CopyDestination, access: .HostReadback, name: "where"))
+        descriptors = try device.createDescriptorSet(setLayout, name: "where")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, output)])
+    }
+
+    fn run(_ device: MetalDevice, _ body: (any CommandList) -> Void) throws(GraphicsError) -> U32[>..] {
+        let list = device.beginCommandList(.Compute, name: "where")
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        body(list)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: output, before: .ShaderWrite, after: .CopySource)]))
+        list.copyBuffer(output, sourceOffset: 0, to: readback, destinationOffset: 0, size: 1024)
+        list.finish()
+        device.computeQueue.submit([list])
+        device.waitIdle()
+        var read = zeros(1024)
+        try device.read(readback, offset: 0, into: &read)
+        var counts: U32[>..] = []
+        for i in 0..<256 {
+            counts.append(read.readU32(at: i * 4, endian: .Little))
+        }
+
+        return counts
+    }
+}
+
+// Groups of 4 by 2 threads: a group at (1, 2) begins at thread (4, 4).
+@test
+fn aDispatchBeginsAtItsBase() throws {
+    try MetalTestDevice.run { device in
+        let place = try Where(device, dispatchBase: true)
+        let counts = try place.run(device) { list in
+            list.dispatchBase(baseX: 1, baseY: 2, groupsX: 2, groupsY: 1)
+            // And the next, at none, is not at the last one's.
+            list.dispatch(1)
+        }
+
+        for y in 0..<16 {
+            for x in 0..<16 {
+                let wanted: U32 = (x >= 4 && x < 12 && y >= 4 && y < 6) || (x < 4 && y < 2) ? 1 : 0
+                expect(counts[y * 16 + x] == wanted, "thread (\(x), \(y)) ran \(counts[y * 16 + x]) times")
+            }
+        }
+    }
+}
+
+@test
+fn aBaseIsForAPipelineMadeForOne() throws {
+    try MetalTestDevice.run { device in
+        let place = try Where(device, dispatchBase: false)
+        _ = expectPanic("not made for it") {
+            _ = try? place.run(device) { list in
+                list.dispatchBase(baseX: 1, baseY: 0, groupsX: 1, groupsY: 1)
+            }
+        }
+    }
+}
+
+@test
+fn anIndirectDispatchIsItsArguments() throws {
+    try MetalTestDevice.run { device in
+        let place = try Where(device, dispatchBase: false)
+        let arguments = try device.createBuffer(BufferDescription(size: 32, usage: .Indirect, access: .HostUpload, name: "groups"))
+        var groups = zeros(32)
+        groups.writeU32(2, at: 16, endian: .Little)
+        groups.writeU32(3, at: 20, endian: .Little)
+        groups.writeU32(2, at: 24, endian: .Little)
+        try device.write(arguments, offset: 0, groups)
+        let counts = try place.run(device) { list in
+            list.dispatchIndirect(arguments, offset: 16)
+            list.dispatch(0)
+        }
+
+        // One and two, of the two layers.
+        expect(counts[0] == 3 && counts[7] == 3 && counts[8] == 0 && counts[5 * 16 + 7] == 3 && counts[6 * 16] == 0)
+    }
+}
+
+// A dispatch reads what the one before it wrote, when there is a barrier
+// between them: in one encoder, whose dispatches may otherwise overlap, over
+// and over; and a copy, a pass and a dispatch in turn, each after the last.
+@test(arguments: [false, true])
+fn whatFollowsABarrierSeesWhatWasBeforeIt(_ residencySets: Bool) throws {
+    try MetalTestDevice.run(options(residencySets: residencySets)) { device in
+        let count = 1 << 16
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            struct Set0 { device uint* source [[id(0)]]; device uint* target [[id(1)]]; };
+            kernel void shift(constant Set0& set [[buffer(0)]], uint i [[thread_position_in_grid]]) { set.target[i] = set.source[(i + 1) & 0xFFFF] + 1; }
+            """), name: "shift")
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute)], name: "pair"))
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "pair")), name: "shift", workgroupSize: Int3(64, 1, 1)))
+        let buffers = [
+            try device.createBuffer(BufferDescription(size: count * 4, usage: [.Storage, .CopySource, .CopyDestination], name: "a")),
+            try device.createBuffer(BufferDescription(size: count * 4, usage: [.Storage, .CopySource, .CopyDestination], name: "b")),
+        ]
+        let sets = [try device.createDescriptorSet(setLayout, name: "ab"), try device.createDescriptorSet(setLayout, name: "ba")]
+        try device.updateDescriptorSet(sets[0], [DescriptorWrite.storage(0, buffers[0]), DescriptorWrite.storage(1, buffers[1])])
+        try device.updateDescriptorSet(sets[1], [DescriptorWrite.storage(0, buffers[1]), DescriptorWrite.storage(1, buffers[0])])
+        let readback = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopyDestination, access: .HostReadback, name: "back"))
+        let list = device.beginCommandList(.Graphics, name: "chain")
+        list.bindPipeline(pipeline)
+        for round in 0..<200 {
+            list.bindDescriptorSet(.PerFrame, sets[round % 2])
+            list.dispatch(count / 64)
+            let written = buffers[(round + 1) % 2]
+            // By way of a copy now and then, so that encoders follow encoders.
+            if round % 10 == 9 {
+                list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: written, before: .ShaderWrite, after: .CopySource), BufferBarrier(buffer: buffers[round % 2], before: .ShaderRead, after: .CopyDestination)]))
+                list.copyBuffer(written, sourceOffset: 0, to: buffers[round % 2], destinationOffset: 0, size: count * 4)
+                list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffers[round % 2], before: .CopyDestination, after: .ShaderWrite), BufferBarrier(buffer: written, before: .CopySource, after: .ShaderRead)]))
+                list.bindPipeline(pipeline)
+            } else {
+                list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: written, before: .ShaderWrite, after: .ShaderRead)]))
+            }
+        }
+
+        list.copyBuffer(buffers[0], sourceOffset: 0, to: readback, destinationOffset: 0, size: count * 4)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        var read = zeros(count * 4)
+        try device.read(readback, offset: 0, into: &read)
+        var wrong = 0
+        for i in 0..<count where read.readU32(at: i * 4, endian: .Little) != 200 {
+            wrong += 1
+        }
+
+        expect(wrong == 0, "\(wrong) elements did not go 200 rounds")
+    }
+}
