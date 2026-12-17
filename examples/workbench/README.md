@@ -11,7 +11,7 @@ cd examples/workbench
 sable run --release
 ```
 
-The window is drawn on the GPU, through Vulkan (MoltenVK on macOS), and on the CPU where there is no Vulkan; the status bar says which.
+The window is drawn on the GPU, through Metal on macOS and Vulkan elsewhere, and on the CPU where there is neither; the status bar says which.
 Run it optimised: a dev build (`sable run`) lays out and records slowly, and
 on the CPU takes seconds to draw a large window whole.
 

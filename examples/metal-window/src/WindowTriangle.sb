@@ -1,0 +1,190 @@
+module MetalWindowExample
+
+import Platform
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A triangle that turns, drawn on any device: in a window, frame after frame
+/// (`run`), and to a picture that is read back (`picture`).
+///
+/// Nothing here knows which backend it is given. The shaders are picked by
+/// `GraphicsDeviceFeatures.shaderDialects`.
+///
+/// ```sable
+/// let triangle = WindowTriangle()
+/// assert(triangle.framesPresented == 0 && !triangle.closed)
+/// ```
+public final class WindowTriangle {
+    /// The frames presented.
+    public private(set) var framesPresented: Int = 0
+
+    /// How many times the swapchain was made again for the window.
+    public private(set) var resizes: Int = 0
+
+    /// The swapchain's size, as of the last frame.
+    public private(set) var size: Int2 = .zero
+
+    /// Whether the person asked to close the window, or to quit.
+    public private(set) var closed: Bool = false
+
+    /// Nothing drawn yet.
+    public init() { }
+
+    /// Draws `frames` frames into the window, calling `each` with the frame's
+    /// number before it. Stops early where the window is closed. Throws where
+    /// the device refuses something, or is lost.
+    public fn run(_ device: any GraphicsDevice, on platform: any Platform, in window: any Window, frames: Int, each: (Int) -> Void = { (_: Int) in }) throws {
+        let chain = try device.createSwapChain(SwapChainDescription(surface: window.surface.handle, size: window.framebufferSize))
+        let pipeline = try TrianglePipeline(device, chain.format)
+        defer {
+            device.waitIdle()
+            pipeline.destroy(device)
+            chain.dispose()
+        }
+
+        var asked = window.framebufferSize
+        for frame in 0..<frames {
+            each(frame)
+            for event in platform.pumpEvents() {
+                if event.kind == .WindowCloseRequested || event.kind == .Quit {
+                    closed = true
+                }
+            }
+
+            if closed {
+                return
+            }
+
+            let pixels = window.framebufferSize
+            // Minimised: nothing to draw into.
+            if pixels.x == 0 || pixels.y == 0 {
+                continue
+            }
+
+            if pixels != asked {
+                resize(chain, pixels)
+                asked = pixels
+            }
+
+            var (status, view) = chain.acquireNextImage()
+            if status == .OutOfDate {
+                resize(chain, pixels)
+                (status, view) = chain.acquireNextImage()
+            }
+
+            if status == .DeviceLost {
+                throw GraphicsError.Refused("the device was lost acquiring frame \(frame)")
+            }
+
+            // Out of date twice running: the window is still changing.
+            if status == .OutOfDate {
+                continue
+            }
+
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: "window triangle")
+            pipeline.draw(list, chain.currentTexture, view, chain.size, angle: F32(frame) / 60, after: .Present)
+            list.finish()
+            device.graphicsQueue.submit([list])
+            device.endFrame()
+            let presented = chain.present()
+            if presented == .DeviceLost {
+                throw GraphicsError.Refused("the device was lost presenting frame \(frame)")
+            }
+
+            if presented == .Ready || presented == .Suboptimal {
+                framesPresented += 1
+            }
+
+            if presented != .Ready {
+                resize(chain, pixels)
+            }
+
+            size = chain.size
+        }
+    }
+
+    /// The triangle at an angle, in RGBA8 texels from the top left, its rows
+    /// packed.
+    public static fn picture(_ device: any GraphicsDevice, size: Int2, angle: F32) throws(GraphicsError) -> U8[>..] {
+        let width = Int(size.x)
+        let height = Int(size.y)
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: width, height: height, usage: [.ColourTarget, .CopySource], name: "picture"))
+        let view = try device.createTextureView(target)
+        let laid = PixelFormat.Rgba8UNorm.copyLayout(width: width, height: height)
+        let readback = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopyDestination, access: .HostReadback, name: "picture"))
+        let pipeline = try TrianglePipeline(device, .Rgba8UNorm)
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "picture")
+        pipeline.draw(list, target, view, size, angle: angle, after: .CopySource)
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(size.x, size.y, 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var read = U8[>..](repeating: 0, count: laid.byteCount)
+        try device.read(readback, offset: 0, into: &read)
+        pipeline.destroy(device)
+        device.destroy(readback)
+        device.destroy(view)
+        device.destroy(target)
+        var pixels: U8[>..] = []
+        for y in 0..<height {
+            for x in 0..<(width * 4) {
+                pixels.append(read[y * laid.rowPitch + x])
+            }
+        }
+
+        return pixels
+    }
+
+    fn resize(_ chain: any SwapChain, _ pixels: Int2) {
+        chain.resize(pixels)
+        resizes += 1
+    }
+}
+
+// The triangle's pipeline for a target's format, and one pass of it.
+struct TrianglePipeline {
+    let vertex: ShaderHandle
+    let fragment: ShaderHandle
+    let layout: PipelineLayoutHandle
+    let pipeline: PipelineHandle
+
+    init(_ device: any GraphicsDevice, _ format: PixelFormat) throws(GraphicsError) {
+        let dialects = device.features.shaderDialects
+        vertex = try device.createShader(.Vertex, TriangleShaders.vertex(dialects), name: "triangle vertex")
+        fragment = try device.createShader(.Fragment, TriangleShaders.fragment(dialects), name: "triangle fragment")
+        layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 8)], name: "triangle"))
+        pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(
+            vertex: vertex,
+            fragment: fragment,
+            layout: layout,
+            colourTargets: [ColourTargetState(format: format)],
+            rasterizer: RasterizerState(cull: .None),
+            depthStencil: .disabled,
+            name: "triangle",
+        ))
+    }
+
+    fn draw(_ list: any CommandList, _ texture: TextureHandle, _ view: TextureViewHandle, _ size: Int2, angle: F32, after: ResourceState) {
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(0.05, 0.05, 0.08, 1))], name: "triangle"))
+        list.bindPipeline(pipeline)
+        var push = U8[>..](repeating: 0, count: 8)
+        push.writeF32(angle, at: 0, endian: .Little)
+        push.writeF32(F32(size.x) / F32(size.y), at: 4, endian: .Little)
+        list.pushConstants(.Vertex, offset: 0, push)
+        list.draw(3)
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColourTarget, after: after)]))
+    }
+
+    fn destroy(_ device: any GraphicsDevice) {
+        device.destroy(pipeline)
+        device.destroy(layout)
+        device.destroy(vertex)
+        device.destroy(fragment)
+    }
+}
