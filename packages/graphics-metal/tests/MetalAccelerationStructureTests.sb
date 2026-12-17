@@ -1,0 +1,193 @@
+module MetalAccelerationStructureTests
+
+// Acceleration structures on MetalDevice (Platform.Graphics.Metal): refused
+// with the reason on a device without ray tracing, and, where the device has
+// it, a bottom level of one triangle sized, made, built and addressed, and two
+// instances of it in a top level, which rays find where their transforms put
+// them, with the index and the mask they were given.
+
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+fn refusal(_ body: () throws -> Void) -> String {
+    do {
+        try body()
+        return ""
+    } catch {
+        if let refused = error as? GraphicsError {
+            return refused.message
+        }
+
+        return "\(error)"
+    }
+}
+
+@test
+fn withoutRayTracingEveryCallIsRefused() throws {
+    try MetalTestDevice.run { device in
+        if device.features.hasRayTracing {
+            return
+        }
+
+        expect(refusal {
+            _ = try device.accelerationStructureSizes(AccelerationStructureBuildInput(kind: .BottomLevel))
+        }.contains("ray tracing"))
+        expect(refusal {
+            _ = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: 1024, name: "blas"))
+        }.contains("ray tracing"))
+        expect(refusal {
+            _ = try device.accelerationStructureAddress(AccelerationStructureHandle.null)
+        }.contains("ray tracing"))
+        expect(refusal {
+            _ = try device.createBuffer(BufferDescription(size: 64, usage: .ShaderDeviceAddress, name: "addressed"))
+        }.contains("ShaderDeviceAddress"))
+        device.destroy(AccelerationStructureHandle.null)
+    }
+}
+
+@test
+fn aTriangleIsBuiltIntoABottomLevel() throws {
+    try MetalTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let usage: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
+        let vertices = try device.createBuffer(BufferDescription(size: 36, usage: usage, access: .HostUpload, name: "triangle vertices"))
+        let indices = try device.createBuffer(BufferDescription(size: 12, usage: usage, access: .HostUpload, name: "triangle indices"))
+        var vertexBytes: U8[>..] = []
+        for _ in 0..<36 {
+            vertexBytes.append(0)
+        }
+
+        let corners: F32[] = [0, 0, 0, 1, 0, 0, 0, 1, 0]
+        for i in 0..<9 {
+            vertexBytes.writeF32(corners[i], at: i * 4, endian: .Little)
+        }
+
+        var indexBytes: U8[>..] = []
+        for _ in 0..<12 {
+            indexBytes.append(0)
+        }
+
+        indexBytes.writeU32(1, at: 4, endian: .Little)
+        indexBytes.writeU32(2, at: 8, endian: .Little)
+        try device.write(vertices, offset: 0, vertexBytes)
+        try device.write(indices, offset: 0, indexBytes)
+        let input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3))
+        let sizes = try device.accelerationStructureSizes(input)
+        expect(sizes.structure > 0 && sizes.scratch > 0)
+        let structure = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: sizes.structure, name: "triangle"))
+        expect(try device.accelerationStructureAddress(structure) != 0)
+        let scratch = try device.createBuffer(BufferDescription(size: sizes.scratch, usage: [.Storage, .ShaderDeviceAddress], name: "scratch"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "build")
+        list.buildAccelerationStructure(structure, input, scratch: scratch)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        device.destroy(structure)
+        device.destroy(scratch)
+        device.destroy(indices)
+        device.destroy(vertices)
+    }
+}
+
+// A buffer of 32-bit words.
+fn buffer(_ device: MetalDevice, _ values: F32[:], _ usage: BufferUsage) throws -> BufferHandle {
+    let made = try device.createBuffer(BufferDescription(size: values.count * 4, usage: usage, access: .HostUpload, name: "values"))
+    var bytes = U8[>..](repeating: 0, count: values.count * 4)
+    for i in 0..<values.count {
+        bytes.writeF32(values[i], at: i * 4, endian: .Little)
+    }
+
+    try device.write(made, offset: 0, bytes)
+    return made
+}
+
+// Both levels built in one list, each read by the next with the barrier the
+// interface asks for, and rays cast in it too.
+@test(arguments: [false, true])
+fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool) throws {
+    var options = MetalDeviceOptions()
+    options.preferResidencySets = residencySets
+    try MetalTestDevice.run(options) { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let usage: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
+        let vertices = try buffer(device, [-1, -1, 0, 1, -1, 0, 0, 1, 0], usage)
+        let indices = try device.createBuffer(BufferDescription(size: 12, usage: usage, access: .HostUpload, name: "indices"))
+        try device.write(indices, offset: 0, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0])
+        let bottomInput = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3))
+        let bottomSizes = try device.accelerationStructureSizes(bottomInput)
+        let bottom = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: bottomSizes.structure, name: "bottom"))
+        let address = try device.accelerationStructureAddress(bottom)
+        // One ten to the right, one ten up and twice as far.
+        let placed = [
+            try AccelerationStructureInstance.fromRows(address, [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 5], index: 7),
+            try AccelerationStructureInstance.fromRows(address, [1, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1, 10], index: 0xABCDE),
+        ]
+        let instances = try device.createBuffer(BufferDescription(size: 64 * 3, usage: usage, access: .HostUpload, name: "instances"))
+        var bytes = U8[>..](repeating: 0, count: 128)
+        for i in 0..<2 {
+            let one = placed[i]
+            let rows = [one.r0x, one.r0y, one.r0z, one.r0w, one.r1x, one.r1y, one.r1z, one.r1w, one.r2x, one.r2y, one.r2z, one.r2w]
+            for j in 0..<12 {
+                bytes.writeF32(rows[j], at: i * 64 + j * 4, endian: .Little)
+            }
+
+            bytes.writeU32(one.indexAndMask, at: i * 64 + 48, endian: .Little)
+            bytes.writeU32(one.offsetAndFlags, at: i * 64 + 52, endian: .Little)
+            bytes.writeU64(one.bottomLevel, at: i * 64 + 56, endian: .Little)
+        }
+
+        try device.write(instances, offset: 64, bytes)
+        let topInput = AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(buffer: instances, offset: 64, count: 2))
+        let topSizes = try device.accelerationStructureSizes(topInput)
+        let top = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .TopLevel, size: topSizes.structure, name: "top"))
+        let scratch = try device.createBuffer(BufferDescription(size: bottomSizes.scratch.max(other: topSizes.scratch), usage: [.Storage, .ShaderDeviceAddress], name: "scratch"))
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .AccelerationStructure, stages: .Compute), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute)], name: "scene"))
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            #include <metal_raytracing>
+            using namespace metal::raytracing;
+            struct Set0 { acceleration_structure<instancing> scene [[id(0)]]; device float* output [[id(1)]]; };
+
+            kernel void cast(constant Set0& set [[buffer(0)]], uint i [[thread_position_in_grid]])
+            {
+                const float2 from[4] = { float2(10, 0), float2(0, 10), float2(0, 0), float2(10, 0) };
+                ray cast(float3(from[i], 0), float3(0, 0, 1), 0.0, 100.0);
+                intersection_query<triangle_data, instancing> query;
+                query.reset(cast, set.scene, i == 3 ? 0 : 0xFF);
+                while (query.next()) {}
+                bool hit = query.get_committed_intersection_type() == intersection_type::triangle;
+                set.output[i * 2] = hit ? query.get_committed_distance() : -1;
+                set.output[i * 2 + 1] = hit ? float(query.get_committed_user_instance_id()) : -1;
+            }
+            """), name: "cast")
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout], name: "cast")), name: "cast", workgroupSize: Int3(1, 1, 1)))
+        let output = try device.createBuffer(BufferDescription(size: 32, usage: [.Storage, .CopySource], name: "hits"))
+        let readback = try device.createBuffer(BufferDescription(size: 32, usage: .CopyDestination, access: .HostReadback, name: "hits back"))
+        let descriptors = try device.createDescriptorSet(layout, name: "scene")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.acceleration(0, top), DescriptorWrite.storage(1, output)])
+        let list = device.beginCommandList(.Compute, name: "rays")
+        list.buildAccelerationStructure(bottom, bottomInput, scratch: scratch)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: scratch, before: .ShaderWrite, after: .ShaderWrite)]))
+        list.buildAccelerationStructure(top, topInput, scratch: scratch)
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.dispatch(4)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: output, before: .ShaderWrite, after: .CopySource)]))
+        list.copyBuffer(output, sourceOffset: 0, to: readback, destinationOffset: 0, size: 32)
+        list.finish()
+        device.computeQueue.submit([list])
+        device.waitIdle()
+        var read = U8[>..](repeating: 0, count: 32)
+        try device.read(readback, offset: 0, into: &read)
+        var hits: F32[>..] = []
+        for i in 0..<8 {
+            hits.append(read.readF32(at: i * 4, endian: .Little))
+        }
+
+        expect(hits == [5, 7, 10, 0xABCDE, -1, -1, -1, -1], "\(hits)")
+    }
+}

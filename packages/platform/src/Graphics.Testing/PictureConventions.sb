@@ -1,0 +1,203 @@
+module Platform.Graphics.Testing
+
+import Sable.Math
+import Sable.Math.Geometry
+import Platform.Graphics
+
+/// A picture whose every texel follows from the interface's conventions, and
+/// from nothing else: which way up clip space is, what a viewport and its
+/// depth range do, where a scissor cuts, which winding is the front, and
+/// which row of a texture is the first. A backend whose API has any of them
+/// otherwise puts it right itself, so that one scene gives one picture
+/// whichever backend draws it, and this is the check that it does.
+///
+/// The shaders are the caller's, as each backend takes its own dialect: a
+/// vertex shader of a 2D position in clip space (location 0, at depth 0) and
+/// an RGBA colour (location 1), and a fragment shader that writes the colour.
+/// Where the device has push constants the vertex shader may take two floats
+/// of them, which are zero.
+///
+/// ```sable
+/// let sent = PictureConventions.expected()
+/// assert(PictureConventions.mismatches(in: sent).isEmpty)
+/// // Clip space's top left is the picture's first row: red.
+/// assert(sent[0] == 255 && sent[1] == 0)
+/// ```
+public struct PictureConventions {
+    /// The picture's side, in texels.
+    public static let side: Int = 32
+
+    static let red: Vector4 = Vector4(1, 0, 0, 1)
+    static let green: Vector4 = Vector4(0, 1, 0, 1)
+    static let blue: Vector4 = Vector4(0, 0, 1, 1)
+    static let white: Vector4 = Vector4(1, 1, 1, 1)
+
+    /// The picture as it is to be: RGBA8 rows, the topmost first, and then a
+    /// depth for each texel as an F32's bytes, each row packed.
+    ///
+    /// Red is the top left quarter, clip space's negative x and positive y.
+    /// Blue is a quad over all of a viewport that is the top right quarter,
+    /// with a depth range of 0.25 to 0.75, so at depth 0.25. Green is the
+    /// bottom left quarter, wound counter-clockwise as it is seen, with back
+    /// faces culled; the same wound clockwise is the bottom right quarter,
+    /// and is not there. White is a quad over everything, cut to a scissor
+    /// four texels square at (20, 24). The rest is black, at depth 0.
+    public static fn expected() -> U8[>..] {
+        var bytes = U8[>..](repeating: 0, count: side * side * 8)
+        for y in 0..<side {
+            for x in 0..<side {
+                var colour = (0 as U8, 0 as U8, 0 as U8)
+                var depth: F32 = 0
+                if y < side / 2 {
+                    colour = x < side / 2 ? (255, 0, 0) : (0, 0, 255)
+                    depth = x < side / 2 ? 0 : 0.25
+                } else if x < side / 2 {
+                    colour = (0, 255, 0)
+                } else if x >= 20 && x < 24 && y >= 24 && y < 28 {
+                    colour = (255, 255, 255)
+                }
+
+                let at = (y * side + x) * 4
+                bytes[at] = colour.0
+                bytes[at + 1] = colour.1
+                bytes[at + 2] = colour.2
+                bytes[at + 3] = 255
+                bytes.writeF32(depth, at: side * side * 4 + at, endian: .Little)
+            }
+        }
+
+        return bytes
+    }
+
+    /// Draws the picture on a device and gives it back, laid out as
+    /// `expected` is. The device is idle again when it returns, and all it
+    /// made destroyed.
+    public static fn run(on device: any GraphicsDevice, vertex: U8[:], fragment: U8[:]) throws(GraphicsError) -> U8[>..] {
+        let vertexShader = try device.createShader(.Vertex, vertex, name: "Conventions vertex")
+        let fragmentShader = try device.createShader(.Fragment, fragment, name: "Conventions fragment")
+        let hasPush = device.features.maxPushConstantSize >= 8
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: hasPush ? [PushConstantRange(stages: .Vertex, offset: 0, size: 8)] : [], name: "Conventions"))
+        var description = GraphicsPipelineDescription(vertex: vertexShader, fragment: fragmentShader, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+            vertexBuffers: [VertexBufferLayout(stride: 24, attributes: [VertexElement(location: 0, format: .Float32X2, offset: 0), VertexElement(location: 1, format: .Float32X4, offset: 8)])],
+            rasterizer: .twoSided, depthStencil: DepthStencilState(depthCompare: .GreaterEqual), depthFormat: .Depth32Float, name: "Conventions")
+        let twoSided = try device.createGraphicsPipeline(description)
+        description.rasterizer = .standard
+        let culling = try device.createGraphicsPipeline(description)
+        var corners: F32[>..] = []
+        quad(&corners, -1, 0, 0, 1, red)
+        quad(&corners, -1, -1, 1, 1, blue)
+        quad(&corners, -1, -1, 0, 0, green)
+        quad(&corners, 1, -1, 0, 0, green)
+        quad(&corners, -1, -1, 1, 1, white)
+        var bytes = U8[>..](repeating: 0, count: corners.count * 4)
+        for i in 0..<corners.count {
+            bytes.writeF32(corners[i], at: i * 4, endian: .Little)
+        }
+
+        let vertices = try device.createBuffer(BufferDescription(size: bytes.count, usage: .Vertex, access: .HostUpload, name: "Conventions vertices"))
+        try device.write(vertices, offset: 0, bytes)
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "Conventions picture"))
+        let depth = try device.createTexture(TextureDescription(format: .Depth32Float, width: side, height: side, usage: [.DepthStencilTarget, .CopySource], name: "Conventions depth"))
+        let targetView = try device.createTextureView(target)
+        let depthView = try device.createTextureView(depth)
+        let laid = PixelFormat.Rgba8UNorm.copyLayout(width: side, height: side)
+        let readback = try device.createBuffer(BufferDescription(size: laid.byteCount * 2, usage: .CopyDestination, access: .HostReadback, name: "Conventions readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "Conventions")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget), TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: targetView, clearColour: Vector4(0, 0, 0, 1))], depthStencil: DepthStencilAttachment(view: depthView, depthLoad: .Clear, depthStore: .Store, clearDepth: 0), name: "Conventions"))
+        list.bindPipeline(twoSided)
+        if hasPush {
+            list.pushConstants(.Vertex, offset: 0, U8[>..](repeating: 0, count: 8))
+        }
+
+        let half = F32(side / 2)
+        list.bindVertexBuffer(0, vertices)
+        list.draw(6)
+        list.setViewport(Viewport(x: half, y: 0, width: half, height: half, minDepth: 0.25, maxDepth: 0.75))
+        list.draw(6, firstVertex: 6)
+        list.setViewport(Viewport(width: F32(side), height: F32(side)))
+        list.setScissor(ScissorRect(x: 20, y: 24, width: 4, height: 4))
+        list.draw(6, firstVertex: 24)
+        list.setScissor(ScissorRect(x: 0, y: 0, width: side, height: side))
+        list.bindPipeline(culling)
+        list.draw(12, firstVertex: 12)
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource), TextureBarrier(texture: depth, before: .DepthStencilWrite, after: .CopySource)]))
+        let extent = Int3(side as I32, side as I32, 1)
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: extent, to: readback, destinationOffset: 0)
+        list.copyTextureToBuffer(TextureRegion(texture: depth), size: extent, to: readback, destinationOffset: laid.byteCount)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var read = U8[>..](repeating: 0, count: laid.byteCount * 2)
+        try device.read(readback, offset: 0, into: &read)
+        var picture: U8[>..] = []
+        for half in 0..<2 {
+            for y in 0..<side {
+                for x in 0..<(side * 4) {
+                    picture.append(read[half * laid.byteCount + y * laid.rowPitch + x])
+                }
+            }
+        }
+
+        device.destroy(readback)
+        device.destroy(depthView)
+        device.destroy(targetView)
+        device.destroy(depth)
+        device.destroy(target)
+        device.destroy(vertices)
+        device.destroy(culling)
+        device.destroy(twoSided)
+        device.destroy(layout)
+        device.destroy(fragmentShader)
+        device.destroy(vertexShader)
+        return picture
+    }
+
+    /// What of a picture is not as `expected`: a line for each texel, up to
+    /// eight and then how many more.
+    public static fn mismatches(in picture: U8[:]) -> String[>..] {
+        let wanted = expected()
+        if picture.count != wanted.count {
+            return ["\(picture.count) bytes came back, not \(wanted.count)."]
+        }
+
+        var lines: String[>..] = []
+        var more = 0
+        for y in 0..<side {
+            for x in 0..<side {
+                let at = (y * side + x) * 4
+                let depth = side * side * 4 + at
+                let isColour = picture[at] == wanted[at] && picture[at + 1] == wanted[at + 1] && picture[at + 2] == wanted[at + 2] && picture[at + 3] == wanted[at + 3]
+                if isColour && picture.readF32(at: depth, endian: .Little) == wanted.readF32(at: depth, endian: .Little) {
+                    continue
+                }
+
+                if lines.count == 8 {
+                    more += 1
+                    continue
+                }
+
+                lines.append("(\(x), \(y)) is (\(picture[at]), \(picture[at + 1]), \(picture[at + 2]), \(picture[at + 3])) at depth \(picture.readF32(at: depth, endian: .Little)), not (\(wanted[at]), \(wanted[at + 1]), \(wanted[at + 2]), \(wanted[at + 3])) at \(wanted.readF32(at: depth, endian: .Little)).")
+            }
+        }
+
+        if more > 0 {
+            lines.append("And \(more) more.")
+        }
+
+        return lines
+    }
+
+    // Two triangles from one corner to the opposite one: counter-clockwise
+    // where x1 > x0 and y1 > y0, y up, and clockwise where one of them is not.
+    static fn quad(_ corners: inout F32[>..], _ x0: F32, _ y0: F32, _ x1: F32, _ y1: F32, _ colour: Vector4) {
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
+            for value in [x, y, colour.x, colour.y, colour.z, colour.w] {
+                corners.append(value)
+            }
+        }
+    }
+}

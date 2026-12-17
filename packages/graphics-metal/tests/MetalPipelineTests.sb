@@ -1,0 +1,374 @@
+module MetalPipelineTests
+
+// MetalPipeline (Platform.Graphics.Metal): every state a graphics pipeline
+// has, seen in the picture it draws: blending, write masks, depth, stencil,
+// bias, clamp, wireframe, topologies, vertex formats and steps; state set
+// again, or bound twice, which Metal's validation calls a mistake and the
+// backend leaves out; and a compute pipeline's workgroup.
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+fn bytes(_ values: F32[:]) -> U8[>..] {
+    var data = U8[>..](repeating: 0, count: values.count * 4)
+    for i in 0..<values.count {
+        data.writeF32(values[i], at: i * 4, endian: .Little)
+    }
+
+    return data
+}
+
+fn depthView(_ device: MetalDevice, _ format: PixelFormat = .Depth32FloatStencil8, side: Int = 32) throws -> TextureViewHandle {
+    let texture = try device.createTexture(TextureDescription(format: format, width: side, height: side, usage: .DepthStencilTarget, name: "depth"))
+    return try device.createTextureView(texture)
+}
+
+@test(arguments: [
+    (BlendState.alphaBlend, [128, 0, 127, 255] as U8[]),
+    (BlendState.premultipliedAlpha, [255, 0, 127, 255]),
+    (BlendState.additive, [128, 0, 255, 255]),
+    (BlendState.opaque, [255, 0, 0, 128]),
+    (BlendState(enabled: true, sourceColour: .Constant, destinationColour: .OneMinusConstant, sourceAlpha: .Constant, destinationAlpha: .Zero), [64, 0, 128, 102]),
+    (BlendState(enabled: true, destinationColour: .One, colourOperation: .ReverseSubtract, destinationAlpha: .One, alphaOperation: .Max), [0, 0, 255, 255]),
+    (BlendState(enabled: true, destinationColour: .One, colourOperation: .Min, destinationAlpha: .One, alphaOperation: .Min), [0, 0, 0, 128]),
+    (BlendState(writeMask: [.Red, .Alpha]), [255, 0, 255, 128]),
+])
+fn blendingIsAsTheStateSays(_ blend: BlendState, _ expected: U8[]) throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let opaque = try quads.pipeline()
+        let blended = try quads.pipeline { $0.colourTargets = [ColourTargetState(format: .Rgba8UNorm, blend: blend)] }
+        let picture = try TestPicture.draw(device) { list in
+            list.bindPipeline(opaque)
+            TestQuads.draw(list, [0, 0, 1, 1])
+            list.bindPipeline(blended)
+            list.setBlendConstant(Vector4(0.25, 0.25, 0.5, 0.8))
+            TestQuads.draw(list, [1, 0, 0, 0.502])
+        }
+
+        expect(picture.isNear(16, 16, expected, within: 1), "\(picture[16, 16]), not \(expected)")
+    }
+}
+
+// Nearer is greater: reversed depth is the interface's standard.
+@test
+fn depthTestsAndWritesAsTheStateSays() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let standard = try quads.pipeline {
+            $0.depthStencil = .standard
+            $0.depthFormat = .Depth32FloatStencil8
+        }
+
+        let testOnly = try quads.pipeline {
+            $0.depthStencil = .testOnly
+            $0.depthFormat = .Depth32FloatStencil8
+        }
+
+        let picture = try TestPicture.draw(device, depth: DepthStencilAttachment(view: try depthView(device))) { list in
+            list.bindPipeline(standard)
+            TestQuads.draw(list, [1, 0, 0, 1], depth: 0.5)
+            // Behind it: not seen.
+            TestQuads.draw(list, [0, 1, 0, 1], depth: 0.25)
+            list.bindPipeline(testOnly)
+            // Before it, and leaving no depth of its own.
+            TestQuads.draw(list, [0, 0, 1, 1], rect: [-1, -1, 0, 1], depth: 0.75)
+            TestQuads.draw(list, [1, 1, 1, 1], rect: [-1, -1, 0, 0], depth: 0.6)
+        }
+
+        expect(picture.isNear(24, 16, [255, 0, 0, 255]))
+        expect(picture.isNear(8, 8, [0, 0, 255, 255]))
+        expect(picture.isNear(8, 24, [255, 255, 255, 255]))
+    }
+}
+
+@test
+fn stencilMarksAndCuts() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let mark = try quads.pipeline {
+            $0.depthFormat = .Depth32FloatStencil8
+            $0.depthStencil = DepthStencilState(depthTest: false, depthWrite: false, depthCompare: .Always, stencilTest: true, front: StencilFaceState(pass: .Replace), back: StencilFaceState(pass: .Replace))
+        }
+
+        let cut = try quads.pipeline {
+            $0.depthFormat = .Depth32FloatStencil8
+            $0.depthStencil = DepthStencilState(depthTest: false, depthWrite: false, depthCompare: .Always, stencilTest: true, front: StencilFaceState(compare: .Equal), back: StencilFaceState(compare: .Equal), stencilReadMask: 0x0F)
+        }
+
+        let attachment = DepthStencilAttachment(view: try depthView(device), stencilLoad: .Clear, clearStencil: 3)
+        let picture = try TestPicture.draw(device, depth: attachment) { list in
+            list.bindPipeline(mark)
+            list.setStencilReference(0x15)
+            TestQuads.draw(list, [0, 0, 1, 1], rect: [-1, -1, 0, 1])
+            list.bindPipeline(cut)
+            TestQuads.draw(list, [1, 0, 0, 1])
+            list.setStencilReference(3)
+            TestQuads.draw(list, [0, 1, 0, 1])
+        }
+
+        expect(picture.isNear(8, 16, [255, 0, 0, 255]), "\(picture[8, 16])")
+        expect(picture.isNear(24, 16, [0, 255, 0, 255]), "\(picture[24, 16])")
+    }
+}
+
+// Past the far plane a primitive is cut away, or its depth held to it.
+@test(arguments: [false, true])
+fn depthClampKeepsWhatClippingCuts(_ clamps: Bool) throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline { $0.rasterizer = RasterizerState(cull: .None, depthClamp: clamps) }
+        let picture = try TestPicture.draw(device) { list in
+            list.bindPipeline(pipeline)
+            TestQuads.draw(list, [1, 0, 0, 1], depth: 1.5)
+        }
+
+        expect(picture.isNear(16, 16, clamps ? [255, 0, 0, 255] : [0, 0, 0, 255]))
+    }
+}
+
+// Decals: the same depth again, and only a bias brings it nearer.
+@test(arguments: [0 as F32, 16])
+fn depthBiasBringsADecalNearer(_ bias: F32) throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let base = try quads.pipeline {
+            $0.depthStencil = .standard
+            $0.depthFormat = .Depth32Float
+        }
+
+        let decal = try quads.pipeline {
+            $0.depthStencil = .standard
+            $0.depthFormat = .Depth32Float
+            $0.rasterizer = RasterizerState(cull: .None, depthBias: bias)
+        }
+
+        let picture = try TestPicture.draw(device, depth: DepthStencilAttachment(view: try depthView(device, .Depth32Float))) { list in
+            list.bindPipeline(base)
+            TestQuads.draw(list, [1, 0, 0, 1], depth: 0.5)
+            list.bindPipeline(decal)
+            TestQuads.draw(list, [0, 1, 0, 1], depth: 0.5)
+        }
+
+        expect(picture.isNear(16, 16, bias > 0 ? [0, 255, 0, 255] : [255, 0, 0, 255]))
+    }
+}
+
+@test
+fn wireframeDrawsEdgesAlone() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline { $0.rasterizer = RasterizerState(cull: .None, fill: .Wireframe) }
+        let picture = try TestPicture.draw(device) { list in
+            list.bindPipeline(pipeline)
+            TestQuads.draw(list, [1, 1, 1, 1], rect: [-0.9, -0.9, 0.9, 0.9])
+        }
+
+        var lit = 0
+        for y in 0..<32 {
+            for x in 0..<32 where picture[x, y][0] > 0 {
+                lit += 1
+            }
+        }
+
+        expect(lit > 60 && lit < 200, "\(lit) texels")
+        // Between an edge and the diagonal.
+        expect(picture.isNear(16, 8, [0, 0, 0, 255]))
+    }
+}
+
+@test(arguments: [PrimitiveTopology.PointList, .LineList, .LineStrip, .TriangleStrip])
+fn everyTopologyDraws(_ topology: PrimitiveTopology) throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device, points: topology == .PointList)
+        let pipeline = try quads.pipeline { $0.topology = topology }
+        let picture = try TestPicture.draw(device) { list in
+            list.bindPipeline(pipeline)
+            TestQuads.draw(list, [1, 1, 1, 1], rect: [-0.5, -0.5, 0.5, 0.5])
+        }
+
+        var lit = 0
+        for y in 0..<32 {
+            for x in 0..<32 where picture[x, y][0] > 0 {
+                lit += 1
+            }
+        }
+
+        // Points: the four corners, two of them twice.
+        expect(lit >= (topology == .PointList ? 4 : 16), "\(topology) lit \(lit) texels")
+    }
+}
+
+// What a renderer does without thinking: everything set and bound again, with
+// a draw between and without one. Metal's validation is watching.
+@test(arguments: [false, true])
+fn stateSetAgainIsNoMistake(_ residencySets: Bool) throws {
+    var options = MetalDeviceOptions()
+    options.preferResidencySets = residencySets
+    try MetalTestDevice.run(options) { device in
+        let shader = TestShaders.source("""
+            struct Vertex { float2 at [[attribute(0)]]; };
+            struct Corner { float4 position [[position]]; };
+            struct Set0 { constant float4* colour [[id(0)]]; };
+            struct Push { float4 scale; };
+            vertex Corner again_vertex(Vertex in [[stage_in]], constant Push& push [[buffer(8)]]) { return { float4(in.at * push.scale.xy, 0, 1) }; }
+            fragment float4 again_fragment(constant Set0& set [[buffer(0)]]) { return *set.colour; }
+            """)
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Fragment)], name: "colour"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "again"))
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, shader, name: "again"), fragment: try device.createShader(.Fragment, shader, name: "again"), layout: layout,
+            colourTargets: [ColourTargetState(format: .Rgba8UNorm)], vertexBuffers: [VertexBufferLayout(stride: 8, attributes: [VertexElement(location: 0, format: .Float32X2, offset: 0)])], rasterizer: .twoSided, depthStencil: .disabled, name: "again"))
+        let vertices = try device.createBuffer(BufferDescription(size: 24, usage: .Vertex, access: .HostUpload, name: "vertices"))
+        try device.write(vertices, offset: 0, bytes([-1, -1, 3, -1, -1, 3]))
+        let colour = try device.createBuffer(BufferDescription(size: 16, usage: .Uniform, access: .HostUpload, name: "colour"))
+        try device.write(colour, offset: 0, bytes([0, 1, 0, 1]))
+        let descriptors = try device.createDescriptorSet(setLayout, name: "colour")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, colour)])
+        let picture = try TestPicture.draw(device) { list in
+            for round in 0..<3 {
+                for _ in 0..<2 {
+                    list.setViewport(Viewport(width: 32, height: 32))
+                    list.setScissor(ScissorRect(x: 0, y: 0, width: 32, height: 32))
+                    list.setBlendConstant(Vector4(1, 1, 1, 1))
+                    list.setStencilReference(1)
+                    list.bindPipeline(pipeline)
+                    list.bindDescriptorSet(.PerFrame, descriptors)
+                    list.bindVertexBuffer(0, vertices)
+                    list.pushConstants(.Vertex, offset: 0, bytes([1, 1, 1, 1]))
+                }
+
+                if round > 0 {
+                    list.draw(3)
+                }
+            }
+
+            // And left set with nothing drawn after.
+            list.setViewport(Viewport(width: 16, height: 16))
+            list.setScissor(ScissorRect(x: 0, y: 0, width: 8, height: 8))
+            list.bindVertexBuffer(0, vertices, offset: 0)
+        }
+
+        expect(picture.isNear(0, 0, [0, 255, 0, 255]) && picture.isNear(31, 31, [0, 255, 0, 255]))
+    }
+}
+
+// Every vertex format, read as floats, or as integers where it is of them.
+@test(arguments: [
+    (VertexFormat.Float32, "float", [0, 0, 128, 63] as U8[], [255, 0, 0, 255] as U8[]),
+    (.Float32X3, "float3", [0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 128, 63], [255, 0, 255, 255]),
+    (.Float16X2, "float2", [0, 60, 0, 60], [255, 255, 0, 255]),
+    (.Float16X4, "float4", [0, 60, 0, 0, 0, 60, 0, 60], [255, 0, 255, 255]),
+    (.UNorm8X4, "float4", [255, 0, 51, 255], [255, 0, 51, 255]),
+    (.SNorm8X4, "float4", [127, 129, 0, 127], [255, 0, 0, 255]),
+    (.UInt8X4, "uint4", [1, 0, 1, 1], [255, 0, 255, 255]),
+    (.UInt32, "uint", [1, 0, 0, 0], [255, 0, 0, 255]),
+    (.UNorm16X2, "float2", [0, 0, 255, 255], [0, 255, 0, 255]),
+    (.SNorm16X4, "float4", [255, 127, 0, 0, 255, 127, 255, 127], [255, 0, 255, 255]),
+])
+fn everyVertexFormatArrives(_ format: VertexFormat, _ type: String, _ data: U8[], _ expected: U8[]) throws {
+    try MetalTestDevice.run { device in
+        let components = type.hasSuffix("4") ? "float4(in.value)" : type.hasSuffix("3") ? "float4(in.value, 1)" : type.hasSuffix("2") ? "float4(in.value, 0, 1)" : "float4(in.value, 0, 0, 1)"
+        let shader = TestShaders.source("""
+            struct Vertex { \(type) value [[attribute(3)]]; };
+            struct Corner { float4 position [[position]]; float4 colour; };
+            vertex Corner format_vertex(Vertex in [[stage_in]], uint id [[vertex_id]]) { return { float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1), \(components) }; }
+            fragment float4 format_fragment(Corner in [[stage_in]]) { return in.colour; }
+            """)
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "format"))
+        // In the last slot there is, one value for every instance.
+        var buffers = VertexBufferLayout[>..](repeating: VertexBufferLayout(stride: 4, attributes: []), count: 20)
+        buffers[19] = VertexBufferLayout(stride: 16, attributes: [VertexElement(location: 3, format: format, offset: 4)], stepMode: .Instance)
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, shader, name: "format"), fragment: try device.createShader(.Fragment, shader, name: "format"), layout: layout,
+            colourTargets: [ColourTargetState(format: .Rgba8UNorm)], vertexBuffers: buffers as VertexBufferLayout[], rasterizer: .twoSided, depthStencil: .disabled, name: "format"))
+        let vertices = try device.createBuffer(BufferDescription(size: 48, usage: .Vertex, access: .HostUpload, name: "values"))
+        try device.write(vertices, offset: 20, data)
+        let picture = try TestPicture.draw(device) { list in
+            list.bindPipeline(pipeline)
+            list.bindVertexBuffer(19, vertices)
+            // The second instance's value: first instance one.
+            list.draw(3, firstInstance: 1)
+        }
+
+        expect(picture.isNear(16, 16, expected), "\(format): \(picture[16, 16]), not \(expected)")
+    }
+}
+
+// A pass of no colour, and one of four whose formats and masks differ.
+@test
+fn aPipelineWritesItsTargetsAndNoOther() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let depthOnly = try quads.pipeline {
+            $0.fragment = .null
+            $0.colourTargets = []
+            $0.depthStencil = .standard
+            $0.depthFormat = .Depth32FloatStencil8
+        }
+
+        let equal = try quads.pipeline {
+            $0.depthStencil = DepthStencilState(depthWrite: false, depthCompare: .Equal)
+            $0.depthFormat = .Depth32FloatStencil8
+        }
+
+        let depth = try depthView(device)
+        let picture = try TestPicture.draw(device, depth: DepthStencilAttachment(view: depth, depthLoad: .Load, isReadOnly: true), prepare: { list in
+            list.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: depth), name: "depth only"))
+            list.bindPipeline(depthOnly)
+            TestQuads.draw(list, [0, 0, 0, 0], rect: [-1, -1, 0, 1], depth: 0.5)
+            list.endRenderPass()
+        }, body: { list in
+            list.bindPipeline(equal)
+            TestQuads.draw(list, [1, 0, 0, 1], depth: 0.5)
+        })
+
+        expect(picture.isNear(8, 16, [255, 0, 0, 255]) && picture.isNear(24, 16, [0, 0, 0, 255]))
+    }
+}
+
+@test
+fn aPipelineOfOtherAttachmentsThanThePassIsHeard() throws {
+    let device = try MetalTestDevice.make()
+    let quads = try TestQuads(device)
+    let pipeline = try quads.pipeline { $0.colourTargets = [ColourTargetState(format: .Rgba16Float)] }
+    _ = try TestPicture.draw(device) { list in
+        list.bindPipeline(pipeline)
+        TestQuads.draw(list, [1, 1, 1, 1])
+    }
+
+    expect(device.diagnostics.errorCount > 0)
+    device.dispose()
+}
+
+fn refusal(_ body: () throws -> Void) -> String {
+    do {
+        try body()
+        return ""
+    } catch {
+        return (error as? GraphicsError)?.message ?? "\(error)"
+    }
+}
+
+@test
+fn aPipelineMetalWillNotMakeIsRefusedWithItsReason() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        expect(refusal { _ = try quads.pipeline { $0.sampleCount = 64 } }.contains("64 samples"))
+        expect(refusal {
+            _ = try quads.pipeline { $0.vertexBuffers = VertexBufferLayout[>..](repeating: VertexBufferLayout(stride: 4, attributes: []), count: 21) as VertexBufferLayout[] }
+        }.contains("21"))
+
+        // A compute shader that the description says nothing of the group of.
+        let compute = try device.createShader(.Compute, TestShaders.compute, name: "multiply")
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "data"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "multiply"))
+        let unsaid = refusal { _ = try device.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "unsaid")) }
+        expect(unsaid.contains("workgroupSize"), unsaid)
+        let huge = refusal { _ = try device.createComputePipeline(ComputePipelineDescription(compute: compute, layout: layout, name: "huge", workgroupSize: Int3(4096, 4096, 4096))) }
+        expect(huge.contains("4096"), huge)
+        expect(device.liveResourceCount > 0)
+    }
+}

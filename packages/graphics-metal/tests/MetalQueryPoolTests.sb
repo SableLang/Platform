@@ -1,0 +1,143 @@
+module MetalQueryPoolTests
+
+// MetalQueryPool (Platform.Graphics.Metal): timestamps, outside a pass and in
+// one, read once their work is done and not before, reset, shared by the
+// queries of one end of a pass, and over more than one of Metal's sample
+// buffers. A virtual GPU has no counters: there the pool is refused, and so
+// is said by the features.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+fn timed(_ body: (MetalDevice) throws -> Void) throws {
+    try MetalTestDevice.run { device in
+        try skip(if: !device.features.hasTimestampQueries, "'\(device.adapter.name)' samples no timestamps")
+        try body(device)
+    }
+}
+
+@test
+fn withoutTimestampsThePoolIsRefused() throws {
+    try MetalTestDevice.run { device in
+        if device.features.hasTimestampQueries {
+            expect(device.features.timestampPeriod == 1)
+            return
+        }
+
+        expect(device.features.timestampPeriod == 0)
+        var reason = ""
+        do {
+            _ = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 2, name: "times"))
+        } catch {
+            reason = error.message
+        }
+
+        expect(reason.contains("hasTimestampQueries"), reason)
+    }
+}
+
+// Work between two timestamps, outside a pass: the later is later.
+@test
+fn timestampsClimbInTheOrderTheyWereWritten() throws {
+    try timed { device in
+        let pool = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 4, name: "times"))
+        let first = try device.createBuffer(BufferDescription(size: 1 << 22, usage: [.CopySource, .CopyDestination], name: "first"))
+        let second = try device.createBuffer(BufferDescription(size: 1 << 22, usage: [.CopySource, .CopyDestination], name: "second"))
+        var results: U64[>..] = [0, 0, 0]
+        let list = device.beginCommandList(.Graphics, name: "timed")
+        list.resetQueries(pool, first: 0, count: 4)
+        for i in 0..<3 {
+            list.writeTimestamp(pool, i)
+            list.copyBuffer(first, sourceOffset: 0, to: second, destinationOffset: 0, size: 1 << 22)
+            list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: second, before: .CopyDestination, after: .CopyDestination)]))
+        }
+
+        list.finish()
+        expect(!(try device.resolveQueries(pool, first: 0, into: &results)), "read before the list was submitted")
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        expect(try device.resolveQueries(pool, first: 0, into: &results))
+        expect(results[0] > 0 && results[1] > results[0] && results[2] > results[1], "\(results)")
+        // Nanoseconds: four megabytes take some of them, and not a second.
+        expect(results[2] - results[0] > 1000 && results[2] - results[0] < 1_000_000_000, "\(results[2] - results[0])")
+        // The fourth was reset and never written.
+        var unwritten: U64[>..] = [0, 0]
+        expect(!(try device.resolveQueries(pool, first: 2, into: &unwritten)))
+        device.destroy(pool)
+    }
+}
+
+@test
+fn aPassIsTimedAtItsTwoEnds() throws {
+    try timed { device in
+        let pool = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 6, name: "pass"))
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline()
+        _ = try TestPicture.draw(device, width: 1024, height: 1024, prepare: { list in
+            list.resetQueries(pool, first: 0, count: 6)
+            list.writeTimestamp(pool, 0)
+        }, body: { list in
+            list.writeTimestamp(pool, 1)
+            list.writeTimestamp(pool, 2)
+            list.bindPipeline(pipeline)
+            for _ in 0..<50 {
+                TestQuads.draw(list, [1, 0, 0, 1])
+            }
+
+            list.writeTimestamp(pool, 3)
+            list.writeTimestamp(pool, 4)
+        })
+
+        var results: U64[>..] = [0, 0, 0, 0, 0]
+        expect(try device.resolveQueries(pool, first: 0, into: &results))
+        expect(results[1] >= results[0] && results[1] == results[2], "\(results)")
+        expect(results[3] > results[1] && results[3] == results[4], "\(results)")
+        // Reset in a later list, they are unwritten again.
+        let list = device.beginCommandList(.Graphics, name: "reset")
+        list.resetQueries(pool, first: 1, count: 1)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        expect(!(try device.resolveQueries(pool, first: 0, into: &results)))
+        var one: U64[>..] = [0]
+        expect(try device.resolveQueries(pool, first: 3, into: &one) && one[0] == results[3])
+        device.destroy(pool)
+    }
+}
+
+// A sample buffer of Metal's holds 4,096 timestamps.
+@test
+fn aPoolMayBeLargerThanASampleBuffer() throws {
+    try timed { device in
+        let pool = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 5000, name: "many"))
+        let list = device.beginCommandList(.Graphics, name: "many")
+        list.resetQueries(pool, first: 0, count: 5000)
+        list.writeTimestamp(pool, 4095)
+        list.writeTimestamp(pool, 4096)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        var results: U64[>..] = [0, 0]
+        expect(try device.resolveQueries(pool, first: 4095, into: &results))
+        expect(results[0] > 0 && results[1] >= results[0], "\(results)")
+        device.destroy(pool)
+    }
+}
+
+@test
+fn whatAPoolMayNotDoTraps() throws {
+    try timed { device in
+        let pool = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 2, name: "two"))
+        _ = expectPanic("outside a pool of 2") {
+            device.beginCommandList(.Graphics, name: "past").writeTimestamp(pool, 2)
+        }
+
+        _ = expectPanic("inside a render pass") {
+            _ = try? TestPicture.draw(device) { list in
+                list.resetQueries(pool, first: 0, count: 1)
+            }
+        }
+    }
+}

@@ -280,11 +280,12 @@ extension MetalCommandList {
                 target.waitForFence(fence, beforeStages: .MTLRenderStageVertex)
             }
 
+            var told = RenderState()
             if ended.isPartial {
-                clearPart(ended, target)
+                clearPart(ended, target, &told)
             }
 
-            replay(ended, target)
+            replay(ended, target, &told)
             while ended.groups > 0 {
                 target.asMTLCommandEncoder.popDebugGroup()
                 ended.groups -= 1
@@ -349,27 +350,38 @@ extension MetalCommandList {
         }
     }
 
-    // The samples of the GPU's clock the pass takes.
+    // The samples of the GPU's clock the pass takes. A sample buffer has one
+    // attachment, for both ends of the pass: of two, Metal heeds the last.
     unsafe fn sample(_ ended: RenderPassRecord, _ info: MTLRenderPassDescriptor) {
+        var attached: RawPtr<Opaque>[>..] = []
         unsafe {
-            var index = 0
             for isEnd in [false, true] {
                 for taken in isEnd ? ended.ends : ended.starts {
-                    let attachment = info.sampleBufferAttachments().objectAtIndexedSubscript(CUnsignedLong(index))
-                    let sample = CUnsignedLong(taken.pool.index(of: taken.sample))
-                    attachment.setSampleBuffer(taken.pool.buffer(of: taken.sample))
-                    attachment.setStartOfVertexSampleIndex(isEnd ? MetalCommandList.noSample : sample)
-                    attachment.setEndOfVertexSampleIndex(MetalCommandList.noSample)
-                    attachment.setStartOfFragmentSampleIndex(MetalCommandList.noSample)
-                    attachment.setEndOfFragmentSampleIndex(isEnd ? sample : MetalCommandList.noSample)
-                    index += 1
+                    let buffer = taken.pool.buffer(of: taken.sample)
+                    let index = CUnsignedLong(taken.pool.index(of: taken.sample))
+                    let known = attached.firstIndex(of: buffer.raw)
+                    let attachment = info.sampleBufferAttachments().objectAtIndexedSubscript(CUnsignedLong(known ?? attached.count))
+                    if known == none {
+                        attached.append(buffer.raw)
+                        attachment.setSampleBuffer(buffer)
+                        attachment.setStartOfVertexSampleIndex(MetalCommandList.noSample)
+                        attachment.setEndOfVertexSampleIndex(MetalCommandList.noSample)
+                        attachment.setStartOfFragmentSampleIndex(MetalCommandList.noSample)
+                        attachment.setEndOfFragmentSampleIndex(MetalCommandList.noSample)
+                    }
+
+                    if isEnd {
+                        attachment.setEndOfFragmentSampleIndex(index)
+                    } else {
+                        attachment.setStartOfVertexSampleIndex(index)
+                    }
                 }
             }
         }
     }
 
     // Clears the part of the attachments the pass is over, by drawing.
-    unsafe fn clearPart(_ ended: RenderPassRecord, _ target: MTLRenderCommandEncoder) {
+    unsafe fn clearPart(_ ended: RenderPassRecord, _ target: MTLRenderCommandEncoder, _ told: inout RenderState) {
         let area = ended.area
         if area.width == 0 || area.height == 0 {
             return
@@ -407,18 +419,16 @@ extension MetalCommandList {
         let arena = CArena()
         let pipeline = device.builtIns.clear(key)
         unsafe {
-            target.setRenderPipelineState(pipeline.state)
-            target.setDepthStencilState(pipeline.depthStencil)
-            target.setStencilFrontReferenceValue(stencil, backReferenceValue: stencil)
-            target.setCullMode(.MTLCullModeNone)
-            target.setScissorRect(MTLScissorRect(x: CUnsignedLong(area.x), y: CUnsignedLong(area.y), width: CUnsignedLong(area.width), height: CUnsignedLong(area.height)))
+            told.tell(target, pipeline.state, pipeline.depthStencil, told.rasterizer)
+            told.tell(target, stencil: stencil)
+            told.tell(target, area)
             target.setVertexBytes(arena.array(colours).cast(to: Opaque.self), length: CUnsignedLong(colours.count * 4), atIndex: 0)
             target.setFragmentBytes(arena.array(colours).cast(to: Opaque.self), length: CUnsignedLong(colours.count * 4), atIndex: 0)
             target.drawPrimitives(.MTLPrimitiveTypeTriangle, vertexStart: 0, vertexCount: 3, instanceCount: 1, baseInstance: 0)
         }
     }
 
-    unsafe fn replay(_ ended: RenderPassRecord, _ target: MTLRenderCommandEncoder) {
+    unsafe fn replay(_ ended: RenderPassRecord, _ target: MTLRenderCommandEncoder, _ told: inout RenderState) {
         let arena = CArena()
         unsafe {
             let bytes = arena.array(ended.constants)
@@ -428,20 +438,13 @@ extension MetalCommandList {
                 match command {
                     case .Pipeline(let pipeline) => {
                         primitive = pipeline.primitive
-                        target.setRenderPipelineState(pipeline.render)
-                        target.setDepthStencilState(pipeline.depthStencil)
-                        let rasterizer = pipeline.rasterizer
-                        target.setCullMode(MetalEnums.toMetal(rasterizer.cull))
-                        target.setFrontFacingWinding(MetalEnums.toMetal(rasterizer.frontFace))
-                        target.setTriangleFillMode(MetalEnums.toMetal(rasterizer.fill))
-                        target.setDepthClipMode(rasterizer.depthClamp ? .MTLDepthClipModeClamp : .MTLDepthClipModeClip)
-                        target.setDepthBias(rasterizer.depthBias, slopeScale: rasterizer.depthBiasSlope, clamp: 0)
+                        told.tell(target, pipeline.render, pipeline.depthStencil, pipeline.rasterizer)
                     }
                     case .Arguments(let isFragment, let slot, let arguments) => {
                         if isFragment {
-                            target.setFragmentBuffer(arguments.buffer, offset: CUnsignedLong(arguments.offset), atIndex: CUnsignedLong(slot))
+                            told.tell(target, fragment: slot, arguments.buffer, arguments.offset)
                         } else {
-                            target.setVertexBuffer(arguments.buffer, offset: CUnsignedLong(arguments.offset), atIndex: CUnsignedLong(slot))
+                            told.tell(target, vertex: slot, arguments.buffer, arguments.offset)
                         }
 
                         if !device.usesResidencySets {
@@ -456,11 +459,11 @@ extension MetalCommandList {
                             target.setVertexBytes(from, length: CUnsignedLong(length), atIndex: CUnsignedLong(MetalBindings.pushConstants))
                         }
                     }
-                    case .Vertices(let slot, let buffer, let offset)                   => target.setVertexBuffer(buffer, offset: CUnsignedLong(offset), atIndex: CUnsignedLong(MetalBindings.vertexBufferIndex(slot)))
-                    case .View(let view)                                               => target.setViewport(MTLViewport(originX: CDouble(view.x), originY: CDouble(view.y), width: CDouble(view.width), height: CDouble(view.height), znear: CDouble(view.minDepth), zfar: CDouble(view.maxDepth)))
-                    case .Scissor(let rect)                                            => target.setScissorRect(MTLScissorRect(x: CUnsignedLong(rect.x), y: CUnsignedLong(rect.y), width: CUnsignedLong(rect.width), height: CUnsignedLong(rect.height)))
-                    case .BlendConstant(let colour)                                    => target.setBlendColorRed(colour.x, green: colour.y, blue: colour.z, alpha: colour.w)
-                    case .StencilReference(let reference)                              => target.setStencilFrontReferenceValue(reference, backReferenceValue: reference)
+                    case .Vertices(let slot, let buffer, let offset)                   => told.tell(target, vertex: MetalBindings.vertexBufferIndex(slot), buffer, offset)
+                    case .View(let view)                                               => told.tell(target, view)
+                    case .Scissor(let rect)                                            => told.tell(target, rect)
+                    case .BlendConstant(let colour)                                    => told.tell(target, blend: colour)
+                    case .StencilReference(let reference)                              => told.tell(target, stencil: reference)
                     case .Draw(let count, let instances, let first, let firstInstance) => target.drawPrimitives(primitive, vertexStart: CUnsignedLong(first), vertexCount: CUnsignedLong(count), instanceCount: CUnsignedLong(instances), baseInstance: CUnsignedLong(firstInstance))
                     case .DrawIndexed(let draw) => {
                         let offset = draw.indices.offset + draw.firstIndex * MetalEnums.indexSize(draw.indices.format)

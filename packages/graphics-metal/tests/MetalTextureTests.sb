@@ -1,0 +1,262 @@
+module MetalTextureTests
+
+// MetalTexture and its views (Platform.Graphics.Metal): copies to and from
+// every shape of texture, levels, layers and slices, between formats, which
+// Metal's own copy does not do, and blocks; and a view in another format, of
+// one level, one layer or a cube's faces, as a shader reads it.
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+// Bytes that differ from row to row and slice to slice, laid out for a copy.
+fn pattern(_ laid: TextureCopyLayout, width: Int, seed: Int) -> U8[>..] {
+    var bytes = U8[>..](repeating: 0, count: laid.byteCount)
+    let rows = laid.byteCount / laid.rowPitch
+    for row in 0..<rows {
+        for x in 0..<(width * laid.blockSize) {
+            bytes[row * laid.rowPitch + x] = U8((row * 37 + x * 3 + seed) % 255 + 1)
+        }
+    }
+
+    return bytes
+}
+
+// The bytes of the texels, without the padding between rows.
+fn isSame(_ a: U8[:], _ b: U8[:], _ laid: TextureCopyLayout, width: Int) -> Bool {
+    for row in 0..<(laid.byteCount / laid.rowPitch) {
+        for x in 0..<(width * laid.blockSize) where a[row * laid.rowPitch + x] != b[row * laid.rowPitch + x] {
+            return false
+        }
+    }
+
+    return true
+}
+
+// Uploads, runs `between`, and reads back.
+fn through(_ device: MetalDevice, _ data: U8[:], offset: Int = 0, back: Int, _ body: (any CommandList, BufferHandle, BufferHandle) -> Void) throws(GraphicsError) -> U8[>..] {
+    let source = try device.createBuffer(BufferDescription(size: offset + data.count, usage: .CopySource, access: .HostUpload, name: "source"))
+    let readback = try device.createBuffer(BufferDescription(size: back, usage: .CopyDestination, access: .HostReadback, name: "back"))
+    try device.write(source, offset: offset, data)
+    let list = device.beginCommandList(.Transfer, name: "copies")
+    body(list, source, readback)
+    list.finish()
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var read = U8[>..](repeating: 0, count: back)
+    try device.read(readback, offset: 0, into: &read)
+    device.destroy(source)
+    device.destroy(readback)
+    return read
+}
+
+fn settle(_ list: any CommandList, _ texture: TextureHandle) {
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .CopySource)]))
+}
+
+// A level of a layer of each shape, at an origin where the copy has room.
+@test(arguments: [
+    (TextureDescription(format: .Rgba8UNorm, width: 33, height: 17, usage: [.CopySource, .CopyDestination], mipLevels: 0, name: "levels"), 1, 0, Int3(0, 0, 0), Int3(16, 8, 1)),
+    (TextureDescription(format: .Rg8UNorm, width: 16, height: 16, usage: [.CopySource, .CopyDestination], arrayLayers: 5, name: "layers"), 0, 4, Int3(3, 2, 0), Int3(13, 14, 1)),
+    (TextureDescription(format: .R8UNorm, width: 16, height: 8, usage: [.CopySource, .CopyDestination], depth: 6, dimension: .Texture3D, name: "volume"), 0, 0, Int3(1, 2, 2), Int3(9, 5, 4)),
+    (TextureDescription(format: .Rgba16Float, width: 8, height: 8, usage: [.CopySource, .CopyDestination, .Sampled], arrayLayers: 12, dimension: .TextureCube, name: "cubes"), 0, 9, Int3(0, 0, 0), Int3(8, 8, 1)),
+    (TextureDescription(format: .R32Float, width: 64, height: 1, usage: [.CopySource, .CopyDestination], dimension: .Texture1D, name: "row"), 0, 0, Int3(8, 0, 0), Int3(30, 1, 1)),
+])
+fn aPartOfEveryShapeGoesUpAndComesBack(_ description: TextureDescription, _ level: Int, _ layer: Int, _ origin: Int3, _ size: Int3) throws {
+    try MetalTestDevice.run { device in
+        let texture = try device.createTexture(description)
+        let laid = description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
+        let data = pattern(laid, width: Int(size.x), seed: 5)
+        let place = TextureRegion(texture: texture, mipLevel: level, arrayLayer: layer, origin: origin)
+        let read = try through(device, data, offset: 64, back: laid.byteCount) { list, source, readback in
+            list.copyBufferToTexture(source, sourceOffset: 64, to: place, size: size)
+            settle(list, texture)
+            list.copyTextureToBuffer(place, size: size, to: readback, destinationOffset: 0)
+        }
+
+        expect(isSame(read, data, laid, width: Int(size.x)))
+    }
+}
+
+@test
+fn aBlockCompressedTextureIsCopiedInBlocks() throws {
+    try MetalTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Bc1RgbaUNorm, width: 16, height: 16, usage: [.CopySource, .CopyDestination, .Sampled], mipLevels: 0, name: "blocks"))
+        // The level of 2 by 2 is a part of a block.
+        for (level, side) in [(0, 16), (3, 2)] {
+            let laid = PixelFormat.Bc1RgbaUNorm.copyLayout(width: side, height: side)
+            let columns = (side + 3) / 4
+            let data = pattern(laid, width: columns, seed: level)
+            let place = TextureRegion(texture: texture, mipLevel: level)
+            let read = try through(device, data, back: laid.byteCount) { list, source, readback in
+                list.copyBufferToTexture(source, sourceOffset: 0, to: place, size: Int3(side as I32, side as I32, 1))
+                settle(list, texture)
+                list.copyTextureToBuffer(place, size: Int3(side as I32, side as I32, 1), to: readback, destinationOffset: 0)
+            }
+
+            expect(isSame(read, data, laid, width: columns), "level \(level)")
+        }
+    }
+}
+
+// Between two of one format, of its sRGB twin, and of another whose texels
+// are as many bytes: the bytes are the same.
+@test(arguments: [(PixelFormat.Rgba8UNorm, PixelFormat.Rgba8UNorm), (.Rgba8UNorm, .Rgba8UNormSrgb), (.Rgba8UNorm, .R32UInt), (.Rg32Float, .Rgba16UNorm), (.R32Float, .Rgb10A2UNorm)])
+fn aCopyBetweenTexturesIsOfBytes(_ from: PixelFormat, _ to: PixelFormat) throws {
+    try MetalTestDevice.run { device in
+        let first = try device.createTexture(TextureDescription(format: from, width: 20, height: 10, usage: [.CopySource, .CopyDestination], arrayLayers: 2, name: "first"))
+        let second = try device.createTexture(TextureDescription(format: to, width: 24, height: 24, usage: [.CopySource, .CopyDestination], mipLevels: 2, name: "second"))
+        let laid = from.copyLayout(width: 10, height: 8)
+        let data = pattern(laid, width: 10, seed: 9)
+        let size = Int3(10, 8, 1)
+        let read = try through(device, data, back: laid.byteCount) { list, source, readback in
+            let begin = TextureRegion(texture: first, arrayLayer: 1, origin: Int3(4, 1, 0))
+            let end = TextureRegion(texture: second, mipLevel: 1, origin: Int3(2, 3, 0))
+            list.copyBufferToTexture(source, sourceOffset: 0, to: begin, size: size)
+            settle(list, first)
+            list.copyTexture(begin, to: end, size: size)
+            settle(list, second)
+            list.copyTextureToBuffer(end, size: size, to: readback, destinationOffset: 0)
+        }
+
+        expect(isSame(read, data, laid, width: 10))
+    }
+}
+
+// A compressed texture's blocks into a texture of two words a block, and back.
+@test
+fn blocksAreCopiedAsTexels() throws {
+    try MetalTestDevice.run { device in
+        let words = try device.createTexture(TextureDescription(format: .Rgba32UInt, width: 3, height: 3, usage: [.CopySource, .CopyDestination], name: "words"))
+        let blocks = try device.createTexture(TextureDescription(format: .Bc7RgbaUNorm, width: 10, height: 10, usage: [.CopySource, .CopyDestination, .Sampled], name: "blocks"))
+        let again = try device.createTexture(TextureDescription(format: .Rgba32UInt, width: 3, height: 3, usage: [.CopySource, .CopyDestination], name: "again"))
+        let laid = PixelFormat.Rgba32UInt.copyLayout(width: 3, height: 3)
+        let data = pattern(laid, width: 3, seed: 2)
+        let read = try through(device, data, back: laid.byteCount) { list, source, readback in
+            list.copyBufferToTexture(source, sourceOffset: 0, to: TextureRegion(texture: words), size: Int3(3, 3, 1))
+            settle(list, words)
+            list.copyTexture(TextureRegion(texture: words), to: TextureRegion(texture: blocks), size: Int3(3, 3, 1))
+            settle(list, blocks)
+            list.copyTexture(TextureRegion(texture: blocks), to: TextureRegion(texture: again), size: Int3(10, 10, 1))
+            settle(list, again)
+            list.copyTextureToBuffer(TextureRegion(texture: again), size: Int3(3, 3, 1), to: readback, destinationOffset: 0)
+        }
+
+        expect(isSame(read, data, laid, width: 3))
+        let other = try device.createTexture(TextureDescription(format: .R8UNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], name: "bytes"))
+        _ = expectPanic("not as many bytes") {
+            let list = device.beginCommandList(.Graphics, name: "unlike")
+            list.copyTexture(TextureRegion(texture: words), to: TextureRegion(texture: other), size: Int3(1, 1, 1))
+        }
+    }
+}
+
+@test
+fn aCopyPastABuffersEndTraps() throws {
+    try MetalTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], name: "texture"))
+        let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: [.CopySource, .CopyDestination], name: "small"))
+        for body in [
+            { (list: any CommandList) in list.copyBufferToTexture(buffer, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(8, 8, 1)) },
+            { (list: any CommandList) in list.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(8, 4, 1), to: buffer, destinationOffset: 512) },
+            { (list: any CommandList) in list.copyBuffer(buffer, sourceOffset: 1000, to: buffer, destinationOffset: 0, size: 100) },
+        ] {
+            _ = expectPanic("'copies' copied") {
+                body(device.beginCommandList(.Graphics, name: "copies"))
+            }
+        }
+    }
+}
+
+// A picture of one view, read by the pixel: a layout of one texture, and a
+// shader that takes it as the view is shaped.
+fn look(_ device: MetalDevice, _ view: TextureViewHandle, _ type: String, _ read: String) throws -> U8[>..] {
+    let source = TestShaders.source("""
+        struct Set0 { \(type) seen [[id(0)]]; sampler nearest [[id(1)]]; };
+        struct Corner { float4 position [[position]]; };
+        vertex Corner look_vertex(uint id [[vertex_id]]) { return { float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1) }; }
+        fragment float4 look_fragment(constant Set0& set [[buffer(0)]]) { return \(read); }
+        """)
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment)], name: "seen"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "look"))
+    let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, source, name: "look"), fragment: try device.createShader(.Fragment, source, name: "look"), layout: layout,
+        colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "look"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "seen")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, view), DescriptorWrite.samplerAt(1, try device.createSampler(.pointClamp))])
+    return (try TestPicture.draw(device, width: 4, height: 4) { list in
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.draw(3)
+    })[1, 1]
+}
+
+// Every texel of a level of a layer, one colour.
+fn fill(_ device: MetalDevice, _ texture: TextureHandle, side: Int, level: Int = 0, layer: Int = 0, _ texel: U8[:]) throws {
+    let laid = PixelFormat.Rgba8UNorm.copyLayout(width: side, height: side)
+    var bytes = U8[>..](repeating: 0, count: laid.byteCount)
+    for i in 0..<laid.byteCount {
+        bytes[i] = texel[i % 4]
+    }
+
+    _ = try through(device, bytes, back: 4) { list, source, _ in
+        list.copyBufferToTexture(source, sourceOffset: 0, to: TextureRegion(texture: texture, mipLevel: level, arrayLayer: layer), size: Int3(side as I32, side as I32, 1))
+    }
+}
+
+@test
+fn aViewIsOfItsOwnLevelLayerAndFormat() throws {
+    try MetalTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Sampled, .CopyDestination], mipLevels: 2, arrayLayers: 6, dimension: .TextureCube, name: "cube"))
+        for face in 0..<6 {
+            try fill(device, texture, side: 8, layer: face, [U8(face * 40), 0, 0, 255])
+            try fill(device, texture, side: 4, level: 1, layer: face, [U8(face * 40), 188, 0, 255])
+        }
+
+        // The whole, a cube: +z is the fifth face.
+        let cube = try device.createTextureView(texture)
+        expect(try look(device, cube, "texturecube<float>", "set.seen.sample(set.nearest, float3(0, 0, 1), level(0))") == [160, 0, 0, 255])
+        expect(try look(device, cube, "texturecube<float>", "set.seen.sample(set.nearest, float3(0, 1, 0), level(1))") == [80, 188, 0, 255])
+        // One face of one level, flat, and read as sRGB: 188 is a half.
+        let face = try device.createTextureView(texture, format: .Rgba8UNormSrgb, baseMipLevel: 1, mipLevelCount: 1, baseArrayLayer: 3, arrayLayerCount: 1)
+        let seen = try look(device, face, "texture2d<float>", "set.seen.sample(set.nearest, float2(0.5))")
+        expect(seen[1] >= 127 && seen[1] <= 129, "\(seen)")
+    }
+}
+
+// Vulkan's image view is an array of the layers it is of.
+@test
+fn aViewOfSomeLayersIsAnArray() throws {
+    try MetalTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.Sampled, .CopyDestination], arrayLayers: 4, name: "layers"))
+        for layer in 0..<4 {
+            try fill(device, texture, side: 4, layer: layer, [0, U8(layer * 50), 0, 255])
+        }
+
+        let two = try device.createTextureView(texture, format: .Undefined, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 2, arrayLayerCount: 2)
+        expect(try look(device, two, "texture2d_array<float>", "set.seen.sample(set.nearest, float2(0.5), 1)") == [0, 150, 0, 255])
+    }
+}
+
+// Row zero of the bytes is the texture's top, at v of zero.
+@test
+fn aTexturesFirstRowIsItsTop() throws {
+    try MetalTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 2, height: 2, usage: [.Sampled, .CopyDestination], name: "rows"))
+        var bytes = U8[>..](repeating: 255, count: 512)
+        bytes[0] = 10
+        bytes[4] = 20
+        bytes[256] = 30
+        bytes[260] = 40
+        _ = try through(device, bytes, back: 4) { list, source, _ in
+            list.copyBufferToTexture(source, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(2, 2, 1))
+        }
+
+        let view = try device.createTextureView(texture)
+        for (u, v, red) in [("0.25", "0.25", 10), ("0.75", "0.25", 20), ("0.25", "0.75", 30), ("0.75", "0.75", 40)] {
+            expect(try look(device, view, "texture2d<float>", "set.seen.sample(set.nearest, float2(\(u), \(v)))")[0] == U8(red))
+        }
+    }
+}

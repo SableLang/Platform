@@ -1,0 +1,391 @@
+module RenderPassRecordTests
+
+// RenderPassRecord (Platform.Graphics.Metal): what a render pass does with
+// its attachments and its draws, as they are encoded when it ends: loading
+// and storing, resolving colour and depth, a render area that is part of the
+// attachments, which Metal has no word for, and every kind of draw, direct,
+// indirect and counted, with their offsets.
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+fn texture(_ device: MetalDevice, _ format: PixelFormat, _ usage: TextureUsage, samples: Int = 1, side: Int = 32) throws(GraphicsError) -> (TextureHandle, TextureViewHandle) {
+    let made = try device.createTexture(TextureDescription(format: format, width: side, height: side, usage: usage, sampleCount: samples, name: "\(format) of \(samples)"))
+    return (made, try device.createTextureView(made))
+}
+
+// The texels of a 32-texel-square texture, packed.
+fn texels(_ device: MetalDevice, _ texture: TextureHandle, _ format: PixelFormat) throws(GraphicsError) -> U8[>..] {
+    let laid = format.copyLayout(width: 32, height: 32)
+    let readback = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopyDestination, access: .HostReadback, name: "texels"))
+    let list = device.beginCommandList(.Graphics, name: "texels")
+    list.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(32, 32, 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.waitIdle()
+    var read = U8[>..](repeating: 0, count: laid.byteCount)
+    try device.read(readback, offset: 0, into: &read)
+    device.destroy(readback)
+    var packed: U8[>..] = []
+    for y in 0..<32 {
+        for x in 0..<(32 * laid.blockSize) {
+            packed.append(read[y * laid.rowPitch + x])
+        }
+    }
+
+    return packed
+}
+
+fn pass(_ device: MetalDevice, _ description: RenderPassDescription, _ body: (any CommandList) -> Void = { _ in }) {
+    let list = device.beginCommandList(.Graphics, name: "pass")
+    list.beginRenderPass(description)
+    body(list)
+    list.endRenderPass()
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.waitIdle()
+}
+
+@test(arguments: [2, 4])
+fn samplesAreResolved(_ samples: Int) throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline { $0.sampleCount = samples }
+        let picture = try TestPicture.draw(device, samples: samples) { list in
+            list.bindPipeline(pipeline)
+            // To the middle of the seventeenth column: half its samples.
+            TestQuads.draw(list, [1, 1, 1, 1], rect: [-1, -1, 0.03125, 1])
+        }
+
+        expect(picture.isNear(8, 16, [255, 255, 255, 255]) && picture.isNear(24, 16, [0, 0, 0, 255]))
+        expect(picture.isNear(16, 16, [128, 128, 128, 255], within: 1), "\(picture[16, 16])")
+    }
+}
+
+// `StoreAction.Resolve` keeps the samples, as on Vulkan: a second pass loads
+// them.
+@test
+fn resolvingKeepsTheSamples() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline { $0.sampleCount = 4 }
+        let (_, many) = try texture(device, .Rgba8UNorm, .ColourTarget, samples: 4)
+        let (one, oneView) = try texture(device, .Rgba8UNorm, [.ColourTarget, .CopySource])
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: many, store: .Resolve, clearColour: Vector4(1, 0, 0, 1), resolveView: oneView)], name: "first"))
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: many, load: .Load, store: .Resolve, resolveView: oneView)], name: "second")) { list in
+            list.bindPipeline(pipeline)
+            TestQuads.draw(list, [0, 1, 0, 1], rect: [0, -1, 1, 1])
+        }
+
+        let read = try texels(device, one, .Rgba8UNorm)
+        expect(read[0] == 255 && read[1] == 0 && read[31 * 4] == 0 && read[31 * 4 + 1] == 255)
+    }
+}
+
+// Depths 0.25 and 0.75 in the samples of one column.
+@test(arguments: [(DepthResolveMode.Min, 0.25 as F32), (.Max, 0.75)])
+fn depthIsResolvedAsTheModeSays(_ mode: DepthResolveMode, _ expected: F32) throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline {
+            $0.sampleCount = 4
+            $0.colourTargets = []
+            $0.fragment = .null
+            $0.depthStencil = .standard
+            $0.depthFormat = .Depth32Float
+        }
+
+        let (_, many) = try texture(device, .Depth32Float, .DepthStencilTarget, samples: 4)
+        let (one, oneView) = try texture(device, .Depth32Float, [.DepthStencilTarget, .CopySource])
+        pass(device, RenderPassDescription(depthStencil: DepthStencilAttachment(view: many, depthStore: .Resolve, clearDepth: 0.25, resolveView: oneView, resolveMode: mode), name: "depth")) { list in
+            list.bindPipeline(pipeline)
+            TestQuads.draw(list, [0, 0, 0, 0], rect: [-1, -1, 0.03125, 1], depth: 0.75)
+        }
+
+        let read = try texels(device, one, .Depth32Float)
+        expect(read.readF32(at: 0, endian: .Little) == 0.75 && read.readF32(at: 31 * 4, endian: .Little) == 0.25)
+        expect(read.readF32(at: 16 * 4, endian: .Little) == expected, "\(read.readF32(at: 16 * 4, endian: .Little))")
+    }
+}
+
+@test
+fn whatIsLoadedIsWhatWasStored() throws {
+    try MetalTestDevice.run { device in
+        let (target, view) = try texture(device, .Rgba8UNorm, [.ColourTarget, .CopySource])
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(0.2, 0.4, 0.6, 0.8))], name: "stored"))
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Load)], name: "loaded"))
+        let read = try texels(device, target, .Rgba8UNorm)
+        expect(read[0] == 51 && read[1] == 102 && read[2] == 153 && read[3] == 204)
+    }
+}
+
+fn isInside(_ area: ScissorRect, _ x: Int, _ y: Int) -> Bool => x >= area.x && y >= area.y && x < area.x + area.width && y < area.y + area.height
+
+// Vulkan's render area: cleared within it, and as it was without.
+@test(arguments: [1, 4])
+fn aPassOverPartClearsThatPartAlone(_ samples: Int) throws {
+    try MetalTestDevice.run { device in
+        let (drawn, many) = try texture(device, .Rgba8UNorm, samples > 1 ? .ColourTarget : [.ColourTarget, .CopySource], samples: samples)
+        let (_, second) = try texture(device, .Rgba16Float, .ColourTarget, samples: samples)
+        let (_, depth) = try texture(device, .Depth32FloatStencil8, .DepthStencilTarget, samples: samples)
+        let area = ScissorRect(x: 4, y: 8, width: 12, height: 16)
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline {
+            $0.sampleCount = samples
+            $0.depthFormat = .Depth32FloatStencil8
+            $0.depthStencil = DepthStencilState(depthWrite: false, depthCompare: .Greater, stencilTest: true, front: StencilFaceState(compare: .Equal), back: StencilFaceState(compare: .Equal))
+        }
+
+        let (target, targetView) = try texture(device, .Rgba8UNorm, [.ColourTarget, .CopySource])
+        let resolves = samples > 1
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: many, clearColour: Vector4(1, 0, 0, 1)), ColourAttachment(view: second, clearColour: Vector4(0, 0, 0, 0))], depthStencil: DepthStencilAttachment(view: depth, clearDepth: 0.75, stencilLoad: .Clear, stencilStore: .Store, clearStencil: 1), name: "whole"))
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: many, clearColour: Vector4(0, 0, 1, 1)), ColourAttachment(view: second, load: .Load)], depthStencil: DepthStencilAttachment(view: depth, clearDepth: 0.25, stencilLoad: .Clear, stencilStore: .Store, clearStencil: 2), name: "part", renderArea: area))
+        // Green where the depth is under a half and the stencil 2: in the
+        // area, where both were cleared.
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: many, load: .Load, store: resolves ? .Resolve : .Store, resolveView: resolves ? targetView : .null)], depthStencil: DepthStencilAttachment(view: depth, depthLoad: .Load, stencilLoad: .Load, stencilStore: .Store), name: "read")) { list in
+            list.bindPipeline(pipeline)
+            list.setStencilReference(2)
+            TestQuads.draw(list, [0, 1, 0, 1], rect: [-1, 0, 1, 1], depth: 0.5)
+        }
+
+        let read = try texels(device, resolves ? target : drawn, .Rgba8UNorm)
+        for (x, y) in [(0, 0), (4, 8), (15, 15), (15, 16), (4, 23), (16, 8), (3, 8), (4, 24)] {
+            let at = (y * 32 + x) * 4
+            let wanted: U8[] = !isInside(area, x, y) ? [255, 0, 0] : y < 16 ? [0, 255, 0] : [0, 0, 255]
+            expect(read[at] == wanted[0] && read[at + 1] == wanted[1] && read[at + 2] == wanted[2], "(\(x), \(y)) is \(read[at]), \(read[at + 1]), \(read[at + 2])")
+        }
+    }
+}
+
+// Integers are cleared to integers, and an area past the attachment's edge is
+// cut to it.
+@test
+fn anIntegerTargetIsClearedInPart() throws {
+    try MetalTestDevice.run { device in
+        let (target, view) = try texture(device, .R32UInt, [.ColourTarget, .CopySource])
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(7, 0, 0, 0))], name: "whole"))
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(9, 0, 0, 0))], name: "part", renderArea: ScissorRect(x: 16, y: 16, width: 100, height: 100)))
+        pass(device, RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(11, 0, 0, 0))], name: "nothing", renderArea: ScissorRect(x: 40, y: 0, width: 4, height: 4)))
+        let read = try texels(device, target, .R32UInt)
+        expect(read.readU32(at: 0, endian: .Little) == 7)
+        expect(read.readU32(at: (31 * 32 + 31) * 4, endian: .Little) == 9)
+        expect(read.readU32(at: (16 * 32 + 15) * 4, endian: .Little) == 7)
+    }
+}
+
+@test
+fn drawsStayInTheAreaAndOutOfAnEmptyScissor() throws {
+    try MetalTestDevice.run { device in
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline()
+        let picture = try TestPicture.draw(device, clear: Vector4(0, 0, 1, 1), area: ScissorRect(x: 8, y: 8, width: 16, height: 16)) { list in
+            list.bindPipeline(pipeline)
+            list.setScissor(ScissorRect(x: 0, y: 0, width: 16, height: 32))
+            TestQuads.draw(list, [1, 0, 0, 1])
+            list.setScissor(ScissorRect(x: 100, y: 100, width: 10, height: 10))
+            TestQuads.draw(list, [1, 1, 1, 1])
+            list.draw(0)
+        }
+
+        expect(picture.isNear(8, 8, [255, 0, 0, 255]) && picture.isNear(15, 23, [255, 0, 0, 255]))
+        expect(picture.isNear(16, 16, [0, 0, 255, 255]) && picture.isNear(23, 23, [0, 0, 255, 255]))
+        // As the texture was made, whatever that is, and nothing drawn.
+        expect(!picture.isNear(7, 16, [255, 0, 0, 255]) && !picture.isNear(24, 16, [255, 255, 255, 255]))
+    }
+}
+
+// Four quads side by side, a quarter of the picture each, from a vertex
+// buffer whose first four vertices are somewhere else, and an index buffer
+// whose first six are none.
+struct Strip {
+    let pipeline: PipelineHandle
+    let vertices: BufferHandle
+    let indices: BufferHandle
+
+    init(_ device: MetalDevice) throws(GraphicsError) {
+        let source = TestShaders.source("""
+            struct Vertex { float2 at [[attribute(0)]]; float4 colour [[attribute(1)]]; };
+            struct Corner { float4 position [[position]]; float4 colour; };
+            vertex Corner strip_vertex(Vertex in [[stage_in]], uint instance [[instance_id]]) { return { float4(in.at + float2(instance * 0.5, 0), 0, 1), in.colour }; }
+            fragment float4 strip_fragment(Corner in [[stage_in]]) { return in.colour; }
+            """)
+        pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, source, name: "strip"), fragment: try device.createShader(.Fragment, source, name: "strip"),
+            layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "strip")), colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+            vertexBuffers: [VertexBufferLayout(stride: 8, attributes: [VertexElement(location: 0, format: .Float32X2, offset: 0)]), VertexBufferLayout(stride: 4, attributes: [VertexElement(location: 1, format: .UNorm8X4, offset: 0)], stepMode: .Instance)],
+            rasterizer: .twoSided, depthStencil: .disabled, name: "strip"))
+        vertices = try device.createBuffer(BufferDescription(size: 80, usage: .Vertex, access: .HostUpload, name: "corners, colours"))
+        let corners: F32[] = [5, 5, 5, 5, 5, 5, 5, 5, -1, -1, -0.5, -1, -0.5, 1, -1, 1]
+        var bytes = U8[>..](repeating: 0, count: 80)
+        for i in 0..<16 {
+            bytes.writeF32(corners[i], at: i * 4, endian: .Little)
+        }
+
+        let colours: U32[] = [0xFF00_00FF, 0xFF00_FF00, 0xFFFF_0000, 0xFFFF_FFFF]
+        for i in 0..<4 {
+            bytes.writeU32(colours[i], at: 64 + i * 4, endian: .Little)
+        }
+
+        try device.write(vertices, offset: 0, bytes)
+        indices = try device.createBuffer(BufferDescription(size: 48, usage: .Index, access: .HostUpload, name: "indices"))
+        var order = U8[>..](repeating: 0, count: 48)
+        let corner: U32[] = [0, 1, 2, 0, 2, 3]
+        for i in 0..<6 {
+            order.writeU32(corner[i], at: 24 + i * 4, endian: .Little)
+        }
+
+        try device.write(indices, offset: 0, order)
+    }
+
+    fn bind(_ list: any CommandList) {
+        list.bindPipeline(pipeline)
+        list.bindVertexBuffer(0, vertices)
+        list.bindVertexBuffer(1, vertices, offset: 64)
+        list.bindIndexBuffer(indices, format: .UInt32)
+    }
+}
+
+// Which quarter is which: a letter each, and a dot for none.
+fn strip(_ picture: TestPicture) -> String {
+    var said = ""
+    for x in [4, 12, 20, 28] {
+        let texel = picture[x, 16]
+        said += texel == [255, 0, 0, 255] ? "r" : texel == [0, 255, 0, 255] ? "g" : texel == [0, 0, 255, 255] ? "b" : texel == [255, 255, 255, 255] ? "w" : "."
+    }
+
+    return said
+}
+
+// Metal's instance_id begins at the first instance, as Vulkan's
+// gl_InstanceIndex does.
+@test
+fn aDrawBeginsWhereItSays() throws {
+    try MetalTestDevice.run { device in
+        let scene = try Strip(device)
+        let indexed = try TestPicture.draw(device) { list in
+            scene.bind(list)
+            list.drawIndexed(6, instanceCount: 2, firstIndex: 6, vertexOffset: 4, firstInstance: 1)
+        }
+
+        expect(strip(indexed) == ".gb.", strip(indexed))
+        // Triangles of three corners in a row cover a half of each quarter.
+        let direct = try TestPicture.draw(device) { list in
+            scene.bind(list)
+            list.draw(3, instanceCount: 2, firstVertex: 4, firstInstance: 2)
+        }
+
+        expect(direct[18, 24] == [0, 0, 255, 255] || direct[22, 24] == [0, 0, 255, 255])
+        expect(direct.isNear(4, 24, [0, 0, 0, 255]) && direct.isNear(12, 24, [0, 0, 0, 255]))
+    }
+}
+
+// An index buffer's own offset, and 16-bit indices.
+@test
+fn anIndexBufferIsBoundPartWayIn() throws {
+    try MetalTestDevice.run { device in
+        let scene = try Strip(device)
+        let short = try device.createBuffer(BufferDescription(size: 24, usage: .Index, access: .HostUpload, name: "short indices"))
+        var order = U8[>..](repeating: 0, count: 24)
+        let corner: U16[] = [4, 5, 6, 4, 6, 7]
+        for i in 0..<6 {
+            order.writeU16(corner[i], at: 8 + i * 2, endian: .Little)
+        }
+
+        try device.write(short, offset: 0, order)
+        let picture = try TestPicture.draw(device) { list in
+            scene.bind(list)
+            list.bindIndexBuffer(short, format: .UInt16, offset: 4)
+            list.drawIndexed(6, firstIndex: 2)
+        }
+
+        expect(strip(picture) == "r...", strip(picture))
+    }
+}
+
+// The arguments of four indexed draws, one quarter each, `stride` apart.
+fn arguments(_ device: MetalDevice, stride: Int, offset: Int) throws(GraphicsError) -> BufferHandle {
+    let buffer = try device.createBuffer(BufferDescription(size: offset + stride * 4, usage: [.Indirect, .Storage], access: .HostUpload, name: "arguments"))
+    var bytes = U8[>..](repeating: 0, count: offset + stride * 4)
+    for i in 0..<4 {
+        for (at, value) in [(0, 6), (1, 1), (2, 6), (3, 4), (4, i)] {
+            bytes.writeU32(U32(value), at: offset + i * stride + at * 4, endian: .Little)
+        }
+    }
+
+    try device.write(buffer, offset: 0, bytes)
+    return buffer
+}
+
+@test(arguments: [(1, 0, "r..."), (4, 0, "rgbw"), (2, 2, "..bw"), (0, 0, "....")])
+fn indirectDrawsAreTheirArguments(_ count: Int, _ first: Int, _ expected: String) throws {
+    try MetalTestDevice.run { device in
+        let scene = try Strip(device)
+        let buffer = try arguments(device, stride: 32, offset: 12)
+        let picture = try TestPicture.draw(device) { list in
+            scene.bind(list)
+            list.drawIndexedIndirect(buffer, offset: 12 + first * 32, drawCount: count, stride: 32)
+        }
+
+        expect(strip(picture) == expected, strip(picture))
+    }
+}
+
+// The count a shader wrote, in the same list, and at most the maximum.
+@test(arguments: [(0 as U32, 4, "...."), (3, 4, "rgb."), (4, 4, "rgbw"), (100, 2, "rg..")])
+fn countedDrawsStopAtTheCount(_ count: U32, _ maximum: Int, _ expected: String) throws {
+    try MetalTestDevice.run { device in
+        let scene = try Strip(device)
+        let buffer = try arguments(device, stride: 32, offset: 64)
+        let counted = try device.createBuffer(BufferDescription(size: 16, usage: [.Indirect, .CopyDestination], name: "count"))
+        let source = try device.createBuffer(BufferDescription(size: 16, usage: .CopySource, access: .HostUpload, name: "count source"))
+        var bytes = U8[>..](repeating: 0, count: 16)
+        bytes.writeU32(count, at: 8, endian: .Little)
+        try device.write(source, offset: 0, bytes)
+        let picture = try TestPicture.draw(device, prepare: { list in
+            list.copyBuffer(source, sourceOffset: 0, to: counted, destinationOffset: 0, size: 16)
+            list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: counted, before: .CopyDestination, after: .IndirectArgument)]))
+        }, body: { list in
+            scene.bind(list)
+            list.drawIndexedIndirectCount(buffer, count: counted, offset: 64, countOffset: 8, maxDrawCount: maximum, stride: 32)
+        })
+
+        expect(strip(picture) == expected, strip(picture))
+    }
+}
+
+@test
+fn whatAPassMayNotDoTraps() throws {
+    try MetalTestDevice.run { device in
+        let (_, view) = try texture(device, .Rgba8UNorm, .ColourTarget)
+        let description = RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "pass")
+        _ = expectPanic("Passes do not nest") {
+            pass(device, description) { list in
+                list.beginRenderPass(description)
+            }
+        }
+
+        _ = expectPanic("has no attachments") {
+            pass(device, RenderPassDescription(name: "empty"))
+        }
+
+        _ = expectPanic("cannot draw") {
+            device.beginCommandList(.Compute, name: "compute").beginRenderPass(description)
+        }
+
+        _ = expectPanic("never began") {
+            device.beginCommandList(.Graphics, name: "none").endRenderPass()
+        }
+
+        let quads = try TestQuads(device)
+        let pipeline = try quads.pipeline()
+        _ = expectPanic("no index buffer") {
+            pass(device, description) { list in
+                list.bindPipeline(pipeline)
+                list.drawIndexed(3)
+            }
+        }
+    }
+}

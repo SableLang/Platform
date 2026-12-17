@@ -1,0 +1,352 @@
+module MetalBindingsTests
+
+// MetalBindings (Platform.Graphics.Metal): the one binding layout, as numbers
+// and as what a shader written to it reads: every kind of descriptor, sets
+// beside one another, arrays and unbounded tables by a dynamic index, dynamic
+// offsets, the sizes of storage buffers, and push constants in the parts they
+// were pushed in. Through a residency set, and through each encoder's own
+// list of what it uses.
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+@test
+fn everySetHasItsBuffer() {
+    for (slot, index) in [(DescriptorSetSlot.PerFrame, 0), (.PerMaterial, 2)] {
+        expect(MetalBindings.bufferIndex(of: slot) == index)
+    }
+}
+
+@test
+fn theIndicesDoNotMeet() {
+    let last = MetalBindings.vertexBufferIndex(MetalBindings.maxVertexBuffers - 1)
+    expect(MetalBindings.maxSets <= MetalBindings.pushConstants)
+    expect(MetalBindings.pushConstants < MetalBindings.unusedSizes && MetalBindings.unusedSizes < last)
+    expect(MetalBindings.vertexBufferIndex(0) == 30 && last == 11)
+}
+
+// No id is another's: the first array begins past the last single binding,
+// and a set's sizes have the id that no binding may.
+@test
+fn theIdsDoNotMeet() {
+    expect(MetalBindings.id(binding: 119) < MetalBindings.bufferSizes)
+    expect(MetalBindings.bufferSizes < MetalBindings.id(binding: 0, element: 0))
+    expect(MetalBindings.id(binding: 1, element: 0) == MetalBindings.id(binding: 0, element: 127) + 1)
+}
+
+@test
+fn anArrayIsMoreThanOneOrNoNumber() {
+    expect(!MetalBindings.isArray(DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)))
+    expect(MetalBindings.isArray(DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 2)))
+    expect(MetalBindings.isArray(DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 0)))
+    expect(!MetalBindings.isArray(DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Fragment, count: 0)))
+}
+
+fn options(_ residencySets: Bool) -> MetalDeviceOptions {
+    var options = MetalDeviceOptions()
+    options.preferResidencySets = residencySets
+    return options
+}
+
+fn words(_ values: U32[:]) -> U8[>..] {
+    var data = U8[>..](repeating: 0, count: values.count * 4)
+    for i in 0..<values.count {
+        data.writeU32(values[i], at: i * 4, endian: .Little)
+    }
+
+    return data
+}
+
+// A buffer a shader writes to, and its words once it has.
+struct Output {
+    let device: MetalDevice
+    let buffer: BufferHandle
+    let count: Int
+
+    init(_ device: MetalDevice, _ count: Int) throws(GraphicsError) {
+        self.device = device
+        self.count = count
+        buffer = try device.createBuffer(BufferDescription(size: count * 4, usage: [.Storage, .CopySource, .CopyDestination], name: "output"))
+    }
+
+    // Runs what `record` records, and reads the words.
+    fn run(_ record: (any CommandList) -> Void) throws(GraphicsError) -> U32[>..] {
+        let readback = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopyDestination, access: .HostReadback, name: "words"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Compute, name: "bindings")
+        record(list)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: .ShaderWrite, after: .CopySource)]))
+        list.copyBuffer(buffer, sourceOffset: 0, to: readback, destinationOffset: 0, size: count * 4)
+        list.finish()
+        device.computeQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var bytes = U8[>..](repeating: 0, count: count * 4)
+        try device.read(readback, offset: 0, into: &bytes)
+        device.destroy(readback)
+        var values: U32[>..] = []
+        for i in 0..<count {
+            values.append(bytes.readU32(at: i * 4, endian: .Little))
+        }
+
+        return values
+    }
+}
+
+// A texture of one colour: cleared to it.
+fn coloured(_ device: MetalDevice, _ colour: Vector4, name: String = "coloured") throws -> TextureViewHandle {
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.ColourTarget, .Sampled], name: name))
+    let view = try device.createTextureView(texture)
+    let list = device.beginCommandList(.Graphics, name: "colour")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: colour)], name: "colour"))
+    list.endRenderPass()
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColourTarget, after: .ShaderRead)]))
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.waitIdle()
+    return view
+}
+
+fn pipeline(_ device: MetalDevice, _ source: String, _ sets: DescriptorSetLayoutHandle[], push: Int = 0) throws(GraphicsError) -> PipelineHandle {
+    let shader = try device.createShader(.Compute, TestShaders.source(source), name: "bindings")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: sets, pushConstants: push > 0 ? [PushConstantRange(stages: .Compute, offset: 0, size: push)] : [], name: "bindings"))
+    return try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "bindings", workgroupSize: Int3(1, 1, 1)))
+}
+
+// One of every kind in one set, at bindings with gaps between them, and the
+// output in another set.
+@test(arguments: [false, true])
+fn everyKindOfDescriptorIsWhereItsBindingSays(_ residencySets: Bool) throws {
+    try MetalTestDevice.run(options(residencySets)) { device in
+        let output = try Output(device, 8)
+        let first = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
+            DescriptorBinding(binding: 1, kind: .UniformBuffer, stages: .Compute),
+            DescriptorBinding(binding: 3, kind: .StorageBuffer, stages: .Compute),
+            DescriptorBinding(binding: 4, kind: .SampledTexture, stages: .Compute),
+            DescriptorBinding(binding: 9, kind: .Sampler, stages: .Compute),
+            DescriptorBinding(binding: 10, kind: .StorageTexture, stages: .Compute),
+        ], name: "every kind"))
+        let second = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "output"))
+        let made = try pipeline(device, """
+            struct Set0
+            {
+                ulong pad0 [[id(0)]];
+                constant uint* uniforms [[id(1)]];
+                ulong pad2 [[id(2)]];
+                device uint* storage [[id(3)]];
+                texture2d<float> sampled [[id(4)]];
+                array<ulong, 4> pad5 [[id(5)]];
+                sampler linear [[id(9)]];
+                texture2d<float, access::read_write> image [[id(10)]];
+            };
+            struct Set1 { device uint* output [[id(0)]]; };
+
+            kernel void kinds(constant Set0& set [[buffer(0)]], constant Set1& target [[buffer(1)]])
+            {
+                target.output[0] = set.uniforms[1];
+                target.output[1] = set.storage[2];
+                target.output[2] = uint(set.sampled.sample(set.linear, float2(0.5)).g * 255 + 0.5);
+                set.image.write(float4(0.2, 0.4, 0.6, 1), uint2(1, 2));
+                set.image.fence();
+                target.output[3] = uint(set.image.read(uint2(1, 2)).b * 255 + 0.5);
+                set.storage[0] = 77;
+                target.output[4] = 5;
+            }
+            """, [first, second])
+        let uniforms = try device.createBuffer(BufferDescription(size: 256, usage: .Uniform, access: .HostUpload, name: "uniforms"))
+        try device.write(uniforms, offset: 64, words([1, 2]))
+        let storage = try device.createBuffer(BufferDescription(size: 64, usage: .Storage, access: .HostUpload, name: "storage"))
+        try device.write(storage, offset: 16, words([3, 4, 5]))
+        let view = try coloured(device, Vector4(0, 0.8, 0, 1))
+        let image = try device.createTextureView(try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Storage, name: "image")))
+        let sampler = try device.createSampler(.linearRepeat)
+        let descriptors = try device.createDescriptorSet(first, name: "every kind")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(1, uniforms, offset: 64, size: 64), DescriptorWrite.storage(3, storage, offset: 16), DescriptorWrite.texture(4, view), DescriptorWrite.samplerAt(9, sampler), DescriptorWrite.storageImage(10, image)])
+        let target = try device.createDescriptorSet(second, name: "output")
+        try device.updateDescriptorSet(target, [DescriptorWrite.storage(0, output.buffer)])
+        let words = try output.run { list in
+            list.bindPipeline(made)
+            list.bindDescriptorSet(.PerFrame, descriptors)
+            list.bindDescriptorSet(.PerView, target)
+            list.dispatch(1)
+        }
+
+        expect(words[0] == 2 && words[1] == 5 && words[2] == 204 && words[3] == 153 && words[4] == 5, "\(words)")
+    }
+}
+
+// An array of textures read by an index the shader works out, and a table of
+// no fixed size written far into, with the slots between never written.
+@test(arguments: [(false, 0), (true, 0), (false, 4096), (true, 4096)])
+fn anArrayAndATableAreReadByIndex(_ residencySets: Bool, _ capacity: Int) throws {
+    try MetalTestDevice.run(options(residencySets)) { device in
+        let output = try Output(device, 4)
+        let count = capacity == 0 ? 4 : 0
+        let textures = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .Bindless, bindings: [DescriptorBinding(binding: 2, kind: .SampledTexture, stages: .Compute, count: count)], name: "textures", bindlessCapacity: capacity))
+        let others = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "output"))
+        let empty = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [], name: "empty"))
+        let elements = capacity == 0 ? [0, 1, 2, 3] : [0, 7, 1000, 4095]
+        let made = try pipeline(device, """
+            struct Table { array<ulong, 384> pad [[id(0)]]; array<texture2d<float>, \(capacity == 0 ? 4 : capacity)> all [[id(384)]]; };
+            struct Set0 { device uint* output [[id(0)]]; };
+            struct Push { uint elements[4]; };
+
+            kernel void tables(constant Set0& set [[buffer(0)]], constant Table& table [[buffer(\(MetalBindings.bufferIndex(of: .Bindless)))]], constant Push& push [[buffer(8)]], uint i [[thread_position_in_grid]])
+            {
+                set.output[i] = uint(table.all[push.elements[i]].read(uint2(0)).r * 255 + 0.5);
+            }
+            """, [others, empty, empty, empty, textures], push: 16)
+        let table = try device.createDescriptorSet(textures, name: "textures")
+        for i in 0..<4 {
+            try device.updateDescriptorSet(table, [DescriptorWrite.texture(2, try coloured(device, Vector4(F32(i + 1) * 0.2, 0, 0, 1), name: "texture \(i)"), arrayIndex: elements[i])])
+        }
+
+        let target = try device.createDescriptorSet(others, name: "output")
+        try device.updateDescriptorSet(target, [DescriptorWrite.storage(0, output.buffer)])
+        let read = try output.run { list in
+            list.bindPipeline(made)
+            list.bindDescriptorSet(.Bindless, table)
+            list.bindDescriptorSet(.PerFrame, target)
+            list.pushConstants(.Compute, offset: 0, words([U32(elements[0]), U32(elements[1]), U32(elements[2]), U32(elements[3])]))
+            list.dispatch(4)
+        }
+
+        expect(read == [51, 102, 153, 204], "\(read)")
+        var reason = ""
+        do {
+            try device.updateDescriptorSet(table, [DescriptorWrite.texture(2, try coloured(device, Vector4(0, 0, 0, 0)), arrayIndex: capacity == 0 ? 4 : capacity)])
+        } catch {
+            reason = (error as? GraphicsError)?.message ?? ""
+        }
+
+        expect(reason.contains("is outside it"), reason)
+    }
+}
+
+// The same set bound again and again in one list, with other offsets.
+@test
+fn aDynamicOffsetMovesItsBufferAndNoOther() throws {
+    try MetalTestDevice.run { device in
+        let output = try Output(device, 12)
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
+            // Declared out of order: offsets go by binding.
+            DescriptorBinding(binding: 3, kind: .DynamicStorageBuffer, stages: .Compute),
+            DescriptorBinding(binding: 1, kind: .DynamicUniformBuffer, stages: .Compute),
+            DescriptorBinding(binding: 2, kind: .UniformBuffer, stages: .Compute),
+        ], name: "dynamic"))
+        let made = try pipeline(device, """
+            struct Set0
+            {
+                ulong pad0 [[id(0)]];
+                constant uint* moving [[id(1)]];
+                constant uint* still [[id(2)]];
+                device uint* output [[id(3)]];
+            };
+
+            kernel void dynamic(constant Set0& set [[buffer(0)]])
+            {
+                set.output[0] = set.moving[0];
+                set.output[1] = set.still[0];
+            }
+            """, [layout])
+        let values = try device.createBuffer(BufferDescription(size: 1024, usage: .Uniform, access: .HostUpload, name: "values"))
+        for i in 0..<4 {
+            try device.write(values, offset: i * 256, words([U32(i + 10)]))
+        }
+
+        let descriptors = try device.createDescriptorSet(layout, name: "dynamic")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.dynamicUniform(1, values, size: 256), DescriptorWrite.uniform(2, values, offset: 256, size: 256), DescriptorWrite(binding: 3, kind: .DynamicStorageBuffer, buffer: output.buffer, size: 8)])
+        let read = try output.run { list in
+            list.bindPipeline(made)
+            for i in 0..<4 {
+                list.bindDescriptorSet(.PerFrame, descriptors, dynamicOffsets: [U32(i * 256), U32(i * 8)])
+                list.dispatch(1)
+            }
+        }
+
+        expect(read[0] == 10 && read[2] == 11 && read[4] == 12 && read[6] == 13, "\(read)")
+        expect(read[1] == 11 && read[3] == 11 && read[5] == 11 && read[7] == 11, "\(read)")
+        _ = expectPanic("dynamic") {
+            _ = try? output.run { list in
+                list.bindPipeline(made)
+                list.bindDescriptorSet(.PerFrame, descriptors)
+            }
+        }
+    }
+}
+
+// What GLSL's `.length()` becomes: the size SPIRV-Cross reads at id 120.
+@test
+fn aStorageBuffersSizeIsInItsSet() throws {
+    try MetalTestDevice.run { device in
+        let output = try Output(device, 4)
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
+            DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute),
+            DescriptorBinding(binding: 5, kind: .StorageBuffer, stages: .Compute),
+            DescriptorBinding(binding: 6, kind: .StorageBuffer, stages: .Compute),
+        ], name: "sized"))
+        let made = try pipeline(device, """
+            struct Set0
+            {
+                device uint* output [[id(0)]];
+                array<ulong, 4> pad1 [[id(1)]];
+                device uint* whole [[id(5)]];
+                device uint* part [[id(6)]];
+                array<ulong, 113> pad7 [[id(7)]];
+                constant uint* sizes [[id(120)]];
+            };
+
+            kernel void sized(constant Set0& set [[buffer(0)]])
+            {
+                set.output[0] = set.sizes[0];
+                set.output[1] = set.sizes[5];
+                set.output[2] = set.sizes[6];
+                set.output[3] = set.whole[0] + set.part[0];
+            }
+            """, [layout])
+        let values = try device.createBuffer(BufferDescription(size: 1024, usage: .Storage, access: .HostUpload, name: "values"))
+        let descriptors = try device.createDescriptorSet(layout, name: "sized")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, output.buffer), DescriptorWrite.storage(5, values, offset: 24), DescriptorWrite.storage(6, values, offset: 512, size: 100)])
+        let read = try output.run { list in
+            list.bindPipeline(made)
+            list.bindDescriptorSet(.PerFrame, descriptors)
+            list.dispatch(1)
+        }
+
+        expect(read[0] == 16 && read[1] == 1000 && read[2] == 100, "\(read)")
+    }
+}
+
+@test
+fn pushConstantsKeepWhatIsNotPushedAgain() throws {
+    try MetalTestDevice.run { device in
+        let output = try Output(device, 8)
+        let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "output"))
+        let made = try pipeline(device, """
+            struct Set0 { device uint* output [[id(0)]]; };
+            struct Push { uint at; uint values[3]; };
+
+            kernel void pushed(constant Set0& set [[buffer(0)]], constant Push& push [[buffer(8)]])
+            {
+                for (uint i = 0; i < 3; i++) { set.output[push.at + i] = push.values[i]; }
+            }
+            """, [layout], push: 16)
+        let descriptors = try device.createDescriptorSet(layout, name: "output")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, output.buffer)])
+        let read = try output.run { list in
+            list.bindPipeline(made)
+            list.bindDescriptorSet(.PerFrame, descriptors)
+            list.pushConstants(.Compute, offset: 0, words([0, 1, 2, 3]))
+            list.dispatch(1)
+            list.pushConstants(.Compute, offset: 0, words([4]))
+            list.pushConstants(.Compute, offset: 8, words([9]))
+            list.dispatch(1)
+        }
+
+        expect(read[0] == 1 && read[1] == 2 && read[2] == 3 && read[4] == 1 && read[5] == 9 && read[6] == 3, "\(read)")
+    }
+}
