@@ -38,6 +38,10 @@
 # - It binds an NS_ENUM of a header that is not named as a CInt, the wrong
 #   width (Rikarin/Sable#1098), so every header whose enums the messages use
 #   is named. Undo: name Metal.h, CAMetalLayer.h and Foundation.h alone.
+# - It writes NSUIntegerMax and NSIntegerMax as their 64-bit values, which do
+#   not fit a CUnsignedLong on Windows, where this is compiled as well
+#   (Rikarin/Sable#1134): the second to last step writes them by the type's
+#   own limit. Undo: drop that step.
 set -eu
 cd "$(dirname "$0")"
 sable=${SABLE:-sable}
@@ -107,6 +111,8 @@ done
     -D __MULTIPROCESSING__ -D __MULTIPROCESSINGINFO__ -F "$staged" -include "$staged/prelude.h"
 "$sable" fix src/Metal.sb
 "$sable" fmt src/Metal.sb
+# The limits of a CUnsignedLong, by name.
+perl -pi -e 's/(: CUnsignedLong = )18446744073709551615$/$1CUnsignedLong.max/; s/\(rawValue: 9223372036854775807\)/(rawValue: CUnsignedLong.max >> 1)/' src/Metal.sb
 # Each objcSend<n>'s typed objc_msgSend, kept in a constant.
 perl -0777 -pi -e 's/unsafe fn objcSend(\d+)(\([^\n]*\{\n    unsafe \{\n)        let send: ([^\n]*) = objcRuntime\(\)\.(\w+)\(\)\n((?:[^\n}]+\n)+?)    \}\n\}\n/
     my ($n, $head, $type, $sender, $body) = ($1, $2, $3, ucfirst $4, $5);
