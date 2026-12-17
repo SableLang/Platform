@@ -118,24 +118,4 @@ and what could not be (a gamepad, a touch screen, a second display).
 Each of these is shown where it would be, with a "not available" mark, or
 written beside the code that works around it.
 
-- **Utilities named only inside an `@if` or `@for` are not generated**: every
-  class the markup writes is put on a hidden element first
-  (`UiFiles.safelist`, SableLang/Anbu#491).
-- **The controls' own classes are reported as bad utilities**: left out of
-  Problems (`UiFiles.reportUtilities`, SableLang/Anbu#492).
-- **`@code` names only Anbu's markup modules' types and the program's own**:
-  `src/Specimens.sb` stands between it and the rest (SableLang/Anbu#493).
-- **A KeyValueRow's key, a button's icon, a Dialog's title and a Drawer's side
-  cannot be set from markup**: the drawer's side is registered in
-  `Workbench.elementTypes`, the icon button's spare icon hidden in
-  `ui/gallery.acss`, the other two marked (SableLang/Anbu#494).
-- **Reloading a document with an `@for` filled after it was mounted lists its
-  rows twice**: save `ui/explorer.axml` to see the open editors do it
-  (SableLang/Anbu#496).
-- **A menu's label changed by a reload is not shown** in the menu bar
-  (SableLang/Anbu#497).
-- **The code editor loses the spaces between coloured tokens**:
-  `src/GapTokenizer.sb` gives each gap to the token after it
-  (SableLang/Anbu#502).
-- **A RadialMenu written in markup opens empty** (SableLang/Anbu#500).
 - **A terminal** needs a pseudo-terminal (SableLang/Platform#115).
