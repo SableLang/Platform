@@ -70,5 +70,7 @@ egl="$registries/EGL-Registry/api"
     -- -I "$egl" -D GL_GLEXT_PROTOTYPES=1 "$@"
 "$sable" bindgen "$egl/EGL/egl.h" "$egl/EGL/eglext.h" --module OpenGL.EGL --dynamic EGLDispatch -o src/EGL/EglBinding.sb \
     -- -I "$egl" -D EGL_EGLEXT_PROTOTYPES=1 -D EGL_NO_PLATFORM_SPECIFIC_TYPES=1 "$@"
+# bindgen writes the null constants' type twice, which the lints say (S3340).
+"$sable" fix src/EGL/EglBinding.sb
 "$sable" fmt src/OpenGL.sb
 "$sable" fmt src/EGL/EglBinding.sb
