@@ -227,3 +227,172 @@ fn threeQueuesInTurnLoseNothing() throws {
         expect(wrong == 0, "\(wrong) of \(count) elements lost an addition")
     }
 }
+
+// What the queues' fences and timelines order where Metal itself tracks
+// nothing: in what is reached through a descriptor set. The first work of
+// each pair is slow, so that work let start too early reads what is not
+// written yet.
+
+// How many elements a Row's buffers have.
+let elements: Int = 1 << 14
+
+// How long the slow dispatch goes round: some milliseconds' worth.
+let slow: U32 = 100_000
+
+fn constants(_ turns: U32) -> U8[>..] {
+    return [U8.truncating(turns), U8.truncating(turns >> 8), U8.truncating(turns >> 16), U8.truncating(turns >> 24)]
+}
+
+// Buffers in a row, and a shader that writes into one what is in the one
+// before it and one more, after as many turns as it is told.
+struct Row {
+    let layout: PipelineLayoutHandle
+    let pipeline: PipelineHandle
+    let buffers: BufferHandle[>..]
+    let sets: DescriptorSetHandle[>..]
+    let readback: BufferHandle
+
+    init(_ device: MetalDevice) throws {
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            struct Set0 { device uint* source [[id(0)]]; device uint* target [[id(1)]]; };
+            struct Push { uint turns; };
+            kernel void step(constant Set0& set [[buffer(0)]], constant Push& push [[buffer(8)]], uint i [[thread_position_in_grid]])
+            {
+                uint x = i + 1;
+                for (uint turn = 0; turn < push.turns; turn++) { x = x * 1664525 + 1013904223 + (x >> 16); }
+                set.target[i] = set.source[i] + (x == 0xFFFFFFFF && push.turns > 0 ? 2 : 1);
+            }
+            """), name: "step")
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: [.Compute, .Fragment]), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: [.Compute, .Fragment])], name: "pair"))
+        layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "pair"))
+        pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "step", workgroupSize: Int3(64, 1, 1)))
+        var made: BufferHandle[>..] = []
+        for i in 0..<5 {
+            made.append(try device.createBuffer(BufferDescription(size: elements * 4, usage: [.Storage, .CopySource, .CopyDestination], name: "buffer \(i)")))
+        }
+
+        var pairs: DescriptorSetHandle[>..] = []
+        for i in 0..<4 {
+            let pair = try device.createDescriptorSet(setLayout, name: "pair \(i)")
+            try device.updateDescriptorSet(pair, [DescriptorWrite.storage(0, made[i]), DescriptorWrite.storage(1, made[i + 1])])
+            pairs.append(pair)
+        }
+
+        buffers = made
+        sets = pairs
+        readback = try device.createBuffer(BufferDescription(size: elements * 4, usage: .CopyDestination, access: .HostReadback, name: "back"))
+    }
+
+    fn step(_ list: any CommandList, _ index: Int, turns: U32) {
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, sets[index])
+        list.pushConstants(.Compute, offset: 0, constants(turns))
+        list.dispatch(elements / 64)
+    }
+
+    fn barrier(_ list: any CommandList, _ index: Int, before: ResourceState = .ShaderWrite, after: ResourceState = .ShaderRead) {
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffers[index], before: before, after: after)]))
+    }
+
+    // How many elements of what was read back are not the value.
+    fn wrong(_ device: MetalDevice, _ value: U32) throws -> Int {
+        var read: U8[>..] = []
+        for _ in 0..<(elements * 4) {
+            read.append(0)
+        }
+
+        try device.read(readback, offset: 0, into: &read)
+        var wrong = 0
+        for i in 0..<elements where read.readU32(at: i * 4, endian: .Little) != value {
+            wrong += 1
+        }
+
+        return wrong
+    }
+}
+
+// Two encoders between two barriers, the slow one first, and then a pass
+// that reads what it wrote, which the GPU would run beside it: the pass waits
+// for both, not for the last alone.
+@test(arguments: [false, true])
+fn aBarrierWaitsForEveryEncoderBeforeIt(_ residencySets: Bool) throws {
+    var options = MetalDeviceOptions()
+    options.preferResidencySets = residencySets
+    try MetalTestDevice.run(options) { device in
+        let row = try Row(device)
+        let vertex = try device.createShader(.Vertex, TestShaders.source("""
+            vertex float4 all_of_it(uint id [[vertex_id]]) { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0); }
+            """), name: "all of it")
+        let fragment = try device.createShader(.Fragment, TestShaders.source("""
+            struct Set0 { device uint* source [[id(0)]]; device uint* target [[id(1)]]; };
+            fragment float4 written(constant Set0& set [[buffer(0)]], float4 place [[position]])
+            {
+                return set.target[uint(place.y) * 32 + uint(place.x)] == 1 ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1);
+            }
+            """), name: "written")
+        let reads = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: row.layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "reads"))
+        let zero = try device.createBuffer(BufferDescription(size: elements * 4, usage: .CopySource, access: .HostUpload, name: "zero"))
+        for _ in 0..<10 {
+            let picture = try TestPicture.draw(device, prepare: { list in
+                for i in 0..<2 {
+                    list.copyBuffer(zero, sourceOffset: 0, to: row.buffers[i], destinationOffset: 0, size: elements * 4)
+                }
+
+                row.barrier(list, 0, before: .CopyDestination)
+                row.step(list, 0, turns: slow)
+                list.copyBuffer(zero, sourceOffset: 0, to: row.buffers[4], destinationOffset: 0, size: 4)
+                row.barrier(list, 1)
+            }) { list in
+                list.bindPipeline(reads)
+                list.bindDescriptorSet(.PerFrame, row.sets[0])
+                list.draw(3)
+            }
+
+            var wrong = 0
+            for y in 0..<32 {
+                for x in 0..<32 where !picture.isNear(x, y, [0, 255, 0, 255]) {
+                    wrong += 1
+                }
+            }
+
+            expect(wrong == 0, "\(wrong) pixels were drawn before what they read was written")
+        }
+    }
+}
+
+// A submission that waits for another queue's slow one, in which nothing
+// but the point says so; and one list after another on one queue.
+@test(arguments: [false, true])
+fn aPointHoldsBackAllThatIsSubmittedAfterIt(_ sameQueue: Bool) throws {
+    try MetalTestDevice.run { device in
+        let row = try Row(device)
+        let clear = device.beginCommandList(.Compute, name: "clear")
+        let zero = try device.createBuffer(BufferDescription(size: elements * 4, usage: .CopySource, access: .HostUpload, name: "zero"))
+        for i in 0..<5 {
+            clear.copyBuffer(zero, sourceOffset: 0, to: row.buffers[i], destinationOffset: 0, size: elements * 4)
+        }
+
+        clear.finish()
+        device.computeQueue.submit([clear])
+        device.waitIdle()
+        let first = device.beginCommandList(.Compute, name: "slow")
+        row.step(first, 0, turns: slow * 4)
+        row.barrier(first, 1)
+        first.finish()
+        let written = device.computeQueue.submit([first], waitingFor: [])
+        let next = device.beginCommandList(sameQueue ? .Compute : .Graphics, name: "reads")
+        row.step(next, 1, turns: 0)
+        row.barrier(next, 2, after: .CopySource)
+        next.copyBuffer(row.buffers[2], sourceOffset: 0, to: row.readback, destinationOffset: 0, size: elements * 4)
+        next.finish()
+        if sameQueue {
+            device.computeQueue.submit([next])
+        } else {
+            _ = device.graphicsQueue.submit([next], waitingFor: [written])
+        }
+
+        device.waitIdle()
+        let wrong = try row.wrong(device, 2)
+        expect(wrong == 0, "\(wrong) elements were read before they were written")
+    }
+}
