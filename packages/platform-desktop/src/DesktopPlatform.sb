@@ -3,6 +3,7 @@ module Platform.Desktop
 import Platform
 import Sable.Concurrency
 import Sable.Interop
+import Sable.IO.{ FilePath }
 import Sable.Math.Geometry
 import Sable.Time
 
@@ -55,6 +56,8 @@ public final class DesktopPlatform: Platform {
     // The application's name, for its menu; and its menus, where it gave
     // some.
     let applicationName: String
+    let instance: SingleInstance?
+    var pumps: Int = 0
     var menuBar: MacOSMenuBar? = none
     let supplement: (any PlatformSupplement)?
     let appearance: DesktopAppearance
@@ -112,6 +115,11 @@ public final class DesktopPlatform: Platform {
             }
         }
 
+        instance = options.instance
+        if !options.quitsWithLastWindow {
+            sdl.hint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0", insisting: true)
+        }
+
         var subsystems = SDL_INIT_VIDEO | SDL_INIT_EVENTS
         if options.enableGameControllers {
             subsystems = subsystems | SDL_INIT_GAMEPAD
@@ -147,6 +155,7 @@ public final class DesktopPlatform: Platform {
         // After SDL's video started, which made the menu.
         takenShortcuts = .All & ~options.menuShortcuts
         MacOSMenu.take(takenShortcuts)
+        _ = MacOSReopen.install()
         displays = DesktopDisplays(sdl: sdl)
         desktopLifecycle = DesktopLifecycle(events: events)
         desktopInput = DesktopInputSource(sdl: sdl)
@@ -383,6 +392,14 @@ public final class DesktopPlatform: Platform {
             }
         }
 
+        // All its windows may be behind others' or in the Dock, which the
+        // system sees to: only with none is it the application's to show one.
+        if MacOSReopen.take() && !(windowList.contains { !$0.isClosed && $0.isVisible }) {
+            events.post(.application(.ReopenRequested, at: .now()))
+        }
+
+        pumpInstance()
+
         // Shown here, on the thread AppKit makes panels on: what other
         // threads asked for since the last pump.
         desktopDialogs.showWaiting()
@@ -409,6 +426,34 @@ public final class DesktopPlatform: Platform {
                 return sdl.api.SDL_OpenURL(text.pointer)
             }
         }
+    }
+
+    /// The system's trash (`MacOSTrash`, `WindowsTrash`, `FreedesktopTrash`).
+    public let trash: (any Trash)? = DesktopFiles.trash()
+
+    /// Selects them in the Finder, in Explorer, or in the file manager that
+    /// answers on Linux's D-Bus, else opens the first one's folder.
+    @discardable
+    public fn showInFileManager(_ paths: FilePath[:]) -> Bool {
+        checkUsable()
+        return DesktopFiles.show(paths, open: { self.openUrl($0) })
+    }
+
+    /// Tells the system of one opened: as a recent document of the
+    /// application on macOS and Windows, which show it where the application
+    /// is a bundle or registered for the kind of file; in the list the
+    /// desktops share on Linux, under `DesktopPlatformOptions.application`.
+    @discardable
+    public fn addRecent(_ path: FilePath) -> Bool {
+        checkUsable()
+        return DesktopFiles.addRecent(path, application: applicationName)
+    }
+
+    /// Takes the application's out of that list.
+    @discardable
+    public fn clearRecents() -> Bool {
+        checkUsable()
+        return DesktopFiles.clearRecents(application: applicationName)
     }
 
     /// Shows the menus at the top of the screen on macOS, in place of the
@@ -574,6 +619,7 @@ public final class DesktopPlatform: Platform {
         menuBar?.dispose()
         menuBar = none
         MacOSMenu.giveBack(takenShortcuts)
+        instance?.release()
         unsafe {
             sdl.api.SDL_Quit()
         }
@@ -728,6 +774,16 @@ public final class DesktopPlatform: Platform {
             case _ where DesktopPlatform.within(type, .SDL_EVENT_DISPLAY_FIRST, .SDL_EVENT_DISPLAY_LAST) => { events.post(.application(.DisplaysChanged, at: instant(event.display.timestamp))) }
             case _ where DesktopPlatform.within(type, .SDL_EVENT_DROP_FILE, .SDL_EVENT_DROP_COMPLETE) => {
                 let drop = event.drop
+                // What the Finder and the Dock give the application, which
+                // SDL tells as a drop on no window.
+                if drop.windowID == 0 && videoDriver == "cocoa" {
+                    if type == .SDL_EVENT_DROP_FILE {
+                        events.post(.open(Sdl.string(drop.data), at: instant(drop.timestamp)))
+                    }
+
+                    return
+                }
+
                 var kind = PlatformEventKind.DropComplete
                 if type == .SDL_EVENT_DROP_FILE {
                     kind = .DropFile
@@ -767,7 +823,8 @@ public final class DesktopPlatform: Platform {
 
                 events.post(.window(.WindowMouseEntered, window: id, at: at))
             }
-            case _ where type == .SDL_EVENT_WINDOW_MOUSE_LEAVE => { events.post(.window(.WindowMouseLeft, window: id, at: at)) }
+            case _ where type == .SDL_EVENT_WINDOW_LEAVE_FULLSCREEN => { find(id)?.leftFullScreen() }
+            case _ where type == .SDL_EVENT_WINDOW_MOUSE_LEAVE      => { events.post(.window(.WindowMouseLeft, window: id, at: at)) }
             case _ where type == .SDL_EVENT_WINDOW_FOCUS_GAINED => {
                 desktopLifecycle.setForeground(true)
                 if let window = find(id) {
@@ -792,6 +849,29 @@ public final class DesktopPlatform: Platform {
     // Title bars the application draws in, after what SDL did to the windows
     // and before its events of that are read: with a window's new area goes
     // an event of its size, though only the area is new.
+    // What a later start of the application handed over, looked for in the
+    // first pump and every tenth after.
+    fn pumpInstance() {
+        guard let first = instance else {
+            return
+        }
+
+        pumps += 1
+        if pumps % 10 != 1 {
+            return
+        }
+
+        for paths in first.handed() {
+            if paths.isEmpty {
+                events.post(.application(.ReopenRequested, at: .now()))
+            }
+
+            for path in paths {
+                events.post(.open("\(path)", at: .now()))
+            }
+        }
+    }
+
     fn refreshTitleBars() {
         if !(windowList.contains { $0.titleBar != none }) {
             return

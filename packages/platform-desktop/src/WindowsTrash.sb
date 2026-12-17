@@ -1,0 +1,120 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Interop
+import Sable.IO
+
+/// Windows' Recycle Bin, through the shell's `IFileOperation`.
+///
+/// What the Bin cannot take, on a network share or on a disk whose Bin is
+/// turned off, Windows would delete: that is refused, as `NoTrash`.
+///
+/// The example is not run: it would fill the user's own Bin.
+///
+/// ```sable ignore
+/// let trash = WindowsTrash.make()!
+/// let item = try trash.move(FilePath("C:\\Users\\ada\\notes.txt"))
+/// try trash.putBack(item)
+/// ```
+public final class WindowsTrash: Trash {
+    let shell: WindowsShell
+
+    // The sink's functions, where they stay.
+    static let table: RawPtr<IFileOperationProgressSinkVtbl> = WindowsTrash.makeTable()
+
+    /// The Bin, or none off Windows.
+    public static fn make() -> WindowsTrash? => WindowsShell.shared.map { WindowsTrash($0) }
+
+    init(_ shell: WindowsShell) {
+        self.shell = shell
+    }
+
+    static fn makeTable() -> RawPtr<IFileOperationProgressSinkVtbl> {
+        unsafe {
+            let table = RawPtr<IFileOperationProgressSinkVtbl>.allocate(count: 1)
+            table.initialize(to: WindowsTrashSink.makeTable())
+            return table
+        }
+    }
+
+    /// Moves it there. The Bin keeps it under a name of its own (`$R…`),
+    /// with a file beside it that says what it was (`$I…`).
+    @discardable
+    public fn move(_ path: FilePath) throws(TrashError) -> TrashedItem {
+        let given = path.absolute()
+        let text = "\(given)"
+        if (try? File.metadata(given, followLinks: false)) == none {
+            throw .NotFound(path: text)
+        }
+
+        let (place, refusal) = shell.withCom { deleted(text) }
+        if let error = refusal {
+            throw error
+        }
+
+        guard let trashed = place else {
+            throw .Failed(path: text, reason: "Windows does not say where it went")
+        }
+
+        return TrashedItem(original: given, trashed: FilePath(trashed))
+    }
+
+    // Where it went, or why it did not.
+    fn deleted(_ text: String) -> (String?, TrashError?) {
+        let (item, found) = shell.item(text)
+        if item.isNull {
+            return (none, .Failed(path: text, reason: WindowsShell.named(found)))
+        }
+
+        let operation = shell.make(.fileOperationClass, as: .fileOperation).cast(to: IFileOperation.self)
+        unsafe {
+            defer {
+                WindowsShell.release(item)
+            }
+
+            if operation.isNull {
+                return (none, .Failed(path: text, reason: "Windows has no IFileOperation"))
+            }
+
+            let calls = operation.load().lpVtbl.load()
+            defer {
+                _ = calls.Release.function()(operation)
+            }
+
+            let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE
+            var result = calls.SetOperationFlags.function()(operation, flags as CUnsignedLong)
+            var sink = WindowsTrashSink()
+            sink.table = WindowsTrash.table
+            if result >= 0 {
+                result = Memory.withPointer(to: &sink) { sink in
+                    unsafe {
+                        let queued = calls.DeleteItem.function()(operation, item, sink.cast(to: IFileOperationProgressSink.self))
+                        return queued < 0 ? queued : calls.PerformOperations.function()(operation)
+                    }
+                }
+            }
+
+            let place = sink.place.isNull ? none : WindowsShell.text(sink.place)
+            shell.api.CoTaskMemFree(sink.place.cast(to: Opaque.self))
+            if sink.isRefused != 0 {
+                return (none, .NoTrash(path: text))
+            }
+
+            if result < 0 || sink.result < 0 {
+                return (none, .Failed(path: text, reason: WindowsShell.named(result < 0 ? result : sink.result)))
+            }
+
+            return (place, none)
+        }
+    }
+
+    /// Renames it back, and removes what the Bin had written of it.
+    public fn putBack(_ item: TrashedItem) throws(TrashError) {
+        try FreedesktopTrash.rename(back: item)
+        if let bin = item.trashed.parent, let name = item.trashed.fileName {
+            if name.hasPrefix("$R") {
+                _ = try? File.remove(bin.appending(name.replacing("$R", with: "$I")))
+            }
+        }
+    }
+}

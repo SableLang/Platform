@@ -1,0 +1,225 @@
+module Platform.Desktop
+
+import Platform
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// The trash of the freedesktop.org Trash specification 1.0, as GNOME, KDE
+/// and the rest share it: what is trashed is renamed into a `files` folder,
+/// and a `.trashinfo` beside it says where it was and when.
+///
+/// The trash is on the same file system as what it takes: the user's own,
+/// `$XDG_DATA_HOME/Trash`, or on another disk `.Trash/<uid>` or
+/// `.Trash-<uid>` at its top. Where a disk lets no folder be made there, it
+/// has no trash (`NoTrash`); nothing is copied from one disk to another, as
+/// that could not be told from a delete if it broke off.
+///
+/// The example is not run: it would fill the user's own trash.
+///
+/// ```sable ignore
+/// let trash = FreedesktopTrash()
+/// let item = try trash.move(FilePath("/home/ada/notes.txt"))
+/// try trash.putBack(item)
+/// ```
+public final class FreedesktopTrash: Trash {
+    let home: FilePath?
+    let user: Int?
+
+    /// The trash of the user this runs as.
+    public convenience init() {
+        self.init(data: Environment.knownFolder(.Data))
+    }
+
+    /// The trash whose home is in the folder of data, which a test names.
+    package init(data: FilePath?) {
+        home = data.map { $0.appending("Trash") }
+        // The uid, which a file system says of the folder every process has.
+        user = (try? File.metadata("/proc/self"))?.uid ?? Environment.homeDirectory.flatMap { try? File.metadata($0) }?.uid
+    }
+
+    /// Moves it there. A name the trash has already gets a number before its
+    /// extension.
+    @discardable
+    public fn move(_ path: FilePath) throws(TrashError) -> TrashedItem {
+        let given = path.absolute()
+        let text = "\(given)"
+        // A link in the way to it is followed, and one that it is, is not.
+        guard let name = given.lastComponent, let folder = try? (given.parent ?? given).canonical(), name.kind == .Normal else {
+            throw .NotFound(path: text)
+        }
+
+        let original = folder.appending(FilePath(bytes: name.bytes))
+        guard let device = (try? File.metadata(original, followLinks: false))?.device else {
+            throw .NotFound(path: text)
+        }
+
+        let (trash, top) = try place(for: original, device, text)
+        return try put(original, into: trash, named: top.flatMap { original.relative(to: $0) } ?? original)
+    }
+
+    // The trash of the item's file system, made if it is not there, and the
+    // top folder its paths are written from: none for the home trash.
+    fn place(for original: FilePath, _ device: Int, _ text: String) throws(TrashError) -> (FilePath, FilePath?) {
+        if let own = home {
+            if FreedesktopTrash.isReady(own, on: device) {
+                return (own, none)
+            }
+        }
+
+        guard let uid = user else {
+            throw .NoTrash(path: text)
+        }
+
+        var top = original
+        while let above = top.parent {
+            if above == top || (try? File.metadata(above))?.device != device {
+                break
+            }
+
+            top = above
+        }
+
+        // One an administrator made, for everybody: to be used only where it
+        // is a folder and nobody can take another's away.
+        let shared = top.appending(".Trash")
+        if let found = try? File.metadata(shared, followLinks: false) {
+            if found.isDirectory && (found.permissions.mode & 0o1000) != 0 && FreedesktopTrash.isReady(shared.appending("\(uid)"), on: device) {
+                return (shared.appending("\(uid)"), top)
+            }
+        }
+
+        let own = top.appending(".Trash-\(uid)")
+        if FreedesktopTrash.isReady(own, on: device) {
+            return (own, top)
+        }
+
+        throw .NoTrash(path: text)
+    }
+
+    // Whether the trash is on the file system, with its two folders, made
+    // where they were not. Nothing is made on another: the first folder of
+    // the path that is there says which it is on.
+    static fn isReady(_ trash: FilePath, on device: Int) -> Bool {
+        var there = trash
+        while (try? File.metadata(there)) == none {
+            guard let above = there.parent else {
+                return false
+            }
+
+            there = above
+        }
+
+        if (try? File.metadata(there))?.device != device {
+            return false
+        }
+
+        if let found = try? File.metadata(trash, followLinks: false) {
+            if !found.isDirectory {
+                return false
+            }
+        }
+
+        for folder in ["files", "info"] {
+            if (try? Directory.create(trash.appending(folder), recursive: true, permissions: FilePermissions(mode: 0o700))) == none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // The item renamed into the trash, its info first: the info's name,
+    // which only one can make, is what holds the name for the item.
+    fn put(_ original: FilePath, into trash: FilePath, named written: FilePath) throws(TrashError) -> TrashedItem {
+        let text = "\(original)"
+        let info = "[Trash Info]\nPath=\(FileUrl.escaped(written))\nDeletionDate=\(LocalDateTime.now().format(pattern: "yyyy-MM-dd'T'HH:mm:ss"))\n"
+        var turn = 1
+        while true {
+            let name = FreedesktopTrash.name(original, turn)
+            turn += 1
+            let record = trash.appending("info").appending(FreedesktopTrash.ended(name.bytes, ".trashinfo"))
+            var options = OpenOptions()
+            options.write = true
+            options.createNew = true
+            options.permissions = 0o600
+            do {
+                let file = try File.open(record, options: options)
+                defer {
+                    file.close()
+                }
+
+                try file.write(info.utf8Bytes())
+            } catch IoError.AlreadyExists(_) {
+                continue
+            } catch {
+                throw .Failed(path: text, reason: "\(error)")
+            }
+
+            let trashed = trash.appending("files").appending(name)
+            do {
+                try File.rename(from: original, to: trashed, overwrite: false)
+                return TrashedItem(original: original, trashed: trashed)
+            } catch {
+                _ = try? File.remove(record)
+                match error {
+                    // One without an info, which a broken-off move left.
+                    case .AlreadyExists(_)      => continue
+                    case .NotFound(_)           => throw .NotFound(path: text)
+                    case .CrossesFileSystems(_) => throw .NoTrash(path: text)
+                    case _                      => throw .Failed(path: text, reason: "\(error)")
+                }
+            }
+        }
+    }
+
+    // A name, as bytes, with an ending.
+    static fn ended(_ name: U8[:], _ end: String) -> FilePath {
+        var bytes = name.toArray()
+        bytes.append(contentsOf: end.utf8Bytes())
+        return FilePath(bytes: bytes)
+    }
+
+    // The item's name, and from the second turn with a number in it.
+    static fn name(_ original: FilePath, _ turn: Int) -> FilePath {
+        let name = original.lastComponent.map { FilePath(bytes: $0.bytes) } ?? FilePath("item")
+        if turn == 1 {
+            return name
+        }
+
+        guard let stem = name.stem else {
+            return FreedesktopTrash.ended(name.bytes, ".\(turn)")
+        }
+
+        return FilePath(name.pathExtension.map { "\(stem).\(turn).\($0)" } ?? "\(stem).\(turn)")
+    }
+
+    /// Renames it back, and removes what the trash had written of it.
+    public fn putBack(_ item: TrashedItem) throws(TrashError) {
+        try FreedesktopTrash.rename(back: item)
+        if let files = item.trashed.parent, let name = item.trashed.lastComponent {
+            if let trash = files.parent {
+                _ = try? File.remove(trash.appending("info").appending(FreedesktopTrash.ended(name.bytes, ".trashinfo")))
+            }
+        }
+    }
+
+    // The rename alone, which on macOS is all of it.
+    static fn rename(back item: TrashedItem) throws(TrashError) {
+        let text = "\(item.original)"
+        if (try? File.metadata(item.trashed, followLinks: false)) == none {
+            throw .NotFound(path: "\(item.trashed)")
+        }
+
+        do {
+            try File.rename(from: item.trashed, to: item.original, overwrite: false)
+        } catch {
+            match error {
+                case .AlreadyExists(_)     => throw .Occupied(path: text)
+                case .DirectoryNotEmpty(_) => throw .Occupied(path: text)
+                case .NotFound(_)          => throw .NotFound(path: text)
+                case _                     => throw .Failed(path: text, reason: "\(error)")
+            }
+        }
+    }
+}

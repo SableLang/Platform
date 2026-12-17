@@ -1,0 +1,170 @@
+module Platform.Desktop
+
+import Sable.IO
+import Sable.Text
+
+/// One running copy of an application for each user: the first holds it, and
+/// a later one hands it what it was started with and ends.
+///
+/// This is what Windows and Linux have for what the system does itself on
+/// macOS, where opening a file with a running application, or the application
+/// once more, reaches the one that runs. Here that is another process, with
+/// the file on its command line. `claim` is called first thing in `main`:
+///
+/// ```sable ignore
+/// guard let instance = try SingleInstance.claim("Editor", opening: paths) else {
+///     return
+/// }
+///
+/// var options = DesktopPlatformOptions()
+/// options.instance = instance
+/// let platform = try DesktopPlatform(options)
+/// ```
+///
+/// The platform then posts an `OpenRequested` for each path, the first one's
+/// own among them, so that an application has one place to open from; and a
+/// `ReopenRequested` for a later start with none, on which the application
+/// brings its window to the front.
+///
+/// **How:** a file in the user's cache folder, locked by the one that runs.
+/// The lock is the system's and goes with the process, however it ends. What
+/// is handed over is a file in a folder beside it, which the platform looks
+/// into a few times a second. What was asked for and not opened, because the
+/// first ended just then, the next one opens.
+///
+/// ```sable
+/// let folder = try! Temp.directory()
+/// let first = try! SingleInstance.claim("Editor", in: folder.path)!
+/// assert(try! SingleInstance.claim("Editor", opening: [FilePath("/a.txt")], in: folder.path) == none)
+/// assert(first.handed() == [[FilePath("/a.txt").absolute()]] && first.handed().isEmpty)
+/// first.release()
+/// ```
+public final class SingleInstance {
+    let lock: FileHandle
+    let inbox: FilePath
+
+    init(_ lock: FileHandle, _ inbox: FilePath) {
+        self.lock = lock
+        self.inbox = inbox
+    }
+
+    /// The running copy, if this is the first of that name; none where
+    /// another runs, which has been handed the paths. Throws where the
+    /// folder cannot be written, and then says nothing of whether another
+    /// runs.
+    ///
+    /// The paths are made absolute against this process's folder. `folder`
+    /// is where the lock is kept, for a test: none for the user's cache.
+    public static fn claim(_ name: String, opening paths: FilePath[:] = [], in folder: FilePath? = none) throws(IoError) -> SingleInstance? {
+        precondition(!name.trimmed().isEmpty, "an instance needs an application's name")
+        guard let base = folder ?? Environment.knownFolder(.Cache) else {
+            throw .NotFound(path: "the user's cache folder")
+        }
+
+        let own = base.appending(SingleInstance.safe(name)).appending("instance")
+        let inbox = own.appending("inbox")
+        try Directory.create(inbox, recursive: true, permissions: FilePermissions(mode: 0o700))
+        var options = OpenOptions()
+        options.read = true
+        options.write = true
+        options.create = true
+        options.permissions = 0o600
+        let lock = try File.open(own.appending("lock"), options: options)
+        if try lock.tryLock() {
+            let first = SingleInstance(lock, inbox)
+            if !paths.isEmpty {
+                try first.hand(paths)
+            }
+
+            return first
+        }
+
+        let instance = SingleInstance(lock, inbox)
+        try instance.hand(paths)
+        // The first may have ended before it looked: then this is the first.
+        if try lock.tryLock() {
+            return instance
+        }
+
+        lock.close()
+        return none
+    }
+
+    // A name as a folder's.
+    static fn safe(_ name: String) -> String {
+        var text = ""
+        for character in name.trimmed() {
+            text += "/\\:*?\"<>|".contains(character) ? "_" : "\(character)"
+        }
+
+        return text
+    }
+
+    // Writes the paths into the inbox, each ended by a NUL, which no path has
+    // in it. Renamed there once whole.
+    fn hand(_ paths: FilePath[:]) throws(IoError) {
+        var bytes: U8[>..] = []
+        for path in paths {
+            bytes.append(contentsOf: path.absolute().bytes)
+            bytes.append(0)
+        }
+
+        let written = try Temp.file(startingWith: "asked-", endingWith: ".part", in: inbox)
+        try written.file.write(bytes)
+        written.file.close()
+        try File.rename(from: written.keep(), to: inbox.appending("\(try SingleInstance.next(in: inbox)).asked"), overwrite: false)
+    }
+
+    // A number after those there: what is handed over is opened in order.
+    static fn next(in inbox: FilePath) throws(IoError) -> Int {
+        var last = 0
+        for name in try Directory.list(inbox) {
+            if let number = FilePath(name).stem.flatMap({ try? Int.parse($0) }) {
+                last = number > last ? number : last
+            }
+        }
+
+        return last + 1
+    }
+
+    /// What was handed over since it was last asked, in order: the paths of
+    /// each start, none for one with none. The platform asks, where it was
+    /// given the instance.
+    public fn handed() -> FilePath[>..][>..] {
+        var found: (Int, FilePath)[>..] = []
+        for name in (try? Directory.list(inbox)) ?? [] {
+            if name.hasSuffix(".asked") {
+                if let number = FilePath(name).stem.flatMap({ try? Int.parse($0) }) {
+                    found.append((number, inbox.appending(name)))
+                }
+            }
+        }
+
+        found.sort { $0.0 < $1.0 }
+        var all: FilePath[>..][>..] = []
+        for (_, file) in found {
+            guard let bytes = try? File.readBytes(file) else {
+                continue
+            }
+
+            // Not read twice, should it not let itself be removed.
+            if (try? File.remove(file)) == none {
+                continue
+            }
+
+            var paths: FilePath[>..] = []
+            for part in bytes.split(0, omittingEmpty: true) {
+                paths.append(FilePath(bytes: part))
+            }
+
+            all.append(paths)
+        }
+
+        return all
+    }
+
+    /// Lets another be the first. The platform does it as it is disposed of.
+    public fn release() {
+        lock.close()
+    }
+}

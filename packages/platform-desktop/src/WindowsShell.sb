@@ -1,0 +1,169 @@
+module Platform.Desktop
+
+import Sable.Interop
+import Sable.Text
+
+/// The Windows shell's functions and COM interfaces the trash, Explorer and
+/// the recent items go through, in ole32 and shell32, opened as the program
+/// runs.
+///
+/// All of it is Win32Binding.sb's, which generate-win32.sh writes from
+/// the Windows SDK's headers: `api` is asked for those of
+/// `WindowsShell.called` alone, as `Win32` is.
+final class WindowsShell {
+    // Read by nothing: held so that the libraries stay open for `api`.
+    @allow(unused_internal)
+    let libraries: DynamicLibrary[>..]
+
+    let api: Win32Functions
+
+    static let called = ["CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemFree", "SHCreateItemFromParsingName", "SHOpenFolderAndSelectItems", "SHParseDisplayName", "ILFindLastID", "ILFree", "SHAddToRecentDocs"]
+
+    // Win32's own numbers, which its headers give as casts bindgen does not
+    // evaluate.
+    static let abort: CLong = -2147467260 // E_ABORT
+    static let noInterface: CLong = -2147467262 // E_NOINTERFACE
+    static let fileSystemPath: CInt = -2147123200 // SIGDN_FILESYSPATH
+    static let inProcess: CUnsignedLong = 1 // CLSCTX_INPROC_SERVER
+    static let apartment: CUnsignedLong = 2 // COINIT_APARTMENTTHREADED
+
+    init(_ libraries: DynamicLibrary[>..]) {
+        self.libraries = libraries
+        unsafe {
+            api = Win32Functions(loader: { name in
+                if WindowsShell.called.contains(name) {
+                    for library in libraries {
+                        unsafe {
+                            if let found = library.address(of: name) {
+                                return found
+                            }
+                        }
+                    }
+                }
+
+                return .null
+            })
+        }
+    }
+
+    // None off Windows.
+    static let shared: WindowsShell? = WindowsShell.load()
+
+    static fn load() -> WindowsShell? {
+        if Sable.Core.Platform.operatingSystem != .Windows {
+            return none
+        }
+
+        unsafe {
+            guard let ole32 = try? DynamicLibrary.open("ole32.dll"), let shell32 = try? DynamicLibrary.open("shell32.dll") else {
+                return none
+            }
+
+            return WindowsShell([ole32, shell32])
+        }
+    }
+
+    // Runs 'body' with COM started on this thread, as the shell wants it: in
+    // an apartment of its own. A thread that has it the other way keeps it.
+    fn withCom<R>(_ body: () -> R) -> R {
+        let started = unsafe { api.CoInitializeEx(.null, WindowsShell.apartment) } >= 0
+        let result = body()
+        if started {
+            unsafe {
+                api.CoUninitialize()
+            }
+        }
+
+        return result
+    }
+
+    // An object of a class, as one of its interfaces; null where Windows has
+    // none. The caller releases it.
+    fn make(_ kindAsked: WindowsGuid, as interfaceAsked: WindowsGuid) -> RawPtr<Opaque> {
+        var kind = kindAsked
+        var interface = interfaceAsked
+        var made = RawPtr<Opaque>.null
+        Memory.withPointer(to: &kind) { kind in
+            Memory.withPointer(to: &interface) { interface in
+                Memory.withPointer(to: &made) { made in
+                    unsafe {
+                        _ = api.CoCreateInstance(kind.cast(to: IID.self), .null, WindowsShell.inProcess, interface.cast(to: IID.self), made)
+                    }
+                }
+            }
+        }
+
+        return made
+    }
+
+    // The shell's item of a path, or null and why. The caller releases it.
+    fn item(_ path: String) -> (RawPtr<IShellItem>, CLong) {
+        var interface = WindowsGuid.shellItem
+        var made = RawPtr<Opaque>.null
+        let wide = WindowsShell.wide(path)
+        let result = wide.withPointer { text in
+            Memory.withPointer(to: &interface) { interface in
+                Memory.withPointer(to: &made) { made in
+                    unsafe {
+                        return api.SHCreateItemFromParsingName(text.cast(to: CUnsignedShort.self), .null, interface.cast(to: IID.self), made)
+                    }
+                }
+            }
+        }
+
+        return (made.cast(to: IShellItem.self), result)
+    }
+
+    // IShellItem's methods by their place in its table, which Sable cannot
+    // compile bound (Rikarin/Sable#1190, #128).
+    unsafe static fn method<F: CSignature>(_ index: Int, of item: RawPtr<IShellItem>) -> F {
+        unsafe {
+            let table = item.cast(to: RawPtr<RawPtr<Opaque>>.self).load()
+            return CFunction<F>(pointer: table.load(at: index)).function()
+        }
+    }
+
+    // An item's path, CoTaskMemFree's to free; null for one that is no file.
+    unsafe static fn path(of item: RawPtr<IShellItem>) -> RawPtr<CUnsignedShort> {
+        var place = RawPtr<CUnsignedShort>.null
+        Memory.withPointer(to: &place) { place in
+            unsafe {
+                let name: (RawPtr<IShellItem>, CInt, RawPtr<RawPtr<CUnsignedShort>>) -> CLong = WindowsShell.method(5, of: item)
+                _ = name(item, WindowsShell.fileSystemPath, place)
+            }
+        }
+
+        return place
+    }
+
+    unsafe static fn release(_ item: RawPtr<IShellItem>) {
+        unsafe {
+            let release: (RawPtr<IShellItem>) -> CUnsignedLong = WindowsShell.method(2, of: item)
+            _ = release(item)
+        }
+    }
+
+    // A path in UTF-16, with Windows' own separators, which the shell's
+    // parser wants.
+    static fn wide(_ path: String) -> U16[>..] => Win32.wide(path.replacing("/", with: "\\"))
+
+    // What Windows gave in UTF-16, NUL-terminated.
+    unsafe static fn text(_ wide: RawPtr<CUnsignedShort>) -> String {
+        var units: U16[>..] = []
+        unsafe {
+            var index = 0
+            while wide.load(at: index) != 0 {
+                units.append(wide.load(at: index))
+                index += 1
+            }
+        }
+
+        return .fromUtf16Lossy(units)
+    }
+
+    // An HRESULT as Windows' documentation has it.
+    static fn named(_ result: CLong) -> String {
+        let digits = "\((result as Int) & 0xFFFF_FFFF:x)"
+        return "Windows says 0x\(digits)"
+    }
+}

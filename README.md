@@ -35,7 +35,7 @@ what is waiting on Sable.
 
 | Package | Modules | What it is | Ported from | |
 |---|---|---|---|---|
-| `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
+| `platform` | `Platform` | windows, events, input devices, displays, clipboard, dialogs, trash, recent items, appearance, lifecycle | `Vixen.Platform` (4.0k lines) | ported |
 | | `Platform.Graphics` | the graphics interface | `Vixen.Graphics` (5.5k) | ported |
 | | `Platform.Graphics.RenderGraph` | passes, barriers, queue scheduling, transient aliasing | `Vixen.Graphics.RenderGraph` (3.2k) | ported |
 | | `Platform.Graphics.Testing` | the checks every graphics backend's tests run against the interface: a texture sent up and read back in the copy layout (`TextureCopyRoundTrip`) | none: Vixen's backends each wrote their own | new |
@@ -44,7 +44,7 @@ what is waiting on Sable.
 | | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |
 | `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | ported |
 | `graphics-null` | `Platform.Graphics.Null`, `.Testing` | no GPU: every command recorded, and assertions over the record | `Vixen.Graphics.Null` (2.1k), `Vixen.Testing`'s `RecordingBackend` | ported |
-| `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows through SDL 3, and each system's accent, palette, accessibility settings and power | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | ported (its live windows required in CI on Linux under Xvfb and weston, on macOS and on Windows) |
+| `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows through SDL 3, each system's accent, palette, accessibility settings and power, and its trash, file manager and recent items | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | ported (its live windows required in CI on Linux under Xvfb and weston, on macOS and on Windows) |
 | `platform-web` | `Platform.Web`, `.Testing` | the browser: a canvas as the window, the DOM's keyboard, mouse, touch and gamepads as the platform's events, the page's visibility as the lifecycle, and `requestAnimationFrame` as the frame loop; everything above its seam to JavaScript (`WebHost`) tested on a fake, the JavaScript (`www/platform-web.js`) under Node, and `BrowserWebHost`, the seam over it in a `wasm32-browser` build, in headless Chromium | `Vixen.Platform.Web` (4.8k) | ported (`examples/web-canvas` run in headless Chromium in CI; `BrowserWebHost`'s tests run from JavaScript, since Sable's runner builds no package for the browser yet, [#44](https://github.com/SableLang/Platform/issues/44)) |
 | `platform-android`, `platform-ios` | `Platform.Android`, `Platform.iOS` | phones | `Vixen.Platform.Android`, `.iOS` (3.1k) | planned |
 | `graphics-vulkan` | `Platform.Graphics.Vulkan`, `.Testing` | Vulkan, and MoltenVK on Apple; its tests required on lavapipe in CI, on Linux and Windows | `Vixen.Graphics.Vulkan` (10.3k) | ported (Linux and Windows on lavapipe and macOS on MoltenVK run) |

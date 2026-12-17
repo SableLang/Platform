@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerates Win32Binding.sb, beside it, the binding of the Win32 headers
-# the Windows readers call, with `sable bindgen`.
+# the Windows readers and WindowsShell call, with `sable bindgen`.
 #
 #     packages/platform-desktop/src/generate-win32.sh
 #
@@ -9,13 +9,22 @@
 # 10.0.26100.0. WIN32_INCLUDE names the SDK's directory holding windows.h
 # (else the newest SDK's is taken); SABLE names the sable to run.
 #
-# The three headers are those that declare what is called: GetSysColor and
-# SystemParametersInfoW (winuser.h), RegGetValueW (winreg.h) and
-# GetSystemPowerStatus (winbase.h). bindgen binds a C header whole (--bind
+# The headers are those that declare what is called: GetSysColor and
+# SystemParametersInfoW (winuser.h), RegGetValueW (winreg.h),
+# GetSystemPowerStatus (winbase.h), COM's functions (combaseapi.h), FOF_...
+# (shellapi.h), and the shell's functions and interfaces (shobjidl_core.h,
+# shlobj_core.h). bindgen binds a C header whole (--bind
 # narrows Objective-C and C++ alone), so they are cut down with windows.h's
-# own switches: the NO... that leave out what is not asked for, and Windows
-# Vista as the oldest Windows to run on, whose functions are all that are
-# declared. windows.h is read first, as each of them needs.
+# own switches: the NO... that leave out what is not asked for, and Windows 7
+# as the oldest Windows to run on, whose functions are all that are declared.
+# windows.h and objbase.h are read first, as each of them needs.
+#
+# An interface is bound as C has it, a struct with a pointer to its table of
+# functions (CINTERFACE). The shell declares some hundreds, so each but those
+# named here is said to be declared already, by the guard the headers have
+# round it. IShellItem is not among them, as Sable cannot compile it (#128).
+# SHELLVIEWID and SIGDN are types declared inside those guards that functions
+# outside take.
 #
 # --dynamic makes Win32Functions the table of every function, filled as the
 # program runs (Win32.sb), so nothing links with a DLL's import library and
@@ -34,20 +43,31 @@ if [ ! -f "$include/windows.h" ]; then
     echo "no windows.h found: run this on Windows, or set WIN32_INCLUDE" >&2
     exit 1
 fi
+interfaces=$(grep -oh '__I[A-Za-z0-9_]*_INTERFACE_DEFINED__' "$include/shobjidl_core.h" "$include/shlobj_core.h" | sort -u)
 if command -v cygpath > /dev/null; then
     include=$(cygpath -m "$include")
     here=$(cygpath -m "$here")
 fi
 
-set -- -D WIN32_LEAN_AND_MEAN -D _WIN32_WINNT=0x0600 -D WINVER=0x0600 -D NTDDI_VERSION=0x06000000
-for part in GDICAPMASKS VIRTUALKEYCODES WINMESSAGES WINSTYLES SYSMETRICS MENUS ICONS KEYSTATES SYSCOMMANDS \
-    RASTEROPS SHOWWINDOW ATOM CLIPBOARD CTLMGR DRAWTEXT MB MSG NLS MEMMGR METAFILE OPENFILE SCROLL SERVICE \
-    SOUND TEXTMETRIC WH WINOFFSETS COMM KANJI HELP PROFILER DEFERWINDOWPOS MCX MINMAX; do
+set -- -D WIN32_LEAN_AND_MEAN -D _WIN32_WINNT=0x0601 -D WINVER=0x0601 -D NTDDI_VERSION=0x06010000
+for part in GDICAPMASKS VIRTUALKEYCODES WINSTYLES SYSMETRICS MENUS ICONS KEYSTATES SYSCOMMANDS \
+    RASTEROPS SHOWWINDOW ATOM CLIPBOARD DRAWTEXT MB NLS MEMMGR METAFILE OPENFILE SCROLL SERVICE \
+    SOUND TEXTMETRIC WH WINOFFSETS COMM KANJI HELP PROFILER MCX MINMAX; do
     set -- "$@" -D "NO$part"
 done
 
-"$sable" bindgen "$include/winuser.h" "$include/winreg.h" "$include/winbase.h" \
+set -- "$@" -D CINTERFACE -D SHELLVIEWID=GUID -D SIGDN=int
+for interface in $interfaces; do
+    case $interface in
+        __IFileOperation_INTERFACE_DEFINED__ | __IApplicationDestinations_INTERFACE_DEFINED__) ;;
+        __IFileOperationProgressSink_INTERFACE_DEFINED__) ;;
+        *) set -- "$@" -D "$interface" ;;
+    esac
+done
+
+"$sable" bindgen "$include/winuser.h" "$include/winreg.h" "$include/winbase.h" "$include/combaseapi.h" \
+    "$include/shellapi.h" "$include/shobjidl_core.h" "$include/shlobj_core.h" \
     --dynamic Win32Functions --internal --module Platform.Desktop -o "$here/Win32Binding.sb" -- \
-    "$@" -include windows.h
+    "$@" -include windows.h -include objbase.h
 "$sable" fix "$here/Win32Binding.sb"
 exec "$sable" fmt "$here/Win32Binding.sb"

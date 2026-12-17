@@ -61,6 +61,14 @@ messages="$messages,-[NSWindow setMovable:],-[NSWindow standardWindowButton:],-[
 messages="$messages,-[NSWindow performZoom:],-[NSWindow performMiniaturize:],-[NSToolbar setVisible:]"
 messages="$messages,-[NSEvent clickCount],-[NSEvent locationInWindow],-[NSUserDefaults stringForKey:],-[NSString UTF8String]"
 
+# MacOSFiles': the Trash, the Finder and the recent items.
+messages="$messages,+[NSURL fileURLWithPath:],-[NSURL path],+[NSFileManager defaultManager]"
+messages="$messages,-[NSFileManager trashItemAtURL:resultingItemURL:error:],-[NSError code],-[NSError localizedDescription]"
+messages="$messages,+[NSWorkspace sharedWorkspace],-[NSWorkspace activateFileViewerSelectingURLs:]"
+messages="$messages,+[NSDocumentController sharedDocumentController],-[NSDocumentController noteNewRecentDocumentURL:]"
+messages="$messages,-[NSDocumentController clearRecentDocuments:],-[NSDocumentController recentDocumentURLs]"
+messages="$messages,-[NSApplication delegate]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
