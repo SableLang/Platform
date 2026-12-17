@@ -1,0 +1,263 @@
+module MacOSMenuTests
+
+// MacOSMenu (Platform.Desktop), live: the menu bar SDL makes, its chords
+// taken and given back, and what a chord pressed in a window then does. A
+// press is an NSEvent posted to the application as the window server posts
+// one, so it goes the whole way: SDL's sendEvent:, its KeyDown, then AppKit's
+// key equivalents. Elsewhere than macOS there is no such menu.
+
+import Sable.Concurrency
+import Sable.IO.{ FilePath }
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Platform
+import Platform.Desktop
+
+struct NoFiles: FileSystemHost {
+    var applicationDirectory: FilePath => FilePath("/nonexistent/application")
+    var dataDirectory: FilePath => FilePath("/nonexistent/data")
+    var cacheDirectory: FilePath => FilePath("/nonexistent/cache")
+    var temporaryDirectory: FilePath => FilePath("/nonexistent/temporary")
+    var isSandboxed: Bool => false
+
+    async fn requestPermission(_ permission: PermissionKind) -> Bool => false
+}
+
+// NSPoint, as keyEventWithType: takes it: read by AppKit, not here.
+struct Place {
+    @allow(unused_internal)
+    var x: CDouble = 0
+
+    @allow(unused_internal)
+    var y: CDouble = 0
+}
+
+fn makePlatform(_ shortcuts: MacOSMenuShortcuts) throws(TestSkip) -> DesktopPlatform {
+    try skip(if: Sable.Core.Platform.operatingSystem != .MacOS, "the menu bar SDL makes is macOS's")
+    try skip(if: !DesktopPlatform.isAvailable, "libSDL3 is not installed")
+    var options = DesktopPlatformOptions()
+    options.fileSystem = NoFiles()
+    options.useNativeSupplement = false
+    options.enableGameControllers = false
+    options.menuShortcuts = shortcuts
+    do {
+        return try DesktopPlatform(options)
+    } catch {
+        try skip("SDL will not start its video here: \(error.reason)")
+    }
+}
+
+// Between two pumps: the window server gives a window the keyboard when it
+// gets to it, some half a second into a process, and pumping without a rest
+// is over before. A test is bounded by its pumps, and ends with what it waits
+// for.
+fn rest() {
+    Thread.sleep(.milliseconds(1))
+}
+
+// The key equivalent of every item of the menu bar that has one, by action.
+fn chords() -> Dictionary<String, String> {
+    let macOS = require(MacOSFrameworks.shared)
+    return macOS.objc.withAutoreleasePool {
+        var found = Dictionary<String, String>()
+        let application = send(macOS.cls("NSApplication"), "sharedApplication")
+        collect(send(application, "mainMenu"), into: &found)
+        return found
+    }
+}
+
+fn collect(_ menu: ObjCObject, into found: inout Dictionary<String, String>) {
+    let objc = require(MacOSFrameworks.shared).objc
+    unsafe {
+        let count: (ObjCObject, ObjCSelector) -> CLong = objc.messageSender()
+        let at: (ObjCObject, ObjCSelector, CLong) -> ObjCObject = objc.messageSender()
+        let action: (ObjCObject, ObjCSelector) -> ObjCSelector = objc.messageSender()
+        for index in 0..<Int(count(menu, objc.selector("numberOfItems"))) {
+            let item = at(menu, objc.selector("itemAtIndex:"), index as CLong)
+            for name in ["performClose:", "performMiniaturize:", "toggleFullScreen:", "hide:", "hideOtherApplications:", "terminate:"] {
+                if action(item, objc.selector("action")) == objc.selector(name) {
+                    found[name] = text(send(item, "keyEquivalent"))
+                }
+            }
+
+            let under = send(item, "submenu")
+            if !under.isNull {
+                collect(under, into: &found)
+            }
+        }
+    }
+}
+
+fn send(_ receiver: ObjCObject, _ message: String) -> ObjCObject {
+    let objc = require(MacOSFrameworks.shared).objc
+    unsafe {
+        let sender: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+        return sender(receiver, objc.selector(message))
+    }
+}
+
+fn text(_ string: ObjCObject) -> String {
+    let objc = require(MacOSFrameworks.shared).objc
+    unsafe {
+        let sender: (ObjCObject, ObjCSelector) -> RawPtr<CChar> = objc.messageSender()
+        let bytes = sender(string, objc.selector("UTF8String"))
+        return bytes.isNull ? "" : CStr.viewing(bytes).string
+    }
+}
+
+// ⌘ and a letter, down and up, posted to the window AppKit has in front;
+// `code` is the key's place on the keyboard (kVK_ANSI_W is 13). False where
+// no window of the application has the keyboard.
+fn press(_ letter: String, code: Int) -> Bool {
+    let macOS = require(MacOSFrameworks.shared)
+    let objc = macOS.objc
+    return objc.withAutoreleasePool {
+        let application = send(macOS.cls("NSApplication"), "sharedApplication")
+        let window = send(application, "keyWindow")
+        if window.isNull {
+            return false
+        }
+
+        unsafe {
+            let number: (ObjCObject, ObjCSelector) -> CLong = objc.messageSender()
+            let make: (ObjCObject, ObjCSelector, CUnsignedLong, Place, CUnsignedLong, CDouble, CLong, ObjCObject, ObjCObject, ObjCObject, Bool, CUnsignedShort) -> ObjCObject = objc.messageSender()
+            let post: (ObjCObject, ObjCSelector, ObjCObject, Bool) -> () = objc.messageSender()
+            let selector = objc.selector("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+            let id = number(window, objc.selector("windowNumber"))
+            // NSEventTypeKeyDown and NSEventTypeKeyUp, with
+            // NSEventModifierFlagCommand.
+            for type in [10, 11] {
+                let event = make(macOS.cls("NSEvent"), selector, type as CUnsignedLong, Place(), 1 << 20, 0, id, .null, macOS.string(letter), macOS.string(letter), false, code as CUnsignedShort)
+                post(application, objc.selector("postEvent:atStart:"), event, false)
+            }
+        }
+
+        return true
+    }
+}
+
+// A shown window with the keyboard.
+fn focused(_ platform: DesktopPlatform) throws(TestSkip) {
+    var options = WindowOptions()
+    options.isVisible = true
+    options.size = Int2(240, 160)
+    let window = platform.createWindow(options)
+    for turn in 0..<5000 {
+        // Asked again now and then: macOS drops a request made while the
+        // window of the platform before this one is still going.
+        if turn % 200 == 0 {
+            window.focus()
+        }
+
+        _ = platform.pumpEvents()
+        if window.isFocused {
+            return
+        }
+
+        rest()
+    }
+
+    try skip("the window did not get the keyboard")
+}
+
+// What ⌘ and the letter make: the key's own events and what asks for a close
+// or a quit, until fifty pumps after the key went down.
+fn pressing(_ letter: String, code: Int, _ key: Key, in platform: DesktopPlatform) throws(TestSkip) -> PlatformEventKind[>..] {
+    try skip(if: !press(letter, code: code), "the window did not get the keyboard")
+    var seen: PlatformEventKind[>..] = []
+    var after = 0
+    for _ in 0..<5000 {
+        for event in platform.pumpEvents() {
+            if event.kind == .KeyDown || event.kind == .KeyUp {
+                if event.key == key {
+                    seen.append(event.kind)
+                }
+            } else if event.kind == .WindowCloseRequested || event.kind == .Quit {
+                seen.append(event.kind)
+            }
+        }
+
+        after += seen.contains(.KeyDown) ? 1 : 0
+        if after > 50 {
+            break
+        }
+
+        rest()
+    }
+
+    return seen
+}
+
+@test
+fn theMenuHasItsChordsUnlessTheyAreLeftOut() throws {
+    let all = try makePlatform(.All)
+    let before = chords()
+    all.dispose()
+    try skip(if: before.isEmpty, "SDL made no menu bar (the driver is not Cocoa's)")
+    expect(before == ["performClose:": "w", "performMiniaturize:": "m", "toggleFullScreen:": "f", "hide:": "h", "hideOtherApplications:": "h", "terminate:": "q"])
+
+    let fewer = try makePlatform([.Minimise, .Fullscreen, .Hide, .HideOthers])
+    let without = chords()
+    fewer.dispose()
+    expect(without["performClose:"] == "" && without["terminate:"] == "")
+    expect(without["performMiniaturize:"] == "m" && without["hide:"] == "h")
+
+    // The menu is the process's: what was taken was given back.
+    expect(chords() == before)
+}
+
+@test
+fn aChordOfTheMenuIsAKeyAndWhatItsItemDoes() throws {
+    let platform = try makePlatform(.All)
+    defer {
+        platform.dispose()
+    }
+
+    try focused(platform)
+    let seen = try pressing("w", code: 13, .W, in: platform)
+    expect(seen.filter { $0 == .KeyDown }.count == 1, "\(seen)")
+    expect(seen.filter { $0 == .WindowCloseRequested }.count == 1, "\(seen)")
+}
+
+@test
+fn aChordLeftOutIsItsKeyAlone() throws {
+    let platform = try makePlatform([.Minimise, .Fullscreen, .Hide, .HideOthers])
+    defer {
+        platform.dispose()
+    }
+
+    try focused(platform)
+    for (letter, code, key) in [("w", 13, Key.W), ("q", 12, Key.Q)] {
+        let seen = try pressing(letter, code: code, key, in: platform)
+        expect(seen.filter { $0 == .KeyDown }.count == 1, "\(letter): \(seen)")
+        expect(!seen.contains(.WindowCloseRequested) && !seen.contains(.Quit), "\(letter): \(seen)")
+    }
+}
+
+// The title bar's button does not go through the menu. performClose: is its
+// click, as AppKit has it, and needs no keyboard.
+@test
+fn theCloseButtonStillAsks() throws {
+    let platform = try makePlatform(.None)
+    defer {
+        platform.dispose()
+    }
+
+    var options = WindowOptions()
+    options.isVisible = true
+    let window = platform.createWindow(options)
+    _ = platform.pumpEvents()
+    let macOS = require(MacOSFrameworks.shared)
+    macOS.objc.withAutoreleasePool {
+        let front = send(send(send(macOS.cls("NSApplication"), "sharedApplication"), "orderedWindows"), "firstObject")
+        expect(!front.isNull)
+        unsafe {
+            let close: (ObjCObject, ObjCSelector, ObjCObject) -> () = macOS.objc.messageSender()
+            close(front, macOS.objc.selector("performClose:"), .null)
+        }
+    }
+
+    expect(platform.pumpEvents().contains { $0.kind == .WindowCloseRequested && $0.windowId == window.id })
+}

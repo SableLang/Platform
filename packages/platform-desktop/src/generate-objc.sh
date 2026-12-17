@@ -8,30 +8,18 @@
 # sable to run.
 #
 # --bind names the messages one by one, so that nothing else of the two
-# frameworks' classes is bound; the headers named are those whose enums the
-# messages use or whose classes come out whole. A message is sent through
+# frameworks' classes is bound; AppKit.h brings every header of both,
+# and NSProcessInfo.h is named besides for NSProcessInfoThermalState,
+# whose names come only from a header that is named. A message is sent through
 # Sable.Interop's ObjCRuntime, which opens libobjc as the program runs, and
 # MacOSFrameworks opens the frameworks: nothing links with either, and the
 # binding compiles on every system. --internal keeps the declarations the
 # module's own. `sable fix` takes out the types it writes and inference gives.
 #
-# What bindgen cannot do yet (Sable 0.17.0, SableLang/Platform#29):
-# - It stops at a macro whose text is not UTF-8, and Carbon's
-#   Multiprocessing.h, which AppKit includes, has one (a copyright sign in
-#   MacRoman). The two -D are that header's include guard and
-#   MultiprocessingInfo.h's, so neither is read (Rikarin/Sable#1095).
-#   Undo: drop both.
-# - It drops the messages of a class that a later '@class' names again, as
-#   NSDictionary and NSNumber are: MacOSAccessibility.flag sends objectForKey:
-#   and boolValue itself (Rikarin/Sable#1096). Undo: add them to the list
-#   below.
-# - It gives a property marked API_AVAILABLE as a RawPtr<Opaque> and not its
-#   class: MacOSAccent and MacOSSemanticColors wrap those
-#   (Rikarin/Sable#1097). Undo: drop the NSColor(raw:) and
-#   NSColorSpace(raw:), which then no longer compile.
-# - It binds an NS_ENUM of a header that is not named as a CInt, the wrong
-#   width (Rikarin/Sable#1098), so NSProcessInfo.h is named for
-#   NSProcessInfoThermalState.
+# What bindgen cannot do yet (Sable 0.18.0, SableLang/Platform#29):
+# - It leaves out a message that takes a generic class's type parameter, as
+#   NSDictionary's objectForKey: does: MacOSAccessibility.flag sends that one
+#   itself (Rikarin/Sable#1131). Undo: add it to the list below.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
@@ -49,9 +37,14 @@ for color in controlAccent alternateSelectedControlText windowBackground label l
     messages="$messages,+[NSColor ${color}Color]"
 done
 
+# MacOSMenu's and the application hidden (DesktopPlatform.hideApplication).
+messages="$messages,+[NSApplication sharedApplication],-[NSApplication mainMenu],-[NSApplication hide:]"
+messages="$messages,-[NSApplication unhide:],-[NSApplication isHidden],-[NSMenu numberOfItems]"
+messages="$messages,-[NSMenu itemAtIndex:],-[NSMenuItem submenu],-[NSMenuItem action],-[NSMenuItem setKeyEquivalent:]"
+messages="$messages,-[NSNumber boolValue]"
+
 "$sable" bindgen --objc "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
-    "$frameworks/AppKit.framework/Headers/NSColor.h" "$frameworks/AppKit.framework/Headers/NSColorSpace.h" \
-    --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb" -- \
-    -D __MULTIPROCESSING__ -D __MULTIPROCESSINGINFO__
+    "$frameworks/AppKit.framework/Headers/AppKit.h" \
+    --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb"
 "$sable" fix "$here/MacOSBinding.sb"
 exec "$sable" fmt "$here/MacOSBinding.sb"
