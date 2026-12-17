@@ -12,8 +12,8 @@ sable run --release
 ```
 
 The window is drawn on the GPU, through Metal on macOS and Vulkan elsewhere, and on the CPU where there is neither; the status bar says which.
-Run it optimised: a dev build (`sable run`) lays out and records slowly, and
-on the CPU takes seconds to draw a large window whole.
+Run it optimised: a dev build (`sable run`) lays out and records slowly, so
+scrolling the editor runs at about 12 frames a second and not 60, and on the CPU takes seconds to draw a large window whole.
 
 It is not built by CI and has no tests: it is something to run and look at.
 
