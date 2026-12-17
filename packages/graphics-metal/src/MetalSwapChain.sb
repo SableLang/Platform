@@ -23,6 +23,9 @@ import Sable.Math.Geometry
 /// layer covers. A layer of no size (a minimised window) has no images:
 /// `acquireNextImage` says `.OutOfDate` until a resize to a size again.
 ///
+/// `SurfaceHandle.windowless` is a layer of the swapchain's own, in no
+/// window: it is acquired from and presented to as any other, for a test.
+///
 /// A drawable is taken as late as `acquireNextImage`, which waits for one to
 /// come free. `present` waits for nothing: the image is shown once what was
 /// submitted before is done. The swapchain is disposed with its device if it
@@ -30,9 +33,9 @@ import Sable.Math.Geometry
 ///
 /// ```sable
 /// if let device = try? MetalDevice.create() {
-///     // There is no layer here, which is a window's to give.
-///     let refused = try? device.createSwapChain(SwapChainDescription(surface: SurfaceHandle(kind: .Metal, display: 0, handle: 0), size: Int2(64, 64)))
-///     assert(refused == none)
+///     let chain = try! device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+///     assert(chain.imageCount == 3 && chain.format == .Bgra8UNormSrgb)
+///     chain.dispose()
 ///     device.dispose()
 /// }
 /// ```
@@ -42,6 +45,10 @@ public final class MetalSwapChain: SwapChain {
     var residency: MTLResidencySet = .null
     var drawable: CAMetalDrawable = .null
     var view: TextureViewHandle = .null
+
+    // The layer's textures it has given, with their handles, so that an image
+    // come round again has the one it had: as many as the layer has images.
+    var images: (RawPtr<Opaque>, TextureHandle, TextureViewHandle)[>..] = []
     var disposed: Bool = false
 
     /// Whether the size was none at the last resize, so that there is nothing
@@ -60,8 +67,7 @@ public final class MetalSwapChain: SwapChain {
     /// How it presents.
     public let presentMode: PresentMode
 
-    /// How many images the layer turns between.
-    public let imageCount: Int
+    let drawables: Int
 
     /// The image acquired last, until it is presented.
     public private(set) var currentTexture: TextureHandle = .null
@@ -69,28 +75,35 @@ public final class MetalSwapChain: SwapChain {
     init(_ device: MetalDevice, _ description: SwapChainDescription) throws(GraphicsError) {
         self.device = device
         let surface = description.surface
-        if surface.kind != .Metal || surface.handle == 0 {
+        let isOurs = surface.kind == .Headless
+        if !isOurs && (surface.kind != .Metal || surface.handle == 0) {
             throw .Invalid("A swapchain of this device is over a CAMetalLayer, and the surface given is \(surface.kind)\(surface.handle == 0 ? ", of no handle" : ""). A window's SurfaceHandle has its layer.")
         }
 
         format = MetalSwapChain.chooseFormat(description.format, gamut: description.gamut)
         gamut = description.gamut == .Srgb ? .Srgb : .Rec2020
         presentMode = description.presentMode == .Immediate ? .Immediate : .Fifo
-        imageCount = description.imageCount.clamped(to: 2...3)
+        drawables = description.imageCount.clamped(to: 2...3)
         unsafe {
-            layer = CAMetalLayer(raw: RawPtr(address: surface.handle))
+            layer = CAMetalLayer(raw: isOurs ? device.frameworks.make(CAMetalLayer.objcClass) : RawPtr(address: surface.handle))
         }
 
         if !device.frameworks.responds(layer.raw, to: "nextDrawable") {
             throw .Invalid("The surface's handle is no CAMetalLayer, but \(device.frameworks.className(layer.raw)).")
         }
 
-        device.frameworks.keep(layer.raw)
+        if !isOurs {
+            device.frameworks.keep(layer.raw)
+        }
+
         device.call { () in
             configure(wide: description.gamut != .Srgb)
             setSize(description.size)
         }
     }
+
+    /// How many images the layer turns between; none while it has no size.
+    public var imageCount: Int => isMinimised ? 0 : drawables
 
     /// A colour target that can be copied from and into, and sampled.
     public var usage: TextureUsage => MetalOffscreenSwapChain.created
@@ -128,7 +141,7 @@ public final class MetalSwapChain: SwapChain {
             layer.setPixelFormat(MetalFormats.toMetal(format))
             // Copied from and sampled too, not only drawn into.
             layer.setFramebufferOnly(false)
-            layer.setMaximumDrawableCount(CUnsignedLong(imageCount))
+            layer.setMaximumDrawableCount(CUnsignedLong(drawables))
             layer.setDisplaySyncEnabled(presentMode != .Immediate)
             layer.setPresentsWithTransaction(false)
             layer.setWantsExtendedDynamicRangeContent(wide)
@@ -204,9 +217,8 @@ public final class MetalSwapChain: SwapChain {
 
                 drawable = taken
                 device.frameworks.keep(taken.raw)
-                currentTexture = device.adoptDrawable(taken.texture(), TextureDescription(format: format, width: Int(size.x), height: Int(size.y), usage: usage, name: "swapchain image"))
                 do {
-                    view = try device.createTextureView(currentTexture)
+                    (currentTexture, view) = try handles(of: taken.texture())
                 } catch {
                     letGo()
                     return (status: .DeviceLost, view: .null)
@@ -247,15 +259,47 @@ public final class MetalSwapChain: SwapChain {
         }
     }
 
-    // Lets go of the image acquired: the device keeps its texture until what
-    // draws it is done.
+    // The handles of a layer's texture: the ones it had, where it comes round
+    // again.
+    fn handles(of texture: MTLTexture) throws(GraphicsError) -> (TextureHandle, TextureViewHandle) {
+        for (raw, known, view) in images where raw == texture.raw {
+            return (known, view)
+        }
+
+        if images.count == drawables {
+            // The layer gave one it had not, so the oldest is gone from it.
+            let (_, gone, goneView) = images.remove(at: 0)
+            device.destroy(goneView)
+            device.destroy(gone)
+        }
+
+        let adopted = device.adoptDrawable(texture, TextureDescription(format: format, width: Int(size.x), height: Int(size.y), usage: usage, name: "swapchain image"))
+        let view = try device.createTextureView(adopted)
+        images.append((texture.raw, adopted, view))
+        return (adopted, view)
+    }
+
+    // Lets go of the image acquired: the command buffer that presents it, if
+    // one does, keeps it until then.
     fn letGo() {
-        device.destroy(view)
-        device.destroy(currentTexture)
         view = .null
         currentTexture = .null
-        device.frameworks.release(drawable.raw)
-        drawable = .null
+        if !drawable.isNull {
+            device.frameworks.release(drawable.raw)
+            drawable = .null
+        }
+    }
+
+    // Lets go of every image: the device keeps their textures until what
+    // draws them is done.
+    fn letGoOfAll() {
+        letGo()
+        for (_, texture, view) in images {
+            device.destroy(view)
+            device.destroy(texture)
+        }
+
+        images = []
     }
 
     /// Sets the layer's size, once the GPU is done with its images; a size of
@@ -266,10 +310,7 @@ public final class MetalSwapChain: SwapChain {
         }
 
         device.call { () in
-            if !drawable.isNull {
-                letGo()
-            }
-
+            letGoOfAll()
             device.waitIdle()
             setSize(size)
         }
@@ -285,10 +326,7 @@ public final class MetalSwapChain: SwapChain {
 
         disposed = true
         device.call { () in
-            if !drawable.isNull {
-                letGo()
-            }
-
+            letGoOfAll()
             device.waitUntilComplete(device.submittedSerial)
             if !residency.isNull {
                 unsafe {

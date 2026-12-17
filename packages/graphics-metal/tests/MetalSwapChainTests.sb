@@ -1,0 +1,437 @@
+module MetalSwapChainTests
+
+// MetalSwapChain (Platform.Graphics.Metal), as graphics-vulkan's
+// VulkanSwapChainTests has it: the format chosen; images acquired, drawn,
+// presented and handed round; resizes, to nothing and back; submissions
+// around a present, on every queue; a chain disposed by its device; and what
+// becomes of a layer something else resized. A CAMetalLayer needs no window
+// to give drawables, so `SurfaceHandle.windowless` runs all of it on a
+// machine with no display; a window's is examples/metal-window.
+
+import Sable.Math.Geometry
+import Sable.Testing
+import Platform
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+
+@test(arguments: [
+    (PixelFormat.Bgra8UNormSrgb, PixelFormat.Bgra8UNormSrgb),
+    (PixelFormat.Bgra8UNorm, PixelFormat.Bgra8UNorm),
+    (PixelFormat.Rgba16Float, PixelFormat.Rgba16Float),
+    (PixelFormat.Rgb10A2UNorm, PixelFormat.Rgb10A2UNorm),
+    (PixelFormat.Rgba8UNormSrgb, PixelFormat.Bgra8UNormSrgb),
+    (PixelFormat.Rgba8UNorm, PixelFormat.Bgra8UNorm),
+])
+fn aLayersFormatIsTheOneAskedForOrBgra(_ wanted: PixelFormat, _ expected: PixelFormat) {
+    expect(MetalSwapChain.chooseFormat(wanted) == expected)
+}
+
+// What VulkanSwapChain chooses of MoltenVK's offers.
+@test(arguments: [ColorGamut.DisplayP3, ColorGamut.Rec2020])
+fn aWideGamutIsHalfFloats(_ gamut: ColorGamut) throws {
+    expect(MetalSwapChain.chooseFormat(.Bgra8UNormSrgb, gamut: gamut) == .Rgba16Float)
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64), gamut: gamut))
+        expect(chain.format == .Rgba16Float && chain.gamut == .Rec2020)
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .Ready)
+        draw(device, chain, view)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+@test(arguments: [
+    (Int2(64, 64), Int2(64, 64), Int2(0, 0), SwapChainStatus.Ready),
+    (Int2(64, 64), Int2(64, 64), Int2(64, 64), SwapChainStatus.Ready),
+    (Int2(64, 64), Int2(128, 64), Int2(128, 64), SwapChainStatus.OutOfDate),
+    (Int2(64, 64), Int2(64, 64), Int2(128, 128), SwapChainStatus.Suboptimal),
+])
+fn aLayersStatusIsItsSizeBesideTheChains(_ size: Int2, _ drawable: Int2, _ covered: Int2, _ expected: SwapChainStatus) {
+    expect(MetalSwapChain.status(size: size, drawable: drawable, covered: covered) == expected)
+}
+
+@test(arguments: [(PresentMode.Fifo, PresentMode.Fifo), (PresentMode.Immediate, PresentMode.Immediate), (PresentMode.Mailbox, PresentMode.Fifo), (PresentMode.FifoRelaxed, PresentMode.Fifo)])
+fn aPresentModeALayerHasNotIsFifo(_ wanted: PresentMode, _ expected: PresentMode) throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64), presentMode: wanted, imageCount: 8))
+        expect(chain.presentMode == expected && chain.imageCount == 3)
+        expect(chain.usage.contains(.CopySource) && chain.usage.contains(.Sampled))
+        chain.dispose()
+    }
+}
+
+// What is presented is what was drawn: read back before it goes.
+@test
+fn anAcquiredImageHoldsWhatWasDrawn() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 32), format: .Bgra8UNorm))
+        let laid = chain.format.copyLayout(width: 64, height: 32)
+        let readback = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        let (_, view) = chain.acquireNextImage()
+        draw(device, chain, view)
+        let list = device.beginCommandList()
+        list.copyTextureToBuffer(TextureRegion(texture: chain.currentTexture), size: Int3(64, 32, 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        var texels: U8[>..] = []
+        for _ in 0..<laid.byteCount {
+            texels.append(0)
+        }
+
+        try device.read(readback, offset: 0, into: &texels)
+        for (x, y) in [(0, 0), (63, 31), (32, 16)] {
+            let at = laid.offset(x: x, y: y)
+            // (0, 0.5, 1), blue first.
+            expect(texels[at] == 255 && texels[at + 1] >= 127 && texels[at + 1] <= 128 && texels[at + 2] == 0, "(\(x), \(y))")
+        }
+
+        device.destroy(readback)
+        chain.dispose()
+    }
+}
+
+fn presenting() -> MetalDeviceOptions {
+    var options = MetalDeviceOptions()
+    options.surface = SurfaceHandle.windowless
+    return options
+}
+
+fn draw(_ device: MetalDevice, _ chain: any SwapChain, _ view: TextureViewHandle) {
+    device.beginFrame()
+    let list = device.beginCommandList(.Graphics, name: "present")
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: chain.currentTexture, before: .Undefined, after: .ColourTarget)]))
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(0, 0.5, 1, 1))], name: "present clear"))
+    list.endRenderPass()
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: chain.currentTexture, before: .ColourTarget, after: .Present)]))
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.endFrame()
+}
+
+@test
+fn theImagesAreAcquiredPresentedAndHandedRound() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(320, 240)))
+        expect(chain is MetalSwapChain)
+        expect(chain.imageCount >= 2, "a presenting chain has two images at least; this has \(chain.imageCount)")
+        var seen: TextureHandle[>..] = []
+        for _ in 0..<6 {
+            let (status, view) = chain.acquireNextImage()
+            expect(status == .Ready && view.isValid && chain.currentTexture.isValid)
+            if !seen.contains(chain.currentTexture) {
+                seen.append(chain.currentTexture)
+            }
+
+            draw(device, chain, view)
+            expect(chain.present() == .Ready)
+            device.waitIdle()
+        }
+
+        expect(seen.count >= 1 && seen.count <= chain.imageCount)
+        chain.dispose()
+    }
+}
+
+@test
+fn presentingOverAndOverIsCleanUnderValidation() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(160, 120)))
+        for _ in 0..<8 {
+            let (status, view) = chain.acquireNextImage()
+            expect(status == .Ready)
+            draw(device, chain, view)
+            expect(chain.present() == .Ready)
+        }
+
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+@test
+fn aResizeMakesTheChainAgainAndItKeepsPresenting() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(128, 128)))
+        let (_, first) = chain.acquireNextImage()
+        draw(device, chain, first)
+        expect(chain.present() == .Ready)
+        chain.resize(Int2(256, 192))
+        expect(chain.size == Int2(256, 192))
+        let (status, second) = chain.acquireNextImage()
+        expect(status == .Ready && second.isValid)
+        draw(device, chain, second)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+@test
+fn aResizeToNothingMakesNoChainUntilThereIsASizeAgain() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64))) as! MetalSwapChain
+        chain.resize(Int2(0, 0))
+        expect(chain.isMinimised && chain.imageCount == 0)
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .OutOfDate && !view.isValid)
+        chain.resize(Int2(0, 0))
+        expect(chain.acquireNextImage().status == .OutOfDate)
+        chain.resize(Int2(96, 64))
+        expect(!chain.isMinimised && chain.size == Int2(96, 64))
+        let (ready, image) = chain.acquireNextImage()
+        expect(ready == .Ready && image.isValid)
+        draw(device, chain, image)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+@test
+fn aChainMadeAtNoSizeWaitsForOne() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(0, 0)))
+        expect(chain.acquireNextImage().status == .OutOfDate)
+        chain.resize(Int2(32, 32))
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .Ready)
+        draw(device, chain, view)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+    }
+}
+
+// A frame with a graphics submission and nothing acquired or presented.
+fn work(_ device: MetalDevice, _ buffer: BufferHandle, _ kind: QueueKind = .Graphics) {
+    device.beginFrame()
+    let list = device.beginCommandList(kind, name: "\(kind) work")
+    list.copyBuffer(buffer, sourceOffset: 0, to: buffer, destinationOffset: 128, size: 128)
+    list.finish()
+    submitter(device, kind).submit([list])
+    device.endFrame()
+}
+
+fn submitter(_ device: MetalDevice, _ kind: QueueKind) -> any CommandSubmitter {
+    return match kind {
+        case .Compute  => device.computeQueue
+        case .Transfer => device.transferQueue
+        case _         => device.graphicsQueue
+    }
+}
+
+@test
+fn submittingAfterAnAcquireWithNoPresentIsCleanUnderValidation() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "work"))
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .Ready)
+        draw(device, chain, view)
+        // No present for a while: every submission signals for the present
+        // to come, and the next waits for what the last signalled, so no
+        // semaphore is signalled twice with nothing waiting between.
+        for _ in 0..<(device.framesInFlight * 3) {
+            work(device, buffer)
+        }
+
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        chain.dispose()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn submittingAfterAPresentIsCleanUnderValidation() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "work"))
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        for _ in 0..<2 {
+            let (_, view) = chain.acquireNextImage()
+            draw(device, chain, view)
+            expect(chain.present() == .Ready)
+            // No present is expected now, so nothing signals for one.
+            for _ in 0..<(device.framesInFlight * 3) {
+                work(device, buffer)
+            }
+        }
+
+        device.waitIdle()
+        chain.dispose()
+        device.destroy(buffer)
+    }
+}
+
+@test(arguments: [QueueKind.Transfer, QueueKind.Compute])
+fn anotherQueuesSubmissionRightAfterAnAcquireStaysOutOfThePresent(_ kind: QueueKind) throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 256, usage: [.CopySource, .CopyDestination], name: "work", sharing: .Concurrent))
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        for _ in 0..<3 {
+            let (status, view) = chain.acquireNextImage()
+            expect(status == .Ready)
+            // On its own family, this queue has no colour-attachment stage
+            // to wait for the acquire at, and is no part of the present.
+            work(device, buffer, kind)
+            draw(device, chain, view)
+            expect(chain.present() == .Ready)
+        }
+
+        device.waitIdle()
+        chain.dispose()
+        device.destroy(buffer)
+    }
+}
+
+@test
+fn aChainLeftUndisposedGoesWithItsDevice() throws {
+    let device = try MetalTestDevice.make(presenting())
+    let chain = try device.createSwapChain(SwapChainDescription(surface: SurfaceHandle(kind: .Headless, display: 0, handle: 1), size: Int2(64, 64)))
+    let (_, view) = chain.acquireNextImage()
+    draw(device, chain, view)
+    expect(chain.present() == .Ready)
+    device.dispose()
+    // Disposed by the device, before it: nothing of the chain's is left to
+    // destroy, on a device that is gone.
+    chain.dispose()
+    expect(chain.acquireNextImage().status == .DeviceLost)
+    expect(device.diagnostics.isClean, device.diagnostics.report)
+}
+
+@test
+fn presentingWithoutAcquiringTraps() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        expect(chain.currentTexture == TextureHandle.null)
+        _ = expectPanic("no image acquired") {
+            _ = chain.present()
+        }
+
+        chain.dispose()
+    }
+}
+
+@test
+fn presentingTwiceOffOneAcquireTraps() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        let (_, view) = chain.acquireNextImage()
+        draw(device, chain, view)
+        expect(chain.present() == .Ready)
+        device.waitIdle()
+        _ = expectPanic("no image acquired") {
+            _ = chain.present()
+        }
+
+        chain.dispose()
+    }
+}
+
+@test
+fn aDisposedChainSaysTheDeviceIsLost() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        let (status, _) = chain.acquireNextImage()
+        expect(status == .Ready)
+        chain.dispose()
+        let (lost, view) = chain.acquireNextImage()
+        expect(lost == .DeviceLost && !view.isValid)
+        expect(chain.present() == .DeviceLost)
+        chain.dispose()
+    }
+}
+
+@test
+fn whatIsNoLayerIsRefused() throws {
+    try MetalTestDevice.run { device in
+        for (surface, saying) in [
+            (SurfaceHandle(kind: .Win32, display: 1, handle: 1), "is over a CAMetalLayer, and the surface given is Win32"),
+            (SurfaceHandle(kind: .Metal, display: 0, handle: 0), "of no handle"),
+            // An object, and no layer.
+            (SurfaceHandle(kind: .Metal, display: 0, handle: device.nativeHandles.graphicsQueue), "is no CAMetalLayer"),
+        ] {
+            var reason = ""
+            do {
+                _ = try device.createSwapChain(SwapChainDescription(surface: surface, size: Int2(64, 64)))
+            } catch {
+                reason = error.message
+            }
+
+            expect(reason.contains(saying), reason)
+        }
+    }
+}
+
+@test
+fn aLayerWithNoImageToGiveIsOutOfDate() throws {
+    var options = presenting()
+    options.refusedCall = "nextDrawable"
+    try MetalTestDevice.run(options) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        let (status, view) = chain.acquireNextImage()
+        expect(status == .OutOfDate && !view.isValid)
+        chain.dispose()
+    }
+}
+
+@test
+fn acquiringTwiceIsTheSameImage() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+        let (_, first) = chain.acquireNextImage()
+        let (status, second) = chain.acquireNextImage()
+        expect(status == .Ready && first == second)
+        // Resized with the image never presented.
+        chain.resize(Int2(32, 32))
+        expect(chain.acquireNextImage().status == .Ready)
+        chain.dispose()
+        expect(device.liveResourceCount == 0)
+    }
+}
+
+// A layer of the test's own, with the handle a window would give.
+fn windowlessLayer() throws -> TestLayer {
+    let made = TestLayer.make()
+    try MetalRequirement.available(made != none, "QuartzCore would not make a CAMetalLayer")
+    return made!
+}
+
+// A window's view sets its layer's size as the window is resized.
+@test
+fn aLayerSomethingElseResizedIsOutOfDateUntilAResize() throws {
+    try MetalTestDevice.run(presenting()) { device in
+        let layer = try windowlessLayer()
+        defer {
+            layer.release()
+        }
+
+        let chain = try device.createSwapChain(SwapChainDescription(surface: layer.surface, size: Int2(64, 64)))
+        expect(chain.acquireNextImage().status == .Ready)
+        layer.resize(Int2(128, 96))
+        expect(chain.present() == .OutOfDate)
+        expect(chain.acquireNextImage().status == .OutOfDate)
+        chain.resize(Int2(128, 96))
+        expect(chain.acquireNextImage().status == .Ready && chain.size == Int2(128, 96))
+        chain.dispose()
+    }
+}
+
+@test
+fn aLostDeviceLosesItsSwapchain() throws {
+    var options = presenting()
+    options.refusedCall = "commit"
+    let device = try MetalTestDevice.make(options)
+    let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(64, 64)))
+    let (_, view) = chain.acquireNextImage()
+    draw(device, chain, view)
+    // Whenever it is found out: at the latest as the device is let go.
+    device.dispose()
+    expect(device.lossReason != none)
+    expect(chain.present() == .DeviceLost && chain.acquireNextImage().status == .DeviceLost)
+}
