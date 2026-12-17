@@ -1,0 +1,251 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// A title bar the application draws in, on an `NSWindow` SDL made: the
+/// content up to the window's top edge (a full size content view), under a
+/// title bar with no background and no title, which leaves its buttons.
+///
+/// **A press there is the application's.** AppKit takes a press under the
+/// title bar for a drag of the window, and SDL never hears it, unless the
+/// window is not movable; so it is made so, and what is to drag it
+/// (`dragArea`) is asked from SDL's hit test, inside the press's own
+/// `mouseDown:`. Such a press starts the system's drag and is said to SDL to
+/// be a drag area's, so SDL has no button held: the system keeps the release.
+///
+/// SDL sets the window's style without this in it as it leaves full screen
+/// and when the window is made resizable or not: `refresh` puts it back.
+///
+/// Objective-C stays inside this package: only its tests reach this
+/// (MacOSTitleBarTests).
+package final class MacOSTitleBar {
+    let macOS: MacOSFrameworks
+    let window: NSWindow
+    var isFullScreen: Bool = false
+
+    // Whether a press has started a drag, or a double click's action, that
+    // SDL is still to be told is over; and whether it is being told, which
+    // asks `takes` with the press still AppKit's current event.
+    var isDragging: Bool = false
+    var isSettling: Bool = false
+
+    /// `Window.dragArea`.
+    var dragArea: ((Vector2) -> Bool)? = none
+
+    // NSWindowStyleMaskMiniaturizable, Resizable, FullScreen and
+    // FullSizeContentView.
+    static let miniaturizable: Int = 1 << 2
+    static let resizable: Int = 1 << 3
+    static let fullScreen: Int = 1 << 14
+    static let fullSizeContent: Int = 1 << 15
+
+    // NSEventTypeLeftMouseDown.
+    static let mouseDown: Int = 1
+
+    /// The window's title bar, made the application's.
+    static fn install(on window: RawPtr<Opaque>, tall: Bool) -> MacOSTitleBar? {
+        guard let macOS = MacOSFrameworks.shared else {
+            return none
+        }
+
+        return window.isNull ? none : MacOSTitleBar(macOS, NSWindow(raw: window), tall)
+    }
+
+    init(_ macOS: MacOSFrameworks, _ window: NSWindow, _ tall: Bool) {
+        self.macOS = macOS
+        self.window = window
+        macOS.objc.withAutoreleasePool {
+            unsafe {
+                if tall {
+                    // With a toolbar in it, though an empty one, the title bar
+                    // is as high as one and its buttons are in the middle.
+                    let bar = macOS.made("NSToolbar")
+                    window.setToolbar(NSToolbar(raw: bar.raw))
+                    macOS.objc.release(bar)
+                    // NSWindowToolbarStyleUnified.
+                    window.setToolbarStyle(3)
+                }
+
+                // NSWindowTitleHidden.
+                window.setTitleVisibility(1)
+                window.setTitlebarAppearsTransparent(true)
+                window.setMovable(false)
+            }
+        }
+
+        refresh()
+    }
+
+    /// Puts back what SDL took from the window's style, and in full screen
+    /// takes away the toolbar, which would cover the application's.
+    fn refresh() {
+        macOS.objc.withAutoreleasePool {
+            unsafe {
+                let style = Int(window.styleMask())
+                let full = (style & MacOSTitleBar.fullScreen) != 0
+                if full != isFullScreen {
+                    isFullScreen = full
+                    if let bar = window.toolbar() {
+                        bar.setVisible(!full)
+                    }
+                }
+
+                if full || (style & MacOSTitleBar.fullSizeContent) != 0 {
+                    return
+                }
+
+                // SDL's view hands its events to what is next after it, which
+                // AppKit changes with the style.
+                let content = window.contentView()
+                let next = content.map { NSResponder(raw: $0.raw).nextResponder() } ?? none
+                window.setStyleMask((style | MacOSTitleBar.fullSizeContent) as CUnsignedLong)
+                if let view = content {
+                    NSResponder(raw: view.raw).setNextResponder(next)
+                }
+            }
+        }
+    }
+
+    /// `Window.titleBarArea`.
+    var area: TitleBarArea {
+        get {
+            if isFullScreen {
+                return .empty
+            }
+
+            return macOS.objc.withAutoreleasePool {
+                unsafe {
+                    let whole = window.frame().size
+                    let below = window.contentLayoutRect()
+                    let height = whole.height - below.origin.y - below.size.height
+                    if height <= 0 {
+                        return .empty
+                    }
+
+                    // NSWindowCloseButton and NSWindowZoomButton: the ends of
+                    // the three, whichever side they are on.
+                    guard let close = buttonFrame(0), let zoom = buttonFrame(2) else {
+                        return TitleBarArea(height: height as F32)
+                    }
+
+                    let first = close.origin.x < zoom.origin.x ? close : zoom
+                    let last = close.origin.x < zoom.origin.x ? zoom : close
+                    let before = first.origin.x
+                    let after = whole.width - last.origin.x - last.size.width
+                    // As much room after the buttons as there is before them.
+                    if before <= after {
+                        return TitleBarArea(height: height as F32, leading: (last.origin.x + last.size.width + before) as F32)
+                    }
+
+                    return TitleBarArea(height: height as F32, trailing: (whole.width - before + after) as F32)
+                }
+            }
+        }
+    }
+
+    // One of the window's buttons, in the window's coordinates.
+    unsafe fn buttonFrame(_ which: CUnsignedLong) -> CGRect? {
+        unsafe {
+            let raw = window.standardWindowButton(which)
+            if raw.isNull {
+                return none
+            }
+
+            let button = NSView(raw: raw)
+            return button.superview().map { $0.convertRect(button.frame(), toView: none) }
+        }
+    }
+
+    /// SDL's hit test: whether this press is the title bar's, which is then
+    /// done here. SDL asks it of moves as well, and those are not.
+    fn takes() -> Bool {
+        if isFullScreen || isSettling {
+            return false
+        }
+
+        guard let asks = dragArea else {
+            return false
+        }
+
+        return macOS.objc.withAutoreleasePool {
+            unsafe {
+                guard let event = NSApplication.sharedApplication().currentEvent() else {
+                    return false
+                }
+
+                if Int(event.type()) != MacOSTitleBar.mouseDown {
+                    return false
+                }
+
+                // AppKit's y is up from the bottom.
+                let at = event.locationInWindow()
+                if !asks(Vector2(at.x as F32, (window.frame().size.height - at.y) as F32)) {
+                    return false
+                }
+
+                isDragging = true
+                if Int(event.clickCount()) == 2 {
+                    doubleClicked()
+                } else {
+                    window.performWindowDragWithEvent(event)
+                }
+
+                return true
+            }
+        }
+    }
+
+    // What the system's setting says, where the window can.
+    unsafe fn doubleClicked() {
+        unsafe {
+            let style = Int(window.styleMask())
+            let set = NSUserDefaults.standardUserDefaults().stringForKey(NSString(raw: macOS.string("AppleActionOnDoubleClick").raw))
+            let value = set.map { text in
+                unsafe {
+                    return CStr.viewing(RawPtr<CChar>(address: text.UTF8String().address)).string
+                }
+            }
+
+            match MacOSTitleBar.action(of: value) {
+                case .Minimised => {
+                    if (style & MacOSTitleBar.miniaturizable) != 0 {
+                        window.performMiniaturize(.null)
+                    }
+                }
+                case .Maximised => {
+                    if (style & MacOSTitleBar.resizable) != 0 {
+                        window.performZoom(.null)
+                    }
+                }
+                case .Nothing => { }
+            }
+        }
+    }
+
+    /// What a double click on a title bar does, of the system's setting
+    /// (AppleActionOnDoubleClick): zoom where it is not set. "Fill", which
+    /// macOS 15 has besides, is a zoom here: AppKit has no message for it.
+    package static fn action(of setting: String?) -> DoubleClickAction {
+        return match setting ?? "" {
+            case "Minimize" => .Minimised
+            case "None"     => .Nothing
+            case _          => .Maximised
+        }
+    }
+
+    /// What `action` answers.
+    package enum DoubleClickAction {
+        Maximised
+        Minimised
+        Nothing
+    }
+}
+
+// SDL_HitTest, with the title bar's place as its context.
+fn titleBarHitTest(_ _window: RawPtr<SDL_Window>, _ _area: RawPtr<SDL_Point>, _ context: RawPtr<Opaque>) -> SDL_HitTestResult {
+    unsafe {
+        return RawPtr<MacOSTitleBar>(address: context.address).load().takes() ? .SDL_HITTEST_DRAGGABLE : .SDL_HITTEST_NORMAL
+    }
+}

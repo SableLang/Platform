@@ -9,8 +9,9 @@
 #
 # --bind names the messages one by one, so that nothing else of the two
 # frameworks' classes is bound; AppKit.h brings every header of both,
-# and NSProcessInfo.h is named besides for NSProcessInfoThermalState,
-# whose names come only from a header that is named. A message is sent through
+# and NSProcessInfo.h is named besides for NSProcessInfoThermalState, and
+# CFCGTypes.h for CGRect and CGPoint, whose names come only from a header that
+# is named. A message is sent through
 # Sable.Interop's ObjCRuntime, which opens libobjc as the program runs, and
 # MacOSFrameworks opens the frameworks: nothing links with either, and the
 # binding compiles on every system. --internal keeps the declarations the
@@ -43,7 +44,25 @@ messages="$messages,-[NSApplication unhide:],-[NSApplication isHidden],-[NSMenu 
 messages="$messages,-[NSMenu itemAtIndex:],-[NSMenuItem submenu],-[NSMenuItem action],-[NSMenuItem setKeyEquivalent:]"
 messages="$messages,-[NSNumber boolValue]"
 
-"$sable" bindgen --objc "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
+# MacOSMenuBar's: the menus an application gives.
+messages="$messages,-[NSApplication setMainMenu:],-[NSApplication windowsMenu],-[NSApplication setWindowsMenu:]"
+messages="$messages,-[NSApplication helpMenu],-[NSApplication setHelpMenu:],-[NSApplication currentEvent]"
+messages="$messages,-[NSMenu initWithTitle:],-[NSMenu addItem:],-[NSMenu setAutoenablesItems:]"
+messages="$messages,-[NSMenuItem initWithTitle:action:keyEquivalent:],+[NSMenuItem separatorItem],-[NSMenuItem setSubmenu:]"
+messages="$messages,-[NSMenuItem setKeyEquivalentModifierMask:],-[NSMenuItem setTarget:],-[NSMenuItem setTag:],-[NSMenuItem tag]"
+messages="$messages,-[NSMenuItem setEnabled:],-[NSMenuItem setState:],-[NSEvent type],-[NSEvent keyCode]"
+
+# MacOSTitleBar's: a title bar the application draws in.
+messages="$messages,-[NSResponder nextResponder],-[NSResponder setNextResponder:],-[NSView frame],-[NSView superview]"
+messages="$messages,-[NSView convertRect:toView:],-[NSWindow frame],-[NSWindow styleMask],-[NSWindow setStyleMask:]"
+messages="$messages,-[NSWindow contentView],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
+messages="$messages,-[NSWindow setToolbarStyle:],-[NSWindow setTitleVisibility:],-[NSWindow setTitlebarAppearsTransparent:]"
+messages="$messages,-[NSWindow setMovable:],-[NSWindow standardWindowButton:],-[NSWindow performWindowDragWithEvent:]"
+messages="$messages,-[NSWindow performZoom:],-[NSWindow performMiniaturize:],-[NSToolbar setVisible:]"
+messages="$messages,-[NSEvent clickCount],-[NSEvent locationInWindow],-[NSUserDefaults stringForKey:],-[NSString UTF8String]"
+
+"$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
+    "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
     --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb"
 "$sable" fix "$here/MacOSBinding.sb"

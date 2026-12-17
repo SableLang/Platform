@@ -33,7 +33,7 @@ It is not built by CI and has no tests: it is something to run and look at.
 
 | | |
 |---|---|
-| `ui/app.axml` | The shell: menu bar, activity bar, side bar and main area in a split view, status bar, and the hosts the views are mounted in. |
+| `ui/app.axml` | The shell: title bar (macOS), menu bar (the system's on macOS), activity bar, side bar and main area in a split view, status bar, and the hosts the views are mounted in. |
 | `ui/explorer.axml` | The folder open, as a tree, and the open editors. |
 | `ui/editor.axml` | Tabs, breadcrumb, the code editor, the welcome page. |
 | `ui/panel.axml` | Problems, output, the platform's event log, a terminal that is not there. |
@@ -47,6 +47,13 @@ It is not built by CI and has no tests: it is something to run and look at.
 | `src/Settings.sb`, `Documents.sb`, `EventLog.sb`, … | The stores: signals, computed values and the handlers the markup names. |
 
 ## What each part exercises
+
+**The window's frame, on macOS.** The `MenuBar` of `ui/app.axml` is the
+system's menu bar (`UiApplication.showMenuBar`), and the window's title bar is
+drawn by the workbench, with the system's buttons over it
+(`UiApplicationOptions.titleBar`, `UiApplication.showTitleBar`): drag it,
+double-click it, go to full screen and back. Elsewhere the menu bar is drawn
+in the window and the title bar is the system's.
 
 **Markup.** Every view is a document; the shell mounts them into elements
 it names with `ref`. Events are `on:` (`on:click` is a control's click, the
