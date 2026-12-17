@@ -112,7 +112,7 @@ done
 "$sable" fix src/Metal.sb
 "$sable" fmt src/Metal.sb
 # The limits of a CUnsignedLong, by name.
-perl -pi -e 's/(: CUnsignedLong = )18446744073709551615$/$1CUnsignedLong.max/; s/\(rawValue: 9223372036854775807\)/(rawValue: CUnsignedLong.max >> 1)/' src/Metal.sb
+perl -pi -e 's/(: CUnsignedLong = )18446744073709551615$/$1.max/; s/\(rawValue: 9223372036854775807\)/(rawValue: CUnsignedLong.max >> 1)/' src/Metal.sb
 # Each objcSend<n>'s typed objc_msgSend, kept in a constant.
 perl -0777 -pi -e 's/unsafe fn objcSend(\d+)(\([^\n]*\{\n    unsafe \{\n)        let send: ([^\n]*) = objcRuntime\(\)\.(\w+)\(\)\n((?:[^\n}]+\n)+?)    \}\n\}\n/
     my ($n, $head, $type, $sender, $body) = ($1, $2, $3, ucfirst $4, $5);
