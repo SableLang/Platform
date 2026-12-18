@@ -4,48 +4,126 @@ import Sable.Drawing
 import Sable.Math.Geometry
 import Platform.Graphics
 
-// One image of coverage that small shapes share, each drawn once by the
-// software canvas and kept: the glyphs, and the paths that are no box.
+// One image of coverage that small shapes share, each drawn once in
+// software, straight to a byte a pixel (`Mask`), and kept: the glyphs, and
+// the paths that are no box.
 //
-// They are put on shelves, each as tall as the tallest on it. Nothing is
-// taken out: full, it is emptied (`clear`) and what is drawn next fills it
-// again, which costs one frame the drawing of its shapes.
-struct CoverageAtlas {
-    let size: Int
+// They are put on shelves, each as tall as the shapes on it, or a little
+// taller. Full, a shelf no shape of this frame is on is emptied, the one used
+// least recently, or a run of them where one is not tall enough; only where
+// every shelf is used by the frame is there no room. A frame begins with
+// `begin`, and what it finds (`find`) and adds is used in it.
+//
+// What the texture is to have is kept here too, a byte a pixel, and `pack`
+// gives the texture one copy of each shelf's rectangle that shapes were
+// drawn in since the last.
+package struct CoverageAtlas {
+    package let size: Int
     var kept: [CoverageMask.Key: CoverageMask] = [:]
 
+    // The atlas as the texture has it, or is to.
+    package var pixels: U8[>..]
+    var shelves: Shelf[>..] = []
+
+    // Where the space no shelf has yet begins.
+    var bottom: Int = 0
+    var frame: Int = 0
+
+    // How many shapes kept cover nothing: they are on no shelf, and are let
+    // go of all at once where they grow many.
+    var empties: Int = 0
+
+    /// How many shapes were drawn into it.
+    package private(set) var drawn: Int = 0
+
+    /// How many times it was emptied whole.
+    package private(set) var cleared: Int = 0
+
     // What the texture has not been given yet: the bytes as a copy to a
-    // texture wants them, and where each goes.
-    var waiting: U8[>..] = []
-    var copies: (mask: CoverageMask, offset: Int)[>..] = []
+    // texture wants them, and where each rectangle goes.
+    package var waiting: U8[>..] = []
+    package var copies: (mask: CoverageMask, offset: Int)[>..] = []
 
-    var shelf: Int = 0
-    var tall: Int = 0
-    var across: Int = 0
+    // A row of the atlas, and what is on it.
+    struct Shelf {
+        var y: Int
+        var height: Int
+        var across: Int = 0
 
-    init(size: Int) {
-        self.size = size
+        // The frame it was last used in.
+        var used: Int = 0
+        var keys: CoverageMask.Key[>..] = []
+
+        // What was drawn on it and not packed: from, to and how far down.
+        var from: Int = 0
+        var to: Int = 0
+        var down: Int = 0
     }
 
-    mutating fn clear() {
+    // How many shapes that cover nothing are kept at most.
+    static let emptiesKept: Int = 4096
+
+    package init(size: Int) {
+        self.size = size
+        pixels = U8[>..](repeating: 0, count: size * size)
+    }
+
+    /// A frame begins: what it finds and adds stays until the next.
+    package mutating fn begin() {
+        frame += 1
+    }
+
+    /// Empties it whole.
+    package mutating fn clear() {
         kept.removeAll(keepingCapacity: true)
         waiting.removeAll(keepingCapacity: true)
         copies.removeAll(keepingCapacity: true)
-        shelf = 0
-        tall = 0
-        across = 0
+        shelves.removeAll(keepingCapacity: true)
+        bottom = 0
+        empties = 0
+        cleared += 1
     }
 
     // The bytes given to the texture.
-    mutating fn sent() {
+    package mutating fn sent() {
         waiting.removeAll(keepingCapacity: true)
         copies.removeAll(keepingCapacity: true)
     }
 
-    // Keeps a path's coverage under the key: the path in the pixels round
-    // the one it is placed at, through the transform, or its stroke; none
-    // where there is no room.
-    mutating fn add(_ key: CoverageMask.Key, _ path: Path2D, _ transform: Matrix3x2, _ rule: FillRule, _ stroke: Stroke? = none) -> CoverageMask? {
+    /// The shape kept under the key, used in this frame; none where it is
+    /// not kept.
+    package mutating fn find(_ key: CoverageMask.Key) -> CoverageMask? {
+        guard let mask = kept[key] else {
+            return none
+        }
+
+        if mask.shelf >= 0 {
+            shelves[mask.shelf].used = frame
+        }
+
+        return mask
+    }
+
+    /// Lets go of the glyphs of the fonts from this index on.
+    package mutating fn forget(fontsFrom first: Int) {
+        var gone: CoverageMask.Key[>..] = []
+        for (key, _) in kept {
+            if key.part < 100 && Int(key.shape >> 32) >= first {
+                gone.append(key)
+            }
+        }
+
+        for key in gone {
+            if let mask = kept.remove(key), mask.width == 0 {
+                empties -= 1
+            }
+        }
+    }
+
+    /// Keeps a path's coverage under the key: the path in the pixels round
+    /// the one it is placed at, through the transform, or its stroke; none
+    /// where there is no room.
+    package mutating fn add(_ key: CoverageMask.Key, _ path: Path2D, _ transform: Matrix3x2, _ rule: FillRule, _ stroke: Stroke? = none) -> CoverageMask? {
         var bounds = path.isEmpty ? .zero : path.bounds
         if let line = stroke {
             let reach = CoverageAtlas.reach(line)
@@ -54,6 +132,11 @@ struct CoverageAtlas {
 
         let box = transform.transform(bounds).enclosingRect
         if box.isEmpty {
+            if empties >= CoverageAtlas.emptiesKept {
+                forgetEmpties()
+            }
+
+            empties += 1
             kept[key] = CoverageMask()
             return CoverageMask()
         }
@@ -62,53 +145,284 @@ struct CoverageAtlas {
             return none
         }
 
-        var canvas = Canvas(width: box.width, height: box.height)
-        canvas.transform = transform * Matrix3x2(translation: Vector2(-F32(box.x), -F32(box.y)))
-        if let line = stroke {
-            canvas.stroke(path, line, with: .Solid(.white))
-        } else {
-            canvas.fill(path, with: .Solid(.white), rule: rule)
-        }
-
-        let mask = CoverageMask(x: place.x, y: place.y, width: box.width, height: box.height, left: box.x, top: box.y)
-        let drawn = canvas.premultipliedImage
-        let pitch = PixelFormat.R8UNorm.copyLayout(width: box.width, height: box.height).rowPitch
-        let offset = waiting.count
-        waiting.append(contentsOf: U8[>..](repeating: 0, count: pitch * box.height))
+        let placing = transform * Matrix3x2(translation: Vector2(-F32(box.x), -F32(box.y)))
+        let coverage = CoverageAtlas.coverage(path, placing, rule, stroke, box.width, box.height)
         for y in 0..<box.height {
-            let to = offset + y * pitch
-            let from = y * drawn.stride
+            let to = (place.y + y) * size + place.x
+            let from = y * box.width
             for x in 0..<box.width {
-                waiting[to + x] = drawn.pixels[from + x].a
+                pixels[to + x] = coverage.values[from + x]
             }
         }
 
-        copies.append((mask: mask, offset: offset))
+        var shelf = shelves[place.shelf]
+        if shelf.to == shelf.from {
+            shelf.from = place.x
+            shelf.to = place.x + box.width
+            shelf.down = box.height
+        } else {
+            shelf.from = shelf.from.min(other: place.x)
+            shelf.to = shelf.to.max(other: place.x + box.width)
+            shelf.down = shelf.down.max(other: box.height)
+        }
+
+        shelf.keys.append(key)
+        shelf.used = frame
+        shelves[place.shelf] = shelf
+        let mask = CoverageMask(x: place.x, y: place.y, width: box.width, height: box.height, left: box.x, top: box.y, shelf: place.shelf)
         kept[key] = mask
+        drawn += 1
         return mask
+    }
+
+    // The coverage of a fill, or of a stroke as the software canvas draws
+    // one: a stroke narrower than a pixel a pixel wide, as faint as it is
+    // narrow.
+    static fn coverage(_ path: Path2D, _ placing: Matrix3x2, _ rule: FillRule, _ stroke: Stroke?, _ width: Int, _ height: Int) -> Mask {
+        guard let line = stroke else {
+            return Mask(filling: path, width: width, height: height, rule: rule, transform: placing)
+        }
+
+        let scale = DrawScale.of(placing)
+        if !(line.width > 0) || path.isEmpty || !(scale > 0) {
+            return Mask(width: width, height: height)
+        }
+
+        var wide = line
+        var opacity = 255
+        if line.width * scale < 1 {
+            wide.width = 1 / scale
+            opacity = Int((line.width * scale * 255).rounded())
+        }
+
+        var drawn = Mask(filling: path.stroked(wide, tolerance: 0.02 / CoverageAtlas.stretch(placing)), width: width, height: height, transform: placing)
+        if opacity < 255 {
+            for index in 0..<drawn.values.count {
+                drawn.values[index] = U8((Int(drawn.values[index]) * opacity + 127) / 255)
+            }
+        }
+
+        return drawn
+    }
+
+    // The most the transform stretches any length.
+    static fn stretch(_ t: Matrix3x2) -> F32 {
+        let sum = t.m11 * t.m11 + t.m12 * t.m12 + t.m21 * t.m21 + t.m22 * t.m22
+        let det = t.m11 * t.m22 - t.m12 * t.m21
+        let disc = sum * sum - 4 * det * det
+        let s = ((sum + (disc > 0 ? disc.squareRoot() : 0)) / 2).squareRoot()
+        return s > 0 ? s : 1
     }
 
     // How far a stroke goes past its path.
     static fn reach(_ stroke: Stroke) -> F32 => stroke.width / 2 * (stroke.join == .Miter && stroke.miterLimit > 1.5 ? stroke.miterLimit : 1.5)
 
-    mutating fn room(_ width: Int, _ height: Int) -> (x: Int, y: Int)? {
-        if width > size {
+    mutating fn forgetEmpties() {
+        var gone: CoverageMask.Key[>..] = []
+        for (key, mask) in kept {
+            if mask.width == 0 {
+                gone.append(key)
+            }
+        }
+
+        for key in gone {
+            kept.remove(key)
+        }
+
+        empties = 0
+    }
+
+    /// The copies of what was drawn since the last, a rectangle a shelf,
+    /// put in `waiting` and `copies`.
+    package mutating fn pack() {
+        for index in 0..<shelves.count {
+            let shelf = shelves[index]
+            if shelf.to == shelf.from || shelf.height == 0 {
+                continue
+            }
+
+            let width = shelf.to - shelf.from
+            let pitch = PixelFormat.R8UNorm.copyLayout(width: width, height: shelf.down).rowPitch
+            let offset = waiting.count
+            waiting.append(contentsOf: U8[>..](repeating: 0, count: pitch * shelf.down))
+            for y in 0..<shelf.down {
+                let to = offset + y * pitch
+                let from = (shelf.y + y) * size + shelf.from
+                for x in 0..<width {
+                    waiting[to + x] = pixels[from + x]
+                }
+            }
+
+            copies.append((mask: CoverageMask(x: shelf.from, y: shelf.y, width: width, height: shelf.down), offset: offset))
+            shelves[index].from = 0
+            shelves[index].to = 0
+            shelves[index].down = 0
+        }
+    }
+
+    // ---- Room ------------------------------------------------------------------------
+
+    // How tall a shelf is made for a shape: to four pixels, so that shapes
+    // near in height share one.
+    fn tall(_ height: Int) -> Int => ((height + 3) / 4 * 4).min(other: size)
+
+    // Where a shape of the size goes, and on which shelf; none where every
+    // shelf with room for it is used in this frame.
+    mutating fn room(_ width: Int, _ height: Int) -> (x: Int, y: Int, shelf: Int)? {
+        if width > size || height > size {
             return none
         }
 
-        if across + width > size {
-            shelf += tall
-            tall = 0
-            across = 0
+        let tall = tall(height)
+        // The lowest shelf with room, not more than twice as tall.
+        var best = -1
+        for index in 0..<shelves.count {
+            let shelf = shelves[index]
+            if shelf.height >= height && shelf.height < 2 * tall && shelf.across + width <= size {
+                if best < 0 || shelf.height < shelves[best].height {
+                    best = index
+                }
+            }
         }
 
-        if shelf + height > size {
+        if best >= 0 {
+            return put(best, width)
+        }
+
+        if bottom + tall <= size {
+            shelves.append(Shelf(y: bottom, height: tall))
+            bottom += tall
+            return put(shelves.count - 1, width)
+        }
+
+        // The one used least recently, tall enough.
+        for index in 0..<shelves.count {
+            let shelf = shelves[index]
+            if shelf.used < frame && shelf.height >= height {
+                if best < 0 || shelf.used < shelves[best].used {
+                    best = index
+                }
+            }
+        }
+
+        if best >= 0 {
+            empty(best)
+            split(best, tall)
+            return put(best, width)
+        }
+
+        guard let run = merged(tall) else {
             return none
         }
 
-        let place = (x: across, y: shelf)
-        across += width
-        tall = tall > height ? tall : height
+        split(run, tall)
+        return put(run, width)
+    }
+
+    mutating fn put(_ index: Int, _ width: Int) -> (x: Int, y: Int, shelf: Int) {
+        let place = (x: shelves[index].across, y: shelves[index].y, shelf: index)
+        shelves[index].across += width
         return place
+    }
+
+    // Lets go of what is on the shelf.
+    mutating fn empty(_ index: Int) {
+        for key in shelves[index].keys {
+            if let mask = kept[key], mask.shelf == index {
+                kept.remove(key)
+            }
+        }
+
+        shelves[index].keys.removeAll(keepingCapacity: true)
+        shelves[index].across = 0
+        shelves[index].from = 0
+        shelves[index].to = 0
+        shelves[index].down = 0
+    }
+
+    // A shelf twice as tall as it needs to be is cut in two, the rest a
+    // shelf of its own.
+    mutating fn split(_ index: Int, _ tall: Int) {
+        let rest = shelves[index].height - tall
+        if rest < tall {
+            return
+        }
+
+        shelves[index].height = tall
+        let below = Shelf(y: shelves[index].y + tall, height: rest, used: shelves[index].used)
+        for at in 0..<shelves.count {
+            if shelves[at].height == 0 {
+                shelves[at] = below
+                return
+            }
+        }
+
+        shelves.append(below)
+    }
+
+    // Shelves next to one another, and the space below the last, none of
+    // them used in this frame, emptied and made one at least as tall as
+    // this: the run used least recently. Those after the first are left
+    // with no height, for `split` to use again.
+    mutating fn merged(_ tall: Int) -> Int? {
+        var sorted: (Int, Int)[>..] = []
+        for index in 0..<shelves.count {
+            if shelves[index].height > 0 {
+                sorted.append((shelves[index].y, index))
+            }
+        }
+
+        sorted.sort { $0.0 < $1.0 }
+        let order = sorted.map { $0.1 }
+        var best: (first: Int, count: Int, used: Int)? = none
+        for start in 0..<order.count {
+            var height = 0
+            var used = 0
+            var count = 0
+            var at = start
+            while at < order.count && height < tall {
+                let shelf = shelves[order[at]]
+                if shelf.used >= frame || at > start && shelves[order[at - 1]].y + shelves[order[at - 1]].height != shelf.y {
+                    break
+                }
+
+                height += shelf.height
+                used = used.max(other: shelf.used)
+                count += 1
+                at += 1
+            }
+
+            let last = shelves[order[start + count.max(other: 1) - 1]]
+            if count > 0 && at == order.count && last.y + last.height == bottom {
+                height += size - bottom
+            }
+
+            if count > 0 && height >= tall && (best == none || used < best!.used) {
+                best = (first: start, count: count, used: used)
+            }
+        }
+
+        guard let run = best else {
+            return none
+        }
+
+        let first = order[run.first]
+        var height = 0
+        for at in run.first..<(run.first + run.count) {
+            let index = order[at]
+            empty(index)
+            height += shelves[index].height
+            if index != first {
+                shelves[index].height = 0
+            }
+        }
+
+        if shelves[first].y + height == bottom {
+            height += size - bottom
+            bottom = size
+        }
+
+        shelves[first].height = height
+        return first
     }
 }
