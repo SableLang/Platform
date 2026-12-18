@@ -77,9 +77,17 @@ import Sable.Time
 /// showing the last picture. While something moves with the time
 /// (`Document.wantsFrames`), the time it is told each frame is a change, so
 /// a running transition is drawn and presented every frame, and a document
-/// at rest not at all. A frame that waits out `frameInterval` is what keeps
-/// a still window from drawing as fast as the processor allows, since
-/// software presentation has no display's refresh to wait on.
+/// at rest not at all.
+///
+/// **It keeps the display's pace, and rests when nothing moves.** While the
+/// document wants frames, the next begins at the display's next refresh:
+/// where the GPU presented, its present has waited for it already, and
+/// otherwise the loop waits out the display's refresh interval, or the
+/// options' `frameInterval` where the application set a limit. A document
+/// that wants none has nothing to draw until something happens, and the
+/// loop waits for the platform's next event (`Platform.waitForEvents`)
+/// instead of turning: a frame hook that needs the next frame regardless
+/// asks the document for it (`Document.requestFrames(for:)`).
 ///
 /// **What it puts in the document before the content:** the control theme
 /// (unless told not to), a user-agent sheet making the root a column that
@@ -112,6 +120,12 @@ public final class UiApplication {
     var picture: GpuPicture? = none
     var fittedSize: Int2 = .zero
     var drawnFonts: Int = -1
+
+    // Whether the GPU presented to a window this frame, and the interval
+    // between the refreshes of the display the window is on, read again
+    // when the window or the displays move.
+    var presented: Bool = false
+    var refresh: Duration? = none
 
     /// The platform the application runs on.
     public let platform: any Platform
@@ -278,6 +292,7 @@ public final class UiApplication {
 
         do {
             try drawing.draw(list, size, scale: scale, ground: options.ground, into: shown)
+            presented = presented || !options.isOffscreen
             return true
         } catch {
             Console.writeErrorLine("the GPU stopped drawing the interface, and software goes on: \(error.message)")
@@ -414,7 +429,7 @@ public final class UiApplication {
         }
 
         var previous = Duration.zero
-        var pacer = FramePacer(options.frameInterval, from: clock() - origin)
+        var pacer = FramePacer(interval, from: clock() - origin)
         while running && (options.frames == 0 || frameCount < options.frames) {
             let now = clock() - origin
             let delta = frameCount == 0 ? .zero : now - previous
@@ -430,10 +445,11 @@ public final class UiApplication {
 
             step(at: now)
             frameCount += 1
-            let rest = pacer.wait(at: clock() - origin)
-            if !rest.isZero {
-                Thread.sleep(rest)
+            if !running || (options.frames != 0 && frameCount >= options.frames) {
+                break
             }
+
+            wait(&pacer, from: origin)
         }
 
         // Text input is the process's, not the window's: left on, a second
@@ -460,6 +476,49 @@ public final class UiApplication {
         }
 
         return 0
+    }
+
+    // Waits for the next frame: for the platform's next event first where
+    // the document wants no frames, then for the pacer, unless a present
+    // that waited for the display has paced the frame already. A platform
+    // that cannot wait comes back at once, and the pacer keeps its loop from
+    // turning as fast as the processor allows.
+    fn wait(_ pacer: inout FramePacer, from origin: Instant) {
+        if !document.wantsFrames {
+            platform.waitForEvents(timeout: none)
+        }
+
+        if pacer.interval != interval {
+            pacer = FramePacer(interval, from: options.clock() - origin)
+        }
+
+        let rest = pacer.wait(at: options.clock() - origin)
+        if presented && options.frameInterval == none {
+            return
+        }
+
+        if !rest.isZero {
+            Thread.sleep(rest)
+        }
+    }
+
+    // A frame's time on a display that says no refresh rate: 60 Hz's.
+    static let defaultInterval: Duration = .nanoseconds(16_666_667)
+
+    /// How far apart frames begin while the document wants them: the
+    /// options' `frameInterval`, or the display's refresh interval.
+    package var interval: Duration {
+        get {
+            if let limit = options.frameInterval {
+                return limit
+            }
+
+            if refresh == none {
+                refresh = platform.displays.display(for: window)?.currentMode.refreshInterval ?? UiApplication.defaultInterval
+            }
+
+            return refresh!
+        }
     }
 
     /// Hands each of the platform's events to whatever it is about.
@@ -494,6 +553,15 @@ public final class UiApplication {
 
                 case .WindowResized, .WindowDpiChanged, .WindowMoved => {
                     host.handle(event)
+                    // Maybe on another display, at another refresh rate.
+                    if event.windowId == window.id && event.kind != .WindowResized {
+                        refresh = none
+                    }
+                }
+
+                case .DisplaysChanged => {
+                    refresh = none
+                    host.dispatch(event)
                 }
 
                 case .SystemColorSchemeChanged => {
@@ -534,6 +602,13 @@ public final class UiApplication {
         // strip of ground down one side.
         menuBar?.update()
         titleBar?.update()
+        presented = false
+        // Every window drawn this frame on the GPU in one frame of the device.
+        gpu?.beginFrame()
+        defer {
+            gpu?.endFrame()
+        }
+
         let size = window.framebufferSize
         if size != fittedSize {
             host.fit()

@@ -16,7 +16,14 @@ import Anbu.Draw
 /// and any other small path are drawn once in software into an atlas, and
 /// read from it. What is new in the atlas is copied up, each layer is drawn
 /// to a texture of its own, the window's picture last, and that is put on
-/// the window's next image. One pipeline draws every quad.
+/// the window's next image, acquired only then, so that the window's image
+/// is held for no longer than it takes to put the picture on it. One
+/// pipeline draws every quad.
+///
+/// **Windows drawn together share a frame.** Between `beginFrame` and
+/// `endFrame` every window drawn is in one frame of the device, which waits
+/// once for the frame before it; a window drawn outside them is a frame of
+/// its own.
 ///
 /// What the shader has no way to — a gradient, a filter, a mask, a clip to a
 /// path, a large path, anything but a fill turned — is drawn in software,
@@ -75,6 +82,14 @@ public final class GpuBackEnd {
     var layers: GpuTexture[>..] = []
     var frames: GpuFrameBuffers[>..] = []
     var frame: Int = 0
+
+    // The device's frames begun, how many windows the one open has drawn,
+    // and whether the windows drawn are to share one (`beginFrame`) and
+    // whether the device's is begun.
+    var turn: Int = 0
+    var drawnInFrame: Int = 0
+    var sharing: Bool = false
+    var begun: Bool = false
 
     /// How many frames were drawn whole in software.
     public private(set) var softwareFrames: Int = 0
@@ -152,8 +167,42 @@ public final class GpuBackEnd {
         encoder.use(fonts, images)
     }
 
+    /// Begins a frame that every window drawn until `endFrame` shares: the
+    /// device's frame, and its wait for the frame `framesInFlight` before,
+    /// begins with the first window drawn, so one in which none is waits for
+    /// nothing.
+    ///
+    /// ```sable
+    /// import Anbu.Draw
+    /// import Platform.Graphics
+    /// import Sable.Math.Geometry
+    ///
+    /// fn drawBoth(_ back: GpuBackEnd, _ lists: (DrawList, DrawList), into pictures: (GpuPicture, GpuPicture)) throws(GraphicsError) {
+    ///     back.beginFrame()
+    ///     defer {
+    ///         back.endFrame()
+    ///     }
+    ///
+    ///     try back.draw(lists.0, Int2(640, 480), scale: 1, ground: .black, into: pictures.0)
+    ///     try back.draw(lists.1, Int2(320, 240), scale: 1, ground: .black, into: pictures.1)
+    /// }
+    /// ```
+    public fn beginFrame() {
+        sharing = true
+    }
+
+    /// Ends the frame `beginFrame` began; nothing where none is.
+    public fn endFrame() {
+        sharing = false
+        if begun {
+            device.endFrame()
+            begun = false
+        }
+    }
+
     /// Draws a list over the ground into a window's picture of this size in
-    /// pixels, at `scale` of them to a unit, and shows it.
+    /// pixels, at `scale` of them to a unit, and shows it: in the frame
+    /// `beginFrame` began, or in one of its own.
     public fn draw(_ list: DrawList, _ size: Int2, scale: F32, ground: Color, into target: GpuPicture) throws(GraphicsError) {
         try target.fit(size)
         var passes: GpuPass[>..] = []
@@ -165,21 +214,31 @@ public final class GpuBackEnd {
             softwareFrames += 1
         }
 
-        let view = try target.next(size)
-        device.beginFrame()
+        if !begun {
+            device.beginFrame()
+            begun = true
+            turn += 1
+            drawnInFrame = 0
+        }
+
         let commands = device.beginCommandList(.Graphics, name: "ui")
+        var view: TextureViewHandle? = none
         do {
             frame += 1
-            try record(passes, ground, target, view, commands)
+            view = try record(passes, ground, target, size, commands)
         } catch {
             commands.finish()
-            device.endFrame()
+            endFrame()
             throw error
         }
 
         commands.finish()
         device.graphicsQueue.submit([commands])
-        device.endFrame()
+        drawnInFrame += 1
+        if !sharing {
+            endFrame()
+        }
+
         if view != none {
             if target.chain!.present() == .DeviceLost {
                 throw .Invalid("The GPU was lost.")
@@ -187,8 +246,16 @@ public final class GpuBackEnd {
         }
     }
 
-    fn record(_ passes: GpuPass[>..], _ ground: Color, _ target: GpuPicture, _ view: TextureViewHandle?, _ commands: any CommandList) throws(GraphicsError) {
-        let slot = frame % frames.count
+    // Records a window's drawing, and where it has an image now, the
+    // picture put on it; gives that image.
+    fn record(_ passes: GpuPass[>..], _ ground: Color, _ target: GpuPicture, _ size: Int2, _ commands: any CommandList) throws(GraphicsError) -> TextureViewHandle? {
+        // The buffers of this window in this frame: each window drawn in a
+        // frame has its own, as each frame in flight has.
+        let slot = turn % device.framesInFlight.max(other: 1) + device.framesInFlight.max(other: 1) * drawnInFrame
+        while frames.count <= slot {
+            frames.append(GpuFrameBuffers())
+        }
+
         try upload(slot, passes, commands)
         let show = try quads(slot, passes, target, sRGB: target.chain?.format.isSrgb ?? false)
         var picture = target.picture!
@@ -238,11 +305,15 @@ public final class GpuBackEnd {
         }
 
         target.picture = picture
+        // Only now, with the rest recorded: an image is held from its
+        // acquire to its present, and acquiring may wait for one.
+        let view = try target.next(size)
         if let image = view {
             try present(picture, target.chain!, image, show.window, slot, commands)
         }
 
         trim()
+        return view
     }
 
     // ---- Copying up ------------------------------------------------------------------
@@ -330,7 +401,7 @@ public final class GpuBackEnd {
             window += pass.floats.count / GpuQuad.floats
         }
 
-        let all = Vector4(0, 0, F32(target.picture!.width), F32(target.picture!.height))
+        let all = Vector4(0, 0, F32(target.size.x), F32(target.size.y))
         var show = GpuQuad(kind: .Picture, colour: Vector4(repeating: 1))
         show.first = sRGB ? 1 : 0
         var last: F32[>..] = []
@@ -433,6 +504,7 @@ public final class GpuBackEnd {
     /// Frees everything it made. Its windows' pictures are disposed of
     /// before it, and the device after.
     public fn dispose() {
+        endFrame()
         device.waitIdle()
         for (_, picture) in pictures {
             picture.destroy(device)

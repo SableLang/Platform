@@ -61,6 +61,16 @@ public final class VulkanSwapChain: SwapChain {
     var askedFormat: PixelFormat = .Undefined
     var askedMode: PresentMode = .Fifo
 
+    // What a resize retired that a present may still use: the old
+    // swapchains and their present semaphores, handed to the device with
+    // the next present, so that they are freed once a submission after the
+    // old chain's last present is done.
+    var retired: RetiredObject[>..] = []
+
+    // The swapchain kept while the surface has no size, which the next one
+    // is made from: one retired and not yet destroyed is still the surface's.
+    var previous: VkSwapchainKHR = .null
+
     /// Whether the surface had no size at the last resize, so that there is
     /// no swapchain to acquire from until it has one.
     public private(set) var isMinimised: Bool = false
@@ -197,18 +207,30 @@ public final class VulkanSwapChain: SwapChain {
             }
         }
 
+        // With this frame, which follows every present of what was retired.
+        for object in retired {
+            device.retire(object)
+        }
+
+        retired = []
         return VulkanSwapChain.status(of: result)
     }
 
     /// Makes the swapchain again at a size, where the surface has one; a
     /// surface of no size (a minimised window) leaves it unmade, and
     /// `acquireNextImage` says `.OutOfDate` until a resize finds a size.
+    ///
+    /// It waits for nothing: the new swapchain is made from the old
+    /// (`oldSwapchain`). The old images' views are retired with the frame,
+    /// and the old swapchain and its present semaphores with the next
+    /// present, each freed once the device has finished the frames that
+    /// could still use them.
     public fn resize(_ size: Int2) {
         if disposed {
             return
         }
 
-        device.waitIdle()
+        imageAcquired = false
         do {
             try build(size, askedFormat, askedMode, askedCount)
         } catch {
@@ -427,8 +449,14 @@ public final class VulkanSwapChain: SwapChain {
         let extent = VulkanSwapChain.chooseExtent(capabilities, wantedSize)
         let imageCount = VulkanSwapChain.chooseImageCount(capabilities, wantedCount)
         if extent.width == 0 || extent.height == 0 {
-            // A surface of no size: no swapchain until it has one.
-            teardown()
+            // A surface of no size: no swapchain until it has one, and the
+            // one there was kept, to make the next from.
+            if previous.raw.isNull {
+                previous = handle
+                handle = .null
+            }
+
+            retire()
             isMinimised = true
             imageAcquired = false
             return
@@ -443,7 +471,7 @@ public final class VulkanSwapChain: SwapChain {
 
         let info = VkSwapchainCreateInfoKHR(surface: surface, minImageCount: imageCount, imageFormat: chosen.format, imageColorSpace: chosen.colorSpace, imageExtent: extent, imageArrayLayers: 1,
             imageUsage: imageUsage, imageSharingMode: .VK_SHARING_MODE_EXCLUSIVE, preTransform: capabilities.currentTransform, compositeAlpha: [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR],
-            presentMode: mode, clipped: 1, oldSwapchain: handle)
+            presentMode: mode, clipped: 1, oldSwapchain: handle.raw.isNull ? previous : handle)
         let swapchainOut = arena.put(VkSwapchainKHR.null)
         if device.refuses("vkCreateSwapchainKHR") {
             throw VulkanDevice.refusal("vkCreateSwapchainKHR")
@@ -453,7 +481,12 @@ public final class VulkanSwapChain: SwapChain {
             try check(device.api.vkCreateSwapchainKHR(device.handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, swapchainOut), "vkCreateSwapchainKHR")
         }
 
-        teardown()
+        retire()
+        if !previous.raw.isNull {
+            retired.append(.SwapChain(previous))
+            previous = .null
+        }
+
         unsafe {
             handle = swapchainOut.load()
         }
@@ -487,7 +520,35 @@ public final class VulkanSwapChain: SwapChain {
         }
     }
 
-    // Lets go of the images, their views and semaphores, and the swapchain.
+    // Retires the images' views with the frame, and their semaphores and
+    // the swapchain until the next present (`retired`): a present may still
+    // be waiting on a semaphore, and the old swapchain is retired, not
+    // gone, while a new one made from it shows.
+    fn retire() {
+        for view in imageViews {
+            device.destroy(view)
+        }
+
+        for image in images {
+            device.destroy(image)
+        }
+
+        imageViews = []
+        images = []
+        for semaphore in presentable {
+            retired.append(.Semaphore(semaphore))
+        }
+
+        presentable = []
+        if !handle.raw.isNull {
+            retired.append(.SwapChain(handle))
+            handle = .null
+        }
+    }
+
+    // Lets go of the images, their views and semaphores, and the swapchains,
+    // the retired ones too, now: once the device is idle, and before its
+    // surface goes.
     fn teardown() {
         for view in imageViews {
             device.destroy(view)
@@ -509,6 +570,14 @@ public final class VulkanSwapChain: SwapChain {
                 device.api.vkDestroySwapchainKHR(device.handle, handle, RawPtr<VkAllocationCallbacks>.null)
                 handle = .null
             }
+
+            if !previous.raw.isNull {
+                device.api.vkDestroySwapchainKHR(device.handle, previous, RawPtr<VkAllocationCallbacks>.null)
+                previous = .null
+            }
         }
+
+        device.free(retired)
+        retired = []
     }
 }
