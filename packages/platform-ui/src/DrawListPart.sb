@@ -1,11 +1,23 @@
 module Platform.Ui
 
 import Sable.Drawing
+import Sable.Math.Geometry
 import Anbu.Draw
 
 // Some of a drawing's commands as a drawing of their own, the transforms,
-// clips and layers they are inside left out.
+// clips and layers they are inside left out; and what the picture software
+// draws of them is found by.
 struct DrawListPart {
+    // What a part is found by: two hashes of its commands, each place in
+    // them taken from the whole pixel of the window its first place is in.
+    // A part that moves by whole pixels, as one in a scroller does, has the
+    // same key; one that moves by less has another.
+    @derive(Equatable, Hashable)
+    struct Key {
+        var first: Int
+        var second: Int
+    }
+
     static fn of(_ list: DrawList, _ from: Int, _ to: Int) -> DrawList {
         var recorder = DrawRecorder()
         for index in from...to {
@@ -13,6 +25,75 @@ struct DrawListPart {
         }
 
         return recorder.list
+    }
+
+    // The key of the commands from one to another drawn with `placing`, and
+    // the pixel their places are taken from.
+    static fn key(_ list: DrawList, _ from: Int, _ to: Int, _ placing: Matrix3x2) -> (key: Key, x: Int, y: Int) {
+        var hash = PartHash()
+        var placings: Matrix3x2[>..] = [placing]
+        hash.linear(placing)
+        for index in from...to {
+            let at = placings[placings.count - 1]
+            let command = list.command(at: index)
+            hash.add(command.kind)
+            match command {
+                case .FillPath(let path, let paint, let rule) => {
+                    hash.path(list.geometry, path, at)
+                    hash.paint(list.paint(at: paint), at)
+                    hash.add(rule)
+                }
+                case .StrokePath(let path, let paint, let stroke) => {
+                    hash.path(list.geometry, path, at)
+                    hash.paint(list.paint(at: paint), at)
+                    hash.stroke(list.stroke(at: stroke))
+                }
+                case .DrawGlyphs(let run, let font, let size, let paint, _) => {
+                    hash.add(font)
+                    hash.add(size)
+                    hash.paint(list.paint(at: paint), at)
+                    for glyph in run.first..<run.end {
+                        let one = list.glyph(at: glyph)
+                        hash.add(one.id)
+                        hash.place(one.position, at)
+                    }
+                }
+                case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
+                    hash.add(list.image(at: image))
+                    hash.add(source)
+                    hash.rect(destination, at)
+                    hash.add(opacity)
+                    hash.add(filter)
+                }
+                case .DrawShadow(let shadow) => hash.shadow(list.shadow(at: shadow), at)
+                case .PushClip(let path, let rule) => {
+                    hash.path(list.geometry, path, at)
+                    hash.add(rule)
+                }
+                case .PushLayer(let opacity, let blend) => {
+                    hash.add(opacity)
+                    hash.add(blend)
+                }
+                case .PushTransform(let matrix) => {
+                    placings.append(matrix * at)
+                    hash.linear(matrix * at)
+                }
+                case .PopTransform => {
+                    if placings.count > 1 {
+                        placings.removeLast()
+                    }
+                }
+                case .PushMask(let kind)     => hash.add(kind)
+                case .PushFilter(let filter) => hash.filter(list.filter(at: filter))
+                case .DrawBackdrop(let path, let filter) => {
+                    hash.path(list.geometry, path, at)
+                    hash.filter(list.filter(at: filter))
+                }
+                case _ => { }
+            }
+        }
+
+        return (key: Key(first: hash.first.finalize(), second: hash.second.finalize()), x: hash.x ?? 0, y: hash.y ?? 0)
     }
 
     static fn record(_ list: DrawList, _ index: Int, _ recorder: inout DrawRecorder) {
@@ -48,6 +129,216 @@ struct DrawListPart {
             case .PopFilter                          => recorder.popFilter()
             case .DrawBackdrop(let path, let filter) => recorder.drawBackdrop(list.geometry.path(path), filter: list.filter(at: filter))
             case _                                   => { }
+        }
+    }
+}
+
+// Two hashes of the same values, as the atlas's masks are found by. A place
+// is taken through the transform it is drawn with, to a 256th of a pixel,
+// from the whole pixel the first one is in; what a transform does to
+// lengths and turns is taken as it is.
+struct PartHash {
+    var first: Hasher = Hasher(seed: 0xcbf29ce484222325)
+    var second: Hasher = Hasher(seed: 0x9e3779b97f4a7c15)
+
+    // The pixel the first place is in.
+    var x: Int? = none
+    var y: Int? = none
+
+    mutating fn add<T: Hashable>(_ value: T) {
+        first.combine(value)
+        second.combine(value)
+    }
+
+    mutating fn linear(_ matrix: Matrix3x2) {
+        add(matrix.m11)
+        add(matrix.m12)
+        add(matrix.m21)
+        add(matrix.m22)
+    }
+
+    mutating fn place(_ point: PointF, _ placing: Matrix3x2) {
+        let at = placing.transform(point)
+        let across = PartHash.step(at.x)
+        let down = PartHash.step(at.y)
+        if x == none {
+            x = across >> 8
+            y = down >> 8
+        }
+
+        add(across - (x! << 8))
+        add(down - (y! << 8))
+    }
+
+    // A length in 256ths of a pixel; what is too far to say, as nothing.
+    static fn step(_ value: F32) -> Int {
+        let scaled = (value * 256).rounded()
+        return scaled > -1e9 && scaled < 1e9 ? Int(scaled) : 0
+    }
+
+    mutating fn rect(_ rect: RectF, _ placing: Matrix3x2) {
+        place(PointF(x: rect.minX, y: rect.minY), placing)
+        place(PointF(x: rect.maxX, y: rect.maxY), placing)
+    }
+
+    mutating fn path(_ geometry: DrawGeometry, _ path: DrawPath, _ placing: Matrix3x2) {
+        add(path.verbs.count)
+        for index in path.verbs.first..<path.verbs.end {
+            add(geometry.verb(at: index))
+        }
+
+        for index in path.points.first..<path.points.end {
+            place(geometry.point(at: index), placing)
+        }
+    }
+
+    mutating fn stroke(_ stroke: Stroke) {
+        add(stroke.width)
+        add(stroke.cap)
+        add(stroke.join)
+        add(stroke.miterLimit)
+        add(stroke.dash.count)
+        for length in stroke.dash {
+            add(length)
+        }
+
+        add(stroke.dashOffset)
+    }
+
+    mutating fn stops(_ stops: GradientStop[>..]) {
+        add(stops.count)
+        for stop in stops {
+            add(stop.offset)
+            add(stop.color)
+        }
+    }
+
+    mutating fn paint(_ paint: Paint, _ placing: Matrix3x2) {
+        match paint {
+            case .Solid(let colour) => {
+                add(0)
+                add(colour)
+            }
+            case .Linear(let gradient) => {
+                let at = gradient.transform * placing
+                add(1)
+                linear(at)
+                place(gradient.start, at)
+                place(gradient.end, at)
+                stops(gradient.stops)
+                add(gradient.spread)
+                add(gradient.interpolation)
+            }
+            case .Radial(let gradient) => {
+                let at = gradient.transform * placing
+                add(2)
+                linear(at)
+                place(gradient.center, at)
+                place(gradient.focus, at)
+                add(gradient.radius)
+                add(gradient.focalRadius)
+                stops(gradient.stops)
+                add(gradient.spread)
+                add(gradient.interpolation)
+            }
+            case .Conic(let gradient) => {
+                let at = gradient.transform * placing
+                add(3)
+                linear(at)
+                place(gradient.center, at)
+                add(gradient.startAngle)
+                add(gradient.endAngle)
+                stops(gradient.stops)
+                add(gradient.spread)
+                add(gradient.interpolation)
+            }
+            case .Pattern(let pattern) => {
+                let at = pattern.transform * placing
+                add(4)
+                linear(at)
+                place(PointF(x: 0, y: 0), at)
+                add(pattern.filter)
+                add(pattern.spreadX)
+                add(pattern.spreadY)
+                let image = pattern.image
+                add(image.width)
+                add(image.height)
+                for y in 0..<image.height {
+                    for x in 0..<image.width {
+                        add(image[x, y])
+                    }
+                }
+            }
+            // One of a kind not known here yet: by all it says, where it is
+            // as well, so it is found again only where it was.
+            default => add("\(paint)")
+        }
+    }
+
+    mutating fn shadow(_ shadow: BoxShadow, _ placing: Matrix3x2) {
+        rect(shadow.box, placing)
+        for corner in [shadow.radii.topLeft, shadow.radii.topRight, shadow.radii.bottomRight, shadow.radii.bottomLeft] {
+            add(corner)
+        }
+
+        add(shadow.offsetX)
+        add(shadow.offsetY)
+        add(shadow.spread)
+        add(shadow.blur)
+        add(shadow.colour)
+        add(shadow.inset)
+        add(shadow.cutOut)
+    }
+
+    mutating fn filter(_ filter: DrawFilter) {
+        add(filter.functions.count)
+        for function in filter.functions {
+            match function {
+                case .Blur(let sigma) => {
+                    add(0)
+                    add(sigma)
+                }
+                case .Brightness(let amount) => {
+                    add(1)
+                    add(amount)
+                }
+                case .Contrast(let amount) => {
+                    add(2)
+                    add(amount)
+                }
+                case .Grayscale(let amount) => {
+                    add(3)
+                    add(amount)
+                }
+                case .HueRotate(let degrees) => {
+                    add(4)
+                    add(degrees)
+                }
+                case .Invert(let amount) => {
+                    add(5)
+                    add(amount)
+                }
+                case .Opacity(let amount) => {
+                    add(6)
+                    add(amount)
+                }
+                case .Saturate(let amount) => {
+                    add(7)
+                    add(amount)
+                }
+                case .Sepia(let amount) => {
+                    add(8)
+                    add(amount)
+                }
+                case .DropShadow(let x, let y, let sigma, let colour) => {
+                    add(9)
+                    add(x)
+                    add(y)
+                    add(sigma)
+                    add(colour)
+                }
+                default => add("\(function)")
+            }
         }
     }
 }

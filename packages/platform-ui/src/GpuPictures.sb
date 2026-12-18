@@ -6,30 +6,48 @@ import Anbu.Draw
 
 // The images the GPU back end draws as they are: a document's own, and what
 // the software back end drew of the commands the shader has no way to. Each
-// is kept while frames go on drawing it, so a list that did not change is
-// drawn in software once.
+// is kept while frames go on drawing it, so a part that did not change, or
+// only moved by whole pixels, is drawn in software once. What software drew
+// is let go of the first frame that does not draw it: it was replaced.
 struct GpuPictures {
     struct Picture {
-        var pixels: Image<Rgba8>
+        // Its pixels, premultiplied, until they are copied up.
+        var pixels: Image<Rgba8>?
         var used: Int
 
         // A document's image, by its handle.
         var handle: U64? = none
 
-        // Or what was drawn, and where.
-        var list: DrawList? = none
-        var placing: Matrix3x2 = .identity
+        // Or what software drew, and of where.
+        var area: Area? = none
+    }
+
+    // Some of what a part draws: the pixels from `x` and `y` on, from the
+    // one its key's places are taken from, `width` across and `height`
+    // down.
+    @derive(Equatable, Hashable)
+    struct Area {
+        var key: DrawListPart.Key
+        var x: Int
+        var y: Int
+        var width: Int
+        var height: Int
     }
 
     var kept: [Int: Picture] = [:]
     var byHandle: [U64: Int] = [:]
+    var byArea: [Area: Int] = [:]
+
+    // The pixels each part draws, as `Area` has them, and the frame it
+    // was last drawn in.
+    var extents: [DrawListPart.Key: (area: Area, used: Int)] = [:]
     var next: Int = 0
     var frame: Int = 0
 
     // How many were drawn in software, all told.
     var drawn: Int = 0
 
-    // How many frames one no longer drawn is kept for.
+    // How many frames a document's image no longer drawn is kept for.
     static let patience: Int = 120
 
     mutating fn add(_ picture: Picture) -> Int {
@@ -37,6 +55,10 @@ struct GpuPictures {
         kept[next] = picture
         if let handle = picture.handle {
             byHandle[handle] = next
+        }
+
+        if let area = picture.area {
+            byArea[area] = next
         }
 
         return next
@@ -60,38 +82,48 @@ struct GpuPictures {
         return add(Picture(pixels: pixels.premultiplied(), used: frame, handle: handle.id))
     }
 
-    // What the software back end draws of a list on a canvas of this size.
-    mutating fn software(_ list: DrawList, _ placing: Matrix3x2, _ width: Int, _ height: Int, _ back: inout SoftwareBackEnd) -> Int {
-        var found: Int? = none
-        for (id, picture) in kept {
-            if picture.pixels.width == width && picture.pixels.height == height && picture.placing == placing {
-                if let old = picture.list {
-                    if old.count == list.count && old == list {
-                        found = id
-                        break
-                    }
-                }
-            }
+    // All a part draws, whatever clip it is in, as the part recorded on its
+    // own says the first time it is seen, kept by its key: from the pixel
+    // its key's places are taken from, `x` and `y` in the window.
+    mutating fn extent(_ key: DrawListPart.Key, _ list: DrawList, _ from: Int, _ to: Int, _ placing: Matrix3x2, _ x: Int, _ y: Int) -> Area {
+        if let known = extents[key] {
+            extents[key]!.used = frame
+            return known.area
         }
 
-        if let id = found {
-            kept[id]!.used = frame
-            return id
+        let bounds = placing.transform(DrawListPart.of(list, from, to).bounds)
+        var made = Area(key: key, x: 0, y: 0, width: 0, height: 0)
+        if !bounds.isEmpty && bounds.minX > -1e9 && bounds.maxX < 1e9 && bounds.minY > -1e9 && bounds.maxY < 1e9 {
+            let left = Int(bounds.minX.floor())
+            let top = Int(bounds.minY.floor())
+            made = Area(key: key, x: left - x, y: top - y, width: Int(bounds.maxX.ceiling()) - left, height: Int(bounds.maxY.ceiling()) - top)
         }
 
-        var canvas = Canvas(width: width, height: height)
+        extents[key] = (area: made, used: frame)
+        return made
+    }
+
+    // What the software back end draws of a part, `placing` putting its
+    // area's corner at the canvas's.
+    mutating fn software(_ area: Area, _ list: DrawList, _ from: Int, _ to: Int, _ placing: Matrix3x2, _ back: inout SoftwareBackEnd) -> Int {
+        if let found = byArea[area] {
+            kept[found]!.used = frame
+            return found
+        }
+
+        var canvas = Canvas(width: area.width, height: area.height)
         canvas.transform = placing
-        back.replay(list, into: &canvas)
+        back.replay(DrawListPart.of(list, from, to), into: &canvas)
         drawn += 1
-        return add(Picture(pixels: canvas.premultipliedImage, used: frame, list: list, placing: placing))
+        return add(Picture(pixels: canvas.premultipliedImage, used: frame, area: area))
     }
 
     // Lets go of what has not been drawn for a while, and says which.
     mutating fn retire() -> Int[>..] {
         var old: Int[>..] = []
         for (id, picture) in kept {
-            // A whole frame's has nothing to be found by.
-            let patience = picture.list == none && picture.handle == none ? 0 : GpuPictures.patience
+            // What software drew is not drawn again: it was replaced.
+            let patience = picture.handle == none ? 0 : GpuPictures.patience
             if picture.used + patience < frame {
                 old.append(id)
             }
@@ -102,7 +134,20 @@ struct GpuPictures {
                 byHandle.remove(handle)
             }
 
+            if let area = kept[id]!.area {
+                byArea.remove(area)
+            }
+
             kept.remove(id)
+        }
+
+        var gone: DrawListPart.Key[>..] = []
+        for (key, extent) in extents where extent.used < frame {
+            gone.append(key)
+        }
+
+        for key in gone {
+            extents.remove(key)
         }
 
         return old
