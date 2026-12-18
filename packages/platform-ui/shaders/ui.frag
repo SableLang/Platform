@@ -13,10 +13,18 @@
 //      inner.zw; params.y is 1 for bilinear and 0 for the nearest
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
 //      inner.xy; params.y is 1 to give linear colour, for a target that
-//      encodes what it is given
+//      encodes what it is given, and params.z 1 to cover it with the atlas
+//      at the pixel plus inner.zw
 //   4  a shadow: outer is the shape it is cast by, params.y the blur's
 //      sigma, inner the box; params.z is 1 for an inset one and params.w 1
 //      for one left out of the box
+//   5  a step of a Gaussian blur, across for params.z 0 and down for 1:
+//      params.y is its sigma, params.w how far its kernel reaches and
+//      inner.z what its weights add up to; the image is read at the pixel
+//      plus inner.xy, and nothing past outer but its edge pixels again
+//   6  a colour matrix on the image's straight colour at the pixel plus
+//      params.yz, its rows outer, outer_radii, inner and inner_radii and its
+//      offsets colour, each channel clamped
 
 layout(location = 0) in vec2 pixel;
 layout(location = 1) flat in vec4 colour;
@@ -130,6 +138,53 @@ float blurred(vec2 p, vec4 r, vec4 radii, float sigma) {
     return sum;
 }
 
+// The image's texel at a pixel, and nothing outside the image.
+vec4 fetched(vec2 at) {
+    ivec2 size = textureSize(image, 0);
+    ivec2 p = ivec2(floor(at));
+    if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) {
+        return vec4(0.0);
+    }
+
+    return texelFetch(image, p, 0);
+}
+
+// The image at a pixel of the rectangle, its edge pixels taken again past
+// it, as the software back end's blur reads.
+vec4 edged(vec2 p, vec4 r, vec2 offset) {
+    return fetched(clamp(p, r.xy, r.zw - 1.0) + offset);
+}
+
+// One step of the blur: the weights exp(-d²/2σ²), each worked from the one
+// before, over the total.
+vec4 blur(vec2 p, vec4 r, vec2 offset, float sigma, bool down, int reach, float total) {
+    vec2 along = down ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
+    float a = exp(-0.5 / (sigma * sigma));
+    float weight = 1.0;
+    float ratio = a;
+    vec4 sum = edged(p, r, offset);
+    for (int d = 1; d <= reach; d++) {
+        weight *= ratio;
+        ratio *= a * a;
+        sum += weight * (edged(p - along * float(d), r, offset) + edged(p + along * float(d), r, offset));
+    }
+
+    return sum / total;
+}
+
+// A colour matrix on a premultiplied colour, as the software back end puts
+// a filter's colour function: on the straight colour, clamped, and
+// premultiplied again.
+vec4 matrixed(vec4 c, vec4 red, vec4 green, vec4 blue, vec4 alpha, vec4 offsets) {
+    if (c.a <= 0.0 && offsets.a <= 0.0) {
+        return vec4(0.0);
+    }
+
+    vec4 straight = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a);
+    vec4 made = clamp(vec4(dot(red, straight), dot(green, straight), dot(blue, straight), dot(alpha, straight)) + offsets, 0.0, 1.0);
+    return vec4(made.rgb * made.a, made.a);
+}
+
 vec3 linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
@@ -154,6 +209,14 @@ void main() {
         if (params.y > 0.5) {
             made.rgb = linear(made.rgb);
         }
+
+        if (params.z > 0.5) {
+            made *= texelFetch(atlas, ivec2(floor(pixel + inner.zw)), 0).r;
+        }
+    } else if (kind == 5) {
+        made = blur(floor(pixel), outer, inner.xy, params.y, params.z > 0.5, int(params.w + 0.5), inner.z);
+    } else if (kind == 6) {
+        made = matrixed(fetched(pixel + params.yz), outer, outer_radii, inner, inner_radii, colour);
     } else {
         float shade = blurred(pixel, outer, outer_radii, params.y);
         float box = cover(pixel, inner, inner_radii);

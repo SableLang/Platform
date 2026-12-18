@@ -18,9 +18,15 @@ import Anbu.Draw
 // - What is none of these — a gradient, a filter, a mask, a clip to a path,
 //   a large path, anything turned — is a picture the software back end draws
 //   of those commands alone.
+// - A backdrop ends the pass it is drawn in: passes of its filter's steps
+//   read what that pass drew under the backdrop's bounds, and a pass that
+//   goes on drawing in the same image draws the result back inside the
+//   backdrop's shape before anything after it.
 //
-// What reads what is under it (a blend mode, a backdrop) cannot be taken
-// apart like that: `encode` gives none, and the frame is software's.
+// What else reads what is under it cannot be taken apart like that: a blend
+// mode (SableLang/Platform#140), a backdrop with a drop shadow, a backdrop in
+// what software draws, or one whose shape is a large path that is not a
+// box. For those `encode` gives none, and the frame is software's.
 struct GpuEncoder {
     var atlas: CoverageAtlas
     var pictures: GpuPictures = GpuPictures()
@@ -52,11 +58,15 @@ struct GpuEncoder {
     var building: GpuPass[>..] = []
     var scale: F32 = 1
     var full: Bool = false
+    var refused: Bool = false
     var played: Path2D = Path2D()
 
     // How many floats the window's pass held last frame: room made for as
     // many this frame, so it is not grown and copied as it fills.
     var held: Int = 0
+
+    // The window's pixels.
+    var window: Vector4 = Vector4(repeating: 0)
 
     init(atlasSize: Int, largestTexture: Int) {
         atlas = CoverageAtlas(size: atlasSize)
@@ -76,14 +86,10 @@ struct GpuEncoder {
     // of its pixels to a unit; none where only software can.
     mutating fn encode(_ list: DrawList, _ width: Int, _ height: Int, scale: F32) -> GpuPass[>..]? {
         for index in 0..<list.count {
-            match list.command(at: index) {
-                case .DrawBackdrop(_, _) => return none
-                case .PushLayer(_, let blend) => {
-                    if blend != .SourceOver {
-                        return none
-                    }
+            if case .PushLayer(_, let blend) = list.command(at: index) {
+                if blend != .SourceOver {
+                    return none
                 }
-                case _ => { }
             }
         }
 
@@ -91,13 +97,19 @@ struct GpuEncoder {
         // Twice where the atlas filled up: the second time it is empty.
         for _ in 0..<2 {
             full = false
+            refused = false
             self.scale = scale
+            window = Vector4(0, 0, F32(width), F32(height))
             passes.removeAll(keepingCapacity: true)
             open.removeAll(keepingCapacity: true)
             building = [GpuPass(x: 0, y: 0, width: width, height: height)]
             building[0].floats.reserveCapacity(held)
             state = State(transform: Matrix3x2(scale: Vector2(scale, scale)), clip: Vector4(0, 0, F32(width), F32(height)), round: .all)
             play(list)
+            if refused {
+                return none
+            }
+
             if !full {
                 held = building[0].floats.count
                 passes.append(building.removeLast())
@@ -122,7 +134,7 @@ struct GpuEncoder {
 
     mutating fn play(_ list: DrawList) {
         var index = 0
-        while index < list.count && !full {
+        while index < list.count && !full && !refused {
             index = one(list, index)
         }
     }
@@ -184,6 +196,11 @@ struct GpuEncoder {
                 let end = GpuEncoder.pop(of: index, in: list)
                 software(list, index, end)
                 return end + 1
+            }
+            case .DrawBackdrop(let path, let filter) => {
+                if !backdrop(list, path, list.filter(at: filter)) {
+                    refused = true
+                }
             }
             case _ => { }
         }
@@ -307,11 +324,28 @@ struct GpuEncoder {
     // its corner is in: so the same shape elsewhere is the same mask, and
     // one that scrolls by whole pixels is not drawn again.
     mutating fn shape(_ list: DrawList, _ path: DrawPath, _ ink: Vector4, _ rule: FillRule, _ stroke: Stroke?) -> Bool {
+        guard let (found, x, y) = coverage(list, path, rule, stroke) else {
+            return false
+        }
+
+        guard let kept = found else {
+            full = true
+            return true
+        }
+
+        mask(kept, x, y, ink)
+        return true
+    }
+
+    // A path's mask in the atlas, and the pixel its corner is put at: none
+    // where the path is too large for the atlas, and no mask where the atlas
+    // is full.
+    mutating fn coverage(_ list: DrawList, _ path: DrawPath, _ rule: FillRule, _ stroke: Stroke?) -> (CoverageMask?, Int, Int)? {
         let geometry = list.geometry
         let around = state.transform.transform(geometry.bounds(path))
         let more = stroke == none ? 0 : 2 * CoverageAtlas.reach(stroke!) * DrawScale.of(state.transform)
         if around.width + more > F32(GpuEncoder.maskLimit) || around.height + more > F32(GpuEncoder.maskLimit) {
-            return false
+            return none
         }
 
         let x = around.minX.floor()
@@ -358,13 +392,7 @@ struct GpuEncoder {
             found = atlas.add(key, played, placing, rule, stroke)
         }
 
-        guard let kept = found else {
-            full = true
-            return true
-        }
-
-        mask(kept, Int(x), Int(y), ink)
-        return true
+        return (found, Int(x), Int(y))
     }
 
     static fn number(_ cap: LineCap) -> U64 => match cap {
@@ -556,6 +584,128 @@ struct GpuEncoder {
         return all.isEmpty ? Vector4(repeating: 0) : Vector4(all.minX * scale - 1, all.minY * scale - 1, all.maxX * scale + 1, all.maxY * scale + 1)
     }
 
+    // ---- Backdrops ---------------------------------------------------------------------
+
+    // Ends the pass drawn so far, filters what it drew in the backdrop's
+    // bounds, a pass to each step, and goes on in the same image with the
+    // result drawn back inside the shape; says not where the GPU has no way
+    // to.
+    //
+    // As the software back end reads a backdrop: the bounds in whole pixels
+    // of the window, and nothing past them but their edge pixels taken again.
+    mutating fn backdrop(_ list: DrawList, _ path: DrawPath, _ filter: DrawFilter) -> Bool {
+        let placing = state.transform
+        let reach = placing.transform(list.geometry.bounds(path))
+        let under = RoundBox.intersection(Vector4(reach.minX.floor(), reach.minY.floor(), reach.maxX.ceiling(), reach.maxY.ceiling()), window)
+        if !(under.z > under.x) || !(under.w > under.y) {
+            return true
+        }
+
+        let steps = GpuEncoder.steps(filter, DrawScale.of(placing))
+        guard let made = steps else {
+            return false
+        }
+
+        if made.isEmpty {
+            return true
+        }
+
+        // The shape the result is drawn back inside: a box the shader
+        // covers, or a mask in the atlas.
+        var back = GpuQuad(kind: .Image, colour: Vector4(repeating: 1))
+        var over = under
+        if let (outer, inner) = RoundBox.read(path, list.geometry, .NonZero, placing), inner.isEmpty {
+            back.outer = outer
+            back.inner.edges = Vector4(1, 1, outer.edges.x - under.x, outer.edges.y - under.y)
+            over = RoundBox.intersection(under, outer.edges)
+        } else {
+            guard let (found, x, y) = coverage(list, path, .NonZero, none) else {
+                return false
+            }
+
+            guard let kept = found else {
+                full = true
+                return true
+            }
+
+            let left = F32(x + kept.left)
+            let top = F32(y + kept.top)
+            back = GpuQuad(kind: .Picture, colour: Vector4(repeating: 1))
+            back.inner.edges = Vector4(-under.x, -under.y, F32(kept.x) - left, F32(kept.y) - top)
+            back.second = 1
+            over = RoundBox.intersection(under, Vector4(left, top, left + F32(kept.width), top + F32(kept.height)))
+        }
+
+        let drawn = building.removeLast()
+        passes.append(drawn)
+        let into = passes.count - 1
+        var from = into
+        for index in 0..<made.count {
+            var step = made[index]
+            let source = passes[from]
+            var pass = GpuPass(x: Int(under.x), y: Int(under.y), width: Int(under.z - under.x), height: Int(under.w - under.y))
+            if step.kind == .Blur {
+                step.outer.edges = under
+                step.inner.edges = Vector4(-F32(source.x), -F32(source.y), step.inner.edges.z, 0)
+            } else {
+                step.first = -F32(source.x)
+                step.second = -F32(source.y)
+            }
+
+            pass.add(step, .Layer(from), under, clip: under, round: .all)
+            passes.append(pass)
+            from = passes.count - 1
+        }
+
+        var next = GpuPass(x: drawn.x, y: drawn.y, width: drawn.width, height: drawn.height)
+        next.onto = into
+        building.append(next)
+        add(back, .Layer(from), over: over)
+        return true
+    }
+
+    // The quads of a filter's steps, each the pass of one image: a blur is
+    // two, across and down, and every other function one, its colour
+    // matrix. None where one has no step: a drop shadow. A blur's quad is
+    // given its sigma in the window's pixels, its kernel's reach (3σ,
+    // rounded up) and what its weights add up to, the weights and the reach
+    // the software back end's.
+    static fn steps(_ filter: DrawFilter, _ scale: F32) -> GpuQuad[>..]? {
+        var made: GpuQuad[>..] = []
+        for function in filter.functions where !function.isIdentity {
+            if case .Blur(let sigma) = function {
+                let s = F64(sigma * scale)
+                let radius = Int((3 * s).rounded(.Up))
+                if radius == 0 {
+                    continue
+                }
+
+                var total = 1.0
+                for d in 1...radius {
+                    total += 2 * F64.exp(-F64(d * d) / (2 * s * s))
+                }
+
+                for down in 0..<2 {
+                    var quad = GpuQuad(kind: .Blur, colour: Vector4(repeating: 1))
+                    quad.inner.edges = Vector4(0, 0, F32(total), 0)
+                    quad.first = F32(s)
+                    quad.second = F32(down)
+                    quad.third = F32(radius)
+                    made.append(quad)
+                }
+            } else if let m = function.colorMatrix {
+                var quad = GpuQuad(kind: .Matrix, colour: Vector4(m[4], m[9], m[14], m[19]))
+                quad.outer = RoundBox(edges: Vector4(m[0], m[1], m[2], m[3]), radii: Vector4(m[5], m[6], m[7], m[8]))
+                quad.inner = RoundBox(edges: Vector4(m[10], m[11], m[12], m[13]), radii: Vector4(m[15], m[16], m[17], m[18]))
+                made.append(quad)
+            } else {
+                return none
+            }
+        }
+
+        return made
+    }
+
     // ---- What software draws ---------------------------------------------------------
 
     // The commands from one to another drawn in software on a canvas of
@@ -563,10 +713,19 @@ struct GpuEncoder {
     mutating fn software(_ list: DrawList, _ from: Int, _ to: Int) {
         var covers = shown(list, from, to)
         for index in from...to {
-            if case .PushFilter(let filter) = list.command(at: index) {
-                // A filter draws past what is in it.
-                let more = list.filter(at: filter).reach * DrawScale.of(state.transform)
-                covers = Vector4(covers.x - more, covers.y - more, covers.z + more, covers.w + more)
+            match list.command(at: index) {
+                case .PushFilter(let filter) => {
+                    // A filter draws past what is in it.
+                    let more = list.filter(at: filter).reach * DrawScale.of(state.transform)
+                    covers = Vector4(covers.x - more, covers.y - more, covers.z + more, covers.w + more)
+                }
+                // On a canvas of its own it would read nothing of what is
+                // under it.
+                case .DrawBackdrop(_, _) => {
+                    refused = true
+                    return
+                }
+                case _ => { }
             }
         }
 

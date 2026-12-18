@@ -180,6 +180,42 @@ static float4 texel(texture2d<float> from, float2 at) {
     return from.read(uint2(at));
 }
 
+// The image at a pixel of the rectangle, its edge pixels taken again past
+// it, as the software back end's blur reads.
+static float4 edged(texture2d<float> from, float2 p, float4 r, float2 offset) {
+    return texel(from, floor(clamp(p, r.xy, r.zw - 1.0) + offset));
+}
+
+// One step of the blur: the weights exp(-d²/2σ²), each worked from the one
+// before, over the total.
+static float4 blur(texture2d<float> from, float2 p, float4 r, float2 offset, float sigma, bool down, int reach, float total) {
+    float2 along = down ? float2(0.0, 1.0) : float2(1.0, 0.0);
+    float a = exp(-0.5 / (sigma * sigma));
+    float weight = 1.0;
+    float ratio = a;
+    float4 sum = edged(from, p, r, offset);
+    for (int d = 1; d <= reach; d++) {
+        weight *= ratio;
+        ratio *= a * a;
+        sum += weight * (edged(from, p - along * float(d), r, offset) + edged(from, p + along * float(d), r, offset));
+    }
+
+    return sum / total;
+}
+
+// A colour matrix on a premultiplied colour, as the software back end puts
+// a filter's colour function: on the straight colour, clamped, and
+// premultiplied again.
+static float4 matrixed(float4 c, float4 red, float4 green, float4 blue, float4 alpha, float4 offsets) {
+    if (c.a <= 0.0 && offsets.a <= 0.0) {
+        return float4(0.0);
+    }
+
+    float4 straight = float4(c.a > 0.0 ? c.rgb / c.a : float3(0.0), c.a);
+    float4 made = clamp(float4(dot(red, straight), dot(green, straight), dot(blue, straight), dot(alpha, straight)) + offsets, 0.0, 1.0);
+    return float4(made.rgb * made.a, made.a);
+}
+
 // A quad's pixels. Colours are premultiplied and sRGB-encoded, as the
 // software canvas composes them. Rectangles are (left, top, right, bottom),
 // radii (top left, top right, bottom right, bottom left), all in the
@@ -192,10 +228,18 @@ static float4 texel(texture2d<float> from, float2 at) {
 //      inner.zw; params.y is 1 for bilinear and 0 for the nearest
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
 //      inner.xy; params.y is 1 to give linear colour, for a target that
-//      encodes what it is given
+//      encodes what it is given, and params.z 1 to cover it with the atlas
+//      at the pixel plus inner.zw
 //   4  a shadow: outer is the shape it is cast by, params.y the blur's
 //      sigma, inner the box; params.z is 1 for an inset one and params.w 1
 //      for one left out of the box
+//   5  a step of a Gaussian blur, across for params.z 0 and down for 1:
+//      params.y is its sigma, params.w how far its kernel reaches and
+//      inner.z what its weights add up to; the image is read at the pixel
+//      plus inner.xy, and nothing past outer but its edge pixels again
+//   6  a colour matrix on the image's straight colour at the pixel plus
+//      params.yz, its rows outer, outer_radii, inner and inner_radii and its
+//      offsets colour, each channel clamped
 
 fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[buffer(0)]]) {
     float2 pixel = in.pixel;
@@ -218,6 +262,14 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
         if (in.params.y > 0.5) {
             made.rgb = linear(made.rgb);
         }
+
+        if (in.params.z > 0.5) {
+            made *= texel(images.atlas, floor(pixel + in.inner.zw)).r;
+        }
+    } else if (kind == 5) {
+        made = blur(images.image, floor(pixel), in.outer, in.inner.xy, in.params.y, in.params.z > 0.5, int(in.params.w + 0.5), in.inner.z);
+    } else if (kind == 6) {
+        made = matrixed(texel(images.image, floor(pixel + in.params.yz)), in.outer, in.outer_radii, in.inner, in.inner_radii, in.colour);
     } else {
         float shade = blurred(pixel, in.outer, in.outer_radii, in.params.y);
         float box = cover(pixel, in.inner, in.inner_radii);

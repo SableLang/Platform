@@ -20,9 +20,20 @@ import Anbu.Draw
 ///
 /// What the shader has no way to — a gradient, a filter, a mask, a clip to a
 /// path, a large path, anything but a fill turned — is drawn in software,
-/// those commands alone, and kept as a picture while it does not change. A
-/// drawing that reads what is under it (a blend mode, a backdrop) is drawn
-/// whole in software (`softwareFrames`).
+/// those commands alone, and kept as a picture while it does not change.
+///
+/// A backdrop (`DrawBackdrop`, CSS's `backdrop-filter`) is the GPU's too:
+/// what is drawn before it in its image, in the bounds of its shape, is read
+/// by a pass for each step of its filter — a blur two, across and down, the
+/// software back end's Gaussian; a colour function (saturate, brightness,
+/// contrast, grayscale, opacity, sepia, invert, a hue's turn) one — and
+/// drawn back inside the shape before what comes after it. A drawing that
+/// reads what is under it in a way the GPU does not is drawn whole in
+/// software (`softwareFrames`): a blend mode other than source-over
+/// (SableLang/Platform#140); a backdrop whose filter has a drop shadow, or
+/// whose shape is neither a box nor a path small enough for the atlas, or
+/// that is inside what software draws (a filter, a mask, a clip to a
+/// path).
 ///
 /// A device's error is thrown, and leaves the back end only to be disposed
 /// of. It does not own the device.
@@ -175,23 +186,50 @@ public final class GpuBackEnd {
         let slot = frame % frames.count
         try upload(slot, passes, commands)
         let show = try quads(slot, passes, target, sRGB: target.chain?.format.isSrgb ?? false)
-        var drawn: Int[>..] = []
-        for index in 0..<(passes.count - 1) {
-            let layer = try layer(passes[index].width, passes[index].height)
-            drawn.append(layer)
-            layers[layer].ready(.ColourTarget, on: commands)
-            run(passes, index, layers[layer].view, Vector4(repeating: 0), drawn, show.firsts[index], slot, commands)
-            layers[layer].ready(.ShaderRead, on: commands)
-        }
-
-        let last = passes.count - 1
-        let under = ground.rgba8.premultiplied()
         var picture = target.picture!
-        picture.ready(.ColourTarget, on: commands)
-        run(passes, last, picture.view, Vector4(F32(under.r), F32(under.g), F32(under.b), F32(under.a)) / 255, drawn, show.firsts[last], slot, commands)
-        picture.ready(.ShaderRead, on: commands)
         if picture.set == .null {
             try bind(&picture)
+            target.picture = picture
+        }
+
+        // The window's picture is drawn by the last pass, and by those it
+        // goes on from.
+        var window = Bool[>..](repeating: false, count: passes.count)
+        var at: Int? = passes.count - 1
+        while let index = at {
+            window[index] = true
+            at = passes[index].onto
+        }
+
+        let under = ground.rgba8.premultiplied()
+        // The layer each pass draws in, -1 for the window's picture; and
+        // what a pass after it reads that through.
+        var drawn: Int[>..] = []
+        var sets: DescriptorSetHandle[>..] = []
+        for index in 0..<passes.count {
+            let pass = passes[index]
+            var clear: Vector4? = Vector4(repeating: 0)
+            var into = -1
+            if let from = pass.onto {
+                clear = none
+                into = drawn[from]
+            } else if window[index] {
+                clear = Vector4(F32(under.r), F32(under.g), F32(under.b), F32(under.a)) / 255
+            } else {
+                into = try layer(pass.width, pass.height)
+            }
+
+            drawn.append(into)
+            sets.append(into < 0 ? picture.set : layers[into].set)
+            if into < 0 {
+                picture.ready(.ColourTarget, on: commands)
+                run(pass, picture.view, clear, sets, show.firsts[index], slot, commands)
+                picture.ready(.ShaderRead, on: commands)
+            } else {
+                layers[into].ready(.ColourTarget, on: commands)
+                run(pass, layers[into].view, clear, sets, show.firsts[index], slot, commands)
+                layers[into].ready(.ShaderRead, on: commands)
+            }
         }
 
         target.picture = picture
@@ -322,9 +360,12 @@ public final class GpuBackEnd {
         return layers.count - 1
     }
 
-    fn run(_ passes: GpuPass[>..], _ index: Int, _ view: TextureViewHandle, _ clear: Vector4, _ drawn: Int[>..], _ first: Int, _ slot: Int, _ commands: any CommandList) {
-        let pass = passes[index]
-        commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: clear)], name: "ui"))
+    // Draws a pass's quads in its image, cleared first unless there is no
+    // colour to clear it to; `sets` are what each pass before it is read
+    // through.
+    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[>..], _ first: Int, _ slot: Int, _ commands: any CommandList) {
+        let attachment = ColourAttachment(view: view, load: clear == none ? .Load : .Clear, store: .Store, clearColour: clear ?? Vector4(repeating: 0))
+        commands.beginRenderPass(RenderPassDescription(colourAttachments: [attachment], name: "ui"))
         if !pass.batches.isEmpty {
             begin(drawing, pass.x, pass.y, pass.width, pass.height, slot, commands)
             for batch in pass.batches {
@@ -332,7 +373,7 @@ public final class GpuBackEnd {
                 match batch.source {
                     case .Nothing         => { }
                     case .Kept(let id)    => set = pictures[id]!.set
-                    case .Layer(let from) => set = layers[drawn[from]].set
+                    case .Layer(let from) => set = sets[from]
                 }
 
                 commands.bindDescriptorSet(.PerFrame, set)
