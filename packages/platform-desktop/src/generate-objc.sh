@@ -9,18 +9,19 @@
 #
 # --bind names the messages one by one, so that nothing else of the two
 # frameworks' classes is bound; AppKit.h brings every header of both,
-# and NSProcessInfo.h is named besides for NSProcessInfoThermalState, and
-# CFCGTypes.h for CGRect and CGPoint, whose names come only from a header that
-# is named. A message is sent through
+# and CFCGTypes.h is named besides for CGRect and CGPoint, whose names come
+# only from a header that is named. A message is sent through
 # Sable.Interop's ObjCRuntime, which opens libobjc as the program runs, and
 # MacOSFrameworks opens the frameworks: nothing links with either, and the
 # binding compiles on every system. --internal keeps the declarations the
 # module's own. `sable fix` takes out the types it writes and inference gives.
 #
-# What bindgen cannot do yet (Sable 0.18.0, SableLang/Platform#29):
-# - It leaves out a message that takes a generic class's type parameter, as
-#   NSDictionary's objectForKey: does: MacOSAccessibility.flag sends that one
-#   itself (Rikarin/Sable#1131). Undo: add it to the list below.
+# What bindgen cannot do yet (Sable 0.20.0, SableLang/Platform#29):
+# - It leaves out a message that returns a generic class's type parameter,
+#   and NSArray's own messages with it (Rikarin/Sable#1219): MacOSFiles.recents
+#   sends -[NSArray count] itself. Undo: add it to the list below and call it.
+#   NSDictionary's objectForKey: is its category's objectForKeyedSubscript:,
+#   the same message, and NSArray's objectAtIndex: objectAtIndexedSubscript:.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
@@ -42,7 +43,7 @@ done
 messages="$messages,+[NSApplication sharedApplication],-[NSApplication mainMenu],-[NSApplication hide:]"
 messages="$messages,-[NSApplication unhide:],-[NSApplication isHidden],-[NSMenu numberOfItems]"
 messages="$messages,-[NSMenu itemAtIndex:],-[NSMenuItem submenu],-[NSMenuItem action],-[NSMenuItem setKeyEquivalent:]"
-messages="$messages,-[NSNumber boolValue]"
+messages="$messages,-[NSNumber boolValue],-[NSDictionary objectForKeyedSubscript:]"
 
 # MacOSMenuBar's: the menus an application gives.
 messages="$messages,-[NSApplication setMainMenu:],-[NSApplication windowsMenu],-[NSApplication setWindowsMenu:]"
@@ -67,13 +68,12 @@ messages="$messages,-[NSFileManager trashItemAtURL:resultingItemURL:error:],-[NS
 messages="$messages,+[NSWorkspace sharedWorkspace],-[NSWorkspace activateFileViewerSelectingURLs:]"
 messages="$messages,+[NSDocumentController sharedDocumentController],-[NSDocumentController noteNewRecentDocumentURL:]"
 messages="$messages,-[NSDocumentController clearRecentDocuments:],-[NSDocumentController recentDocumentURLs]"
-messages="$messages,-[NSApplication delegate]"
+messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSArray objectAtIndexedSubscript:]"
 
 # A window's own appearance (DesktopWindow.colorScheme).
 messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"
 
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
-    "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
     --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb"
 "$sable" fix "$here/MacOSBinding.sb"
