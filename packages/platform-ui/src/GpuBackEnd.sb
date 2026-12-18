@@ -47,6 +47,12 @@ import Anbu.Draw
 /// that is inside what software draws (a filter, a mask, a clip to a
 /// path).
 ///
+/// **A window is drawn where it changed.** Its picture keeps the list it
+/// was last drawn from (`GpuPicture`): a frame that changes part of it
+/// encodes, copies up and draws the commands that meet the rectangles it
+/// changed, each covered with the ground first, over the picture as it was;
+/// a frame that changes none of it draws nothing (`unchangedFrames`).
+///
 /// A device's error is thrown, and leaves the back end only to be disposed
 /// of. It does not own the device.
 ///
@@ -102,6 +108,18 @@ public final class GpuBackEnd {
     /// How many pictures were drawn in software, for the parts of a frame
     /// the shader has no way to.
     public var softwarePictures: Int => encoder.pictures.drawn
+
+    /// How many times a window was not drawn, because its list drew what its
+    /// picture held already and the window had been shown it.
+    public private(set) var unchangedFrames: Int = 0
+
+    /// How many quads the last window drawn encoded, in every pass; the one
+    /// that puts its picture on the window left out.
+    public private(set) var quadsDrawn: Int = 0
+
+    // Told for every `use`, since a list's handles may name other faces and
+    // images after it: what a picture holds is drawn whole after one.
+    var faces: Int = 0
 
     /// How many glyphs and small paths were drawn into the atlas: each once
     /// while it is kept, the least recently used taken out where there is
@@ -170,6 +188,7 @@ public final class GpuBackEnd {
     /// first, as `SoftwareBackEnd.fonts` is, and the images.
     public fn use(_ fonts: Font[>..], _ images: (any ImageResolver)?) {
         encoder.use(fonts, images)
+        faces += 1
     }
 
     /// Begins a frame that every window drawn until `endFrame` shares: the
@@ -207,17 +226,59 @@ public final class GpuBackEnd {
 
     /// Draws a list over the ground into a window's picture of this size in
     /// pixels, at `scale` of them to a unit, and shows it: in the frame
-    /// `beginFrame` began, or in one of its own.
-    public fn draw(_ list: DrawList, _ size: Int2, scale: F32, ground: Color, into target: GpuPicture) throws(GraphicsError) {
+    /// `beginFrame` began, or in one of its own. Says whether it drew: not
+    /// where the picture holds that list already and the window was shown
+    /// it.
+    ///
+    /// ```sable
+    /// import Anbu.Draw
+    /// import Platform.Graphics
+    /// import Sable.Drawing
+    /// import Sable.Math.Geometry
+    ///
+    /// fn drawTwice(_ list: DrawList, on device: any GraphicsDevice) throws(GraphicsError) {
+    ///     let back = try GpuBackEnd(device)
+    ///     let target = GpuPicture(device, surface: .nothing)
+    ///     defer {
+    ///         target.dispose()
+    ///         back.dispose()
+    ///     }
+    ///
+    ///     let first = try back.draw(list, Int2(64, 64), scale: 1, ground: .black, into: target)
+    ///     let again = try back.draw(list, Int2(64, 64), scale: 1, ground: .black, into: target)
+    ///     assert(first && !again)
+    /// }
+    /// ```
+    @discardable
+    public fn draw(_ list: DrawList, _ size: Int2, scale: F32, ground: Color, into target: GpuPicture) throws(GraphicsError) -> Bool {
         try target.fit(size)
+        let parts = target.damage(list, scale: scale, ground: ground, faces: faces)
+        if let cuts = parts {
+            if cuts.isEmpty && (target.shown || target.chain == none) {
+                unchangedFrames += 1
+                return false
+            }
+        }
+
         var passes: GpuPass[>..] = []
-        if let encoded = encoder.encode(list, Int(size.x), Int(size.y), scale: scale) {
+        var kept = false
+        if let encoded = encoder.encode(list, Int(size.x), Int(size.y), scale: scale, ground: ground, within: parts) {
             passes = encoded
+            kept = parts != none
         } else {
             target.painter.paint(list, size, scale: scale, ground: ground, with: &encoder.back, into: &target.painted)
             passes = encoder.whole(target.painted!)
             softwareFrames += 1
         }
+
+        quadsDrawn = 0
+        for pass in passes {
+            quadsDrawn += pass.floats.count / GpuQuad.floats
+        }
+
+        // Forgotten until it is drawn: a frame that throws leaves the
+        // picture as nothing to draw over.
+        target.drawn = none
 
         if !begun {
             device.beginFrame()
@@ -230,7 +291,7 @@ public final class GpuBackEnd {
         var view: TextureViewHandle? = none
         do {
             frame += 1
-            view = try record(passes, ground, target, size, commands)
+            view = try record(passes, ground, target, size, kept, commands)
         } catch {
             commands.finish()
             endFrame()
@@ -244,16 +305,24 @@ public final class GpuBackEnd {
             endFrame()
         }
 
+        target.drawn = list
+        target.drawnScale = scale
+        target.drawnGround = ground
+        target.drawnFaces = faces
+        target.shown = view != none
         if view != none {
             if target.chain!.present() == .DeviceLost {
                 throw .Invalid("The GPU was lost.")
             }
         }
+
+        return true
     }
 
     // Records a window's drawing, and where it has an image now, the
-    // picture put on it; gives that image.
-    fn record(_ passes: GpuPass[>..], _ ground: Color, _ target: GpuPicture, _ size: Int2, _ commands: any CommandList) throws(GraphicsError) -> TextureViewHandle? {
+    // picture put on it; gives that image. A drawing `kept` draws over the
+    // picture as it is, rather than over the ground.
+    fn record(_ passes: GpuPass[>..], _ ground: Color, _ target: GpuPicture, _ size: Int2, _ kept: Bool, _ commands: any CommandList) throws(GraphicsError) -> TextureViewHandle? {
         // The buffers of this window in this frame: each window drawn in a
         // frame has its own, as each frame in flight has.
         let slot = turn % device.framesInFlight.max(other: 1) + device.framesInFlight.max(other: 1) * drawnInFrame
@@ -291,7 +360,7 @@ public final class GpuBackEnd {
                 clear = none
                 into = drawn[from]
             } else if window[index] {
-                clear = Vector4(F32(under.r), F32(under.g), F32(under.b), F32(under.a)) / 255
+                clear = kept ? none : Vector4(F32(under.r), F32(under.g), F32(under.b), F32(under.a)) / 255
             } else {
                 into = try layer(pass.width, pass.height)
             }
@@ -327,7 +396,7 @@ public final class GpuBackEnd {
     // lets go of the pictures no longer drawn: the device frees each once no
     // frame in flight reads it.
     fn upload(_ slot: Int, _ passes: GpuPass[>..], _ commands: any CommandList) throws(GraphicsError) {
-        for id in encoder.pictures.retire() {
+        for id in encoder.pictures.retire(within: encoder.cuts) {
             if let old = pictures.remove(id) {
                 old.destroy(device)
             }
