@@ -10,25 +10,32 @@ import Anbu.Draw
 //
 // - A box, round its corners or not, the ring between two, and a shadow of
 //   one are quads the shader covers.
+// - A fill, a stroke or a glyph is a colour or a gradient (`GpuInk`), which
+//   the shader works out from a ramp of its stops.
 // - A glyph, and any other small path, is drawn once in software into the
 //   atlas and is a quad that reads it.
 // - A clip is a rectangle and one round box every quad carries; one more
-//   round box than that is a layer.
+//   round box than that is a layer, and so is a clip to any other path,
+//   put down through the path's mask in the atlas.
 // - A layer is a pass of its own, drawn before the one it is put in; but
 //   one that is only its opacity, over what does not overlap itself, is its
 //   quads drawn fainter in the pass it is in.
-// - What is none of these — a gradient, a filter, a mask, a clip to a path,
-//   a large path, anything turned — is a picture the software back end draws
-//   of those commands alone.
+// - A filter is a pass of its own, as a layer is, and passes for its
+//   functions' steps that each read the one before: a blur is two, a
+//   colour function one, a drop shadow its alpha moved and blurred and the
+//   colour under what was drawn.
+// - What is none of these — a pattern, a mask, a large path or a clip to
+//   one, a box, an image or a shadow turned — is a picture the software
+//   back end draws of those commands alone.
 // - A backdrop ends the pass it is drawn in: passes of its filter's steps
 //   read what that pass drew under the backdrop's bounds, and a pass that
 //   goes on drawing in the same image draws the result back inside the
 //   backdrop's shape before anything after it.
 //
 // What else reads what is under it cannot be taken apart like that: a blend
-// mode (SableLang/Platform#140), a backdrop with a drop shadow, a backdrop in
-// what software draws, or one whose shape is a large path that is not a
-// box. For those `encode` gives none, and the frame is software's.
+// mode (SableLang/Platform#140), a backdrop in what software draws, or one
+// whose shape is a large path that is not a box. For those `encode` gives
+// none, and the frame is software's.
 struct GpuEncoder {
     var atlas: CoverageAtlas
     var pictures: GpuPictures = GpuPictures()
@@ -54,12 +61,33 @@ struct GpuEncoder {
 
         // What the opacity of the layers folded into the quads comes to.
         var fade: F32 = 1
+
+        // The pixels of what is drawn on, as the software back end has it:
+        // the window, or a filter's region.
+        var canvas: Vector4 = Vector4(repeating: 0)
     }
 
-    // What a pop gives back: the state, and the layer it ends.
+    // What a pop gives back: the state, and the layer or filter it ends.
     struct Open {
         var state: State
         var layer: F32?
+        var filter: Filtering? = none
+
+        // The mask in the atlas a layer is put down through, for a clip to
+        // a path: where it is read from, and the pixels it covers.
+        var cut: Cut? = none
+    }
+
+    struct Cut {
+        var offset: Vector2
+        var edges: Vector4
+    }
+
+    // A filter open: its functions, and the transform it was pushed under,
+    // which says how its lengths grow and turn.
+    struct Filtering {
+        var filter: DrawFilter
+        var placing: Matrix3x2
     }
 
     var state: State = State(transform: .identity, clip: Vector4(repeating: 0), round: .all)
@@ -145,13 +173,13 @@ struct GpuEncoder {
                 let under = GpuEncoder.ink(ground)
                 for cut in cuts where !full && !refused {
                     open.removeAll(keepingCapacity: true)
-                    state = State(transform: Matrix3x2(scale: Vector2(scale, scale)), clip: cut, round: .all)
+                    state = State(transform: Matrix3x2(scale: Vector2(scale, scale)), clip: cut, round: .all, canvas: window)
                     add(GpuQuad(kind: .Box, colour: under, outer: RoundBox(edges: cut)), .Nothing, over: cut)
                     play(list)
                 }
             } else {
                 building[0].floats.reserveCapacity(held)
-                state = State(transform: Matrix3x2(scale: Vector2(scale, scale)), clip: Vector4(0, 0, F32(width), F32(height)), round: .all)
+                state = State(transform: Matrix3x2(scale: Vector2(scale, scale)), clip: window, round: .all, canvas: window)
                 play(list)
             }
 
@@ -213,8 +241,8 @@ struct GpuEncoder {
                 }
             }
             case .DrawGlyphs(let run, let font, let size, let paint, _) => {
-                if case .Solid(let colour) = list.paint(at: paint) {
-                    glyphs(list, run, Int(font.id) - 1, size, GpuEncoder.ink(colour))
+                if let ink = GpuInk.of(list.paint(at: paint), state.transform, &pictures) {
+                    glyphs(list, run, Int(font.id) - 1, size, ink)
                 } else {
                     software(list, index, index)
                 }
@@ -245,9 +273,18 @@ struct GpuEncoder {
                 open.append(Open(state: state, layer: none))
                 state.transform = matrix * state.transform
             }
-            case .PopClip, .PopLayer, .PopTransform => close()
-            case .PushMask(_), .PushFilter(_) => {
+            case .PopClip, .PopLayer, .PopTransform, .PopFilter => close()
+            case .PushMask(_) => {
                 let end = GpuEncoder.pop(of: index, in: list)
+                software(list, index, end)
+                return end + 1
+            }
+            case .PushFilter(let filter) => {
+                let end = GpuEncoder.pop(of: index, in: list)
+                if let next = filtering(index, end, list.filter(at: filter), list.filterRegion(at: filter)) {
+                    return next
+                }
+
                 software(list, index, end)
                 return end + 1
             }
@@ -317,30 +354,30 @@ struct GpuEncoder {
         building[last].add(quad, source, inside, clip: state.clip, round: state.round)
     }
 
-    mutating fn mask(_ mask: CoverageMask, _ x: Int, _ y: Int, _ ink: Vector4) {
+    mutating fn mask(_ mask: CoverageMask, _ x: Int, _ y: Int, _ ink: GpuInk) {
         if mask.width == 0 {
             return
         }
 
         let left = F32(x + mask.left)
         let top = F32(y + mask.top)
-        var quad = GpuQuad(kind: .Mask, colour: ink)
-        quad.inner.edges = Vector4(F32(mask.x) - left, F32(mask.y) - top, 0, 0)
-        add(quad, .Nothing, over: Vector4(left, top, left + F32(mask.width), top + F32(mask.height)))
+        add(ink.masked(Vector2(F32(mask.x) - left, F32(mask.y) - top)), ink.source, over: Vector4(left, top, left + F32(mask.width), top + F32(mask.height)))
     }
 
+    // The ink of a paint where the GPU colours it: a colour or a gradient.
+    mutating fn inked(_ paint: Paint) -> GpuInk? => GpuInk.of(paint, state.transform, &pictures)
+
     mutating fn fill(_ list: DrawList, _ path: DrawPath, _ paint: Paint, _ rule: FillRule) -> Bool {
-        guard case .Solid(let colour) = paint else {
+        guard let ink = inked(paint) else {
             return false
         }
 
-        let ink = GpuEncoder.ink(colour)
-        if ink.w == 0 {
+        if ink.isClear {
             return true
         }
 
-        if let (outer, inner) = RoundBox.read(path, list.geometry, rule, state.transform) {
-            add(GpuQuad(kind: .Box, colour: ink, outer: outer, inner: inner), .Nothing, over: outer.edges)
+        if let (outer, inner) = RoundBox.read(path, list.geometry, rule, state.transform), let quad = ink.boxed(outer, inner) {
+            add(quad, ink.source, over: outer.edges)
             return true
         }
 
@@ -348,12 +385,11 @@ struct GpuEncoder {
     }
 
     mutating fn line(_ list: DrawList, _ path: DrawPath, _ paint: Paint, _ stroke: Stroke) -> Bool {
-        guard case .Solid(let colour) = paint else {
+        guard let ink = inked(paint) else {
             return false
         }
 
-        let ink = GpuEncoder.ink(colour)
-        if ink.w == 0 || !(stroke.width > 0) {
+        if ink.isClear || !(stroke.width > 0) {
             return true
         }
 
@@ -368,8 +404,10 @@ struct GpuEncoder {
                     if inner.isEmpty && !outer.isEmpty && (!sharp || stroke.join == .Miter && stroke.miterLimit > 1.5) {
                         let hollow = outer.grown(by: -half)
                         let ring = outer.grown(by: half)
-                        add(GpuQuad(kind: .Box, colour: ink, outer: ring, inner: hollow.isEmpty ? .none_ : hollow), .Nothing, over: ring.edges)
-                        return true
+                        if let quad = ink.boxed(ring, hollow.isEmpty ? .none_ : hollow) {
+                            add(quad, ink.source, over: ring.edges)
+                            return true
+                        }
                     }
                 }
             } else if path.verbs.count == 2 && path.points.count == 2 && stroke.cap == .Butt {
@@ -379,7 +417,7 @@ struct GpuEncoder {
                     let x = a.x == b.x ? half : 0
                     let y = a.y == b.y ? half : 0
                     let edges = Vector4((a.x < b.x ? a.x : b.x) - x, (a.y < b.y ? a.y : b.y) - y, (a.x > b.x ? a.x : b.x) + x, (a.y > b.y ? a.y : b.y) + y)
-                    add(GpuQuad(kind: .Box, colour: ink, outer: RoundBox(edges: edges)), .Nothing, over: edges)
+                    add(ink.boxed(RoundBox(edges: edges), .none_)!, ink.source, over: edges)
                     return true
                 }
             }
@@ -392,7 +430,7 @@ struct GpuEncoder {
     // its corner is in, the corner put on a quarter of a pixel: so the same
     // shape elsewhere is the same mask, and one that scrolls is not drawn
     // again for each place it is in.
-    mutating fn shape(_ list: DrawList, _ path: DrawPath, _ ink: Vector4, _ rule: FillRule, _ stroke: Stroke?) -> Bool {
+    mutating fn shape(_ list: DrawList, _ path: DrawPath, _ ink: GpuInk, _ rule: FillRule, _ stroke: Stroke?) -> Bool {
         guard let (found, x, y) = coverage(list, path, rule, stroke) else {
             return false
         }
@@ -408,8 +446,9 @@ struct GpuEncoder {
 
     // A path's mask in the atlas, and the pixel its corner is put at: none
     // where the path is too large for the atlas, and no mask where the atlas
-    // is full.
-    mutating fn coverage(_ list: DrawList, _ path: DrawPath, _ rule: FillRule, _ stroke: Stroke?) -> (CoverageMask?, Int, Int)? {
+    // is full. `exact` puts its corner where it is, and not on a quarter of
+    // a pixel.
+    mutating fn coverage(_ list: DrawList, _ path: DrawPath, _ rule: FillRule, _ stroke: Stroke?, exact: Bool = false) -> (CoverageMask?, Int, Int)? {
         let geometry = list.geometry
         let around = state.transform.transform(geometry.bounds(path))
         let more = stroke == none ? 0 : 2 * CoverageAtlas.reach(stroke!) * DrawScale.of(state.transform)
@@ -419,8 +458,8 @@ struct GpuEncoder {
 
         // Its corner moved to the nearest quarter of a pixel, so that one
         // that moves by less is not drawn again.
-        let quarterX = (around.minX * 4).rounded()
-        let quarterY = (around.minY * 4).rounded()
+        let quarterX = exact ? around.minX * 4 : (around.minX * 4).rounded()
+        let quarterY = exact ? around.minY * 4 : (around.minY * 4).rounded()
         let x = (quarterX / 4).floor()
         let y = (quarterY / 4).floor()
         let placing = state.transform * Matrix3x2(translation: Vector2(quarterX / 4 - around.minX - x, quarterY / 4 - around.minY - y))
@@ -480,8 +519,8 @@ struct GpuEncoder {
         case .Bevel => 2
     }
 
-    mutating fn glyphs(_ list: DrawList, _ run: DrawSlice, _ font: Int, _ size: F32, _ ink: Vector4) {
-        if font < 0 || font >= fonts.count || !(size > 0) || ink.w == 0 {
+    mutating fn glyphs(_ list: DrawList, _ run: DrawSlice, _ font: Int, _ size: F32, _ ink: GpuInk) {
+        if font < 0 || font >= fonts.count || !(size > 0) || ink.isClear {
             return
         }
 
@@ -530,7 +569,7 @@ struct GpuEncoder {
             return true
         }
 
-        if !RoundBox.isLevel(state.transform) || filter == .Bicubic || handle.width > largest || handle.height > largest {
+        if !RoundBox.isLevel(state.transform) || handle.width > largest || handle.height > largest {
             return false
         }
 
@@ -541,7 +580,16 @@ struct GpuEncoder {
         let edges = RoundBox.placed(destination, state.transform)
         var quad = GpuQuad(kind: .Image, colour: Vector4(repeating: GpuEncoder.eighth(opacity)), outer: RoundBox(edges: edges))
         quad.inner.edges = Vector4(F32(source.width) / (edges.z - edges.x), F32(source.height) / (edges.w - edges.y), F32(source.x), F32(source.y))
-        quad.first = filter == .Bilinear ? 1 : 0
+        quad.first = filter == .Bilinear ? 1 : (filter == .Bicubic ? 2 : 0)
+        if filter == .Bicubic {
+            // Where its pixels land on the window's whole, moved but not
+            // scaled, software reads it pixel by pixel.
+            let forward = Matrix3x2(translation: Vector2(-F32(source.x), -F32(source.y))) * Matrix3x2(scale: Vector2(destination.width / F32(source.width), destination.height / F32(source.height))) * Matrix3x2(translation: Vector2(destination.x, destination.y)) * state.transform
+            if forward.m11 == 1 && forward.m22 == 1 && forward.m12 == 0 && forward.m21 == 0 {
+                quad.first = 0
+            }
+        }
+
         add(quad, .Kept(id), over: edges)
         return true
     }
@@ -573,11 +621,11 @@ struct GpuEncoder {
 
     mutating fn clip(_ list: DrawList, _ index: Int, _ path: DrawPath, _ rule: FillRule) -> Bool {
         guard let (box, hole) = RoundBox.read(path, list.geometry, rule, state.transform) else {
-            return false
+            return cut(list, index, path, rule)
         }
 
         if !hole.isEmpty {
-            return false
+            return cut(list, index, path, rule)
         }
 
         let before = Open(state: state, layer: none)
@@ -602,6 +650,40 @@ struct GpuEncoder {
         // The rectangle is left as it was: the round box's own edges cut,
         // and a pixel half inside would be cut twice.
         state.round = box
+        return true
+    }
+
+    // A clip to a path the shader does not cover: what is in it is a layer,
+    // put down through the path's mask in the atlas, drawn where it is and
+    // not on a quarter of a pixel, as what it cuts is. Says not where the
+    // path is too large for the atlas.
+    mutating fn cut(_ list: DrawList, _ index: Int, _ path: DrawPath, _ rule: FillRule) -> Bool {
+        guard let (found, x, y) = coverage(list, path, rule, none, exact: true) else {
+            return false
+        }
+
+        guard let kept = found else {
+            full = true
+            open.append(Open(state: state, layer: none))
+            return true
+        }
+
+        let left = F32(x + kept.left)
+        let top = F32(y + kept.top)
+        let edges = Vector4(left, top, left + F32(kept.width), top + F32(kept.height))
+        // Nothing past the mask is drawn, nor kept past the pop.
+        let before = state.clip
+        state.clip = RoundBox.intersection(before, edges)
+        if kept.width == 0 || !begin(list, index, 1) {
+            // Nothing of it shows.
+            open.append(Open(state: state, layer: none))
+            open[open.count - 1].state.clip = before
+            state.clip = Vector4(repeating: 0)
+            return true
+        }
+
+        open[open.count - 1].state.clip = before
+        open[open.count - 1].cut = Cut(offset: Vector2(F32(kept.x) - left, F32(kept.y) - top), edges: edges)
         return true
     }
 
@@ -685,6 +767,19 @@ struct GpuEncoder {
     mutating fn close() {
         let ended = open.removeLast()
         state = ended.state
+        if let filtering = ended.filter {
+            // Put down whole, through the clip it was pushed in: what is in
+            // it was not cut by that.
+            let pass = building.removeLast()
+            passes.append(pass)
+            let bounds = Vector4(F32(pass.x), F32(pass.y), F32(pass.x + pass.width), F32(pass.y + pass.height))
+            let last = chain(filtering.filter, bounds, passes.count - 1, filtering.placing)
+            var quad = GpuQuad(kind: .Picture, colour: Vector4(repeating: 1))
+            quad.inner.edges = Vector4(-bounds.x, -bounds.y, 0, 0)
+            add(quad, .Layer(last), over: bounds)
+            return
+        }
+
         guard let opacity = ended.layer else {
             return
         }
@@ -695,11 +790,18 @@ struct GpuEncoder {
         let top = F32(pass.y)
         var quad = GpuQuad(kind: .Picture, colour: Vector4(repeating: opacity))
         quad.inner.edges = Vector4(-left, -top, 0, 0)
+        var over = Vector4(left, top, left + F32(pass.width), top + F32(pass.height))
+        if let through = ended.cut {
+            quad.inner.edges = Vector4(-left, -top, through.offset.x, through.offset.y)
+            quad.second = 1
+            over = RoundBox.intersection(over, through.edges)
+        }
+
         // What is in it is cut to the clip already: a pixel the clip covers
         // half of is half there, and not a quarter.
         let cut = state.clip
         state.clip = Vector4(cut.x.floor(), cut.y.floor(), cut.z.ceiling(), cut.w.ceiling())
-        add(quad, .Layer(passes.count - 1), over: Vector4(left, top, left + F32(pass.width), top + F32(pass.height)))
+        add(quad, .Layer(passes.count - 1), over: over)
         state = ended.state
     }
 
@@ -728,17 +830,8 @@ struct GpuEncoder {
     mutating fn backdrop(_ list: DrawList, _ path: DrawPath, _ filter: DrawFilter) -> Bool {
         let placing = state.transform
         let reach = placing.transform(list.geometry.bounds(path))
-        let under = RoundBox.intersection(Vector4(reach.minX.floor(), reach.minY.floor(), reach.maxX.ceiling(), reach.maxY.ceiling()), window)
-        if !(under.z > under.x) || !(under.w > under.y) {
-            return true
-        }
-
-        let steps = GpuEncoder.steps(filter, DrawScale.of(placing))
-        guard let made = steps else {
-            return false
-        }
-
-        if made.isEmpty {
+        let under = RoundBox.intersection(Vector4(reach.minX.floor(), reach.minY.floor(), reach.maxX.ceiling(), reach.maxY.ceiling()), state.canvas)
+        if !(under.z > under.x) || !(under.w > under.y) || filter.isIdentity {
             return true
         }
 
@@ -771,24 +864,7 @@ struct GpuEncoder {
         let drawn = building.removeLast()
         passes.append(drawn)
         let into = passes.count - 1
-        var from = into
-        for index in 0..<made.count {
-            var step = made[index]
-            let source = passes[from]
-            var pass = GpuPass(x: Int(under.x), y: Int(under.y), width: Int(under.z - under.x), height: Int(under.w - under.y))
-            if step.kind == .Blur {
-                step.outer.edges = under
-                step.inner.edges = Vector4(-F32(source.x), -F32(source.y), step.inner.edges.z, 0)
-            } else {
-                step.first = -F32(source.x)
-                step.second = -F32(source.y)
-            }
-
-            pass.add(step, .Layer(from), under, clip: under, round: .all)
-            passes.append(pass)
-            from = passes.count - 1
-        }
-
+        let from = chain(filter, under, into, placing)
         var next = GpuPass(x: drawn.x, y: drawn.y, width: drawn.width, height: drawn.height)
         next.onto = into
         building.append(next)
@@ -796,46 +872,139 @@ struct GpuEncoder {
         return true
     }
 
-    // The quads of a filter's steps, each the pass of one image: a blur is
-    // two, across and down, and every other function one, its colour
-    // matrix. None where one has no step: a drop shadow. A blur's quad is
-    // given its sigma in the window's pixels, its kernel's reach (3σ,
-    // rounded up) and what its weights add up to, the weights and the reach
-    // the software back end's.
-    static fn steps(_ filter: DrawFilter, _ scale: F32) -> GpuQuad[>..]? {
-        var made: GpuQuad[>..] = []
+    // ---- Filters -----------------------------------------------------------------------
+
+    // Begins the pass what is in a filter is drawn in, apart from what is
+    // under it, as the software back end draws it: on the filter's region
+    // (what is drawn inside it and as far again as it reaches, cut to its
+    // clip) in whole pixels, cut to what it is drawn on and as far again as
+    // the filter reaches. Gives the command to go on from: past its pop
+    // where nothing of it shows, and none where its region is larger than
+    // a texture may be.
+    mutating fn filtering(_ index: Int, _ end: Int, _ filter: DrawFilter, _ extent: RectF) -> Int? {
+        if extent.isEmpty {
+            return end + 1
+        }
+
+        let placing = state.transform
+        let margin = (filter.reach * DrawScale.of(placing)).ceiling() + 1
+        let reach = Matrix3x2(scale: Vector2(scale, scale)).transform(extent)
+        let room = state.canvas
+        let bounds = Vector4(
+            reach.minX.floor().clamped(to: (room.x - margin)...(room.z + margin)),
+            reach.minY.floor().clamped(to: (room.y - margin)...(room.w + margin)),
+            reach.maxX.ceiling().clamped(to: (room.x - margin)...(room.z + margin)),
+            reach.maxY.ceiling().clamped(to: (room.y - margin)...(room.w + margin))
+        )
+        let pass = building[building.count - 1]
+        let left = F32(pass.x)
+        let top = F32(pass.y)
+        let seen = RoundBox.intersection(bounds, RoundBox.intersection(RoundBox.intersection(state.clip, state.round.edges), Vector4(left, top, left + F32(pass.width), top + F32(pass.height))))
+        if !(seen.z > seen.x) || !(seen.w > seen.y) {
+            return end + 1
+        }
+
+        if bounds.z - bounds.x > F32(largest) || bounds.w - bounds.y > F32(largest) {
+            return none
+        }
+
+        open.append(Open(state: state, layer: none, filter: Filtering(filter: filter, placing: placing)))
+        building.append(GpuPass(x: Int(bounds.x), y: Int(bounds.y), width: Int(bounds.z - bounds.x), height: Int(bounds.w - bounds.y)))
+        state.clip = bounds
+        state.round = .all
+        state.fade = 1
+        state.canvas = bounds
+        return index + 1
+    }
+
+    // Passes that put what an earlier pass drew in the region through a
+    // filter's functions, one after another, as the software back end
+    // applies them (`FilterFunction.applied`): a blur is two, across and
+    // down; a colour function one, its colour matrix; a drop shadow is
+    // the alpha moved by whole pixels, blurred, and then the colour of it
+    // under what was drawn. Gives the last, or the one it was given where
+    // nothing changes anything.
+    mutating fn chain(_ filter: DrawFilter, _ bounds: Vector4, _ from: Int, _ placing: Matrix3x2) -> Int {
+        let scale = DrawScale.of(placing)
+        var last = from
         for function in filter.functions where !function.isIdentity {
             if case .Blur(let sigma) = function {
-                let s = F64(sigma * scale)
-                let radius = Int((3 * s).rounded(.Up))
-                if radius == 0 {
-                    continue
-                }
-
-                var total = 1.0
-                for d in 1...radius {
-                    total += 2 * F64.exp(-F64(d * d) / (2 * s * s))
-                }
-
-                for down in 0..<2 {
-                    var quad = GpuQuad(kind: .Blur, colour: Vector4(repeating: 1))
-                    quad.inner.edges = Vector4(0, 0, F32(total), 0)
-                    quad.first = F32(s)
-                    quad.second = F32(down)
-                    quad.third = F32(radius)
-                    made.append(quad)
-                }
+                last = blur(sigma * scale, bounds, last)
+            } else if case .DropShadow(let x, let y, let sigma, let colour) = function {
+                let moved = Matrix3x2(placing.m11, placing.m12, placing.m21, placing.m22, 0, 0).transform(PointF(x: x, y: y))
+                var alpha = GpuQuad(kind: .Matrix, colour: Vector4(repeating: 0))
+                alpha.inner.radii = Vector4(0, 0, 0, 1)
+                let blurred = blur(sigma * scale, bounds, step(alpha, bounds, last, Vector2(moved.x.rounded(), moved.y.rounded())))
+                // Its alpha in the colour: the colour straight, and the
+                // alpha times the colour's.
+                let ink = GpuEncoder.ink(colour)
+                var tint = GpuQuad(kind: .Matrix, colour: ink.w > 0 ? Vector4(ink.x / ink.w, ink.y / ink.w, ink.z / ink.w, 0) : Vector4(repeating: 0))
+                tint.inner.radii = Vector4(0, 0, 0, ink.w)
+                tint.first = -F32(passes[blurred].x)
+                tint.second = -F32(passes[blurred].y)
+                var over = GpuQuad(kind: .Picture, colour: Vector4(repeating: 1))
+                over.inner.edges = Vector4(-F32(passes[last].x), -F32(passes[last].y), 0, 0)
+                var pass = GpuEncoder.pass(bounds)
+                pass.add(tint, .Layer(blurred), bounds, clip: bounds, round: .all)
+                pass.add(over, .Layer(last), bounds, clip: bounds, round: .all)
+                passes.append(pass)
+                last = passes.count - 1
             } else if let m = function.colorMatrix {
                 var quad = GpuQuad(kind: .Matrix, colour: Vector4(m[4], m[9], m[14], m[19]))
                 quad.outer = RoundBox(edges: Vector4(m[0], m[1], m[2], m[3]), radii: Vector4(m[5], m[6], m[7], m[8]))
                 quad.inner = RoundBox(edges: Vector4(m[10], m[11], m[12], m[13]), radii: Vector4(m[15], m[16], m[17], m[18]))
-                made.append(quad)
-            } else {
-                return none
+                last = step(quad, bounds, last, Vector2(0, 0))
             }
         }
 
-        return made
+        return last
+    }
+
+    static fn pass(_ bounds: Vector4) -> GpuPass => GpuPass(x: Int(bounds.x), y: Int(bounds.y), width: Int(bounds.z - bounds.x), height: Int(bounds.w - bounds.y))
+
+    // A pass of one colour matrix's quad over the region, reading an
+    // earlier pass's image moved by the offset, and nothing past it.
+    mutating fn step(_ quad: GpuQuad, _ bounds: Vector4, _ from: Int, _ moved: Vector2) -> Int {
+        var made = quad
+        made.first = -F32(passes[from].x) - moved.x
+        made.second = -F32(passes[from].y) - moved.y
+        var pass = GpuEncoder.pass(bounds)
+        pass.add(made, .Layer(from), bounds, clip: bounds, round: .all)
+        passes.append(pass)
+        return passes.count - 1
+    }
+
+    // The two passes, across and down, of a blur of this sigma in the
+    // window's pixels over an earlier pass's image in the region, its edge
+    // pixels taken again past it: the reach (3σ, rounded up) and the
+    // weights the software back end's.
+    mutating fn blur(_ sigma: F32, _ bounds: Vector4, _ from: Int) -> Int {
+        let s = F64(sigma)
+        let radius = Int((3 * s).rounded(.Up))
+        if radius == 0 {
+            return from
+        }
+
+        var total = 1.0
+        for d in 1...radius {
+            total += 2 * F64.exp(-F64(d * d) / (2 * s * s))
+        }
+
+        var last = from
+        for down in 0..<2 {
+            var quad = GpuQuad(kind: .Blur, colour: Vector4(repeating: 1))
+            quad.outer.edges = bounds
+            quad.inner.edges = Vector4(-F32(passes[last].x), -F32(passes[last].y), F32(total), 0)
+            quad.first = F32(s)
+            quad.second = F32(down)
+            quad.third = F32(radius)
+            var pass = GpuEncoder.pass(bounds)
+            pass.add(quad, .Layer(last), bounds, clip: bounds, round: .all)
+            passes.append(pass)
+            last = passes.count - 1
+        }
+
+        return last
     }
 
     // ---- What software draws ---------------------------------------------------------

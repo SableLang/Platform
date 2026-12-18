@@ -1,0 +1,271 @@
+module Platform.Ui
+
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+
+// What a fill, a stroke or a glyph is coloured with on the GPU: a colour,
+// the quad's own, or a gradient, a quad the shader colours from a ramp of
+// its stops (`GpuQuad.Kind.Gradient`). Either is then covered by a box the
+// shader covers (`boxed`) or by a mask in the atlas (`masked`).
+//
+// A gradient is worked out as the software back end's shader works it out
+// (Sable.Drawing's `Shader`): its parameter at the pixel's centre, in its own
+// space, the spread, and the colour of the stops there, which the ramp holds
+// at `rampWidth` places from 0 to 1, read between two of them. A pattern is
+// none: software draws it.
+package struct GpuInk {
+    var quad: GpuQuad
+    var source: GpuPass.Source = .Nothing
+
+    // How many places from 0 to 1 a ramp holds the stops' colour at.
+    package static let rampWidth: Int = 1024
+
+    // Whether it paints nothing.
+    var isClear: Bool => quad.kind != .Gradient && quad.colour.w == 0
+
+    var isGradient: Bool => quad.kind == .Gradient
+
+    static fn solid(_ colour: Color) -> GpuInk => GpuInk(quad: GpuQuad(kind: .Box, colour: GpuEncoder.ink(colour)))
+
+    static var clear: GpuInk => GpuInk(quad: GpuQuad(kind: .Box, colour: Vector4(repeating: 0)))
+
+    // The ink of a paint, the paint's coordinates put in the window's pixels
+    // by `placing`; none for a pattern. The ramp of a gradient's stops is
+    // one of the pictures.
+    static fn of(_ paint: Paint, _ placing: Matrix3x2, _ pictures: inout GpuPictures) -> GpuInk? {
+        match paint {
+            case .Solid(let colour) => return .solid(colour)
+            case .Linear(let g) => {
+                if g.stops.isEmpty {
+                    return .clear
+                }
+
+                let dx = g.end.x - g.start.x
+                let dy = g.end.y - g.start.y
+                let squared = dx * dx + dy * dy
+                if !(squared > 0) {
+                    return .last(g.stops, g.interpolation)
+                }
+
+                guard let back = (g.transform * placing).inverted() else {
+                    return .clear
+                }
+
+                // The parameter, (q - start) · (end - start) / its length
+                // squared, straight from the pixel.
+                let ux = dx / squared
+                let uy = dy / squared
+                let across = Matrix3x2(back.m11 * ux + back.m12 * uy, 0, back.m21 * ux + back.m22 * uy, 0, (back.m31 - g.start.x) * ux + (back.m32 - g.start.y) * uy, 0)
+                return .gradient(1, g.spread, g.stops, g.interpolation, across, Vector4(repeating: 0), &pictures)
+            }
+            case .Radial(let g) => {
+                if g.stops.isEmpty {
+                    return .clear
+                }
+
+                let cx = g.center.x - g.focus.x
+                let cy = g.center.y - g.focus.y
+                let grows = g.radius - g.focalRadius
+                if cx == 0 && cy == 0 && grows == 0 {
+                    return .last(g.stops, g.interpolation)
+                }
+
+                guard let back = (g.transform * placing).inverted() else {
+                    return .clear
+                }
+
+                // The focus at the origin, and every length over how much
+                // the radius grows, which then grows by 1 or -1: the
+                // parameter is the same.
+                let a = cx * cx + cy * cy - grows * grows
+                let k: F32 = grows == 0 ? 1 : 1 / grows.abs()
+                let kind = grows == 0 ? 4 : (grows > 0 ? 2 : 3)
+                let around = Matrix3x2(back.m11 * k, back.m12 * k, back.m21 * k, back.m22 * k, (back.m31 - g.focus.x) * k, (back.m32 - g.focus.y) * k)
+                var made = GpuInk.gradient(kind, g.spread, g.stops, g.interpolation, around, Vector4(0, 0, cx * k, cy * k), &pictures)
+                made.quad.second = a * k * k
+                made.quad.third = g.focalRadius * k
+                return made
+            }
+            case .Conic(let g) => {
+                if g.stops.isEmpty {
+                    return .clear
+                }
+
+                let sweep = g.endAngle - g.startAngle
+                if sweep == 0 || !(sweep == sweep) {
+                    return .last(g.stops, g.interpolation)
+                }
+
+                guard let back = (g.transform * placing).inverted() else {
+                    return .clear
+                }
+
+                let around = Matrix3x2(back.m11, back.m12, back.m21, back.m22, back.m31 - g.center.x, back.m32 - g.center.y)
+                return .gradient(5, g.spread, g.stops, g.interpolation, around, Vector4(0, 0, g.startAngle, sweep), &pictures)
+            }
+            // A pattern, and what else a paint may be.
+            default => return none
+        }
+    }
+
+    // A gradient's quad: its kind, spread and stops, and what puts the
+    // pixel in its own space.
+    static fn gradient(_ kind: Int, _ spread: Spread, _ stops: GradientStop[>..], _ interpolation: GradientInterpolation, _ placing: Matrix3x2, _ more: Vector4, _ pictures: inout GpuPictures) -> GpuInk {
+        let spreading = match spread {
+            case .Pad     => 0
+            case .Repeat  => 1
+            case .Reflect => 2
+        }
+
+        var quad = GpuQuad(kind: .Gradient, colour: Vector4(repeating: 1))
+        quad.first = F32(kind + 8 * spreading)
+        quad.inner = RoundBox(edges: Vector4(placing.m11, placing.m12, placing.m21, placing.m22), radii: Vector4(placing.m31, placing.m32, more.z, more.w))
+        return GpuInk(quad: quad, source: .Kept(pictures.ramp(stops, interpolation)))
+    }
+
+    // A gradient of no extent paints its last stop's colour, as software's
+    // does.
+    static fn last(_ stops: GradientStop[>..], _ interpolation: GradientInterpolation) -> GpuInk {
+        let colour = stops[stops.count - 1].color
+        let a = colour.a.clamped(to: F32(0)...1)
+        if !(a > 0) {
+            return .clear
+        }
+
+        // Kept straight, a stop's colour is taken over its alpha again.
+        let k = interpolation == .Straight ? a : 1
+        return .solid(Color(r: colour.r / k, g: colour.g / k, b: colour.b / k, a: a))
+    }
+
+    // The quad covered by a box, or the ring between two; none where a
+    // gradient would need the ring, which only the atlas covers.
+    fn boxed(_ outer: RoundBox, _ inner: RoundBox) -> GpuQuad? {
+        var made = quad
+        made.outer = outer
+        if isGradient {
+            if !inner.isEmpty {
+                return none
+            }
+        } else {
+            made.inner = inner
+        }
+
+        return made
+    }
+
+    // The quad covered by the atlas at the pixel plus the offset.
+    fn masked(_ offset: Vector2) -> GpuQuad {
+        if isGradient {
+            var made = quad
+            made.first += 32
+            made.outer = RoundBox(edges: Vector4(offset.x, offset.y, 0, 0))
+            return made
+        }
+
+        var made = GpuQuad(kind: .Mask, colour: quad.colour)
+        made.inner.edges = Vector4(offset.x, offset.y, 0, 0)
+        return made
+    }
+
+    // ---- The ramp ------------------------------------------------------------------
+
+    // What a ramp is kept by: its stops and how they are mixed.
+    static fn key(_ stops: GradientStop[>..], _ interpolation: GradientInterpolation) -> GpuPictures.Ramp {
+        var first = ShapeHash(seed: 0xcbf29ce484222325)
+        var second = ShapeHash(seed: 0x9e3779b97f4a7c15)
+        let mixing: U64 = interpolation == .Straight ? 1 : 0
+        first.add(mixing)
+        second.add(mixing)
+        for stop in stops {
+            for value in [stop.offset, stop.color.r, stop.color.g, stop.color.b, stop.color.a] {
+                first.add(U64(value.bits))
+                second.add(U64(value.bits))
+            }
+        }
+
+        return GpuPictures.Ramp(first: first.value, second: second.value, count: stops.count)
+    }
+
+    // The stops' colours, premultiplied, at `rampWidth` places from 0 to 1,
+    // as software's shader mixes them: each offset within 0 to 1 and no
+    // less than the one before. Read between two places, as the shader
+    // reads it, a ramp is the stops' mix but where one colour gives way to
+    // another at once: the second row says where, between which two (red
+    // 255) and how far from the first to the second (green, rounded down,
+    // so that a pixel right on it takes the second, as software's does),
+    // and the shader takes the one on that side of it.
+    package static fn ramp(_ stops: GradientStop[>..], _ interpolation: GradientInterpolation) -> Image<Rgba8> {
+        let straight = interpolation == .Straight
+        var offsets: F32[>..] = []
+        var colours: Vector4[>..] = []
+        var before: F32 = 0
+        for stop in stops {
+            var at = stop.offset.clamped(to: F32(0)...1)
+            if !(at == at) || at < before {
+                at = before
+            }
+
+            before = at
+            offsets.append(at)
+            let a = stop.color.a.clamped(to: F32(0)...1)
+            let k = straight ? 1 : a
+            colours.append(Vector4(stop.color.r * k, stop.color.g * k, stop.color.b * k, a))
+        }
+
+        let wide = GpuInk.rampWidth
+        var pixels: Rgba8[>..] = []
+        pixels.reserveCapacity(wide)
+        for index in 0..<wide {
+            let v = GpuInk.at(F32(index) / F32(wide - 1), offsets, colours)
+            pixels.append(straight ? GpuInk.straightBytes(v) : Rgba8(r: GpuInk.byte(v.x * 255), g: GpuInk.byte(v.y * 255), b: GpuInk.byte(v.z * 255), a: GpuInk.byte(v.w * 255)))
+        }
+
+        var hard = Rgba8[>..](repeating: Rgba8(r: 0, g: 0, b: 0, a: 0), count: wide)
+        for index in 1..<offsets.count where offsets[index] == offsets[index - 1] && offsets[index] > 0 && offsets[index] < 1 {
+            let at = offsets[index] * F32(wide - 1)
+            let place = Int(at.floor())
+            hard[place] = Rgba8(r: 255, g: U8(((at - F32(place)) * 255).floor()), b: 0, a: 0)
+        }
+
+        pixels.append(contentsOf: hard)
+        return Image(width: wide, height: 2, pixels: pixels, alphaMode: .Premultiplied)
+    }
+
+    // The stops' colour at the parameter, mixed.
+    static fn at(_ s: F32, _ offsets: F32[>..], _ colours: Vector4[>..]) -> Vector4 {
+        let n = offsets.count
+        if s <= offsets[0] {
+            return colours[0]
+        }
+
+        if s >= offsets[n - 1] {
+            return colours[n - 1]
+        }
+
+        var i = 1
+        while s >= offsets[i] {
+            i += 1
+        }
+
+        let low = offsets[i - 1]
+        let f = (s - low) / (offsets[i] - low)
+        return colours[i - 1] + (colours[i] - colours[i - 1]) * f
+    }
+
+    // A straight colour premultiplied as software's 8-bit pipeline does it.
+    static fn straightBytes(_ v: Vector4) -> Rgba8 {
+        let a8 = GpuInk.byte(v.w * 255)
+        if !(v.w > 0) || a8 == 0 {
+            return Rgba8(r: 0, g: 0, b: 0, a: 0)
+        }
+
+        let k = Int(a8)
+        let r = (Int(GpuInk.byte(v.x * 255)) * k + 255) >> 8
+        let g = (Int(GpuInk.byte(v.y * 255)) * k + 255) >> 8
+        let b = (Int(GpuInk.byte(v.z * 255)) * k + 255) >> 8
+        return Rgba8(r: U8(r), g: U8(g), b: U8(b), a: a8)
+    }
+
+    static fn byte(_ v: F32) -> U8 => v >= 255 ? 255 : (v > 0 ? U8(v + 0.5) : 0)
+}
