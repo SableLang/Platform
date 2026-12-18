@@ -69,6 +69,9 @@ messages="$messages,+[NSDocumentController sharedDocumentController],-[NSDocumen
 messages="$messages,-[NSDocumentController clearRecentDocuments:],-[NSDocumentController recentDocumentURLs]"
 messages="$messages,-[NSApplication delegate]"
 
+# A window's own appearance (DesktopWindow.colorScheme).
+messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
