@@ -189,11 +189,9 @@ window through Metal (`cd examples/metal-window && sable test`, or `sable run
 -- --vulkan`). CI's Metal job runs it.
 
 The other examples are for checking by hand what a test cannot:
-`examples/desktop-window` prints every event the desktop reports,
+`examples/desktop-window` prints every event the desktop reports, and
 `examples/ui-window` shows an Anbu document in a desktop window (`cd
-examples/ui-window && sable run`), and `examples/workbench` is a small code
-editor that tries every part of the platform layer and of Anbu's controls
-([its README](examples/workbench/README.md)). The examples are not members, so the root's
+examples/ui-window && sable run`). The examples are not members, so the root's
 `sable fmt` and `sable check` skip them; CI's test job runs both in each
 example's directory, and fails if a git dependency is pinned to two commits
 across the manifests (`tools/pins.sh`, which keeps `ui-window`'s Anbu the one
