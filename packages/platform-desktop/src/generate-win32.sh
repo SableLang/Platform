@@ -22,9 +22,9 @@
 # An interface is bound as C has it, a struct with a pointer to its table of
 # functions (CINTERFACE). The shell declares some hundreds, so each but those
 # named here is said to be declared already, by the guard the headers have
-# round it. IShellItem is not among them, as Sable cannot compile it (#128).
-# SHELLVIEWID and SIGDN are types declared inside those guards that functions
-# outside take.
+# round it.
+# SHELLVIEWID is a type declared inside those guards that functions outside
+# take.
 #
 # --dynamic makes Win32Functions the table of every function, filled as the
 # program runs (Win32.sb), so nothing links with a DLL's import library and
@@ -56,11 +56,11 @@ for part in GDICAPMASKS VIRTUALKEYCODES WINSTYLES SYSMETRICS MENUS ICONS KEYSTAT
     set -- "$@" -D "NO$part"
 done
 
-set -- "$@" -D CINTERFACE -D SHELLVIEWID=GUID -D SIGDN=int
+set -- "$@" -D CINTERFACE -D SHELLVIEWID=GUID
 for interface in $interfaces; do
     case $interface in
         __IFileOperation_INTERFACE_DEFINED__ | __IApplicationDestinations_INTERFACE_DEFINED__) ;;
-        __IFileOperationProgressSink_INTERFACE_DEFINED__) ;;
+        __IFileOperationProgressSink_INTERFACE_DEFINED__ | __IShellItem_INTERFACE_DEFINED__) ;;
         *) set -- "$@" -D "$interface" ;;
     esac
 done

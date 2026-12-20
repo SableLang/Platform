@@ -15,13 +15,6 @@
 # MacOSFrameworks opens the frameworks: nothing links with either, and the
 # binding compiles on every system. --internal keeps the declarations the
 # module's own. `sable fix` takes out the types it writes and inference gives.
-#
-# What bindgen cannot do yet (Sable 0.20.0, SableLang/Platform#29):
-# - It leaves out a message that returns a generic class's type parameter,
-#   and NSArray's own messages with it (Rikarin/Sable#1219): MacOSFiles.recents
-#   sends -[NSArray count] itself. Undo: add it to the list below and call it.
-#   NSDictionary's objectForKey: is its category's objectForKeyedSubscript:,
-#   the same message, and NSArray's objectAtIndex: objectAtIndexedSubscript:.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
@@ -43,7 +36,7 @@ done
 messages="$messages,+[NSApplication sharedApplication],-[NSApplication mainMenu],-[NSApplication hide:]"
 messages="$messages,-[NSApplication unhide:],-[NSApplication isHidden],-[NSMenu numberOfItems]"
 messages="$messages,-[NSMenu itemAtIndex:],-[NSMenuItem submenu],-[NSMenuItem action],-[NSMenuItem setKeyEquivalent:]"
-messages="$messages,-[NSNumber boolValue],-[NSDictionary objectForKeyedSubscript:]"
+messages="$messages,-[NSNumber boolValue],-[NSDictionary objectForKey:]"
 
 # MacOSMenuBar's: the menus an application gives.
 messages="$messages,-[NSApplication setMainMenu:],-[NSApplication windowsMenu],-[NSApplication setWindowsMenu:]"
@@ -68,7 +61,7 @@ messages="$messages,-[NSFileManager trashItemAtURL:resultingItemURL:error:],-[NS
 messages="$messages,+[NSWorkspace sharedWorkspace],-[NSWorkspace activateFileViewerSelectingURLs:]"
 messages="$messages,+[NSDocumentController sharedDocumentController],-[NSDocumentController noteNewRecentDocumentURL:]"
 messages="$messages,-[NSDocumentController clearRecentDocuments:],-[NSDocumentController recentDocumentURLs]"
-messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSArray objectAtIndexedSubscript:]"
+messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSArray count],-[NSArray objectAtIndex:]"
 
 # A window's own appearance (DesktopWindow.colorScheme).
 messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"

@@ -27,11 +27,11 @@ import Sable.Text
 // The triangle's shaders, in what a device says it takes. Written by
 // shaders.sh from shaders/; not to be edited.
 struct TriangleShaders {
-    static fn vertex(_ dialects: ShaderDialect) -> U8[>..] => decode(dialects.contains(.Msl) ? metal : vertexSpirV)
+    static fn vertex(_ dialects: ShaderDialect) -> U8[] => decode(dialects.contains(.Msl) ? metal : vertexSpirV)
 
-    static fn fragment(_ dialects: ShaderDialect) -> U8[>..] => decode(dialects.contains(.Msl) ? metal : fragmentSpirV)
+    static fn fragment(_ dialects: ShaderDialect) -> U8[] => decode(dialects.contains(.Msl) ? metal : fragmentSpirV)
 
-    static fn decode(_ text: String) -> U8[>..] => try! Base64.decode(text)
+    static fn decode(_ text: String) -> U8[] => try! Base64.decode(text)
 SABLE
     constant "$made/vert" vertexSpirV
     constant "$made/frag" fragmentSpirV

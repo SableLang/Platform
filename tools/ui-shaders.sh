@@ -33,11 +33,11 @@ import Sable.Text
 // SPIR-V, which Vulkan and WebGPU do, and as Metal's source, which holds both.
 // Written by tools/ui-shaders.sh from shaders/; not to be edited.
 struct UiShaders {
-    static fn vertex(_ dialects: ShaderDialect) -> U8[>..] => decode(dialects.contains(.SpirV) ? vertexBase64 : metalBase64)
+    static fn vertex(_ dialects: ShaderDialect) -> U8[] => decode(dialects.contains(.SpirV) ? vertexBase64 : metalBase64)
 
-    static fn fragment(_ dialects: ShaderDialect) -> U8[>..] => decode(dialects.contains(.SpirV) ? fragmentBase64 : metalBase64)
+    static fn fragment(_ dialects: ShaderDialect) -> U8[] => decode(dialects.contains(.SpirV) ? fragmentBase64 : metalBase64)
 
-    static fn decode(_ text: String) -> U8[>..] => try! Base64.decode(text)
+    static fn decode(_ text: String) -> U8[] => try! Base64.decode(text)
 SABLE
     constant "$made/vert" vertex
     constant "$made/frag" fragment
