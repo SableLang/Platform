@@ -200,7 +200,8 @@ Windows runs it.
 a window, on Metal or on Vulkan, with the one file that differs between them.
 Its test draws the triangle with both and compares the pictures, and presents a
 window through Metal (`cd examples/metal-window && sable test`, or `sable run
--- --vulkan`). CI's Metal job runs it.
+-- --vulkan`). CI's Metal job runs it, and its MoltenVK job, which has both, the
+comparison.
 
 The other examples are for checking by hand what a test cannot:
 `examples/mobile-window` is one application on both phones: a window that fills

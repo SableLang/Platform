@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prints a VK_LAYER_PATH under which Homebrew's Khronos validation layer
-# loads, or nothing where none is needed.
+# loads: the one that is set, if one is, or nothing where none is needed.
 #
 #     export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"
 #
@@ -9,13 +9,19 @@
 # look in /opt/homebrew/lib, so the loader lists the layer and then cannot
 # load it; graphics-vulkan's tests fail on that, saying so, rather than run
 # unvalidated. This writes a copy of the manifest whose library_path is
-# absolute into target/vulkan-layers/ and prints that directory. Nothing is
-# printed where VK_LAYER_PATH is already set, off macOS, or where Homebrew has
-# no validation layer.
+# absolute into target/vulkan-layers/ and prints that directory. Where
+# VK_LAYER_PATH is already set its value is printed, so that the line above
+# leaves it as it is, however often it is run. Nothing is printed off macOS, or
+# where Homebrew has no validation layer.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-if [ -n "${VK_LAYER_PATH:-}" ] || [ "$(uname -s)" != Darwin ]; then
+if [ -n "${VK_LAYER_PATH:-}" ]; then
+    printf '%s\n' "$VK_LAYER_PATH"
+    exit 0
+fi
+
+if [ "$(uname -s)" != Darwin ]; then
     exit 0
 fi
 
