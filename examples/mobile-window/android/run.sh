@@ -115,6 +115,7 @@ expect '^TouchMoved finger 0 at '
 # The first touch turned text input on: a key is a key, and what it types.
 "$adb" shell input keyevent KEYCODE_A
 expect '^KeyDown A$'
+expect '^which types a$'
 expect '^TextInput "a"$'
 expect '^KeyUp A$'
 "$adb" shell input keyevent KEYCODE_Q
