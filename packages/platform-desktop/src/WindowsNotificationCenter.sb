@@ -1,0 +1,251 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Concurrency
+import Sable.IO
+import Sable.Interop
+
+/// Windows' notifications, through `Shell_NotifyIconW`: what a program with no
+/// installer has. (WinRT's toasts want an application registered, with a
+/// shortcut in the Start menu.) Windows 10 and later show one as a toast.
+///
+/// Each notification is an icon in the taskbar's corner while it is shown,
+/// since the shell has them of icons alone. Once it is pressed, dismissed or
+/// has timed out its icon is taken away, and Windows takes it out of the
+/// notification centre with it: one missed is gone.
+///
+/// Windows says that the user has turned notifications off altogether, which
+/// is `Refused`. That they turned this program's off it does not say.
+///
+/// ```sable
+/// let center = WindowsNotificationCenter(application: "Den")
+/// assert(center.takePressed().isEmpty)
+/// center.dispose()
+/// ```
+public final class WindowsNotificationCenter: NotificationCenter {
+    package static let className: String = "SablePlatformNotifications"
+
+    // What the shell sends the window, with the icon's number and what was
+    // done to it.
+    package static let told: Int = WM_USER + 1
+
+    // The icons shown, for the process: a window's function is a C function,
+    // and is given no more than the window.
+    static let icons: Mutex<WindowsNotificationIcons> = Mutex(WindowsNotificationIcons())
+
+    // The window's class, registered once.
+    static let registered: Bool = WindowsNotificationCenter.register()
+
+    let application: String
+    var window: RawPtr<HWND__> = .null
+    var icon: RawPtr<HICON__> = .null
+
+    /// The centre, whose icons are named for the application.
+    public init(application: String = "") {
+        self.application = application
+    }
+
+    /// Nothing to ask: Windows lets a program until its user says otherwise.
+    public fn requestPermission(_ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        answer(refusal())
+    }
+
+    /// Shows it, in place of the one of its id.
+    public fn post(_ notification: Notification, _ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        if let refused = refusal() {
+            answer(refused)
+            return
+        }
+
+        guard let shell = WindowsShell.shared, open() else {
+            answer(.Unavailable(reason: "no window could be made for Windows to tell of a press"))
+            return
+        }
+
+        for number in WindowsNotificationCenter.icons.withLock({ (kept: inout WindowsNotificationIcons) in kept.forget(id: notification.id) }) {
+            _ = send(shell, NIM_DELETE, WindowsNotifyIcon(window: window.address, number: number))
+        }
+
+        let number = WindowsNotificationCenter.icons.withLock { (kept: inout WindowsNotificationIcons) in kept.add(notification.id) }
+        var data = WindowsNotifyIcon(window: window.address, number: number)
+        data.message = WindowsNotificationCenter.told as U32
+        data.icon = shownIcon().address
+        data.tip = Sdl.shown(application)
+        data.notification = (title: Sdl.shown(notification.title), body: Sdl.shown(notification.body))
+        if send(shell, NIM_ADD, data) {
+            answer(none)
+        } else {
+            WindowsNotificationCenter.icons.withLock { (kept: inout WindowsNotificationIcons) in _ = kept.forget(id: notification.id) }
+            answer(.Failed(reason: "Windows' taskbar did not take it"))
+        }
+    }
+
+    /// Those pressed since the last time; the icons of those that are done
+    /// with go.
+    public fn takePressed() -> Int[] {
+        let done = WindowsNotificationCenter.icons.withLock { (kept: inout WindowsNotificationIcons) in kept.take() }
+        if let shell = WindowsShell.shared {
+            for number in done.gone {
+                _ = send(shell, NIM_DELETE, WindowsNotifyIcon(window: window.address, number: number))
+            }
+        }
+
+        return done.pressed
+    }
+
+    /// Takes every notification away, and the window with them.
+    public fn dispose() {
+        guard let win32 = Win32.shared, !window.isNull else {
+            return
+        }
+
+        let left = WindowsNotificationCenter.icons.withLock { (kept: inout WindowsNotificationIcons) in kept.clear() }
+        if let shell = WindowsShell.shared {
+            for number in left {
+                _ = send(shell, NIM_DELETE, WindowsNotifyIcon(window: window.address, number: number))
+            }
+        }
+
+        unsafe {
+            _ = win32.api.DestroyWindow(window)
+            if !icon.isNull {
+                _ = win32.api.DestroyIcon(icon)
+            }
+        }
+
+        window = .null
+        icon = .null
+    }
+
+    // Why nothing can be posted now, by what the user and whoever manages the
+    // machine have set; none where it can.
+    fn refusal() -> NotificationError? {
+        guard let win32 = Win32.shared else {
+            return .Unavailable(reason: "this is not Windows")
+        }
+
+        let current = "Microsoft\\Windows\\CurrentVersion\\PushNotifications"
+        let enabled = win32.userNumber("Software\\\(current)", "ToastEnabled")
+        let forbidden = win32.userNumber("Software\\Policies\\\(current)", "NoToastApplicationNotification")
+        let off = (enabled.status == 0 && enabled.value == 0) || (forbidden.status == 0 && forbidden.value == 1)
+        return off ? .Refused : none
+    }
+
+    // The window the shell tells, made on the platform's thread, whose
+    // messages SDL's pump gives out; says whether there is one.
+    package fn open() -> Bool {
+        if !window.isNull {
+            return true
+        }
+
+        guard let win32 = Win32.shared, WindowsNotificationCenter.registered else {
+            return false
+        }
+
+        window = Win32.wide(WindowsNotificationCenter.className).withPointer { name in
+            unsafe {
+                return win32.api.CreateWindowExW(0, name, name, 0, 0, 0, 0, 0, HWND_MESSAGE, .null, .null, .null)
+            }
+        }
+
+        if !window.isNull {
+            icon = WindowsNotificationCenter.ownIcon()
+        }
+
+        return !window.isNull
+    }
+
+    // The program's icon, which is this one's to destroy; null for a program
+    // that has none.
+    static fn ownIcon() -> RawPtr<HICON__> {
+        var found = RawPtr<HICON__>.null
+        if let shell = WindowsShell.shared, let program = Environment.executablePath {
+            Win32.wide("\(program)").withPointer { path in
+                Memory.withPointer(to: &found) { place in
+                    unsafe {
+                        _ = shell.api.ExtractIconExW(path, 0, place, .null, 1)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    // The icon to show: the program's, or Windows' own, IDI_APPLICATION, a
+    // number where a name goes.
+    fn shownIcon() -> RawPtr<HICON__> {
+        if !icon.isNull {
+            return icon
+        }
+
+        unsafe {
+            return Win32.shared?.api.LoadIconW(.null, RawPtr(address: 32512)) ?? .null
+        }
+    }
+
+    /// Sends the window what the taskbar would of an icon it shows for a
+    /// notification, for a test: the ids pressed.
+    package fn hear(_ what: Int, ofNotification id: Int) -> Int[] {
+        guard let win32 = Win32.shared else {
+            return []
+        }
+
+        let number = WindowsNotificationCenter.icons.withLock { (kept: inout WindowsNotificationIcons) in kept.add(id) }
+        unsafe {
+            _ = win32.api.SendMessageW(window, WindowsNotificationCenter.told as CUnsignedInt, number as CUnsignedLongLong, what as CLongLong)
+        }
+
+        return takePressed()
+    }
+
+    // Shell_NotifyIconW, whether it took it.
+    fn send(_ shell: WindowsShell, _ what: Int, _ data: WindowsNotifyIcon) -> Bool {
+        return data.bytes().withPointer { bytes in
+            unsafe {
+                return shell.api.Shell_NotifyIconW(what as CUnsignedLong, RawPtr(address: bytes.address)) != 0
+            }
+        }
+    }
+
+    static fn register() -> Bool {
+        guard let win32 = Win32.shared else {
+            return false
+        }
+
+        return Win32.wide(WindowsNotificationCenter.className).withPointer { name in
+            var kind = WNDCLASSEXW()
+            kind.cbSize = MemoryLayout<WNDCLASSEXW>.size as CUnsignedInt
+            kind.lpfnWndProc = cFunction(platformNotificationMessage)
+            kind.lpszClassName = name
+            return Memory.withPointer(to: &kind) { place in
+                unsafe {
+                    return win32.api.RegisterClassExW(place) != 0
+                }
+            }
+        }
+    }
+
+    // What was done to an icon: pressed, or dismissed or timed out.
+    static fn heard(_ number: U32, _ what: Int) {
+        WindowsNotificationCenter.icons.withLock { (kept: inout WindowsNotificationIcons) in
+            if what == NIN_BALLOONUSERCLICK {
+                kept.finish(number, pressed: true)
+            } else if what == NIN_BALLOONTIMEOUT || what == NIN_BALLOONHIDE {
+                kept.finish(number, pressed: false)
+            }
+        }
+    }
+}
+
+// LRESULT CALLBACK (HWND, UINT, WPARAM, LPARAM)
+fn platformNotificationMessage(_ window: RawPtr<HWND__>, _ message: CUnsignedInt, _ first: CUnsignedLongLong, _ second: CLongLong) -> CLongLong {
+    if message as Int == WindowsNotificationCenter.told {
+        WindowsNotificationCenter.heard(.truncating(first), Int(second) & 0xFFFF)
+        return 0
+    }
+
+    unsafe {
+        return Win32.shared!.api.DefWindowProcW(window, message, first, second)
+    }
+}
