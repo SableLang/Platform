@@ -39,6 +39,12 @@ import WebGPU
 /// invalid object. Everything else it says unasked is kept in `errors` and
 /// logged.
 ///
+/// A lost device is `GraphicsError.Refused` from what throws, `Lost` from an
+/// acquire and a present, and nothing done by the rest. wgpu-native ends the
+/// process at a submit, a configure, an acquire or a wait on one, so it is
+/// asked whether the device is there before each. A loss between the asking
+/// and the call still ends it.
+///
 /// ```sable
 /// // A device over wgpu-native, where it is installed.
 /// if let binding = try? NativeWebGpuBinding.create(NativeWebGpuOptions()) {
@@ -83,6 +89,11 @@ public final class NativeWebGpuBinding: WebGpuBinding {
     /// surface.
     public let surfaceUsages: WgpuTextureUsage
 
+    /// The alpha modes the surface lists, in its order
+    /// (`WGPUSurfaceCapabilities.alphaModes`); empty where there is no
+    /// surface.
+    public let surfaceAlphaModes: WgpuCompositeAlphaMode[]
+
     /// What the implementation said unasked: uncaptured errors and the
     /// device's loss.
     public let errors: NativeWebGpuErrors
@@ -109,6 +120,7 @@ public final class NativeWebGpuBinding: WebGpuBinding {
         adapterInfo = info
         var formats: WgpuTextureFormat[] = []
         var modes: WgpuPresentMode[] = []
+        var alphas: WgpuCompositeAlphaMode[] = []
         var usages: WgpuTextureUsage = .None
         var madeQueue = WGPUQueue.null
         unsafe {
@@ -133,6 +145,13 @@ public final class NativeWebGpuBinding: WebGpuBinding {
                         }
                     }
 
+                    for i in 0..<Int(found.alphaModeCount) {
+                        let raw = found.alphaModes.load(at: i).rawValue
+                        for candidate in [WgpuCompositeAlphaMode.Opaque, .Premultiplied, .Unpremultiplied, .Inherit] where CInt(candidate as U32) == raw {
+                            alphas.append(candidate)
+                        }
+                    }
+
                     api.wgpuSurfaceCapabilitiesFreeMembers(found)
                 }
             }
@@ -141,6 +160,7 @@ public final class NativeWebGpuBinding: WebGpuBinding {
         queue = madeQueue
         surfaceFormats = formats
         surfacePresentModes = modes
+        surfaceAlphaModes = alphas
         surfaceUsages = usages
     }
 
@@ -247,13 +267,20 @@ public final class NativeWebGpuBinding: WebGpuBinding {
 
     // The queue
 
-    /// Writes bytes into a buffer through the queue.
+    /// Writes bytes into a buffer through the queue; nothing once the device
+    /// is known to be lost.
     public fn writeBuffer(_ buffer: WebGpuObject, offset: Int, _ data: U8[:]) {
+        if errors.deviceLost {
+            return
+        }
+
         // WebGPU copies the bytes before it returns, so they are lent, not
         // copied first.
         data.withPointer { start in
-            unsafe {
-                api.wgpuQueueWriteBuffer(queue, WGPUBuffer(raw: NativeWebGpuBinding.raw(buffer)), U64(offset), start.cast(to: Opaque.self), CSize(data.count))
+            raising {
+                unsafe {
+                    api.wgpuQueueWriteBuffer(queue, WGPUBuffer(raw: NativeWebGpuBinding.raw(buffer)), U64(offset), start.cast(to: Opaque.self), CSize(data.count))
+                }
             }
         }
     }
@@ -261,8 +288,9 @@ public final class NativeWebGpuBinding: WebGpuBinding {
     /// Maps the buffer, copies out of it, and unmaps it, blocking until the
     /// map has answered. The range mapped is widened to WebGPU's alignment
     /// (an offset of a multiple of 8, a size of a multiple of 4) within the
-    /// buffer, so any range of a map-readable buffer can be read.
-    public fn readBuffer(_ buffer: WebGpuObject, offset: Int, into destination: inout U8[:]) -> Bool {
+    /// buffer, so any range of a map-readable buffer can be read. Throws what
+    /// wgpu-native said where the map failed, and where the device is lost.
+    public fn readBuffer(_ buffer: WebGpuObject, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
         let target = WGPUBuffer(raw: NativeWebGpuBinding.raw(buffer))
         var size = 0
         unsafe {
@@ -271,15 +299,29 @@ public final class NativeWebGpuBinding: WebGpuBinding {
 
         let start = offset / 8 * 8
         let end = ((offset + destination.count + 3) / 4 * 4).min(other: size)
-        if destination.isEmpty || start < 0 || end <= start {
-            return destination.isEmpty
+        if destination.isEmpty {
+            return
+        }
+
+        if offset < 0 || end < offset + destination.count {
+            throw .Invalid("\(destination.count) bytes at \(offset) are not in the buffer, which is \(size) bytes.")
+        }
+
+        // Before the wait below, which would end the process.
+        if isLost() {
+            throw .Refused("the WebGPU device was lost.")
         }
 
         // The callback's, not this call's: see CallbackSlot.
         let status = CallbackSlot(WGPUMapAsyncStatus(rawValue: 0))
         let callback = WGPUBufferMapCallbackInfo(mode: .WGPUCallbackMode_AllowProcessEvents, callback: cFunction(reportMapped), userdata1: errorsSlot, userdata2: status.userdata)
         unsafe {
-            _ = api.wgpuBufferMapAsync(target, .WGPUMapMode_Read, CSize(start), CSize(end - start), callback)
+            raising {
+                unsafe {
+                    _ = api.wgpuBufferMapAsync(target, .WGPUMapMode_Read, CSize(start), CSize(end - start), callback)
+                }
+            }
+
             // Bounded: a map that has not answered after this many waits on
             // the queue is a bug somewhere, not a slow GPU, and a hang says
             // nothing about which.
@@ -295,33 +337,52 @@ public final class NativeWebGpuBinding: WebGpuBinding {
                 // Given up on: the map is cancelled, so the buffer is not left
                 // map-pending for every read after, and the callback, which
                 // answers a cancelled map as aborted, is given its turn.
-                api.wgpuBufferUnmap(target)
+                unmap(target)
                 api.wgpuInstanceProcessEvents(instance)
+                _ = errors.takeReason(status.pointer.address)
                 status.release(answered: status.load().rawValue != 0)
-                return false
+                throw .Refused("the map did not answer.")
             }
 
+            let reason = errors.takeReason(status.pointer.address)
             status.release(answered: true)
             if answer != .WGPUMapAsyncStatus_Success {
-                return false
+                throw .Refused(NativeWebGpuBinding.mapFailure(answer, reason))
             }
 
             let mapped = api.wgpuBufferGetConstMappedRange(target, CSize(start), CSize(end - start))
             if mapped.isNull {
-                api.wgpuBufferUnmap(target)
-                return false
+                unmap(target)
+                throw .Refused("WebGPU mapped the buffer, and gave no memory for it.")
             }
 
             NativeMemory.copy(from: mapped.cast(to: U8.self).advanced(by: offset - start), to: &destination, at: 0, byteCount: destination.count)
 
-            api.wgpuBufferUnmap(target)
+            unmap(target)
         }
-
-        return true
     }
 
-    /// Submits finished command buffers, in order.
+    fn unmap(_ buffer: WGPUBuffer) {
+        raising {
+            unsafe {
+                api.wgpuBufferUnmap(buffer)
+            }
+        }
+    }
+
+    // What a map that failed is said to have failed of: what wgpu-native
+    // said, or its status where it said nothing.
+    package static fn mapFailure(_ status: WGPUMapAsyncStatus, _ reason: String?) -> String {
+        let said = reason ?? ""
+        return "WebGPU could not map the buffer: \(said.isEmpty ? "status \(status.rawValue)" : said)"
+    }
+
+    /// Submits finished command buffers, in order; none on a lost device.
     public fn submit(_ commands: WebGpuObject[:]) {
+        if isLost() {
+            return
+        }
+
         var buffers: WGPUCommandBuffer[] = []
         for command in commands {
             buffers.append(WGPUCommandBuffer(raw: NativeWebGpuBinding.raw(command)))
@@ -334,10 +395,15 @@ public final class NativeWebGpuBinding: WebGpuBinding {
     }
 
     /// Blocks until the queue is empty: wgpu-native's `wgpuDevicePoll`, told
-    /// to wait.
+    /// to wait. On a lost device there is nothing to wait for.
     public fn waitIdle() -> Bool {
+        if !isLost() {
+            unsafe {
+                _ = api.wgpuDevicePoll(device, 1, RawPtr<CUnsignedLongLong>.null)
+            }
+        }
+
         unsafe {
-            _ = api.wgpuDevicePoll(device, 1, RawPtr<CUnsignedLongLong>.null)
             api.wgpuInstanceProcessEvents(instance)
         }
 
@@ -348,8 +414,13 @@ public final class NativeWebGpuBinding: WebGpuBinding {
     /// Lets the implementation finish what it can without waiting and run
     /// its callbacks, and logs what it said since the last tick.
     public fn tick() {
+        if !isLost() {
+            unsafe {
+                _ = api.wgpuDevicePoll(device, 0, RawPtr<CUnsignedLongLong>.null)
+            }
+        }
+
         unsafe {
-            _ = api.wgpuDevicePoll(device, 0, RawPtr<CUnsignedLongLong>.null)
             api.wgpuInstanceProcessEvents(instance)
         }
 
@@ -358,12 +429,15 @@ public final class NativeWebGpuBinding: WebGpuBinding {
 
     // The surface
 
-    /// Configures the surface; nothing where there is none.
+    /// Configures the surface; nothing where there is none, or the device is
+    /// lost. A texture acquired and never presented is let go of first:
+    /// wgpu-native ends the process on a surface configured with one out.
     public fn configureSurface(_ configuration: WgpuSurfaceConfiguration) {
-        if surface.isNull {
+        if surface.isNull || isLost() {
             return
         }
 
+        releaseAcquired()
         let native = WGPUSurfaceConfiguration(device: device, format: NativeWebGpuBinding.format(configuration.format), usage: (configuration.usage as U64) as WGPUTextureUsage,
             width: U32(configuration.width.max(other: 1)), height: U32(configuration.height.max(other: 1)), alphaMode: WGPUCompositeAlphaMode(rawValue: CInt(configuration.alphaMode as U32)),
             presentMode: WGPUPresentMode(rawValue: CInt(configuration.presentMode as U32)))
@@ -375,9 +449,10 @@ public final class NativeWebGpuBinding: WebGpuBinding {
 
     /// Takes the surface's next texture. One acquired and never presented
     /// is let go of first: its reference is this binding's, and a frame
-    /// skipped for a resize would otherwise leak one each time.
+    /// skipped for a resize would otherwise leak one each time. `Lost`, with
+    /// no texture, where there is no surface or the device is lost.
     public fn acquireSurfaceTexture() -> (status: WgpuSurfaceStatus, texture: WebGpuObject) {
-        if surface.isNull {
+        if surface.isNull || isLost() {
             return (status: .Lost, texture: .null)
         }
 
@@ -407,27 +482,39 @@ public final class NativeWebGpuBinding: WebGpuBinding {
 
     /// Presents the acquired texture, and lets go of it: the surface's
     /// texture is invalid after the present, and its reference is this
-    /// binding's to drop.
-    public fn presentSurface() {
+    /// binding's to drop. Says whether it was shown: wgpu-native gives no
+    /// reason where it was not, so the device is asked whether it is there.
+    public fn presentSurface() -> WgpuSurfaceStatus {
         if surface.isNull {
-            return
+            return .Lost
         }
 
+        var status = WGPUStatus.WGPUStatus_Error
         unsafe {
-            _ = api.wgpuSurfacePresent(surface)
+            status = api.wgpuSurfacePresent(surface)
         }
 
-        releaseAcquired()
+        if status == .WGPUStatus_Success {
+            releaseAcquired()
+            return .SuccessOptimal
+        }
+
+        abandonAcquired()
+        return isLost() ? .Lost : .Error
     }
 
     /// Releases the queue, the device, the adapter, the surface and the
-    /// instance. A second call does nothing.
+    /// instance. A second call does nothing. A lost device itself is not
+    /// released, but left: wgpu-native waits for one it frees, and ends the
+    /// process where the wait fails, as it does on a GPU that is gone.
     public fn dispose() {
         if disposed {
             return
         }
 
         disposed = true
+        let gone = isLost()
+        errors.expectRelease()
         releaseAcquired()
         unsafe {
             if !surface.isNull {
@@ -435,7 +522,10 @@ public final class NativeWebGpuBinding: WebGpuBinding {
             }
 
             api.wgpuQueueRelease(queue)
-            api.wgpuDeviceRelease(device)
+            if !gone {
+                api.wgpuDeviceRelease(device)
+            }
+
             api.wgpuAdapterRelease(adapter)
             if !surface.isNull {
                 api.wgpuSurfaceRelease(surface)
@@ -454,11 +544,32 @@ public final class NativeWebGpuBinding: WebGpuBinding {
             return
         }
 
+        if errors.deviceLost {
+            abandonAcquired()
+            return
+        }
+
         unsafe {
             api.wgpuTextureRelease(acquired)
         }
 
         acquired = .null
+    }
+
+    // Forgets the acquired texture and does not release it, which leaks it.
+    // wgpu-native gives an unpresented one back to the surface as it is
+    // released, and ends the process where it cannot: on a lost device, and
+    // where a present that failed has given it back already.
+    fn abandonAcquired() {
+        acquired = .null
+    }
+
+    // Destroys the device under the binding, which is as near as a test
+    // comes to a GPU that was unplugged: every call after finds it lost.
+    package fn destroyDevice() {
+        unsafe {
+            api.wgpuDeviceDestroy(device)
+        }
     }
 
     // Logs what the implementation said since it was last asked, where there
@@ -507,9 +618,13 @@ public final class NativeWebGpuBinding: WebGpuBinding {
     }
 
     // What a surface said of its texture, as the backend names it: anything
-    // it does not name (wgpu-native's own Occluded among them) is an error.
-    static fn surfaceStatus(_ status: WGPUSurfaceGetCurrentTextureStatus) -> WgpuSurfaceStatus {
+    // it does not name is an error.
+    package static fn surfaceStatus(_ status: WGPUSurfaceGetCurrentTextureStatus) -> WgpuSurfaceStatus {
         let raw = status.rawValue
+        if raw == CInt(WgpuSurfaceStatus.Occluded as U32) {
+            return .Occluded
+        }
+
         if raw >= 1 && raw <= 6 {
             return U32(raw) as WgpuSurfaceStatus
         }

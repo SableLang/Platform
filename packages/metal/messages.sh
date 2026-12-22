@@ -4,6 +4,7 @@ bind NSString +stringWithUTF8String: UTF8String
 bind NSURL +fileURLWithPath:
 bind NSError localizedDescription code domain
 bind NSArray count objectAtIndex: +arrayWithObjects:count:
+bind NSDictionary count
 bind NSProcessInfo +processInfo operatingSystemVersionString
 bind NSData bytes length +dataWithBytes:length:
 
@@ -31,8 +32,9 @@ each MTLSamplerDescriptor minFilter magFilter mipFilter maxAnisotropy sAddressMo
 bind MTLSamplerState gpuResourceID
 
 each MTLCompileOptions languageVersion mathMode
-bind MTLLibrary functionNames newFunctionWithName: setLabel:
-bind MTLFunction functionType name setLabel:
+bind MTLLibrary functionNames newFunctionWithName: newFunctionWithName:constantValues:error: setLabel:
+bind MTLFunction functionType name functionConstantsDictionary setLabel:
+bind MTLFunctionConstantValues reset
 each MTLFence label
 bind MTLSharedEvent signaledValue setSignaledValue: waitUntilSignaledValue:timeoutMS: setLabel:
 

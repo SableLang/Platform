@@ -46,9 +46,6 @@ import Sable.IO
 /// }
 /// ```
 public final class MetalDevice: GraphicsDevice {
-    // How many command buffers a queue may have begun and not finished.
-    static let commandBuffers: Int = 1024
-
     let state: Mutex<MetalDeviceState> = Mutex(MetalDeviceState())
     let frameworks: MetalFrameworks
     let capabilities: MetalCapabilities
@@ -96,6 +93,11 @@ public final class MetalDevice: GraphicsDevice {
     /// How many bytes of saved pipelines the device was seeded with; zero
     /// where there were none, or they were of another GPU or macOS.
     public private(set) var pipelineCacheSeedBytes: Int = 0
+
+    /// How many times the device, as it was disposed, asked Metal to write its
+    /// pipelines to `MetalDeviceOptions.pipelineCachePath`: once, and again
+    /// only while Metal has not compiled them yet.
+    public internal(set) var pipelineCacheWrites: Int = 0
 
     init(_ adapter: MetalAdapter, _ options: MetalDeviceOptions, graphics: MetalQueue, compute: MetalQueue, transfer: MetalQueue) {
         frameworks = adapter.frameworks
@@ -231,7 +233,7 @@ public final class MetalDevice: GraphicsDevice {
 
     static fn makeQueue(_ frameworks: MetalFrameworks, _ adapter: MetalAdapter, _ kind: QueueKind, _ options: MetalDeviceOptions) throws(GraphicsError) -> MetalQueue {
         unsafe {
-            let made = options.refusedCall == "newCommandQueue" ? none : adapter.handle.newCommandQueueWithMaxCommandBufferCount(CUnsignedLong(commandBuffers))
+            let made = options.refusedCall == "newCommandQueue" ? none : adapter.handle.newCommandQueueWithMaxCommandBufferCount(CUnsignedLong(MetalQueue.maxOpenLists + MetalQueue.spareBuffers))
             guard let queue = made else {
                 throw .Refused("Metal would not make the \(kind) queue.")
             }
@@ -301,25 +303,27 @@ public final class MetalDevice: GraphicsDevice {
     /// Begins a frame: waits until everything submitted up to the end of the
     /// frame `framesInFlight` ago is done, and frees what was destroyed then.
     public fn beginFrame() {
+        var freed: RetiredObject[] = []
         let (slot, serial) = state.withLock { (s: inout MetalDeviceState) in
             requireAlive(s)
             // The slot being left has seen everything submitted so far.
             s.slotSerials[s.slot] = s.slotSerials[s.slot].max(other: s.issued)
             let next = s.frame % framesInFlight
+            // Taken before the wait: what another thread submits and destroys
+            // during it, with one frame in flight, is not waited for.
+            freed = s.retiring[next]
+            s.retiring[next] = []
             return (next, s.slotSerials[next])
         }
 
         waitUntilComplete(serial)
+        free(freed)
         requireNotLost()
-        let freed = state.withLock { (s: inout MetalDeviceState) in
-            let objects = s.retiring[slot]
-            s.retiring[slot] = []
+        state.withLock { (s: inout MetalDeviceState) in
             s.slot = slot
             s.recording = true
-            return objects
+            s.frame += 1
         }
-
-        free(freed)
     }
 
     /// Ends the frame. What it submitted, and what is submitted before the
@@ -327,33 +331,39 @@ public final class MetalDevice: GraphicsDevice {
     public fn endFrame() {
         state.withLock { (s: inout MetalDeviceState) in
             s.recording = false
-            s.frame += 1
         }
     }
 
-    /// Waits until the GPU has finished everything, and frees what was
-    /// destroyed in every frame but the one being recorded.
+    /// Waits until the GPU has finished everything submitted so far, and
+    /// frees what was destroyed before the wait in every frame but the one
+    /// being recorded. What another thread destroys during it waits for the
+    /// next.
     public fn waitIdle() {
-        if isDisposed {
-            return
-        }
+        var freed: RetiredObject[] = []
+        let issued = state.withLock { (s: inout MetalDeviceState) -> U64? in
+            if s.disposed {
+                return none
+            }
 
-        waitForQueues()
-        let freed = state.withLock { (s: inout MetalDeviceState) in
-            var objects: RetiredObject[] = []
             for slot in 0..<s.retiring.count {
                 if s.recording && slot == s.slot {
                     continue
                 }
 
-                objects.append(contentsOf: s.retiring[slot])
+                freed.append(contentsOf: s.retiring[slot])
                 s.retiring[slot] = []
             }
 
-            return objects
+            return s.issued
         }
 
+        guard let serial = issued else {
+            return
+        }
+
+        waitUntilComplete(serial)
         free(freed)
+        requireNotLost()
     }
 
     // Waits for every submission so far.
@@ -363,14 +373,26 @@ public final class MetalDevice: GraphicsDevice {
     }
 
     /// Begins a command list for a queue. A list may be recorded on any
-    /// thread, one thread at a time.
+    /// thread, one thread at a time. A queue has room for
+    /// `MetalQueue.maxOpenLists` begun and neither submitted nor disposed,
+    /// and one more traps: Metal would wait for ever for one to finish.
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
-        let slot = state.withLock { (s: inout MetalDeviceState) in
+        let queue = queue(for: kind)
+        let (slot, isFull) = state.withLock { (s: inout MetalDeviceState) in
             requireAlive(s)
-            return s.slot
+            let isFull = queue.openLists >= MetalQueue.maxOpenLists
+            if !isFull {
+                queue.openLists += 1
+            }
+
+            return (s.slot, isFull)
         }
 
-        return MetalCommandList(self, queue(for: kind), name: name, slot: slot)
+        if isFull {
+            fatalError("Command list '\(name)' was begun with \(MetalQueue.maxOpenLists) lists of the \(kind) queue neither submitted nor disposed, which is all a queue has room for. Submit them, or dispose of those not wanted.")
+        }
+
+        return MetalCommandList(self, queue, name: name, slot: slot)
     }
 
     // A command buffer of the queue's, owned.
@@ -639,7 +661,6 @@ public final class MetalDevice: GraphicsDevice {
         return call { () in
             state.withLock { (s: inout MetalDeviceState) in
                 requireAlive(s)
-                reap(&s)
                 commitResidency(&s)
                 let serial = s.issued + 1
                 for list in lists {
@@ -656,6 +677,7 @@ public final class MetalDevice: GraphicsDevice {
                     s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
                 }
 
+                queue.openLists -= lists.count
                 queue.issued += 1
                 let reached = queue.issued
                 unsafe {
@@ -784,21 +806,27 @@ public final class MetalDevice: GraphicsDevice {
         precondition(!s.disposed, "The Metal device was used after it was disposed.")
     }
 
-    fn requireNotLost() {
-        if let reason = lossReason {
-            fatalError("The Metal device was lost: \(reason).")
-        }
-    }
-
-    // Throws where the GPU's work was lost, having looked whether it was.
-    fn refuseLost(_ what: String) throws(GraphicsError) {
+    // Why the GPU's work was lost, having looked at what has finished since
+    // the device last did: none while it is well.
+    fn findLoss() -> String? {
         if !isDisposed {
             call { () in
                 state.withLock { reap(&$0) }
             }
         }
 
-        if let reason = lossReason {
+        return lossReason
+    }
+
+    fn requireNotLost() {
+        if let reason = findLoss() {
+            fatalError("The Metal device was lost: \(reason).")
+        }
+    }
+
+    // Throws where the GPU's work was lost, having looked whether it was.
+    fn refuseLost(_ what: String) throws(GraphicsError) {
+        if let reason = findLoss() {
             throw .Refused("\(what) would be of work the GPU did not do: the Metal device was lost: \(reason).")
         }
     }
