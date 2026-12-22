@@ -16,7 +16,7 @@ import Sable.Time
 /// `Synchronised` before its first frame waits for ever here too. After
 /// `requestExit`, a running session walks down through stopping and idle to
 /// exiting, as a runtime walks it; one that is not running goes to exiting
-/// at the next poll.
+/// at the next poll. A call after `dispose` traps, as on a runtime's.
 ///
 /// ```sable
 /// let session = try! NullXrBackend().createSession(XrVulkanBinding(), options: XrSessionOptions(), importer: none) as! NullXrSession
@@ -33,12 +33,14 @@ import Sable.Time
 /// try! session.endFrame(frame, [])
 /// ```
 public final class NullXrSession: XrSession {
+    weak var backend: NullXrBackend? = none
     let device: (any GraphicsDevice)?
     var swapchains: NullXrSwapchain[] = []
     var located: XrView[]
     var exitRequested: Bool = false
     var frameOpen: Bool = false
     var submittedWhileReady: Bool = false
+    var disposed: Bool = false
 
     /// Where the session is: moved on by `pollEvents` alone.
     public private(set) var state: XrSessionState = .Idle
@@ -76,7 +78,8 @@ public final class NullXrSession: XrSession {
     /// Every haptic pulse asked for, in order, so a test can say one was.
     public private(set) var haptics: (action: XrAction, hand: XrHand, pulse: XrHapticPulse)[] = []
 
-    init(device: (any GraphicsDevice)?, system: XrSystemInfo, options: XrSessionOptions) {
+    init(backend: NullXrBackend, device: (any GraphicsDevice)?, system: XrSystemInfo, options: XrSessionOptions) {
+        self.backend = backend
         self.device = device
         self.system = system
         referenceSpace = options.referenceSpace
@@ -91,7 +94,9 @@ public final class NullXrSession: XrSession {
 
     /// A `NullXrSwapchain` of three images.
     public fn createSwapchain(_ description: XrSwapchainDescription) throws(XrError) -> any XrSwapchain {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         let swapchain = try NullXrSwapchain(device: device, description: description)
+        swapchain.session = self
         swapchains.append(swapchain)
         return swapchain
     }
@@ -100,6 +105,7 @@ public final class NullXrSession: XrSession {
     /// usable: false once it is exiting.
     @discardable
     public fn pollEvents() throws(XrError) -> Bool {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         if exitRequested {
             state = match state {
                 case .Stopping => .Idle
@@ -126,6 +132,7 @@ public final class NullXrSession: XrSession {
     /// displayed at n periods. None while the session is not running, which
     /// from `Ready` on it is. Traps where a frame is open.
     public fn beginFrame() throws(XrError) -> XrFrameState? {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         if !state.isRunning {
             return none
         }
@@ -138,29 +145,54 @@ public final class NullXrSession: XrSession {
     }
 
     /// Each eye at half the interpupillary distance from the head, along
-    /// the head's own right: turned with it.
+    /// the head's own right: turned with it. The left eyes are the even views,
+    /// as a runtime's are. A system of one view has it at the head: a phone's
+    /// screen is nobody's left eye.
     public fn locateViews(_ frame: XrFrameState) throws(XrError) -> XrView[] {
-        let offset = interpupillaryDistance * 0.5
+        precondition(!disposed, "The null XR session was used after it was disposed.")
+        let head = locatedHead
+        let offset = located.count == 1 ? 0 : interpupillaryDistance * 0.5
         for index in 0..<located.count {
-            let side: F32 = index == XrEye.Left.index ? -1 : 1
-            let eye = headPose.position + headPose.orientation.transform(Vector3(side * offset, 0, 0))
-            located[index] = XrView(pose: XrPose(position: eye, orientation: headPose.orientation), fov: fieldOfView)
+            let side: F32 = index % 2 == XrEye.Left.index ? -1 : 1
+            let eye = head.position + head.orientation.transform(Vector3(side * offset, 0, 0))
+            located[index] = XrView(pose: XrPose(position: eye, orientation: head.orientation), fov: fieldOfView)
         }
 
         return located
     }
 
-    /// The head for the view space, the origin for any other: always
-    /// tracked.
+    /// Where a space is in the session's, always tracked: the view space is
+    /// the head's, and the others are one, whose origin `headPose` is from.
     public fn locateSpace(_ space: XrReferenceSpace, _ frame: XrFrameState) throws(XrError) -> XrPose? {
-        return space == .View ? headPose : .identity
+        precondition(!disposed, "The null XR session was used after it was disposed.")
+        if space == .View {
+            return locatedHead
+        }
+
+        if referenceSpace != .View {
+            return .identity
+        }
+
+        // The origin the head is from, as the head sees it.
+        let turned = headPose.orientation.conjugate
+        return XrPose(position: -turned.transform(headPose.position), orientation: turned)
     }
+
+    // The head in the session's space: at its origin, where that is the
+    // head's own.
+    var locatedHead: XrPose => referenceSpace == .View ? .identity : headPose
 
     /// Ends the frame, counting it rendered where it has a view: the first
     /// ended while the session is ready lets the next poll move it on to
-    /// synchronised. Traps where no frame was begun.
+    /// synchronised. Traps where no frame was begun. Throws, with the frame
+    /// still open, for a view of a layer its swapchain does not have.
     public fn endFrame(_ frame: XrFrameState, _ views: XrCompositionView[:]) throws(XrError) {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         precondition(frameOpen, "A frame was ended that had not been begun.")
+        for view in views where view.imageArrayIndex < 0 || view.imageArrayIndex >= view.swapchain.arrayLayers {
+            throw .Invalid("A view names layer \(view.imageArrayIndex) of a swapchain of \(view.swapchain.arrayLayers).")
+        }
+
         frameOpen = false
         if state == .Ready {
             submittedWhileReady = true
@@ -171,10 +203,15 @@ public final class NullXrSession: XrSession {
         }
     }
 
-    /// Freezes the sets and keeps them. Traps where sets were attached
-    /// before.
+    /// Freezes the sets and keeps them, or none where `validate` throws for
+    /// one. Traps where sets were attached before.
     public fn attachActionSets(_ sets: XrActionSet[:]) throws(XrError) {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         precondition(attachedActionSets.isEmpty, "Action sets have already been attached to this session.")
+        for group in sets {
+            try group.validate()
+        }
+
         for group in sets {
             group.markAttached()
             attachedActionSets.append(group)
@@ -186,6 +223,7 @@ public final class NullXrSession: XrSession {
     /// inactive set's and a haptic action are inactive. A pose action is
     /// where the head is.
     public fn syncActions() throws(XrError) {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         for group in attachedActionSets {
             for action in group.actions {
                 if !state.hasFocus || !group.isActive || action.type.isOutput {
@@ -193,7 +231,7 @@ public final class NullXrSession: XrSession {
                     continue
                 }
 
-                let value = action.type == .Pose ? XrActionState(isActive: true, pose: headPose, isTracked: true) : XrActionState(isActive: true)
+                let value = action.type == .Pose ? XrActionState(isActive: true, pose: locatedHead, isTracked: true) : XrActionState(isActive: true)
                 action.publish(.Left, value)
                 action.publish(.Right, value)
             }
@@ -202,6 +240,7 @@ public final class NullXrSession: XrSession {
 
     /// Records the pulse in `haptics`.
     public fn applyHaptics(_ action: XrAction, _ hand: XrHand, _ pulse: XrHapticPulse) throws(XrError) {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         haptics.append((action: action, hand: hand, pulse: pulse))
     }
 
@@ -209,16 +248,30 @@ public final class NullXrSession: XrSession {
     /// stopping, idle, then exiting, and one not running (idle) straight to
     /// exiting, as `XrSession.requestExit` says.
     public fn requestExit() throws(XrError) {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
         exitRequested = true
     }
 
-    /// Lets go of the swapchains; the session is exiting.
+    /// Lets go of the swapchains; the session is exiting. A second call does
+    /// nothing.
     public fn dispose() {
-        for swapchain in swapchains {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        backend?.forget(self)
+        let remaining = swapchains
+        swapchains.removeAll()
+        for swapchain in remaining {
             swapchain.dispose()
         }
 
-        swapchains.removeAll()
         state = .Exiting
+    }
+
+    // Lets go of a swapchain disposed on its own.
+    fn forget(_ swapchain: NullXrSwapchain) {
+        swapchains = swapchains.filter { kept in kept !== swapchain }
     }
 }
