@@ -110,7 +110,9 @@ extension GlDevice {
         // left: turned off and opened, or a pass clears part of its target and
         // keeps the last frame in the rest. A render area is the scissor a
         // clear is confined by.
+        replayState.passArea = none
         if let rectangle = area {
+            replayState.passArea = GlDevice.cut(rectangle, width: width, height: height)
             setScissor(rectangle)
         } else {
             state.toggle(GL_SCISSOR_TEST as U32, false)
@@ -120,18 +122,21 @@ extension GlDevice {
         // The clear opened the masks the bound pipeline may close: binding it
         // again, or drawing with it, has to send its state again.
         replayState.pipelineApplied = false
+        var unread: U32[] = []
         var index = 0
         for attachment in attachments {
-            if attachment.load == .Clear {
-                clear(attachment, index)
-            } else if attachment.load == .DontCare {
-                // An instruction, not a no-op: on a tiled GPU it keeps the
-                // driver from reading the attachment into tile memory.
-                gl.invalidateFramebuffer(GL_DRAW_FRAMEBUFFER as U32, [GlDevice.point(attachment, index)])
+            clear(attachment, index)
+            // An instruction, not a no-op: on a tiled GPU it keeps the driver
+            // from reading the attachment into tile memory. What a pass only
+            // reads is not thrown away, whatever its actions say.
+            if !attachment.isReadOnly {
+                unread.append(contentsOf: planes(attachment, index, colourOrDepth: attachment.load == .DontCare, stencil: attachment.stencilLoad == .DontCare))
             }
 
             index += 1
         }
+
+        discard(unread)
     }
 
     // The scissor, cut to the pass's target. A pass begins with none, or with
@@ -164,77 +169,139 @@ extension GlDevice {
         return (start: from, length: left.min(other: limit - from))
     }
 
+    // Clears what of an attachment is loaded with a clear: depth and stencil
+    // each by its own action, and both in one call where both are.
     fn clear(_ attachment: GlAttachment, _ index: Int) {
         let format = liveView(attachment.view).format
         if attachment.isDepth {
-            if format.hasStencil {
+            let depth = attachment.load == .Clear
+            let stencil = format.hasStencil && attachment.stencilLoad == .Clear
+            if depth && stencil {
                 gl.clearBufferDepthStencil(0, depth: attachment.clearDepth, stencil: attachment.clearStencil as Int)
-            } else {
+            } else if depth {
                 gl.clearBuffer(GL_DEPTH as U32, 0, [attachment.clearDepth])
+            } else if stencil {
+                gl.clearBuffer(GL_STENCIL as U32, 0, integers: [attachment.clearStencil as I32])
             }
 
+            return
+        }
+
+        if attachment.load != .Clear {
             return
         }
 
         let colour = attachment.clearColour
-        if GlFormats.isInteger(format) {
-            gl.clearBuffer(GL_COLOR as U32, index, integers: [colour.x as I32, colour.y as I32, colour.z as I32, colour.w as I32])
+        match format.sampleType {
+            case .UInt => gl.clearBuffer(GL_COLOR as U32, index, unsigned: GlFormats.unsignedClear(format, colour))
+            case .SInt => gl.clearBuffer(GL_COLOR as U32, index, integers: GlFormats.signedClear(format, colour))
+            case _     => gl.clearBuffer(GL_COLOR as U32, index, GlFormats.components(colour))
+        }
+    }
+
+    // The attachment points of an attachment's planes that are asked for: a
+    // colour attachment's or depth's, and stencil's where the format has it.
+    fn planes(_ attachment: GlAttachment, _ index: Int, colourOrDepth: Bool, stencil: Bool) -> U32[] {
+        var points: U32[] = []
+        if colourOrDepth {
+            points.append((attachment.isDepth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0 + index) as U32)
+        }
+
+        if stencil && attachment.isDepth && liveView(attachment.view).format.hasStencil {
+            points.append(GL_STENCIL_ATTACHMENT as U32)
+        }
+
+        return points
+    }
+
+    // Tells GL that what is at these points of the pass's framebuffer is not
+    // wanted: all of it, or the render area where the pass has one, since what
+    // is outside the area is no business of the pass's.
+    fn discard(_ points: U32[]) {
+        if points.isEmpty {
             return
         }
 
-        gl.clearBuffer(GL_COLOR as U32, index, [colour.x, colour.y, colour.z, colour.w])
+        guard let area = replayState.passArea else {
+            gl.invalidateFramebuffer(GL_DRAW_FRAMEBUFFER as U32, points)
+            return
+        }
+
+        if area.width > 0 && area.height > 0 {
+            gl.invalidateSubFramebuffer(GL_DRAW_FRAMEBUFFER as U32, points, x: area.x, y: area.y, width: area.width, height: area.height)
+        }
     }
 
     // The store actions: an attachment not stored is invalidated, unless the
-    // pass only read it, which leaves it as it was on every backend, and a
-    // colour attachment with a resolve target is resolved into it, by a
-    // blit, which is how GL resolves a multisampled framebuffer.
+    // pass only read it, which leaves it as it was on every backend, and one
+    // stored by a resolve is resolved into its target, by a blit, which is how
+    // GL resolves a multisampled framebuffer.
     fn endPass() {
         var discarded: U32[] = []
         var index = 0
         for attachment in replayState.passAttachments {
-            if attachment.resolveView.isValid && !attachment.isDepth {
+            if attachment.store == .Resolve && attachment.resolveView.isValid {
                 resolve(attachment, index)
             }
 
-            if attachment.store == .DontCare && !attachment.isReadOnly {
-                discarded.append(GlDevice.point(attachment, index))
+            if !attachment.isReadOnly {
+                discarded.append(contentsOf: planes(attachment, index, colourOrDepth: attachment.store == .DontCare, stencil: attachment.stencilStore == .DontCare))
             }
 
             index += 1
         }
 
-        if !discarded.isEmpty {
-            gl.invalidateFramebuffer(GL_DRAW_FRAMEBUFFER as U32, discarded)
-        }
-
+        discard(discarded)
         replayState.passWidth = 0
         replayState.passHeight = 0
+        replayState.passArea = none
     }
 
+    // Resolves an attachment into its target, over the pass's area. Depth goes
+    // through a framebuffer of its own, which has nothing to draw colour to.
+    // GL does not say which sample of depth a blit takes, only that it is one
+    // of them: the features report SampleZero alone, which any mode asked for
+    // is then clamped to (`GraphicsDeviceFeatures.clampDepthResolveMode`).
     fn resolve(_ attachment: GlAttachment, _ index: Int) {
-        let source = liveView(attachment.view)
-        let texture = live(source.texture)
-        let width = (texture.description.width >> source.baseMipLevel).max(other: 1)
-        let height = (texture.description.height >> source.baseMipLevel).max(other: 1)
+        let area = replayState.passArea ?? ScissorRect(x: 0, y: 0, width: replayState.passWidth, height: replayState.passHeight)
+        if area.width == 0 || area.height == 0 {
+            return
+        }
+
         let target = trapping { () throws(GraphicsError) in
             return try attachmentTarget(attachment.resolveView)
         }
 
         let pass = state.drawFramebuffer
         state.bindReadFramebuffer(pass)
-        gl.readBuffer((GL_COLOR_ATTACHMENT0 + index) as U32)
-        let resolved = readbackTarget()
-        state.bindDrawFramebuffer(resolved)
-        target.attach(to: GL_DRAW_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
-        gl.drawBuffers([GL_COLOR_ATTACHMENT0 as U32])
         state.toggle(GL_SCISSOR_TEST as U32, false)
-        gl.blitFramebuffer(sourceX0: 0, sourceY0: 0, sourceX1: width, sourceY1: height, destinationX0: 0, destinationY0: 0, destinationX1: width, destinationY1: height, mask: GL_COLOR_BUFFER_BIT as U32, filter: GL_NEAREST as U32)
+        if attachment.isDepth {
+            let format = liveView(attachment.view).format
+            precondition(format == target.format, "A \(format) depth attachment was to be resolved into a \(target.format) texture, and GL resolves depth only between two of one format.")
+            state.bindDrawFramebuffer(depthResolveTarget())
+            let point = GlFormats.attachment(target.format)
+            target.attach(to: GL_DRAW_FRAMEBUFFER as U32, at: point, gl)
+            blit(area, mask: GL_DEPTH_BUFFER_BIT as U32)
+            // Taken off again: a depth texture after a depth and stencil one
+            // would leave the other's stencil beside it.
+            gl.framebufferTexture2D(GL_DRAW_FRAMEBUFFER as U32, point, GL_TEXTURE_2D as U32, 0, level: 0)
+        } else {
+            gl.readBuffer((GL_COLOR_ATTACHMENT0 + index) as U32)
+            state.bindDrawFramebuffer(readbackTarget())
+            target.attach(to: GL_DRAW_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
+            gl.drawBuffers([GL_COLOR_ATTACHMENT0 as U32])
+            blit(area, mask: GL_COLOR_BUFFER_BIT as U32)
+        }
+
         state.bindDrawFramebuffer(pass)
     }
 
-    static fn point(_ attachment: GlAttachment, _ index: Int) -> U32 {
-        return (attachment.isDepth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0 + index) as U32
+    // One rectangle from the framebuffer bound for reading to the same one of
+    // that bound for drawing.
+    fn blit(_ area: ScissorRect, mask: U32) {
+        let right = area.x + area.width
+        let bottom = area.y + area.height
+        gl.blitFramebuffer(sourceX0: area.x, sourceY0: area.y, sourceX1: right, sourceY1: bottom, destinationX0: area.x, destinationY0: area.y, destinationX1: right, destinationY1: bottom, mask: mask, filter: GL_NEAREST as U32)
     }
 
     fn attachmentTarget(_ handle: TextureViewHandle) throws(GraphicsError) -> GlAttachmentTarget {
@@ -732,6 +799,18 @@ extension GlDevice {
         }
 
         return readbackFramebuffer
+    }
+
+    // The framebuffer depth is resolved through, which draws no colour, made
+    // and bound the first time one is needed.
+    fn depthResolveTarget() -> U32 {
+        if depthResolveFramebuffer == 0 {
+            depthResolveFramebuffer = gl.genFramebuffer()
+            state.bindDrawFramebuffer(depthResolveFramebuffer)
+            gl.drawBuffers([])
+        }
+
+        return depthResolveFramebuffer
     }
 
     // What a recorded handle names, at replay: a handle destroyed between
