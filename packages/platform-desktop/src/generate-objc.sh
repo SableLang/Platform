@@ -1,14 +1,14 @@
 #!/bin/sh
 # Regenerates MacOSBinding.sb, beside it, the binding of the messages the
-# macOS readers send to AppKit and Foundation, with `sable bindgen --objc`.
+# macOS services send to AppKit, Foundation and UserNotifications, with `sable bindgen --objc`.
 #
 #     packages/platform-desktop/src/generate-objc.sh
 #
 # Runs on macOS, over the SDK `xcrun --show-sdk-path` names; SABLE names the
 # sable to run.
 #
-# --bind names the messages one by one, so that nothing else of the two
-# frameworks' classes is bound; AppKit.h brings every header of both,
+# --bind names the messages one by one, so that nothing else of the
+# frameworks' classes is bound; AppKit.h brings every header of it and Foundation,
 # and CFCGTypes.h is named besides for CGRect and CGPoint, whose names come
 # only from a header that is named. A message is sent through
 # Sable.Interop's ObjCRuntime, which opens libobjc as the program runs, and
@@ -66,8 +66,20 @@ messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSA
 # A window's own appearance (DesktopWindow.colorScheme).
 messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"
 
+# MacOSNotificationCenter's. The two messages that take a completion block are
+# not bound (Sable has no blocks): MacOSBlock makes the block, and they are sent
+# by hand.
+messages="$messages,+[NSBundle mainBundle],-[NSBundle bundleIdentifier],-[NSBundle bundlePath]"
+messages="$messages,+[UNUserNotificationCenter currentNotificationCenter],-[UNUserNotificationCenter delegate]"
+messages="$messages,-[UNUserNotificationCenter setDelegate:],-[UNMutableNotificationContent setTitle:]"
+messages="$messages,-[UNMutableNotificationContent setBody:]"
+messages="$messages,+[UNNotificationRequest requestWithIdentifier:content:trigger:],-[UNNotificationRequest identifier]"
+messages="$messages,-[UNNotificationResponse notification],-[UNNotificationResponse actionIdentifier]"
+messages="$messages,-[UNNotification request]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
+    "$frameworks/UserNotifications.framework/Headers/UserNotifications.h" \
     --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb"
 "$sable" fix "$here/MacOSBinding.sb"
 exec "$sable" fmt "$here/MacOSBinding.sb"

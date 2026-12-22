@@ -304,6 +304,9 @@ const calls = {
     isBatteryCharging: ["batteryCharging"],
     batteryDischargingTime: ["batteryDischargingTime"],
     openUrl: ["openUrl"],
+    notificationPermission: ["notificationPermission"],
+    requestNotificationPermission: ["requestNotificationPermission"],
+    showNotification: ["showNotification"],
     droppedFileCount: ["droppedFileCount"],
     droppedFileName: ["droppedFileName"],
     clearDroppedFiles: ["clearDroppedFiles"]
@@ -962,5 +965,67 @@ const madeElement = observers.at(-1).element;
 check(madeElement !== canvasElement && madeElement !== bareElement && !madeElement.removed, "…a new element");
 platform.destroyCanvas(made);
 check(madeElement.removed, "…and destroying it takes it out of the page");
+
+// ── Notifications: the permission, the question, and a press ─────────────────────────────────
+
+equal(platform.notificationPermission(), -2, "a browser with no Notification says so");
+
+const shown = [];
+globalThis.Notification = class {
+    static permission = "default";
+    static answer = "granted";
+    static requestPermission() {
+        this.permission = this.answer;
+        return this.answer === "default" ? Promise.reject(new Error("no gesture")) : Promise.resolve(this.answer);
+    }
+
+    constructor(title, options) {
+        if (this.constructor.throws) {
+            throw new TypeError("Illegal constructor");
+        }
+
+        this.title = title;
+        this.options = options;
+        shown.push(this);
+    }
+
+    close() { this.closed = true; }
+};
+
+const notificationRecords = () => {
+    const taken = platform.drainEvents(buffer);
+    return Array.from({ length: taken }, (_, index) => buffer.slice(index * RECORD, (index + 1) * RECORD))
+        .filter(record => record[0] === Kind.notificationsAnswered || record[0] === Kind.notificationPressed);
+};
+
+notificationRecords();
+equal(platform.notificationPermission(), 0, "before the user is asked, the page may ask");
+
+for (const [answer, permission] of [["default", 0], ["denied", -1], ["granted", 1]]) {
+    Notification.answer = answer;
+    platform.requestNotificationPermission();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const answered = notificationRecords();
+    equal(answered.length, 1, `${answer}: the answer is one record`);
+    equal(answered[0][0], 204, "…of its own kind");
+    equal(platform.notificationPermission(), permission, "…and the permission says what it was");
+}
+
+let focused = 0;
+globalThis.focus = () => { focused++; };
+check(platform.showNotification("7", "Built", "den/main"), "a notification is shown");
+equal(shown[0].title, "Built", "…with its title");
+equal(shown[0].options.body, "den/main", "…its body");
+equal(shown[0].options.tag, "7", "…and its tag, which one after it replaces");
+shown[0].onclick();
+const pressed = notificationRecords();
+equal(pressed.length, 1, "a press is one record");
+equal(pressed[0][0], 91, "…a NotificationPressed");
+equal(platform.takeString(pressed[0][8]), "7", "…whose string is the tag");
+equal(focused, 1, "…the tab is brought forward");
+check(shown[0].closed, "…and the notification goes");
+
+Notification.throws = true;
+check(!platform.showNotification("8", "Built", ""), "a browser that lets only a service worker post is said to refuse");
 
 console.log(`${passed} assertions passed`);
