@@ -233,6 +233,59 @@ fn aViewIsHeldToItsBinding() throws {
     refused(saying: "DescriptorBinding.storageFormat") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(1, face)]) }
 }
 
+// The faces of a cube are bound as an array too, to write and to read
+// (#346), through a view of their own that goes with the cube's.
+@test(arguments: [(DescriptorKind.StorageTexture, 6), (.SampledTexture, 6), (.StorageTexture, 12), (.SampledTexture, 12)])
+fn theFacesOfACubeAreBoundAsAnArray(_ kind: DescriptorKind, _ layers: Int) throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let cube = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Sampled, .Storage], arrayLayers: layers, dimension: .TextureCube, name: "Cube"))
+    let live = binding.liveObjects
+    let view = try gpu.createTextureView(cube)
+    let made = binding.ofName("CreateTextureView")
+    require(made.count == 2)
+    expect(made[0].values[2] == Int((layers == 6 ? WgpuTextureViewDimension.Cube : .CubeArray) as U32))
+    expect(made[1].values[2] == Int(WgpuTextureViewDimension.Dimension2DArray as U32) && made[1].values[6] == layers)
+    let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerDraw, bindings: [DescriptorBinding(binding: 0, kind: kind, stages: .Compute, viewDimension: .Texture2DArray)], name: "Faces"))
+    let descriptors = try gpu.createDescriptorSet(layout, name: "Faces")
+    try gpu.updateDescriptorSet(descriptors, [kind == .StorageTexture ? DescriptorWrite.storageImage(0, view) : DescriptorWrite.texture(0, view)])
+    // The second view made, and not the cube: numbered as they were made.
+    let cubeObject = Int(made[0].values[0]) + 1
+    expect(binding.ofName("CreateBindGroup")[0].values[3] == cubeObject + 1)
+    gpu.destroy(descriptors)
+    gpu.destroy(layout)
+    gpu.destroy(view)
+    gpu.waitIdle()
+    expect(binding.liveObjects == live)
+}
+
+// Where the second of a cube's views is refused, the first is let go of.
+@test
+fn aCubeWhoseFacesAreRefusedIsLetGoOf() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let cube = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: .Sampled, arrayLayers: 6, dimension: .TextureCube, name: "Cube"))
+    let live = binding.liveObjects
+    binding.refusal = "no"
+    binding.refusalAfter = 1
+    refused(saying: "no") { _ = try gpu.createTextureView(cube) }
+    expect(binding.liveObjects == live)
+}
+
+// An sRGB view of a storage texture is of its other usages (#345); any other
+// view takes them all, said as none.
+@test
+fn anSrgbViewOfAStorageTextureLeavesTheStorageOut() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Storage, .Sampled], name: "Image"))
+    _ = try gpu.createTextureView(texture)
+    _ = try gpu.createTextureView(texture, format: .Rgba8UNormSrgb, baseMipLevel: 0, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0)
+    let made = binding.ofName("CreateTextureView")
+    expect(made[0].values[8] == 0)
+    expect(made[1].values[8] == Int(WgpuTextureUsage.TextureBinding as U64))
+}
+
 // The calls every device's tests give such a number (#204).
 @test(arguments: NumbersOutOfRange.cases)
 fn everyCallIsInvalidForANumberOutOfRange(_ number: Int) throws {
@@ -297,6 +350,14 @@ fn aSamplerKeepsAnisotropyOnlyWhereItCan() throws {
     let samplers = binding.ofName("CreateSampler")
     expect(samplers[0].values[7] == 8 && samplers[0].text == "Sharp")
     expect(samplers[1].values[7] == 1)
+}
+
+// WebGPU's samplers have no bias (#347), so one is refused and not dropped.
+@test
+fn aSamplerWithALevelBiasIsRefused() {
+    let gpu = device(FakeWebGpuBinding())
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createSampler(SamplerDescription(lodBias: 1, name: "Soft")) }
+    expect(isUnsupported(error) && error!.message.contains("'Soft'"))
 }
 
 // WebGPU has no binding arrays, so an array binding is refused rather than
@@ -519,6 +580,9 @@ fn aFilteringSamplerInANonFilteringBindingIsRefused() throws {
     refused(saying: "may not filter") { try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, sampler)]) }
     let point = try gpu.createSampler(.pointClamp)
     try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, point)])
+    // Nor does an anisotropy it was not made with make it filter (#348).
+    let sharp = try gpu.createSampler(SamplerDescription(minFilter: .Nearest, magFilter: .Nearest, mipFilter: .Nearest, anisotropy: 16, name: "Sharp"))
+    try gpu.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(0, sharp)])
 }
 
 @test
@@ -768,6 +832,59 @@ fn destroyingIsDeferredByTheFramesInFlight() throws {
     gpu.beginFrame()
     gpu.endFrame()
     expect(binding.ofName("Release").isEmpty)
+    gpu.beginFrame()
+    expect(binding.ofName("Release").count == 1)
+}
+
+// What is destroyed between two frames is kept as long as what is destroyed
+// in the one that ended (#342), and not let go of by the one that begins.
+@test(arguments: [1, 2, 3])
+fn destroyingBetweenFramesIsDeferredAsWell(_ framesInFlight: Int) throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding, framesInFlight: framesInFlight)
+    for _ in 0..<framesInFlight {
+        gpu.beginFrame()
+        gpu.endFrame()
+    }
+
+    let within = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, name: "Within"))
+    let between = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, name: "Between"))
+    gpu.beginFrame()
+    gpu.destroy(within)
+    gpu.endFrame()
+    gpu.destroy(between)
+    binding.clear()
+    for _ in 1..<framesInFlight {
+        gpu.beginFrame()
+        gpu.endFrame()
+    }
+
+    expect(binding.ofName("Release").isEmpty)
+    gpu.beginFrame()
+    expect(binding.ofName("Release").count == 2)
+}
+
+// So is what only a command list was keeping, let go of between two frames.
+@test
+fn whatAListLetsGoOfBetweenFramesIsDeferredAsWell() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let source = try gpu.createBuffer(BufferDescription(size: 64, usage: .CopySource, name: "Source"))
+    let destination = try gpu.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, name: "Destination"))
+    let list = gpu.beginCommandList(.Transfer, name: "Copy")
+    list.copyBuffer(source, sourceOffset: 0, to: destination, destinationOffset: 0, size: 64)
+    list.finish()
+    gpu.destroy(source)
+    for _ in 0..<3 {
+        gpu.beginFrame()
+        gpu.endFrame()
+    }
+
+    gpu.transferQueue.submit([list])
+    binding.clear()
+    gpu.beginFrame()
+    expect(binding.ofName("Release").isEmpty)
+    gpu.endFrame()
     gpu.beginFrame()
     expect(binding.ofName("Release").count == 1)
 }
@@ -1099,6 +1216,21 @@ fn aReadbackThatCannotCompleteSaysSo() throws {
     var bytes = U8[](repeating: 9, count: 4)
     let error = expectThrows(GraphicsError.self) { try gpu.read(buffer, offset: 0, into: &bytes) }
     expect(isUnsupported(error) && error!.message.contains("a frame early"))
+    expect(bytes == [9, 9, 9, 9])
+}
+
+// A map that fails says what the implementation did (#351), and not that a
+// browser cannot.
+@test
+fn aReadbackThatFailsSaysWhy() throws {
+    let binding = FakeWebGpuBinding()
+    binding.readFailure = "the device was unplugged"
+    let gpu = device(binding)
+    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    var bytes = U8[](repeating: 9, count: 4)
+    let error = expectThrows(GraphicsError.self) { try gpu.read(buffer, offset: 0, into: &bytes) }
+    expect(error == .Refused("'Readback' could not be read back: the device was unplugged"))
+    expect(bytes == [9, 9, 9, 9])
 }
 
 @test
