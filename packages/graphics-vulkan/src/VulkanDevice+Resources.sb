@@ -68,7 +68,8 @@ extension VulkanDevice {
 
     /// Makes a texture, in device-local memory, of optimal tiling; or throws
     /// for one the device does not make, of its format and usage at all
-    /// or past a limit it has for them (`VulkanTextureLimits`).
+    /// or past a limit it has for them (`VulkanTextureLimits`). One of a
+    /// format with an sRGB form may be viewed in either of the two.
     public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
         try description.validate()
         let format = VulkanFormats.toVulkan(description.format)
@@ -81,12 +82,23 @@ extension VulkanDevice {
         }
 
         let shared = familiesToShare(description.sharing)
+        let twins = [description.format.toLinear, description.format.toSrgb]
+        let isMutable = twins[0] != twins[1]
+        var flags: VkImageCreateFlags = []
+        if description.dimension == .TextureCube {
+            flags = flags | .VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
+        }
+
+        if isMutable {
+            flags = flags | .VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+        }
+
         let arena = CArena()
         let limits = arena.put(VkImageFormatProperties())
         var supported = VkResult.VK_SUCCESS
         unsafe {
             supported = instance.api.vkGetPhysicalDeviceImageFormatProperties(vulkanAdapter.handle, format, VulkanEnums.imageType(description.dimension), .VK_IMAGE_TILING_OPTIMAL, VulkanEnums.toVulkan(description.usage),
-                description.dimension == .TextureCube ? [.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT] : [], limits)
+                flags, limits)
         }
 
         if supported != .VK_SUCCESS {
@@ -99,10 +111,16 @@ extension VulkanDevice {
             }
         }
 
-        let info = VkImageCreateInfo(flags: description.dimension == .TextureCube ? [.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT] : [], imageType: VulkanEnums.imageType(description.dimension), format: format,
+        var info = VkImageCreateInfo(flags: flags, imageType: VulkanEnums.imageType(description.dimension), format: format,
             extent: VkExtent3D(width: U32(description.width), height: U32(description.height), depth: U32(description.depth)), mipLevels: U32(description.effectiveMipLevels), arrayLayers: U32(description.arrayLayers),
             samples: VulkanFormats.sampleCount(description.sampleCount), tiling: .VK_IMAGE_TILING_OPTIMAL, usage: VulkanEnums.toVulkan(description.usage),
             sharingMode: shared.isEmpty ? .VK_SHARING_MODE_EXCLUSIVE : .VK_SHARING_MODE_CONCURRENT, queueFamilyIndexCount: U32(shared.count), pQueueFamilyIndices: arena.array(shared), initialLayout: .VK_IMAGE_LAYOUT_UNDEFINED)
+        // Which two they are lets a driver keep the image compressed; before
+        // 1.2 it is only told that there may be others.
+        if isMutable && vulkanAdapter.usableApiVersion >= VulkanFeatures.version12 {
+            info.chain(arena.put(VkImageFormatListCreateInfo(viewFormatCount: 2, pViewFormats: arena.array([VulkanFormats.toVulkan(twins[0]), VulkanFormats.toVulkan(twins[1])]))))
+        }
+
         let written = arena.put(VkImage.null)
         let requirements = arena.put(VkMemoryRequirements())
         var image = VkImage.null
@@ -147,7 +165,9 @@ extension VulkanDevice {
     }
 
     /// Makes a view of part of a texture: a format of `Undefined` is the
-    /// texture's, a count of 0 the rest of its levels or layers.
+    /// texture's, a count of 0 the rest of its levels or layers. The format
+    /// may differ from the texture's only in being sRGB or not, and on a
+    /// swapchain's image not at all.
     ///
     /// A view of a depth and stencil format covers both aspects, as an
     /// attachment needs; where the texture may be sampled, the view is also
@@ -161,6 +181,14 @@ extension VulkanDevice {
         let layers = arrayLayerCount > 0 ? arrayLayerCount : description.arrayLayers - baseArrayLayer
         if baseMipLevel < 0 || baseArrayLayer < 0 || levels <= 0 || layers <= 0 || baseMipLevel + levels > description.effectiveMipLevels || baseArrayLayer + layers > description.arrayLayers {
             throw .Invalid("A view of '\(description.name)' from level \(baseMipLevel) and layer \(baseArrayLayer) covering \(levels) level(s) and \(layers) layer(s) is outside a texture of \(description.effectiveMipLevels) level(s) and \(description.arrayLayers) layer(s).")
+        }
+
+        if viewFormat.toLinear != description.format.toLinear {
+            throw .Invalid("A view of '\(description.name)' asked for \(viewFormat) of a texture of \(description.format). A view's format may differ only in being sRGB.")
+        }
+
+        if viewFormat != description.format && !owner.owned {
+            throw .Unsupported("A view of '\(description.name)' asked for \(viewFormat), and an image of a swapchain of \(description.format) can be viewed as nothing else.")
         }
 
         let aspect = VulkanFormats.aspect(of: viewFormat)
@@ -191,7 +219,13 @@ extension VulkanDevice {
 
     fn makeImageView(_ image: VkImage, _ description: TextureDescription, _ format: PixelFormat, _ layers: Int, _ range: VkImageSubresourceRange) throws(GraphicsError) -> VkImageView {
         let arena = CArena()
-        let info = VkImageViewCreateInfo(image: image, viewType: VulkanEnums.viewType(description.dimension, layers: layers), format: VulkanFormats.toVulkan(format), subresourceRange: range)
+        var info = VkImageViewCreateInfo(image: image, viewType: VulkanEnums.viewType(description.dimension, layers: layers), format: VulkanFormats.toVulkan(format), subresourceRange: range)
+        // No sRGB format is a storage image's, so such a view of a texture
+        // that is one is for its other uses.
+        if format.isSrgb && description.usage.contains(.Storage) {
+            info.chain(arena.put(VkImageViewUsageCreateInfo(usage: VulkanEnums.toVulkan(description.usage & ~TextureUsage.Storage))))
+        }
+
         let written = arena.put(VkImageView.null)
         unsafe {
             try check(api.vkCreateImageView(handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateImageView")
