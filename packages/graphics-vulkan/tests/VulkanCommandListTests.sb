@@ -412,6 +412,104 @@ fn aViewOfOneFaceOfACubeIsDrawnInto(_ renderPassObjects: Bool) throws {
     }
 }
 
+// Draws the red, or the depth, of a texture over a target the size of it.
+fn shown(_ device: VulkanDevice, _ texture: TextureViewHandle, sampleType: DescriptorSampleType, _ record: (any CommandList, PipelineHandle, DescriptorSetHandle, TextureHandle) -> Void, depthFormat: PixelFormat = .Undefined) throws -> U8[] {
+    let vertex = try device.createShader(.Vertex, TestShaders.fullscreen, name: "fullscreen")
+    let fragment = try device.createShader(.Fragment, TestShaders.fetch, name: "fetch")
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, sampleType: sampleType)], name: "fetch"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "fetch"))
+    let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        rasterizer: .twoSided, depthStencil: .disabled, depthFormat: depthFormat, name: "fetch"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "fetch")
+    try device.updateDescriptorSet(descriptors, [.texture(0, texture)])
+    let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "shown"))
+    let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "shown readback"))
+    device.beginFrame()
+    let list = device.beginCommandList(.Graphics, name: "show")
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget)]))
+    record(list, pipeline, descriptors, target)
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+    list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.endFrame()
+    device.waitIdle()
+    var pixels = zeros(bytes)
+    try device.read(readback, offset: 0, into: &pixels)
+    device.destroy(readback)
+    device.destroy(target)
+    device.destroy(descriptors)
+    device.destroy(pipeline)
+    device.destroy(layout)
+    device.destroy(setLayout)
+    device.destroy(fragment)
+    device.destroy(vertex)
+    return pixels
+}
+
+// Both reads named by one barrier: the copy and the descriptor have to say
+// the layout it left the texture in, or the layer objects.
+@test
+fn aTextureIsSampledAndCopiedFromInOneState() throws {
+    try VulkanTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .Sampled, .CopySource], name: "both read"))
+        let view = try device.createTextureView(texture)
+        let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "both read readback"))
+        let pixels = try shown(device, view, sampleType: .Float) { list, pipeline, descriptors, target in
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .Undefined, after: .ColourTarget)]))
+            list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: .Clear, store: .Store, clearColour: Vector4(1, 0, 0, 1))], name: "fill"))
+            list.endRenderPass()
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .ColourTarget, after: [.ShaderRead, .CopySource])]))
+            list.copyTextureToBuffer(TextureRegion(texture: texture), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+            let onto = try! device.createTextureView(target)
+            list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: onto, load: .Clear, store: .Store)], name: "show"))
+            list.bindPipeline(pipeline)
+            list.bindDescriptorSet(.PerFrame, descriptors)
+            list.draw(3)
+            list.endRenderPass()
+            device.destroy(onto)
+        }
+
+        var copied = zeros(bytes)
+        try device.read(readback, offset: 0, into: &copied)
+        expect(copied[0] == 255 && copied[1] == 0, "the copy read \(copied[0]), \(copied[1])")
+        expect(pixels[0] == 255 && pixels[bytes - 4] == 255, "the shader read \(pixels[0])")
+        device.destroy(readback)
+        device.destroy(view)
+        device.destroy(texture)
+    }
+}
+
+// Sampled in the pass that tests against it, on both render paths, for a
+// texture that is copied from as well and for one that is not.
+@test(arguments: [false, true], [false, true])
+fn aReadOnlyDepthAttachmentIsSampledInItsOwnPass(_ renderPassObjects: Bool, _ copied: Bool) throws {
+    try VulkanTestDevice.run(options(renderPassObjects: renderPassObjects)) { device in
+        let usage: TextureUsage = copied ? [.DepthStencilTarget, .Sampled, .CopySource] : [.DepthStencilTarget, .Sampled]
+        let depth = try device.createTexture(TextureDescription(format: .Depth32Float, width: side, height: side, usage: usage, name: "sampled depth"))
+        let view = try device.createTextureView(depth)
+        let pixels = try shown(device, view, sampleType: .Depth, { list, pipeline, descriptors, target in
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite)]))
+            list.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: view, depthLoad: .Clear, depthStore: .Store, clearDepth: 0.2), name: "prepass"))
+            list.endRenderPass()
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: depth, before: .DepthStencilWrite, after: [.DepthStencilRead, .ShaderRead])]))
+            let onto = try! device.createTextureView(target)
+            list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: onto, load: .Clear, store: .Store)],
+                depthStencil: DepthStencilAttachment(view: view, depthLoad: .Load, depthStore: .Store, isReadOnly: true), name: "show"))
+            list.bindPipeline(pipeline)
+            list.bindDescriptorSet(.PerFrame, descriptors)
+            list.draw(3)
+            list.endRenderPass()
+            device.destroy(onto)
+        }, depthFormat: .Depth32Float)
+
+        // 0.2 of 255.
+        expect(pixels[0] == 51 && pixels[bytes - 4] == 51, "the shader read \(pixels[0])")
+        device.destroy(view)
+        device.destroy(depth)
+    }
+}
+
 // A texture of the format, or the test skipped where the device has none.
 fn depthStencilTexture(_ device: VulkanDevice, _ format: PixelFormat, _ usage: TextureUsage, _ size: Int) throws -> TextureHandle {
     var made: TextureHandle? = none
