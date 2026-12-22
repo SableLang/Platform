@@ -1,0 +1,328 @@
+module Platform.Android
+
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// The `AndroidHost` over an `android.app.NativeActivity`: JNI for what the
+/// system's Java answers, the NDK for the rest.
+///
+/// Made by `AndroidActivity.start`. Each answer is asked for when it is
+/// asked, but for what does not change while the activity lives.
+///
+/// ```sable
+/// // Where the process has an activity, its host is the application's.
+/// fn describe(_ host: NativeActivityHost) -> String => "\(host.model), Android \(host.release)"
+/// ```
+public final class NativeActivityHost: AndroidHost {
+    let activity: RawPtr<ANativeActivity>
+    let libraries: AndroidLibraries
+    let java: JavaObjects
+    let context: RawPtr<Opaque>
+    let apiLevel: Int
+    var frame: (() -> Void)? = none
+    var isPosted: Bool = false
+
+    // The configuration's and the insets', read again when the system says
+    // that they may be others.
+    var storedDensity: F32 = 1
+    var storedUiMode: Int = 0
+    var storedInsets: AndroidInsets = AndroidInsets()
+
+    /// Android's version.
+    public let release: String
+
+    /// The maker.
+    public let manufacturer: String
+
+    /// The model.
+    public let model: String
+
+    /// The APK.
+    public let packagePath: String
+
+    /// The application's files.
+    public let filesPath: String
+
+    /// The application's cache.
+    public let cachePath: String
+
+    unsafe init(activity: RawPtr<ANativeActivity>, libraries: AndroidLibraries) {
+        unsafe {
+            let given = activity.load()
+            let objects = JavaObjects(env: given.env)
+            let owner = given.clazz
+            self.activity = activity
+            self.libraries = libraries
+            java = objects
+            context = owner
+            apiLevel = Int(given.sdkVersion)
+            filesPath = CStr.viewing(given.internalDataPath).string
+            release = objects.scoped { objects.staticText("android/os/Build$VERSION", "RELEASE") ?? "" }
+            manufacturer = objects.scoped { objects.staticText("android/os/Build", "MANUFACTURER") ?? "" }
+            model = objects.scoped { objects.staticText("android/os/Build", "MODEL") ?? "" }
+            packagePath = objects.scoped {
+                let information = objects.object(owner, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;")
+                return objects.textField(information, "sourceDir") ?? ""
+            }
+
+            cachePath = objects.scoped {
+                let folder = objects.object(owner, "getCacheDir", "()Ljava/io/File;")
+                return objects.text(objects.object(folder, "getAbsolutePath", "()Ljava/lang/String;")) ?? ""
+            }
+        }
+
+        refresh()
+    }
+
+    // Reads again what the configuration and the insets say.
+    fn refresh() {
+        java.scoped {
+            let resources = java.object(context, "getResources", "()Landroid/content/res/Resources;")
+            let configuration = java.object(resources, "getConfiguration", "()Landroid/content/res/Configuration;")
+            storedUiMode = java.integerField(configuration, "uiMode") ?? 0
+            let metrics = java.object(resources, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;")
+            let density = java.floatField(metrics, "density") ?? 1
+            storedDensity = density > 0 ? density : 1
+        }
+
+        storedInsets = readInsets()
+    }
+
+    /// The configuration's density.
+    public var density: F32 => storedDensity
+
+    /// The whole display's size.
+    public var screenSize: Int2 {
+        get {
+            return java.scoped {
+                let metrics = java.made("android/util/DisplayMetrics", "()V")
+                _ = java.call(display(), "getRealMetrics", "(Landroid/util/DisplayMetrics;)V", jvalue(l: metrics))
+                return Int2(I32(java.integerField(metrics, "widthPixels") ?? 0), I32(java.integerField(metrics, "heightPixels") ?? 0))
+            }
+        }
+    }
+
+    /// The display's rate now.
+    public var refreshRate: F32 => java.scoped { java.float(display(), "getRefreshRate", "()F") ?? 0 }
+
+    /// The bars and the cutout.
+    public var insets: AndroidInsets => storedInsets
+
+    /// The keyboard's inset, which Android says from version 11.
+    public var keyboardHeight: Int {
+        get {
+            if apiLevel < 30 {
+                return 0
+            }
+
+            return java.scoped {
+                guard let kind = java.staticInteger("android/view/WindowInsets$Type", "ime") else { return 0 }
+                return insets(of: kind).bottom
+            }
+        }
+    }
+
+    /// The configuration's.
+    public var uiMode: Int => storedUiMode
+
+    /// Copies the image into the window's next buffer, and posts it.
+    public fn present(_ image: Image<Rgba8>, on nativeWindow: Int) -> Bool {
+        unsafe {
+            let android = libraries.android
+            let window = RawPtr<ANativeWindow>(address: nativeWindow)
+            if android.ANativeWindow_getFormat(window) != ANativeWindow_LegacyFormat.WINDOW_FORMAT_RGBA_8888.rawValue {
+                _ = android.ANativeWindow_setBuffersGeometry(window, 0, 0, ANativeWindow_LegacyFormat.WINDOW_FORMAT_RGBA_8888.rawValue)
+            }
+
+            // The part to be drawn; the system fills in the rest from the
+            // buffer shown before, and says what is to be drawn after all.
+            var part = ARect(left: 0, top: 0, right: image.width as I32, bottom: image.height as I32)
+            var buffer = ANativeWindow_Buffer()
+            let locked = Memory.withPointer(to: &buffer) { target in
+                return Memory.withPointer(to: &part) { dirty in
+                    unsafe {
+                        return android.ANativeWindow_lock(window, target, dirty)
+                    }
+                }
+            }
+
+            if locked != 0 {
+                return false
+            }
+
+            let width = image.width < Int(buffer.width) ? image.width : Int(buffer.width)
+            let height = image.height < Int(buffer.height) ? image.height : Int(buffer.height)
+            let bits = RawPtr<Rgba8>(address: buffer.bits.address)
+            image.pixels.withPointer { pixels in
+                for y in 0..<height {
+                    unsafe {
+                        // A copy: a pixel is four bytes and owns nothing.
+                        (bits + y * Int(buffer.stride)).moveInitialize(from: pixels + y * image.stride, count: width)
+                    }
+                }
+            }
+
+            return android.ANativeWindow_unlockAndPost(window) == 0
+        }
+    }
+
+    /// Whether there is a clip that holds text.
+    public var hasClipboardText: Bool {
+        get {
+            return java.scoped {
+                let clipboard = service("clipboard")
+                let description = java.object(clipboard, "getPrimaryClipDescription", "()Landroid/content/ClipDescription;")
+                return java.boolean(description, "hasMimeType", "(Ljava/lang/String;)Z", jvalue(l: java.string("text/*")))
+            }
+        }
+    }
+
+    /// The first item of the clip, as text.
+    public var clipboardText: String? {
+        get {
+            return java.scoped {
+                let clip = java.object(service("clipboard"), "getPrimaryClip", "()Landroid/content/ClipData;")
+                let item = java.object(clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", jvalue(i: 0))
+                let text = java.object(item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", jvalue(l: context))
+                return java.text(java.object(text, "toString", "()Ljava/lang/String;"))
+            }
+        }
+    }
+
+    /// Puts a clip of plain text on the clipboard.
+    public fn setClipboardText(_ text: String) -> Bool {
+        return java.scoped {
+            let clip = java.staticObject("android/content/ClipData", "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", jvalue(l: java.string("text")), jvalue(l: java.string(text)))
+            return !clip.isNull && java.call(service("clipboard"), "setPrimaryClip", "(Landroid/content/ClipData;)V", jvalue(l: clip))
+        }
+    }
+
+    /// `BATTERY_PROPERTY_CAPACITY`.
+    public var batteryPercent: Int => java.scoped { java.integer(service("batterymanager"), "getIntProperty", "(I)I", jvalue(i: 4)) ?? -1 }
+
+    /// The battery manager's.
+    public var isCharging: Bool => java.scoped { java.boolean(service("batterymanager"), "isCharging", "()Z") }
+
+    /// The power manager's.
+    public var isPowerSaving: Bool => java.scoped { java.boolean(service("power"), "isPowerSaveMode", "()Z") }
+
+    /// The power manager's, from Android 10.
+    public var thermalStatus: Int => apiLevel < 29 ? 0 : java.scoped { java.integer(service("power"), "getCurrentThermalStatus", "()I") ?? 0 }
+
+    /// Starts an `ACTION_VIEW` of the URL.
+    public fn openUrl(_ url: String) -> Bool {
+        return java.scoped {
+            let address = java.staticObject("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", jvalue(l: java.string(url)))
+            let intent = java.made("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", jvalue(l: java.string("android.intent.action.VIEW")), jvalue(l: address))
+            return !intent.isNull && java.call(context, "startActivity", "(Landroid/content/Intent;)V", jvalue(l: intent))
+        }
+    }
+
+    /// Asks the input method for its keyboard, for the window's decoration:
+    /// that is the view it serves, and not the activity's own content, which
+    /// `ANativeActivity_showSoftInput` asks for and is refused.
+    public fn showKeyboard() {
+        java.scoped {
+            _ = java.boolean(service("input_method"), "showSoftInput", "(Landroid/view/View;I)Z", jvalue(l: decoration()), jvalue(i: 0))
+        }
+    }
+
+    /// Hides it.
+    public fn hideKeyboard() {
+        java.scoped {
+            let token = java.object(decoration(), "getWindowToken", "()Landroid/os/IBinder;")
+            _ = java.boolean(service("input_method"), "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z", jvalue(l: token), jvalue(i: 0))
+        }
+    }
+
+    /// The keyboard's `KeyCharacterMap`'s.
+    public fn character(_ keyCode: Int, metaState: Int, deviceId: Int) -> Int {
+        return java.scoped {
+            let map = java.staticObject("android/view/KeyCharacterMap", "load", "(I)Landroid/view/KeyCharacterMap;", jvalue(i: deviceId as jint))
+            return java.integer(map, "get", "(II)I", jvalue(i: keyCode as jint), jvalue(i: metaState as jint)) ?? 0
+        }
+    }
+
+    /// Asks the Choreographer for each frame.
+    public fn startFrames(_ frame: @escaping () -> Void) {
+        self.frame = frame
+        postFrame()
+    }
+
+    /// Asks for no more.
+    public fn stopFrames() {
+        frame = none
+    }
+
+    /// Ends the activity.
+    public fn finish() {
+        unsafe {
+            libraries.android.ANativeActivity_finish(activity)
+        }
+    }
+
+    // One posted at a time: a stop leaves the posted one to find no frame, and
+    // a start before it came is that one's.
+    fn postFrame() {
+        if isPosted {
+            return
+        }
+
+        isPosted = true
+        unsafe {
+            let choreographer = libraries.android.AChoreographer_getInstance()
+            libraries.android.AChoreographer_postFrameCallback(choreographer, cFunction(choreographerFrame), RawPtr(address: activity.address))
+        }
+    }
+
+    fn tick() {
+        isPosted = false
+        guard let current = frame else { return }
+
+        // Asked for first, so that what the frame does decides whether there
+        // is another.
+        postFrame()
+        current()
+    }
+
+    fn service(_ name: String) -> RawPtr<Opaque> {
+        return java.object(context, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", jvalue(l: java.string(name)))
+    }
+
+    fn display() -> RawPtr<Opaque> {
+        let manager = java.object(context, "getWindowManager", "()Landroid/view/WindowManager;")
+        return java.object(manager, "getDefaultDisplay", "()Landroid/view/Display;")
+    }
+
+    // The view all the window's others are in.
+    fn decoration() -> RawPtr<Opaque> {
+        let window = java.object(context, "getWindow", "()Landroid/view/Window;")
+        return java.object(window, "getDecorView", "()Landroid/view/View;")
+    }
+
+    // The window's insets, null until it is on screen.
+    fn windowInsets() -> RawPtr<Opaque> {
+        return java.object(decoration(), "getRootWindowInsets", "()Landroid/view/WindowInsets;")
+    }
+
+    // Those of the kinds, from Android 11.
+    fn insets(of kinds: Int) -> AndroidInsets {
+        let found = java.object(windowInsets(), "getInsets", "(I)Landroid/graphics/Insets;", jvalue(i: kinds as jint))
+        return AndroidInsets(left: java.integerField(found, "left") ?? 0, top: java.integerField(found, "top") ?? 0, right: java.integerField(found, "right") ?? 0, bottom: java.integerField(found, "bottom") ?? 0)
+    }
+
+    fn readInsets() -> AndroidInsets {
+        return java.scoped {
+            if apiLevel >= 30 {
+                let bars = java.staticInteger("android/view/WindowInsets$Type", "systemBars") ?? 0
+                let cutout = java.staticInteger("android/view/WindowInsets$Type", "displayCutout") ?? 0
+                return insets(of: bars | cutout)
+            }
+
+            // Before, one answer for the bars, with the cutout in it.
+            let found = windowInsets()
+            return AndroidInsets(left: java.integer(found, "getSystemWindowInsetLeft", "()I") ?? 0, top: java.integer(found, "getSystemWindowInsetTop", "()I") ?? 0, right: java.integer(found, "getSystemWindowInsetRight", "()I") ?? 0, bottom: java.integer(found, "getSystemWindowInsetBottom", "()I") ?? 0)
+        }
+    }
+}
