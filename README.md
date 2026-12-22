@@ -153,7 +153,8 @@ the default device and the microphone skip where there is none, and play
 silence where there is.
 
 `platform-terminal`'s tests run themselves again in a pseudoterminal, and skip
-with the reason where there is none. `platform-clipboard`'s use a pasteboard of
+with the reason where there is none; on Windows two of them share the console
+the tests are run in, if there is one. `platform-clipboard`'s use a pasteboard of
 their own on macOS; the test of the real clipboard, the only one there is on
 Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
 with a clipboard set it, and puts back the text that was there.
@@ -166,7 +167,8 @@ call and every function `BrowserWebHost` imports. `BrowserWebHost` itself is
 compiled for `wasm32-browser` alone, and runs in a page: `examples/web-canvas`,
 built for the browser, is loaded in headless Chromium by
 `packages/platform-web/tests/js/browser-page.mjs`, which checks that the canvas
-was drawn and that a click and a key reached the program. The build needs
+was drawn and that a click, one over the hidden text field too, and a key
+reached the program. The build needs
 wasi-libc's sysroot (wasi-sdk's, through `WASI_SDK_PATH`), and the script
 Chromium (`CHROME`, or `google-chrome` on the path).
 
@@ -178,7 +180,7 @@ Chromium by `packages/audio-webaudio/tests/js/browser-audio-page.mjs`. That one
 checks what reaches the `AudioContext`: that nothing does before a click, that
 the program's tone does after it, sample for sample and without a break, that a
 suspended context is resumed, that the microphone is heard (Chromium's made-up
-one), and that closing lets it all go. It needs no sound card and no microphone.
+one), and again after a close, and that closing lets it all go. It needs no sound card and no microphone.
 
 `xr-openxr`'s live tests need an OpenXR loader and runtime, and skip with the
 reason without one (`PLATFORM_REQUIRE_OPENXR=1` makes that a failure, as the CI
@@ -198,7 +200,8 @@ Windows runs it.
 a window, on Metal or on Vulkan, with the one file that differs between them.
 Its test draws the triangle with both and compares the pictures, and presents a
 window through Metal (`cd examples/metal-window && sable test`, or `sable run
--- --vulkan`). CI's Metal job runs it.
+-- --vulkan`). CI's Metal job runs it, and its MoltenVK job, which has both, the
+comparison.
 
 The other examples are for checking by hand what a test cannot:
 `examples/mobile-window` is one application on both phones: a window that fills

@@ -299,5 +299,19 @@ check(true, "the key reached the program as a KeyDown");
 await until(centre, colour([0x20, 0xA0, 0x40, 255]), "the program painted the canvas green for the key");
 check(true, "the program painted the canvas green for the key");
 
+// A press where the hidden text field lies, with text input on and off. The module the page loaded is
+// the one this import gives, so the field is the program's.
+for (const [state, change] of [["on", "platform.activateTextInput(1); platform.setCandidateArea(1, 0, 0, 320, 240)"], ["off", "platform.deactivateTextInput()"]]) {
+    await evaluate(`import("/platform-web.js").then(platform => { ${change}; })`);
+    const presses = await evaluate(`${output()}.split("MouseButtonDown").length`);
+
+    for (const type of ["mousePressed", "mouseReleased"]) {
+        await page("Input.dispatchMouseEvent", { type, x: canvas.x, y: canvas.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
+    }
+
+    await until(`${output()}.split("MouseButtonDown").length`, value => value === presses + 1, `a press over the text field reached the program, text input ${state}`);
+    check(true, `a press over the text field reaches the canvas, text input ${state}`);
+}
+
 console.log(`\n${passed} checks passed. The program printed:\n${await evaluate(output())}`);
 finish(0);

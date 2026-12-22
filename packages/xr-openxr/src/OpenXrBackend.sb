@@ -46,8 +46,8 @@ public final class OpenXrBackend: XrBackend {
     var disposed: Bool = false
     var sessions: OpenXrSession[] = []
 
-    /// Why there is no session to be had, when there is none; empty when
-    /// there is.
+    /// Why there is no session to be had, when there is none, as after
+    /// `dispose`; empty when there is.
     public private(set) var unavailableReason: String = ""
 
     /// Connects to the runtime, or says why it could not, through the
@@ -102,7 +102,7 @@ public final class OpenXrBackend: XrBackend {
         let arena = CArena()
         let requirements = arena.put(C.XrGraphicsRequirementsVulkanKHR())
         unsafe {
-            try opened.api.xrGetVulkanGraphicsRequirementsKHR(opened.instance, opened.systemId, requirements).check("xrGetVulkanGraphicsRequirementsKHR")
+            try check(opened.api.xrGetVulkanGraphicsRequirementsKHR(opened.instance, opened.systemId, requirements), "xrGetVulkanGraphicsRequirementsKHR")
             let found = requirements.load()
             return XrVulkanRequirements(instanceExtensions: try extensionList(opened, instance: true), deviceExtensions: try extensionList(opened, instance: false), minimumApiVersion: OpenXrBackend.unpackVersion(found.minApiVersionSupported), maximumApiVersion: OpenXrBackend.unpackVersion(found.maxApiVersionSupported))
         }
@@ -118,7 +118,7 @@ public final class OpenXrBackend: XrBackend {
         let arena = CArena()
         let device = arena.put(Vulkan.VkPhysicalDevice.null)
         unsafe {
-            try opened.api.xrGetVulkanGraphicsDeviceKHR(opened.instance, opened.systemId, Vulkan.VkInstance(raw: RawPtr(address: instance)), device).check("xrGetVulkanGraphicsDeviceKHR")
+            try check(opened.api.xrGetVulkanGraphicsDeviceKHR(opened.instance, opened.systemId, Vulkan.VkInstance(raw: RawPtr(address: instance)), device), "xrGetVulkanGraphicsDeviceKHR")
             return device.load().raw.address
         }
     }
@@ -146,6 +146,10 @@ public final class OpenXrBackend: XrBackend {
         }
 
         disposed = true
+        if unavailableReason.isEmpty {
+            unavailableReason = "The OpenXR backend was disposed."
+        }
+
         if let opened = runtime {
             unsafe {
                 _ = opened.api.xrDestroyInstance(opened.instance)
@@ -181,6 +185,18 @@ public final class OpenXrBackend: XrBackend {
         sessions = sessions.filter { kept in kept !== session }
     }
 
+    // Throws unless a call succeeded. An instance that is lost is lost to
+    // every session made from it.
+    fn check(_ result: C.XrResult, _ call: String) throws(XrError) {
+        if result == .XR_ERROR_INSTANCE_LOST {
+            for session in sessions {
+                session.lose()
+            }
+        }
+
+        try result.check(call)
+    }
+
     fn say(_ line: String) {
         if let log = log {
             log(line)
@@ -209,7 +225,8 @@ public final class OpenXrBackend: XrBackend {
         let api = functions(instance)
         do {
             let systemId = try systemOf(api, instance, handheld: options.handheld)
-            return OpenXrRuntime(api: api, instance: instance, systemId: systemId, system: try describe(api, instance, systemId), headless: options.headless)
+            let views = try viewsOf(api, instance, systemId)
+            return OpenXrRuntime(api: api, instance: instance, systemId: systemId, views: views, system: try describe(api, instance, systemId, views), headless: options.headless)
         } catch {
             unsafe {
                 _ = api.xrDestroyInstance(instance)
@@ -289,17 +306,37 @@ public final class OpenXrBackend: XrBackend {
         }
     }
 
+    // How the system is looked at: two eyes, or the one screen of a phone.
+    // The first of the two in the runtime's list, which is in its order of
+    // preference and may have others, of more views, that nothing here draws.
+    static fn viewsOf(_ api: C.XrInstanceDispatch, _ instance: C.XrInstance, _ systemId: U64) throws(XrError) -> C.XrViewConfigurationType {
+        let arena = CArena()
+        let count = arena.put(U32(0))
+        unsafe {
+            try api.xrEnumerateViewConfigurations(instance, systemId, 0, count, RawPtr<C.XrViewConfigurationType>.null).check("xrEnumerateViewConfigurations")
+            let found = arena.room(Int(count.load()), C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO)
+            try api.xrEnumerateViewConfigurations(instance, systemId, count.load(), count, found).check("xrEnumerateViewConfigurations")
+            for index in 0..<Int(count.load()) {
+                let views = found.load(at: index)
+                if views == .XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO || views == .XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MONO {
+                    return views
+                }
+            }
+        }
+
+        throw .Unavailable("The OpenXR device has neither a view for each of two eyes nor a single one, and this backend draws no others.")
+    }
+
     // The system's name and tracking, and its first view's sizes.
-    static fn describe(_ api: C.XrInstanceDispatch, _ instance: C.XrInstance, _ systemId: U64) throws(XrError) -> XrSystemInfo {
+    static fn describe(_ api: C.XrInstanceDispatch, _ instance: C.XrInstance, _ systemId: U64, _ configuration: C.XrViewConfigurationType) throws(XrError) -> XrSystemInfo {
         let arena = CArena()
         let properties = arena.put(C.XrSystemProperties())
         let count = arena.put(U32(0))
         unsafe {
             try api.xrGetSystemProperties(instance, systemId, properties).check("xrGetSystemProperties")
-            let stereo = C.XrViewConfigurationType.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO
-            try api.xrEnumerateViewConfigurationViews(instance, systemId, stereo, 0, count, RawPtr<C.XrViewConfigurationView>.null).check("xrEnumerateViewConfigurationViews")
+            try api.xrEnumerateViewConfigurationViews(instance, systemId, configuration, 0, count, RawPtr<C.XrViewConfigurationView>.null).check("xrEnumerateViewConfigurationViews")
             let views = arena.room(Int(count.load()), C.XrViewConfigurationView())
-            try api.xrEnumerateViewConfigurationViews(instance, systemId, stereo, count.load(), count, views).check("xrEnumerateViewConfigurationViews")
+            try api.xrEnumerateViewConfigurationViews(instance, systemId, configuration, count.load(), count, views).check("xrEnumerateViewConfigurationViews")
             let described = properties.load()
             let view = views.load()
             return XrSystemInfo(name: fixedText(described.systemName), viewCount: Int(count.load()), recommendedImageSize: Int2(.truncating(view.recommendedImageRectWidth), .truncating(view.recommendedImageRectHeight)), maximumImageSize: Int2(.truncating(view.maxImageRectWidth), .truncating(view.maxImageRectHeight)), recommendedSampleCount: Int(view.recommendedSwapchainSampleCount), hasPositionTracking: described.trackingProperties.positionTracking != 0)
@@ -314,14 +351,14 @@ public final class OpenXrBackend: XrBackend {
         let call = instance ? "xrGetVulkanInstanceExtensionsKHR" : "xrGetVulkanDeviceExtensionsKHR"
         unsafe {
             let first = instance ? opened.api.xrGetVulkanInstanceExtensionsKHR(opened.instance, opened.systemId, 0, count, RawPtr<CChar>.null) : opened.api.xrGetVulkanDeviceExtensionsKHR(opened.instance, opened.systemId, 0, count, RawPtr<CChar>.null)
-            try first.check(call)
+            try check(first, call)
             if count.load() == 0 {
                 return []
             }
 
             let buffer = arena.room(Int(count.load()), CChar(0))
             let second = instance ? opened.api.xrGetVulkanInstanceExtensionsKHR(opened.instance, opened.systemId, count.load(), count, buffer) : opened.api.xrGetVulkanDeviceExtensionsKHR(opened.instance, opened.systemId, count.load(), count, buffer)
-            try second.check(call)
+            try check(second, call)
             return CStr.viewing(buffer).string.split(" ", omittingEmpty: true).map { String($0) }
         }
     }

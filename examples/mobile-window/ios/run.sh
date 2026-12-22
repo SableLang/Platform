@@ -42,13 +42,30 @@ if [ "$simulator" = booted ]; then
 fi
 
 # The key the UI test presses is a hardware keyboard's, beside which the one
-# on the screen stays away from then on unless this simulator says otherwise.
-xcrun simctl spawn "$simulator" defaults write com.apple.keyboard.preferences AutomaticMinimizationEnabled -bool false
+# on the screen stays away from then on unless this simulator says otherwise,
+# which it does while the script runs: what it said before is put back.
+keyboard=com.apple.keyboard.preferences
+minimising=AutomaticMinimizationEnabled
+before=$(xcrun simctl spawn "$simulator" defaults read "$keyboard" "$minimising" 2>/dev/null | tr -d '\r') || before=
+launched=
+cleanUp() {
+    xcrun simctl terminate "$simulator" "$bundle" >/dev/null 2>&1 || true
+    if [ -n "$launched" ]; then
+        kill "$launched" 2>/dev/null || true
+    fi
+
+    case "$before" in
+        "") xcrun simctl spawn "$simulator" defaults delete "$keyboard" "$minimising" >/dev/null 2>&1 || true ;;
+        0)  xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimising" -bool false || true ;;
+        *)  xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimising" -bool true || true ;;
+    esac
+}
+trap cleanUp EXIT
+xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimising" -bool false
 
 log=$out/said.txt
 xcrun simctl launch --console-pty "$simulator" "$bundle" > "$log" 2>&1 &
 launched=$!
-trap 'xcrun simctl terminate "$simulator" "$bundle" >/dev/null 2>&1 || true; kill $launched 2>/dev/null || true' EXIT
 
 said() {
     tr -d '\r' < "$log"

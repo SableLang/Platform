@@ -510,6 +510,258 @@ fn anInstanceBeingLostIsEverySessions() throws {
     backend.dispose()
 }
 
+// A runtime whose process dies says so in the result of any call, with no
+// event before it: the session stayed Focused, and a game that watches its
+// state to start again never did (#417).
+@test(arguments: ["xrPollEvent", "xrWaitFrame", "xrBeginFrame", "xrLocateViews", "xrLocateSpace", "xrCreateReferenceSpace", "xrSyncActions", "xrGetActionStateBoolean", "xrGetActionStatePose", "xrApplyHapticFeedback", "xrEndFrame", "xrRequestExitSession"])
+fn aLossFoundByAnyCallMakesTheSessionLost(_ call: String) throws {
+    for result in [C.XrResult.XR_ERROR_SESSION_LOST, C.XrResult.XR_ERROR_INSTANCE_LOST] {
+        let fake = FakeOpenXr()
+        let backend = faked(fake, Ref([]))
+        let other = try session(backend)
+        let playing = try session(backend, XrSessionOptions(referenceSpace: .Local))
+        let group = try hands("hands")
+        let rumble = try group.createAction("rumble", .Haptic)
+        try playing.attachActionSets([group])
+        fake.actionsAreActive = true
+        try focused(fake, playing)
+        fake.fail(call, with: result)
+        let thrown = expectThrows(XrError.self) {
+            try playing.pollEvents()
+            let frame = require(try playing.beginFrame())
+            _ = try playing.locateViews(frame)
+            _ = try playing.locateSpace(.Stage, frame)
+            try playing.syncActions()
+            try playing.applyHaptics(rumble, .Left, .click)
+            try playing.endFrame(frame, [])
+            try playing.requestExit()
+        }
+
+        expect(thrown == XrError.Runtime(call: call, result: result.name))
+        expect(playing.state == .Lost && !playing.isRunning)
+        expect(try playing.beginFrame() == none)
+        expect(!(try playing.pollEvents()))
+
+        // An instance's loss is every session's; a session's is its own.
+        expect(other.state == (result == .XR_ERROR_INSTANCE_LOST ? .Lost : .Idle))
+        backend.dispose()
+        expect(fake.live == 0)
+    }
+}
+
+// What was queued before the loss does not bring the session back.
+@test
+fn aLostSessionStaysLost() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref([]))
+    let first = try session(backend)
+    let second = try session(backend)
+    fake.queue(.XR_SESSION_STATE_READY, session: 0)
+    fake.queue(.XR_SESSION_STATE_LOSS_PENDING, session: 1)
+    fake.queue(.XR_SESSION_STATE_IDLE, session: 1)
+    expect(!(try second.pollEvents()))
+    expect(second.state == .Lost)
+    fake.fail("xrGetVulkanGraphicsDeviceKHR", with: .XR_ERROR_INSTANCE_LOST)
+    expectThrows(XrError.self) { _ = try backend.vulkanPhysicalDevice(instance: 1) }
+    expect(!(try first.pollEvents()))
+    expect(first.state == .Lost && !fake.calls.contains("xrBeginSession"))
+    backend.dispose()
+}
+
+// The floor was said to be where the head started (#418).
+@test
+fn aStageThatIsNotThereIsNowhere() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref([]))
+    let seated = try session(backend, XrSessionOptions(referenceSpace: .Local))
+    let when = XrFrameState(predictedDisplayTime: 1_000_000, predictedDisplayPeriod: .nanoseconds(11_111_111), shouldRender: false)
+    expect(try seated.locateSpace(.Stage, when) == XrPose.identity)
+    let spaces = fake.live("space")
+    fake.fail("xrCreateReferenceSpace", with: .XR_ERROR_REFERENCE_SPACE_UNSUPPORTED)
+    expect(try seated.locateSpace(.Stage, when) == none)
+    expect(fake.live("space") == spaces)
+
+    // A session asked for it is given the local space, and says so.
+    fake.fail("xrCreateReferenceSpace", with: .XR_ERROR_REFERENCE_SPACE_UNSUPPORTED)
+    expect(try session(backend).referenceSpace == .Local)
+    backend.dispose()
+}
+
+// A frame with one eye of a swapchain in it, on a runtime of these modes.
+fn drawn(_ fake: FakeOpenXr, _ modes: C.XrEnvironmentBlendMode[], passthrough: Bool) throws -> Bool {
+    fake.blendModes = modes
+    let backend = faked(fake, Ref([]))
+    let session = try session(backend, XrSessionOptions(preferPassthrough: passthrough))
+    let swapchain = try session.createSwapchain(XrSwapchainDescription(size: Int2(64, 64)))
+    try focused(fake, session)
+    let frame = try require(try session.beginFrame())
+    let views = try session.locateViews(frame)
+    try session.endFrame(frame, views.map { XrCompositionView(swapchain: swapchain, view: $0) })
+    let shown = session.isPassthrough
+    backend.dispose()
+    return shown
+}
+
+// Without the flag a layer's alpha is 1 whatever its images say, and the
+// frame hid the room (#431).
+@test
+fn blendedByAlphaALayersAlphaCounts() throws {
+    let fake = FakeOpenXr()
+    expect(try drawn(fake, [.XR_ENVIRONMENT_BLEND_MODE_OPAQUE, .XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND], passthrough: true))
+    expect(fake.frameBlendMode == .XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND)
+    expect(fake.layerFlags == [.XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT])
+}
+
+@test
+fn addedToTheRoomOrOpaqueALayerNeedsNoAlpha() throws {
+    let fake = FakeOpenXr()
+    expect(try drawn(fake, [.XR_ENVIRONMENT_BLEND_MODE_ADDITIVE], passthrough: true))
+    expect(fake.frameBlendMode == .XR_ENVIRONMENT_BLEND_MODE_ADDITIVE && fake.layerFlags == [[]])
+    expect(!(try drawn(fake, [.XR_ENVIRONMENT_BLEND_MODE_OPAQUE], passthrough: true)))
+    expect(fake.layerFlags == [[]])
+}
+
+// The runtime's first was taken, though it shows the room (#435).
+@test
+fn withoutPassthroughOpaqueIsTakenWhereverItIsListed() throws {
+    let fake = FakeOpenXr()
+    expect(!(try drawn(fake, [.XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND, .XR_ENVIRONMENT_BLEND_MODE_OPAQUE], passthrough: false)))
+    expect(fake.frameBlendMode == .XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
+
+    // A display one sees through has no opaque, and refuses a frame in it.
+    expect(try drawn(fake, [.XR_ENVIRONMENT_BLEND_MODE_ADDITIVE], passthrough: false))
+}
+
+// A pose the runtime guesses from where the hand was last seen is a pose, and
+// is not tracked (#432).
+@test
+fn aGuessedPoseIsNotTracked() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref([]))
+    let session = try session(backend)
+    let group = try hands("hands")
+    let aim = group.actions[0]
+    try session.attachActionSets([group])
+    fake.actionsAreActive = true
+    try focused(fake, session)
+    try session.syncActions()
+    expect(aim.state(.Left).isTracked)
+    let known: C.XrSpaceLocationFlags = [.XR_SPACE_LOCATION_POSITION_VALID_BIT, .XR_SPACE_LOCATION_ORIENTATION_VALID_BIT]
+    for flags in [known, known | .XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT] {
+        fake.spaceFlags = flags
+        try session.syncActions()
+        expect(aim.state(.Left).isActive && !aim.state(.Left).isTracked)
+        expect(aim.state(.Left).pose == XrPose.identity)
+    }
+
+    backend.dispose()
+}
+
+// With nothing tracked the runtime still knows the lenses: the views had a
+// field of view of nothing until the head was found (#434).
+@test
+fn aViewWithNoPoseHasItsFieldOfView() throws {
+    let fake = FakeOpenXr()
+    fake.viewFlags = []
+    let backend = faked(fake, Ref([]))
+    let session = try session(backend)
+    try focused(fake, session)
+    let frame = try require(try session.beginFrame())
+    let views = try session.locateViews(frame)
+    expect(views.count == 2)
+    for view in views {
+        expect(view.pose == XrPose.identity)
+        expect(view.fov.angleRight == 0.785)
+        _ = try view.projection()
+    }
+
+    try session.endFrame(frame, [])
+    backend.dispose()
+}
+
+// What does not fit the runtime's numbers trapped, or was cut down to one
+// that does (#420). The frame is still open, and is ended without it.
+@test
+fn aViewOutOfRangeIsRefusedAndTheFrameStaysOpen() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref([]))
+    let session = try session(backend)
+    let swapchain = try session.createSwapchain(XrSwapchainDescription(size: Int2(64, 64)))
+    try focused(fake, session)
+    let frame = try require(try session.beginFrame())
+    let view = try session.locateViews(frame)[0]
+    let whole = XrViewport.covering(swapchain.size)
+    for (index, viewport) in [(-1, whole), (1, whole), (0, XrViewport(x: 0, y: 0, width: 0x1_0000_0040, height: 64))] {
+        let refused = expectThrows(XrError.self) { try session.endFrame(frame, [XrCompositionView(swapchain: swapchain, imageArrayIndex: index, viewport: viewport, pose: view.pose, fov: view.fov)]) }
+        expect((refused?.message ?? "").hasPrefix("A view"))
+    }
+
+    expect(fake.framesEnded == 0)
+    try session.endFrame(frame, [])
+    expect(fake.framesEnded == 1)
+    backend.dispose()
+}
+
+@test
+fn aPriorityBelowZeroIsRefused() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref([]))
+    let session = try session(backend)
+    let refused = expectThrows(XrError.self) { try session.attachActionSets([XrActionSet("gameplay", priority: -1)]) }
+    expect((refused?.message ?? "").contains("has a priority of -1"))
+    expect(!fake.calls.contains("xrCreateActionSet"))
+    backend.dispose()
+}
+
+// A path with a NUL in it trapped as it was made a C string (#424).
+@test
+fn aPathWithANulInItIsRefused() throws {
+    for (profile, path) in [(XrInteractionProfiles.simple, "/user/hand/left/input/select\0/click"), ("/interaction_profiles/\0", "/user/hand/left/input/select/click")] {
+        let fake = FakeOpenXr()
+        let backend = faked(fake, Ref([]))
+        let session = try session(backend)
+        let gameplay = XrActionSet("gameplay")
+        let fire = try gameplay.createAction("fire", .Boolean)
+        try gameplay.suggestBinding(profile, fire, path)
+        let refused = expectThrows(XrError.self) { try session.attachActionSets([gameplay]) }
+        expect((refused?.message ?? "").contains("has a NUL in it"))
+        expect(!gameplay.isAttached && fake.live("actionSet") == 0)
+        backend.dispose()
+    }
+}
+
+fn times(_ character: String, _ count: Int) -> String {
+    var text = ""
+    for _ in 0..<count {
+        text += character
+    }
+
+    return text
+}
+
+// A name was cut to its field by bytes, inside a character (#437): the field
+// holds 127, which is 42 characters of three bytes and one byte.
+@test
+fn aLongNameIsCutBetweenCharacters() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake, Ref([]))
+    let session = try session(backend)
+    let japanese = XrActionSet("a", localisedName: times("手", 43))
+    _ = try japanese.createAction("b", .Boolean, localisedName: times("a", 125) + "é")
+    _ = try japanese.createAction("c", .Boolean, localisedName: times("a", 126) + "é")
+    _ = try japanese.createAction("d", .Boolean, localisedName: times("a", 200))
+    _ = try japanese.createAction("e", .Boolean, localisedName: "手")
+    try session.attachActionSets([japanese])
+    expect(fake.localisedNames == [
+        times("手", 42),
+        times("a", 125) + "é",
+        times("a", 126),
+        times("a", 127),
+        "手",
+    ])
+    backend.dispose()
+}
+
 // On a runtime: an exit asked for before the session was ever ready ends
 // it, rather than leaving a game polling for ever (#81).
 @test

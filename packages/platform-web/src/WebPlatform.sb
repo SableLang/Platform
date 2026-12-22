@@ -83,7 +83,8 @@ public final class WebPlatform: Platform {
     public private(set) var droppedFiles: String[] = []
 
     /// The platform over a page: attaches the page's listeners and takes its
-    /// colour scheme, and is in the foreground.
+    /// colour scheme, and is in the foreground, or suspended where the tab is
+    /// hidden (one opened in the background).
     public init(_ host: any WebHost, _ options: WebPlatformOptions = WebPlatformOptions()) {
         self.host = host
         let origin = options.clockOrigin ?? Instant.now()
@@ -105,8 +106,14 @@ public final class WebPlatform: Platform {
         power = WebPowerInfo(host: host)
         textInput = WebTextInput(host: host)
         host.initialise()
-        webLifecycle.enterForeground()
         storedScheme = WebPlatform.scheme(host.colorScheme)
+        // Asked, since the page says only when it changes; and not left for a
+        // pump, since a hidden tab has no frames.
+        if host.isPageHidden {
+            suspend()
+        } else {
+            webLifecycle.enterForeground()
+        }
     }
 
     /// "Web (browser)".
@@ -192,7 +199,7 @@ public final class WebPlatform: Platform {
 
         let canvas = host.createCanvas(selector: selector)
         precondition(canvas != 0, selector == none ? "the page has no body to put a canvas in" : "'\(selector!)' names no canvas in the page")
-        let window = WebWindow(host: host, canvas: canvas, events: events, clock: clock, options: options)
+        let window = WebWindow(host: host, canvas: canvas, events: events, clock: clock, touches: touches, input: webInput, options: options)
         current = window
         return window
     }
@@ -273,7 +280,8 @@ public final class WebPlatform: Platform {
     }
 
     /// Stops the frame loop and the lifecycle, forgets what is held and
-    /// closes the window. Doing it twice does nothing.
+    /// closes the window, and leaves the page: another platform made on it
+    /// starts with none of this one's events. Doing it twice does nothing.
     public fn dispose() {
         if disposed {
             return
@@ -290,7 +298,30 @@ public final class WebPlatform: Platform {
         }
 
         current = none
+        host.shutDown()
         events.clear()
+    }
+
+    // Hidden is the background and suspended: a hidden tab is not drawn, its
+    // frames stop, and the browser may discard it without another word. Said
+    // twice by a page that goes into the back/forward cache, which is one
+    // suspension.
+    fn suspend() {
+        if webLifecycle.state != .Suspended {
+            webLifecycle.enterBackground()
+            webLifecycle.suspend()
+        }
+    }
+
+    // Whether a window's event is of the window that is open. What the page
+    // queued of one before it closed is not: a key it says went down there
+    // would stay down.
+    fn isOpen(_ id: U32) -> Bool {
+        if let window = current {
+            return window.id == id && !window.isClosed
+        }
+
+        return false
     }
 
     fn takeDroppedFiles() {
@@ -310,17 +341,17 @@ public final class WebPlatform: Platform {
     fn translate(_ record: WebEventRecord) {
         let at = clock.instant(record.milliseconds)
         let window = record.windowId
-        match record.kind {
-            case 200 => {
-                // Hidden is the background and suspended: a hidden tab is
-                // not drawn, its frames stop, and the browser may discard
-                // it without another word. Said twice by a page that goes
-                // into the back/forward cache, which is one suspension.
-                if webLifecycle.state != .Suspended {
-                    webLifecycle.enterBackground()
-                    webLifecycle.suspend()
-                }
+        if window != 0 && !isOpen(window) {
+            // Its string is let go of all the same.
+            if record.kind == 22 || record.kind == 23 || record.kind == 80 || record.kind == 81 {
+                _ = host.takeString(record.stringHandle)
             }
+
+            return
+        }
+
+        match record.kind {
+            case 200 => { suspend() }
             case 201 => { webLifecycle.enterForeground() }
             case 202 => { webLifecycle.stopping() }
             case 203 => { webLifecycle.reportMemoryPressure(record.value >= 2 ? .Critical : .Warning) }
@@ -331,7 +362,12 @@ public final class WebPlatform: Platform {
                 // Unknown: an unknown press with no release is worse for
                 // whatever tracks keys than one that never came.
                 if record.key != .Unknown {
-                    post(.keyboard(record.kind == 20 ? .KeyDown : .KeyUp, window: window, at: at, key: record.key, modifiers: record.modifiers, isRepeat: record.isRepeat, character: record.kind == 20 ? record.character : ""))
+                    let kind: PlatformEventKind = record.kind == 20 ? .KeyDown : .KeyUp
+                    for key in webInput.released(by: kind, record.key, record.modifiers) {
+                        post(.keyboard(.KeyUp, window: window, at: at, key: key, modifiers: record.modifiers))
+                    }
+
+                    post(.keyboard(kind, window: window, at: at, key: record.key, modifiers: record.modifiers, isRepeat: record.isRepeat, character: record.kind == 20 ? record.character : ""))
                 }
             }
             case 22 => { post(.textInput(window: window, at: at, text: host.takeString(record.stringHandle))) }
@@ -367,13 +403,9 @@ public final class WebPlatform: Platform {
             // content scale on top (WebWindow.contentScale).
             case 11 => { post(.windowDpiChanged(window: window, at: at, scale: record.value, contentScale: 1)) }
             case 6 => {
-                // Every finger first: a touch the page lost the focus in
-                // never gets its touchend, and an application never told a
-                // finger lifted keeps dragging what it was dragging.
-                for finger in touches.clear() {
-                    post(.touch(.TouchUp, window: window, at: at, finger: finger, position: .zero))
-                }
-
+                // Every finger first.
+                current?.liftTouches(at: at)
+                webInput.metaKeys = []
                 post(.window(.WindowFocusLost, window: window, at: at))
             }
             case 80, 81 => { post(.drop(record.kind == 80 ? .DropFile : .DropText, window: window, at: at, text: host.takeString(record.stringHandle), position: record.first)) }
