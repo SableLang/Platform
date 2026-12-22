@@ -392,6 +392,27 @@ platform.drainEvents(buffer);
 equal(buffer[10], 1, "a repeat is said in the device slot");
 equal(buffer[3], 1 << 8, "caps lock is a modifier bit");
 
+// What a press types, as a code point: the layout's letter, and nothing for a named key, a chord or
+// a press the input method takes. AltGr types, though Windows says Control and Alt are held.
+const altGraph = n => n === "AltGraph";
+
+for (const [what, press, types] of [
+    ["a letter", { key: "j" }, 0x6a],
+    ["Shift's letter", { key: "J", shiftKey: true }, 0x4a],
+    ["another layout's letter", { key: "ш" }, 0x448],
+    ["a character of two UTF-16 units", { key: "😀" }, 0x1f600],
+    ["Escape", { key: "Escape" }, 0],
+    ["a dead key", { key: "Dead" }, 0],
+    ["Ctrl+J", { key: "j", ctrlKey: true }, 0],
+    ["Meta+J", { key: "j", metaKey: true }, 0],
+    ["AltGr's character", { key: "@", ctrlKey: true, altKey: true, getModifierState: altGraph }, 0x40],
+    ["a press being composed", { key: "k", isComposing: true }, 0],
+]) {
+    fire(canvasElement, "keydown", { code: "KeyJ", timeStamp: 1, getModifierState: () => false, ...press });
+    platform.drainEvents(buffer);
+    equal(buffer[8], types, `${what} types ${types}`);
+}
+
 // ── Wheel: three units, one contract ─────────────────────────────────────────────────────────
 
 fire(canvasElement, "wheel", { deltaMode: 1, deltaX: 0, deltaY: -3, offsetX: 10, offsetY: 20, timeStamp: 1 });

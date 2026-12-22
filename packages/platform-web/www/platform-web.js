@@ -939,7 +939,7 @@ function attach(canvas) {
 
     on(canvas, element, "keydown", event => {
         push(Kind.keyDown, canvas.handle, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), event.repeat ? 1 : 0);
+            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
 
         // Tab moves focus out of the canvas and F-keys open browser UI. Suppressed while the
         // canvas has focus, except for the ones a user needs to keep: reload, devtools, and the
@@ -1131,6 +1131,25 @@ const Keys = {
 
 function keyOf(event) {
     return Keys[event.code] ?? 0;
+}
+
+/**
+ * The code point a key press types on the layout, or 0: for a key with a name (Escape, Dead), for
+ * a chord, and for a press an input method is taking. Option types on a Mac; elsewhere Alt makes a
+ * chord, and AltGr types, though Windows says it is Control and Alt together.
+ */
+function characterOf(event) {
+    const key = event.key ?? "";
+    const point = key.codePointAt(0) ?? 0;
+
+    if (point < 0x20 || point === 0x7f || key.length !== String.fromCodePoint(point).length || event.isComposing) {
+        return 0;
+    }
+
+    const types = event.getModifierState?.("AltGraph") ?? false;
+    const optionTypes = /mac|iphone|ipad/i.test(globalThis.navigator?.platform ?? "");
+    const chord = event.metaKey || (!types && (event.ctrlKey || (event.altKey && !optionTypes)));
+    return chord ? 0 : point;
 }
 
 // ── The frame loop ───────────────────────────────────────────────────────────────────────────
@@ -1438,7 +1457,7 @@ function ensureTextInput() {
     // Enter sends it — and the canvas is not focused, so they are forwarded from here.
     input.addEventListener("keydown", event => {
         push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), event.repeat ? 1 : 0);
+            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
     });
 
     input.addEventListener("keyup", event => {
