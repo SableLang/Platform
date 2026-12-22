@@ -22,6 +22,16 @@
     XCTAssertTrue([letter waitForExistenceWithTimeout:60], @"no keyboard came up");
     // There before it has slid in, and until then a touch on it is lost.
     [NSThread sleepForTimeInterval:3];
+
+    // The first keyboard of a new simulator has an introduction to typing by
+    // sliding over its keys, which takes every touch until it is put away.
+    XCUIElement *introduced = application.buttons[@"Continue"];
+    if (introduced.exists) {
+        [introduced tap];
+    }
+
+    XCTNSPredicateExpectation *uncovered = [[XCTNSPredicateExpectation alloc] initWithPredicate:[NSPredicate predicateWithFormat:@"hittable == YES"] object:letter];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[uncovered] timeout:60], XCTWaiterResultCompleted, @"something covers the keyboard: %@", application.debugDescription);
     [letter tap];
     [application.keyboards.keys[@"delete"] tap];
     [[corner coordinateWithOffset:CGVectorMake(100, 250)] pressForDuration:0.1 thenDragToCoordinate:[corner coordinateWithOffset:CGVectorMake(200, 250)]];
