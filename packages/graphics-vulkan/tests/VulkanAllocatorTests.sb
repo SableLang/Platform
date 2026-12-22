@@ -2,12 +2,17 @@ module VulkanAllocatorTests
 
 // VulkanAllocator (Platform.Graphics.Vulkan): resources share blocks, a
 // resource larger than a block has memory of its own, and every byte comes
-// back.
+// back. And a memory type that is full gives way to the next that will do,
+// on functions of the test's own: a machine's device has no heap small enough
+// to fill.
 
+import Sable.Concurrency
+import Sable.Interop
 import Sable.Testing
 import Platform.Graphics
 import Platform.Graphics.Vulkan
 import Platform.Graphics.Vulkan.Testing
+import Vulkan
 
 @test
 fn smallBuffersShareABlock() throws {
@@ -35,6 +40,94 @@ fn aBufferLargerThanABlockHasMemoryOfItsOwn() throws {
         device.destroy(large)
         device.waitIdle()
     }
+}
+
+// What a test's driver has given out, by memory type.
+@immutable
+final class FakeHeaps: Sendable {
+    let given: Mutex<Int[]> = Mutex([0, 0, 0])
+    let result: VkResult
+
+    init(refusing result: VkResult) {
+        self.result = result
+    }
+}
+
+// A device of three memory types, as a discrete card has them: its own
+// memory, the host's, and the 128 MB of its own the host can see.
+fn discrete(_ heaps: FakeHeaps) -> VulkanAllocator {
+    var memory = VkPhysicalDeviceMemoryProperties()
+    memory.memoryTypeCount = 3
+    memory.memoryTypes[0].propertyFlags = [.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT]
+    memory.memoryTypes[1].propertyFlags = [.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .VK_MEMORY_PROPERTY_HOST_COHERENT_BIT]
+    memory.memoryTypes[2].propertyFlags = [.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .VK_MEMORY_PROPERTY_HOST_COHERENT_BIT]
+    unsafe {
+        var api = VkDeviceDispatch(.null) { (_, _) in .null }
+        api.PFN_vkAllocateMemory = { (_, info, _, made) in
+            unsafe {
+                let asked = info.load()
+                return heaps.given.withLock { (given: inout Int[]) in
+                    let type = Int(asked.memoryTypeIndex)
+                    if type != 1 && given[type] + Int(asked.allocationSize) > 128 << 20 {
+                        return heaps.result
+                    }
+
+                    given[type] += Int(asked.allocationSize)
+                    made.store(VkDeviceMemory(raw: RawPtr(address: 0x1000 + given[0] + given[1] + given[2])))
+                    return .VK_SUCCESS
+                }
+            }
+        }
+
+        api.PFN_vkMapMemory = { (_, _, _, _, _, _) in .VK_ERROR_MEMORY_MAP_FAILED }
+        api.PFN_vkFreeMemory = { (_, _, _) in }
+        return VulkanAllocator(api: api, device: .null, memory: memory)
+    }
+}
+
+fn wanted(_ size: Int) -> VkMemoryRequirements {
+    return VkMemoryRequirements(size: U64(size), alignment: 256, memoryTypeBits: 0b111)
+}
+
+@test(arguments: [VkResult.VK_ERROR_OUT_OF_DEVICE_MEMORY, VkResult.VK_ERROR_OUT_OF_HOST_MEMORY])
+fn anUploadPastAFullTypeComesFromTheNext(_ full: VkResult) throws {
+    let allocator = discrete(FakeHeaps(refusing: full))
+    let whole = VulkanAllocator.blockSize
+    let half = try allocator.allocate(wanted(whole / 2), access: .HostUpload, linear: true)
+    let other = try allocator.allocate(wanted(whole / 2), access: .HostUpload, linear: true)
+    let second = try allocator.allocate(wanted(whole), access: .HostUpload, linear: true)
+    expect(half.typeIndex == 2 && other.typeIndex == 2 && second.typeIndex == 2)
+    // Its 128 MB are gone: a shared block and one of its own, from the host's.
+    let third = try allocator.allocate(wanted(1024), access: .HostUpload, linear: true)
+    let large = try allocator.allocate(wanted(whole + 1), access: .HostUpload, linear: true)
+    expect(third.typeIndex == 1 && large.typeIndex == 1)
+    expect(allocator.liveBlockCount == 3)
+    // And space given back in the better type is used again.
+    allocator.free(half)
+    expect(try allocator.allocate(wanted(1024), access: .HostUpload, linear: true).typeIndex == 2)
+}
+
+@test
+fn aTypeWithNoOtherToTakeItsPlaceIsRefusedOnceFull() throws {
+    let allocator = discrete(FakeHeaps(refusing: .VK_ERROR_OUT_OF_DEVICE_MEMORY))
+    _ = try allocator.allocate(wanted(VulkanAllocator.blockSize * 2), access: .DeviceLocal, linear: true)
+    // The card's memory the host can see is the card's own too.
+    expect(try allocator.allocate(wanted(1024), access: .DeviceLocal, linear: true).typeIndex == 2)
+    let refused = expectThrows(GraphicsError.self) {
+        _ = try allocator.allocate(wanted(VulkanAllocator.blockSize * 3), access: .DeviceLocal, linear: true)
+    }
+
+    expect(refused!.message.contains("VK_ERROR_OUT_OF_DEVICE_MEMORY"))
+}
+
+@test
+fn aFailureOtherThanOfMemoryIsNotTriedElsewhere() {
+    let allocator = discrete(FakeHeaps(refusing: .VK_ERROR_DEVICE_LOST))
+    let refused = expectThrows(GraphicsError.self) {
+        _ = try allocator.allocate(wanted(VulkanAllocator.blockSize * 3), access: .HostUpload, linear: true)
+    }
+
+    expect(refused!.message.contains("VK_ERROR_DEVICE_LOST"))
 }
 
 @test
