@@ -120,6 +120,10 @@ export function imports(program) {
             batteryCharging: () => platform.batteryCharging(),
             batteryDischargingTime: () => platform.batteryDischargingTime(),
             openUrl: (address, count) => platform.openUrl(text(address, count)),
+            notificationPermission: () => platform.notificationPermission(),
+            requestNotificationPermission: () => platform.requestNotificationPermission(),
+            showNotification: (tag, tagCount, title, titleCount, body, bodyCount) =>
+                platform.showNotification(text(tag, tagCount), text(title, titleCount), text(body, bodyCount)),
             droppedFileCount: () => platform.droppedFileCount(),
             droppedFileName: index => hold(platform.droppedFileName(index)),
             clearDroppedFiles: count => platform.clearDroppedFiles(count),

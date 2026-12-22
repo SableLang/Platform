@@ -304,6 +304,9 @@ const calls = {
     isBatteryCharging: ["batteryCharging"],
     batteryDischargingTime: ["batteryDischargingTime"],
     openUrl: ["openUrl"],
+    notificationPermission: ["notificationPermission"],
+    requestNotificationPermission: ["requestNotificationPermission"],
+    showNotification: ["showNotification"],
     droppedFileCount: ["droppedFileCount"],
     droppedFileName: ["droppedFileName"],
     clearDroppedFiles: ["clearDroppedFiles"]
@@ -391,6 +394,27 @@ fire(canvasElement, "keydown", { code: "KeyA", timeStamp: 1, repeat: true, getMo
 platform.drainEvents(buffer);
 equal(buffer[10], 1, "a repeat is said in the device slot");
 equal(buffer[3], 1 << 8, "caps lock is a modifier bit");
+
+// What a press types, as a code point: the layout's letter, and nothing for a named key, a chord or
+// a press the input method takes. AltGr types, though Windows says Control and Alt are held.
+const altGraph = n => n === "AltGraph";
+
+for (const [what, press, types] of [
+    ["a letter", { key: "j" }, 0x6a],
+    ["Shift's letter", { key: "J", shiftKey: true }, 0x4a],
+    ["another layout's letter", { key: "ш" }, 0x448],
+    ["a character of two UTF-16 units", { key: "😀" }, 0x1f600],
+    ["Escape", { key: "Escape" }, 0],
+    ["a dead key", { key: "Dead" }, 0],
+    ["Ctrl+J", { key: "j", ctrlKey: true }, 0],
+    ["Meta+J", { key: "j", metaKey: true }, 0],
+    ["AltGr's character", { key: "@", ctrlKey: true, altKey: true, getModifierState: altGraph }, 0x40],
+    ["a press being composed", { key: "k", isComposing: true }, 0],
+]) {
+    fire(canvasElement, "keydown", { code: "KeyJ", timeStamp: 1, getModifierState: () => false, ...press });
+    platform.drainEvents(buffer);
+    equal(buffer[8], types, `${what} types ${types}`);
+}
 
 // ── Wheel: three units, one contract ─────────────────────────────────────────────────────────
 
@@ -962,5 +986,67 @@ const madeElement = observers.at(-1).element;
 check(madeElement !== canvasElement && madeElement !== bareElement && !madeElement.removed, "…a new element");
 platform.destroyCanvas(made);
 check(madeElement.removed, "…and destroying it takes it out of the page");
+
+// ── Notifications: the permission, the question, and a press ─────────────────────────────────
+
+equal(platform.notificationPermission(), -2, "a browser with no Notification says so");
+
+const shown = [];
+globalThis.Notification = class {
+    static permission = "default";
+    static answer = "granted";
+    static requestPermission() {
+        this.permission = this.answer;
+        return this.answer === "default" ? Promise.reject(new Error("no gesture")) : Promise.resolve(this.answer);
+    }
+
+    constructor(title, options) {
+        if (this.constructor.throws) {
+            throw new TypeError("Illegal constructor");
+        }
+
+        this.title = title;
+        this.options = options;
+        shown.push(this);
+    }
+
+    close() { this.closed = true; }
+};
+
+const notificationRecords = () => {
+    const taken = platform.drainEvents(buffer);
+    return Array.from({ length: taken }, (_, index) => buffer.slice(index * RECORD, (index + 1) * RECORD))
+        .filter(record => record[0] === Kind.notificationsAnswered || record[0] === Kind.notificationPressed);
+};
+
+notificationRecords();
+equal(platform.notificationPermission(), 0, "before the user is asked, the page may ask");
+
+for (const [answer, permission] of [["default", 0], ["denied", -1], ["granted", 1]]) {
+    Notification.answer = answer;
+    platform.requestNotificationPermission();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const answered = notificationRecords();
+    equal(answered.length, 1, `${answer}: the answer is one record`);
+    equal(answered[0][0], 204, "…of its own kind");
+    equal(platform.notificationPermission(), permission, "…and the permission says what it was");
+}
+
+let focused = 0;
+globalThis.focus = () => { focused++; };
+check(platform.showNotification("7", "Built", "den/main"), "a notification is shown");
+equal(shown[0].title, "Built", "…with its title");
+equal(shown[0].options.body, "den/main", "…its body");
+equal(shown[0].options.tag, "7", "…and its tag, which one after it replaces");
+shown[0].onclick();
+const pressed = notificationRecords();
+equal(pressed.length, 1, "a press is one record");
+equal(pressed[0][0], 91, "…a NotificationPressed");
+equal(platform.takeString(pressed[0][8]), "7", "…whose string is the tag");
+equal(focused, 1, "…the tab is brought forward");
+check(shown[0].closed, "…and the notification goes");
+
+Notification.throws = true;
+check(!platform.showNotification("8", "Built", ""), "a browser that lets only a service worker post is said to refuse");
 
 console.log(`${passed} assertions passed`);

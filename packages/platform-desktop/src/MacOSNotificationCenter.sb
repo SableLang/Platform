@@ -1,0 +1,211 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+
+/// macOS's Notification Center (`UNUserNotificationCenter`), for a program in
+/// an application bundle.
+///
+/// The centre belongs to a bundle, by its identifier, and asking for it from
+/// any other program throws an Objective-C exception, which would end the
+/// process: so the bundle is looked for first, and a program with none is
+/// answered `Unavailable`. macOS also refuses an application that is not
+/// signed, which is answered `Refused`.
+///
+/// ```sable
+/// let center = MacOSNotificationCenter()
+/// // Not in a bundle, or not on macOS.
+/// center.post(Notification(id: 1, title: "Built")) { error in assert(error != none) }
+/// ```
+public final class MacOSNotificationCenter: NotificationCenter {
+    // UNAuthorizationOptionSound and Alert.
+    static let options: CUnsignedLong = 2 | 4
+
+    // UNErrorCodeNotificationsNotAllowed, of UNErrorDomain.
+    static let notAllowed: Int = 1
+
+    // The types of the two completion handlers, as clang encodes them:
+    // (BOOL, NSError *) and (NSError *).
+    static let decided: String = "v20@?0B8@\"NSError\"12"
+    static let added: String = "v16@?0@\"NSError\"8"
+
+    // Who waits for macOS, by the number their block holds. The handlers are
+    // called on a thread of macOS's own, and once each.
+    static let waiting: Mutex<MacOSNotificationRequests> = Mutex(MacOSNotificationRequests())
+
+    /// The process's centre, whatever was posted before.
+    public init() { }
+
+    // Why this program has no centre, or none where it has one.
+    static let unavailable: String? = MacOSNotificationCenter.missing()
+
+    static fn missing() -> String? {
+        guard let macOS = MacOSFrameworks.shared else {
+            return "this is not macOS"
+        }
+
+        var bundled = false
+        macOS.objc.withAutoreleasePool {
+            unsafe {
+                let bundle = NSBundle.mainBundle()
+                bundled = bundle.bundleIdentifier() != none && MacOSNotificationCenter.isApplication(MacOSFrameworks.text(bundle.bundlePath()))
+            }
+        }
+
+        if !bundled {
+            return "macOS takes notifications only from a program in an application bundle (an .app with a bundle identifier)"
+        }
+
+        return MacOSNotificationCenter.framework == none ? "UserNotifications.framework could not be opened" : none
+    }
+
+    // A program outside a bundle has its directory for one.
+    package static fn isApplication(_ path: String) -> Bool => path.hasSuffix(".app")
+
+    // Held so that the framework stays open for its classes.
+    static let framework: DynamicLibrary? = MacOSNotificationCenter.open()
+
+    static fn open() -> DynamicLibrary? {
+        unsafe {
+            return try? .open("/System/Library/Frameworks/UserNotifications.framework/UserNotifications")
+        }
+    }
+
+    /// Asks the user, the first time; after that macOS answers for them.
+    public fn requestPermission(_ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        ask(MacOSNotificationRequest(notification: none, answer: answer))
+    }
+
+    /// Posts it once the user has let the application, asking the first time.
+    public fn post(_ notification: Notification, _ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        ask(MacOSNotificationRequest(notification: notification, answer: answer))
+    }
+
+    /// Those pressed since the last time, by what macOS told the delegate.
+    public fn takePressed() -> Int[] => MacOSNotificationDelegate.take()
+
+    /// Nothing: the centre and its delegate are the process's.
+    public fn dispose() { }
+
+    // Asks macOS whether the application may, which asks the user once.
+    fn ask(_ request: MacOSNotificationRequest) {
+        if let reason = MacOSNotificationCenter.unavailable {
+            request.answer(.Unavailable(reason: reason))
+            return
+        }
+
+        let macOS = MacOSFrameworks.shared!
+        let token = MacOSNotificationCenter.keep(request)
+        let sent = MacOSBlock.with(cFunction(platformPermissionDecided).pointer, signature: MacOSNotificationCenter.decided, token: token) { block in
+            macOS.objc.withAutoreleasePool {
+                unsafe {
+                    let send: (ObjCObject, ObjCSelector, CUnsignedLong, RawPtr<Opaque>) -> () = macOS.objc.messageSender()
+                    send(ObjCObject(raw: UNUserNotificationCenter.currentNotificationCenter().raw), macOS.objc.selector("requestAuthorizationWithOptions:completionHandler:"), MacOSNotificationCenter.options, block)
+                }
+            }
+        }
+
+        if !sent {
+            MacOSNotificationCenter.taken(token)?.answer?(.Unavailable(reason: "macOS's blocks were not found"))
+        }
+    }
+
+    // Hands one to macOS, on whichever thread it said the application may.
+    static fn add(_ notification: Notification, _ request: MacOSNotificationRequest) {
+        let macOS = MacOSFrameworks.shared!
+        let token = MacOSNotificationCenter.keep(request)
+        let sent = MacOSBlock.with(cFunction(platformNotificationAdded).pointer, signature: MacOSNotificationCenter.added, token: token) { block in
+            macOS.objc.withAutoreleasePool {
+                unsafe {
+                    let content = UNMutableNotificationContent(raw: macOS.autoreleased(macOS.made("UNMutableNotificationContent")).raw)
+                    content.setTitle(NSString(raw: macOS.string(Sdl.shown(notification.title)).raw))
+                    content.setBody(NSString(raw: macOS.string(Sdl.shown(notification.body)).raw))
+                    // No trigger is at once.
+                    let made = UNNotificationRequest.requestWithIdentifier(NSString(raw: macOS.string("\(notification.id)").raw), content: content.raw, trigger: .null)
+                    let send: (ObjCObject, ObjCSelector, RawPtr<Opaque>, RawPtr<Opaque>) -> () = macOS.objc.messageSender()
+                    send(ObjCObject(raw: UNUserNotificationCenter.currentNotificationCenter().raw), macOS.objc.selector("addNotificationRequest:withCompletionHandler:"), made.raw, block)
+                }
+            }
+        }
+
+        if !sent {
+            MacOSNotificationCenter.taken(token)?.answer?(.Unavailable(reason: "macOS's blocks were not found"))
+        }
+    }
+
+    /// What waits for macOS's word whether the application may, for a test to
+    /// give it: the block macOS would be handed, good inside `body`.
+    package static fn awaitingPermission(_ answer: @escaping @Sendable (NotificationError?) -> (), _ body: (RawPtr<Opaque>) -> ()) -> Bool {
+        let token = keep(MacOSNotificationRequest(notification: none, answer: answer))
+        return MacOSBlock.with(cFunction(platformPermissionDecided).pointer, signature: decided, token: token, body)
+    }
+
+    /// The same, of macOS's word that it has taken a notification.
+    package static fn awaitingPost(_ answer: @escaping @Sendable (NotificationError?) -> (), _ body: (RawPtr<Opaque>) -> ()) -> Bool {
+        let token = keep(MacOSNotificationRequest(notification: none, answer: answer))
+        return MacOSBlock.with(cFunction(platformNotificationAdded).pointer, signature: added, token: token, body)
+    }
+
+    static fn keep(_ request: MacOSNotificationRequest) -> Int {
+        return MacOSNotificationCenter.waiting.withLock { (kept: inout MacOSNotificationRequests) in
+            kept.last += 1
+            kept.byToken[kept.last] = request
+            return kept.last
+        }
+    }
+
+    static fn taken(_ token: Int) -> MacOSNotificationRequest? {
+        return MacOSNotificationCenter.waiting.withLock { (kept: inout MacOSNotificationRequests) in kept.byToken.remove(token) }
+    }
+
+    // What an NSError of the centre's is to who posted; none for nil.
+    static fn error(_ raw: RawPtr<Opaque>) -> NotificationError? {
+        if raw.isNull {
+            return none
+        }
+
+        var said = NotificationError.Refused
+        MacOSFrameworks.shared?.objc.withAutoreleasePool {
+            unsafe {
+                let error = NSError(raw: raw)
+                if Int(error.code()) != MacOSNotificationCenter.notAllowed {
+                    said = .Failed(reason: MacOSFrameworks.text(error.localizedDescription()))
+                }
+            }
+        }
+
+        return said
+    }
+}
+
+// A notification, or none for permission alone, and who waits for it.
+struct MacOSNotificationRequest {
+    let notification: Notification?
+    let answer: @Sendable (NotificationError?) -> ()
+}
+
+struct MacOSNotificationRequests {
+    var last: Int = 0
+    var byToken: [Int: MacOSNotificationRequest] = [:]
+}
+
+// void (^)(BOOL granted, NSError *error)
+fn platformPermissionDecided(_ block: RawPtr<Opaque>, _ granted: Bool, _ error: RawPtr<Opaque>) {
+    guard let request = MacOSNotificationCenter.taken(MacOSBlock.token(of: block)) else {
+        return
+    }
+
+    if !granted {
+        request.answer(MacOSNotificationCenter.error(error) ?? .Refused)
+    } else if let notification = request.notification {
+        MacOSNotificationCenter.add(notification, request)
+    } else {
+        request.answer(none)
+    }
+}
+
+// void (^)(NSError *error)
+fn platformNotificationAdded(_ block: RawPtr<Opaque>, _ error: RawPtr<Opaque>) {
+    MacOSNotificationCenter.taken(MacOSBlock.token(of: block))?.answer?(MacOSNotificationCenter.error(error))
+}

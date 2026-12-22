@@ -1,0 +1,182 @@
+module LinuxNotificationCenterTests
+
+// LinuxNotificationCenter (Platform.Desktop), with the desktop's service
+// played by the test: no D-Bus and no Linux.
+
+import Sable.Concurrency
+import Sable.Testing
+import Platform
+import Platform.Desktop
+
+final class FakeBus: NotificationBus {
+    var serial: U32 = 0
+    var calls: String[] = []
+    var said: NotificationBusMessage[] = []
+    var isClosed: Bool = false
+    var takesCalls: Bool = true
+
+    fn number(_ call: String) -> U32 {
+        if !takesCalls {
+            return 0
+        }
+
+        calls.append(call)
+        serial += 1
+        return serial
+    }
+
+    fn askCapabilities() -> U32 => number("capabilities")
+    fn notify(title: String, body: String, application: String, replacing: U32) -> U32 => number("\(application)|\(title)|\(body)|\(replacing)")
+    fn next() -> NotificationBusMessage? => said.isEmpty ? none : said.remove(at: 0)
+
+    fn close() {
+        isClosed = true
+    }
+}
+
+// What each request was answered, in order: "ok" or the error's words.
+@immutable
+final class Answers: Sendable {
+    let kept: Mutex<String[]> = Mutex([])
+
+    fn take(_ error: NotificationError?) {
+        kept.withLock { (list: inout String[]) in list.append(error?.description() ?? "ok") }
+    }
+
+    var all: String[] => kept.withLock { $0 }
+}
+
+fn center(_ bus: FakeBus) -> LinuxNotificationCenter => LinuxNotificationCenter(application: "Den", connect: { (bus: bus, reason: "") })
+
+@test
+fn nothingIsPostedBeforeTheServiceSaysWhatABodyIs() {
+    let bus = FakeBus()
+    let answers = Answers()
+    let center = center(bus)
+    center.post(Notification(id: 1, title: "a < b", body: "x < y")) { answers.take($0) }
+    expect(bus.calls == ["capabilities"])
+    bus.said = [.Capabilities(to: 1, names: ["actions", "body-markup"])]
+    expect(center.takePressed().isEmpty)
+    // The body is markup there; a title never is.
+    expect(bus.calls == ["capabilities", "Den|a < b|x &lt; y|0"] && answers.all.isEmpty)
+    bus.said = [.Posted(to: 2, number: 40)]
+    _ = center.takePressed()
+    expect(answers.all == ["ok"])
+}
+
+@test
+fn aServiceWithoutMarkupIsGivenTheBodyAsItIs() {
+    let bus = FakeBus()
+    let center = center(bus)
+    bus.said = [.Capabilities(to: 1, names: ["body"])]
+    center.post(Notification(id: 1, title: "a", body: "x < y")) { _ in }
+    _ = center.takePressed()
+    expect(bus.calls.last! == "Den|a|x < y|0")
+}
+
+@test
+fn oneOfTheSameIdWaitsForTheFirstsNumberAndReplacesIt() {
+    let bus = FakeBus()
+    let answers = Answers()
+    let center = center(bus)
+    bus.said = [.Capabilities(to: 1, names: [])]
+    center.requestPermission { answers.take($0) }
+    _ = center.takePressed()
+    expect(answers.all == ["ok"])
+    center.post(Notification(id: 1, title: "Building")) { answers.take($0) }
+    center.post(Notification(id: 1, title: "Built")) { answers.take($0) }
+    center.post(Notification(id: 2, title: "Pushed")) { answers.take($0) }
+    expect(bus.calls == ["capabilities", "Den|Building||0", "Den|Pushed||0"])
+    bus.said = [.Posted(to: 2, number: 40)]
+    _ = center.takePressed()
+    expect(bus.calls.last! == "Den|Built||40")
+    // Gone from the screen, the next is a new one.
+    bus.said = [.Posted(to: 4, number: 40), .Closed(number: 40)]
+    _ = center.takePressed()
+    center.post(Notification(id: 1, title: "Again")) { _ in }
+    expect(bus.calls.last! == "Den|Again||0" && answers.all == ["ok", "ok", "ok"])
+}
+
+@test
+fn aPressIsTheIdAndAnothersIsNone() {
+    let bus = FakeBus()
+    let center = center(bus)
+    bus.said = [.Capabilities(to: 1, names: [])]
+    center.post(Notification(id: -7, title: "Built")) { _ in }
+    _ = center.takePressed()
+    bus.said = [.Posted(to: 2, number: 40), .Pressed(number: 41), .Pressed(number: 40), .Closed(number: 40), .Closed(number: 41)]
+    expect(center.takePressed() == [-7])
+    expect(center.takePressed().isEmpty)
+}
+
+@test
+fn withNoBusItSaysWhy() {
+    let answers = Answers()
+    let center = LinuxNotificationCenter(application: "Den", connect: { (bus: none, reason: "the session has no D-Bus") })
+    center.post(Notification(id: 1, title: "Built")) { answers.take($0) }
+    expect(answers.all == ["notifications cannot be posted here: the session has no D-Bus"] && center.takePressed().isEmpty)
+}
+
+@test
+fn withNoServiceEverybodyIsToldAndTheNextLooksAgain() {
+    let first = FakeBus()
+    let second = FakeBus()
+    let buses = Mutex([second, first])
+    let answers = Answers()
+    let center = LinuxNotificationCenter(application: "Den", connect: { (bus: buses.withLock { (left: inout FakeBus[]) in left.removeLast() }, reason: "") })
+    center.post(Notification(id: 1, title: "Built")) { answers.take($0) }
+    center.requestPermission { answers.take($0) }
+    first.said = [.Refused(to: 1, error: "org.freedesktop.DBus.Error.ServiceUnknown", reason: "The name was not provided")]
+    _ = center.takePressed()
+    let said = "notifications cannot be posted here: no notification service answers on the session's D-Bus"
+    expect(answers.all == [said, said] && first.isClosed)
+    center.post(Notification(id: 1, title: "Built")) { answers.take($0) }
+    expect(second.calls == ["capabilities"])
+}
+
+@test(arguments: [
+    ("org.freedesktop.DBus.Error.AccessDenied", "the user does not let this application post notifications"),
+    ("org.example.Full", "the notification was not posted: too many"),
+])
+fn aRefusalOfOneIsItsOwn(_ error: String, _ words: String) {
+    let bus = FakeBus()
+    let answers = Answers()
+    let center = center(bus)
+    bus.said = [.Capabilities(to: 1, names: [])]
+    _ = center.takePressed()
+    center.post(Notification(id: 1, title: "Built")) { answers.take($0) }
+    _ = center.takePressed()
+    bus.said = [.Refused(to: 2, error: error, reason: "too many")]
+    _ = center.takePressed()
+    expect(answers.all == [words] && !bus.isClosed)
+}
+
+@test
+fn aBusThatGoesAwayAnswersWhatWasSent() {
+    let bus = FakeBus()
+    let answers = Answers()
+    let center = center(bus)
+    bus.said = [.Capabilities(to: 1, names: [])]
+    center.post(Notification(id: 1, title: "Built")) { answers.take($0) }
+    _ = center.takePressed()
+    bus.said = [.Lost]
+    _ = center.takePressed()
+    let said = "notifications cannot be posted here: the session's D-Bus closed the connection"
+    expect(answers.all == [said] && bus.isClosed)
+    // One that takes nothing at all is the same.
+    let deaf = FakeBus()
+    deaf.takesCalls = false
+    let other = LinuxNotificationCenter(application: "Den", connect: { (bus: deaf, reason: "") })
+    other.requestPermission { answers.take($0) }
+    expect(answers.all == [said, said] && deaf.isClosed)
+}
+
+@test
+fn disposingLeavesTheBus() {
+    let bus = FakeBus()
+    let center = center(bus)
+    center.post(Notification(id: 1, title: "Built")) { _ in }
+    center.dispose()
+    expect(bus.isClosed && center.takePressed().isEmpty)
+    center.dispose()
+}

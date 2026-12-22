@@ -69,12 +69,14 @@ const Kind = {
     dropText: 81,
     dropBegin: 82,
     dropComplete: 83,
+    notificationPressed: 91,
 
     // Internal.
     pageHidden: 200,
     pageVisible: 201,
     pageUnloading: 202,
-    memoryPressure: 203
+    memoryPressure: 203,
+    notificationsAnswered: 204
 };
 
 // Mirrors Platform.KeyModifiers.
@@ -121,6 +123,9 @@ const state = {
     clipboardImageTurn: 0,
     clipboardData: new Map(),
     battery: null,
+    // Those shown, by tag: held, since a browser may collect one nothing refers to, and its onclick
+    // with it.
+    notifications: new Map(),
     droppedFiles: []
 };
 
@@ -939,7 +944,7 @@ function attach(canvas) {
 
     on(canvas, element, "keydown", event => {
         push(Kind.keyDown, canvas.handle, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), event.repeat ? 1 : 0);
+            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
 
         // Tab moves focus out of the canvas and F-keys open browser UI. Suppressed while the
         // canvas has focus, except for the ones a user needs to keep: reload, devtools, and the
@@ -1131,6 +1136,25 @@ const Keys = {
 
 function keyOf(event) {
     return Keys[event.code] ?? 0;
+}
+
+/**
+ * The code point a key press types on the layout, or 0: for a key with a name (Escape, Dead), for
+ * a chord, and for a press an input method is taking. Option types on a Mac; elsewhere Alt makes a
+ * chord, and AltGr types, though Windows says it is Control and Alt together.
+ */
+function characterOf(event) {
+    const key = event.key ?? "";
+    const point = key.codePointAt(0) ?? 0;
+
+    if (point < 0x20 || point === 0x7f || key.length !== String.fromCodePoint(point).length || event.isComposing) {
+        return 0;
+    }
+
+    const types = event.getModifierState?.("AltGraph") ?? false;
+    const optionTypes = /mac|iphone|ipad/i.test(globalThis.navigator?.platform ?? "");
+    const chord = event.metaKey || (!types && (event.ctrlKey || (event.altKey && !optionTypes)));
+    return chord ? 0 : point;
 }
 
 // ── The frame loop ───────────────────────────────────────────────────────────────────────────
@@ -1438,7 +1462,7 @@ function ensureTextInput() {
     // Enter sends it — and the canvas is not focused, so they are forwarded from here.
     input.addEventListener("keydown", event => {
         push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), event.repeat ? 1 : 0);
+            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
     });
 
     input.addEventListener("keyup", event => {
@@ -1726,6 +1750,56 @@ export function openUrl(url) {
     }
 
     opened.opener = null;
+    return true;
+}
+
+// ── Notifications ────────────────────────────────────────────────────────────────────────────
+
+/** 1 where the page may post, 0 where it may ask, -1 where the user refused, -2 with no Notification. */
+export function notificationPermission() {
+    if (typeof globalThis.Notification !== "function") {
+        return -2;
+    }
+
+    const permission = globalThis.Notification.permission;
+    return permission === "granted" ? 1 : permission === "denied" ? -1 : 0;
+}
+
+/**
+ * Asks the user, and says when they have answered: the answer itself is notificationPermission's. A
+ * browser that will not ask (outside a click or a key) answers at once, with nothing changed.
+ */
+export function requestNotificationPermission() {
+    const answered = () => push(Kind.notificationsAnswered, 0, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+    globalThis.Notification.requestPermission().then(answered, answered);
+}
+
+export function showNotification(tag, title, body) {
+    let shown;
+
+    try {
+        shown = new globalThis.Notification(title, { tag, body });
+    } catch {
+        // Chrome on Android has the constructor and throws from it: there, only a service worker may.
+        return false;
+    }
+
+    state.notifications.set(tag, shown);
+    const forget = () => {
+        if (state.notifications.get(tag) === shown) {
+            state.notifications.delete(tag);
+        }
+    };
+
+    shown.onclose = forget;
+    shown.onclick = () => {
+        // The tab, which only this handler may bring forward; the canvas is focused by the program.
+        globalThis.focus();
+        shown.close();
+        forget();
+        push(Kind.notificationPressed, 0, performance.now(), 0, 0, 0, 0, 0, holdString(tag), 0, 0);
+    };
+
     return true;
 }
 

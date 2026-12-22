@@ -58,7 +58,7 @@ messages="$messages,+[NSRunLoop mainRunLoop]"
 
 # Touches, keys and the keyboard.
 messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce]"
-messages="$messages,-[UIPress key],-[UIKey keyCode],-[UIKey modifierFlags]"
+messages="$messages,-[UIPress key],-[UIKey keyCode],-[UIKey modifierFlags],-[UIKey characters]"
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
 # A message box.
