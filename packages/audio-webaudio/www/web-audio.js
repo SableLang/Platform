@@ -195,15 +195,11 @@ function dueInSilence(state) {
     const now = performance.now();
     const block = (state.blockFrames * 1000) / state.context.sampleRate;
 
-    if (state.silentFrom === null) {
-        state.silentFrom = now;
-    } else if (now - state.silentFrom > 1000) {
-        // The page was asleep: a second is caught up on, not the night.
-        state.silentFrom = now - 1000;
-    }
-
-    const due = Math.floor((now - state.silentFrom) / block);
-    state.silentFrom += due * block;
+    // The page may have been asleep: a second is caught up on, not the night.
+    // Or a block, where that is longer, or none would ever be due.
+    const owed = Math.min(now - (state.silentFrom ?? now), Math.max(1000, block));
+    const due = Math.floor(owed / block);
+    state.silentFrom = now - owed + due * block;
     return due;
 }
 
