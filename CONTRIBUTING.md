@@ -13,6 +13,7 @@
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/skips.sh` | fails a CI job on a test skipped for a reason it does not allow |
 | `tools/pins.sh` | fails if a git dependency is pinned to two commits across `packages/` and `examples/` |
+| `tools/swap.sh` | 16 GB more swap for a Linux runner of CI's: compiling platform-ui's tests takes about all its memory |
 | `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
 
 A module's directory is the part of its name after the package's root
