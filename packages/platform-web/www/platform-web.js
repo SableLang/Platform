@@ -94,6 +94,9 @@ const Mod = {
 const state = {
     queue: new Float64Array(RECORD * 256),
     count: 0,
+    // How many records the program has taken: with an index in the queue, a record's number for the
+    // whole session, which is how one queued a moment ago is found again (countClicks).
+    taken: 0,
     dropped: 0,
     strings: new Map(),
     nextString: 1,
@@ -107,6 +110,7 @@ const state = {
     frameCallback: null,
     frameIntervals: [],
     lastFrameTime: 0,
+    lastPress: null,
     pointerLockCanvas: 0,
     textInput: null,
     textInputCanvas: 0,
@@ -178,6 +182,7 @@ export function drainEvents(view) {
     }
 
     state.count = remaining;
+    state.taken += taken;
     return taken;
 }
 
@@ -329,7 +334,8 @@ export function createCanvas(selector) {
         listeners: [],
         observer: null,
         scaleWatch: null,
-        pointers: new Map(),
+        // The buttons each pointer holds, by its id: a map from MouseButton to the press's clicks.
+        held: new Map(),
         lastPointer: null,
         clientSize: [0, 0],
         pixelSize: [0, 0],
@@ -654,6 +660,75 @@ function pointInCanvas(event) {
 // finger whichever hand that is.
 const Buttons = [1, 3, 2, 4, 5];
 
+/** The buttons a pointer holds down, as MouseButtons, each with its press's clicks. */
+function heldBy(canvas, event) {
+    let held = canvas.held.get(event.pointerId);
+
+    if (!held) {
+        held = new Map();
+        canvas.held.set(event.pointerId, held);
+    }
+
+    return held;
+}
+
+/** Whether PointerEvent.buttons has a MouseButton in it: its bits are in MouseButton's order. */
+function isHeldNow(event, button) {
+    return ((event.buttons ?? 0) & (1 << (button - 1))) !== 0;
+}
+
+function press(canvas, event, x, y) {
+    const button = Buttons[event.button] ?? 0;
+
+    if (button === 0) {
+        return;
+    }
+
+    heldBy(canvas, event).set(button, 1);
+    const queued = state.count;
+    push(Kind.mouseButtonDown, canvas.handle, event.timeStamp, modifiersOf(event), x, y, 0, 0, 0, button, 1);
+
+    // Until its mousedown, a single click: countClicks puts the count in.
+    state.lastPress = state.count > queued
+        ? { canvas, pointer: event.pointerId, button, record: state.taken + queued }
+        : null;
+}
+
+function release(canvas, event, button, x, y, modifiers) {
+    const held = heldBy(canvas, event);
+    const clicks = held.get(button) ?? 1;
+    held.delete(button);
+    push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiers, x, y, 0, 0, 0, button, clicks);
+}
+
+/**
+ * A press's click count, from its mousedown. A pointer event's `detail` is 0 by its specification;
+ * the count, by the system's own double-click time, is on the mousedown that the browser sends
+ * right after it, in the same task, so the press's record is still in the ring. The release says its
+ * press's count.
+ */
+function countClicks(event) {
+    const pressed = state.lastPress;
+
+    if (!pressed || pressed.button !== Buttons[event.button]) {
+        return;
+    }
+
+    state.lastPress = null;
+    const clicks = Math.max(1, event.detail || 1);
+    const at = pressed.record - state.taken;
+
+    if (at >= 0) {
+        state.queue[at * RECORD + 10] = clicks;
+    }
+
+    const held = pressed.canvas.held.get(pressed.pointer);
+
+    if (held?.has(pressed.button)) {
+        held.set(pressed.button, clicks);
+    }
+}
+
 function attach(canvas) {
     const element = canvas.element;
 
@@ -681,8 +756,7 @@ function attach(canvas) {
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
 
-        push(Kind.mouseButtonDown, canvas.handle, event.timeStamp, modifiersOf(event),
-            x, y, 0, 0, 0, Buttons[event.button] ?? 0, Math.max(1, event.detail || 1));
+        press(canvas, event, x, y);
     });
 
     on(canvas, element, "pointerup", event => {
@@ -693,9 +767,35 @@ function attach(canvas) {
         element.releasePointerCapture?.(event.pointerId);
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
+        const last = Buttons[event.button] ?? 0;
 
-        push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiersOf(event),
-            x, y, 0, 0, 0, Buttons[event.button] ?? 0, Math.max(1, event.detail || 1));
+        // The last button is up, so any other still held is one whose release was not heard.
+        for (const button of [...heldBy(canvas, event).keys()].filter(button => button !== last)) {
+            release(canvas, event, button, x, y, modifiersOf(event));
+        }
+
+        if (last !== 0) {
+            release(canvas, event, last, x, y, modifiersOf(event));
+        }
+
+        canvas.held.delete(event.pointerId);
+    });
+
+    // The browser takes the pointer over (a pen's scroll, a palm) and sends no pointerup, so what it
+    // held is let go here, as a cancelled finger is below. The event's own position and modifiers
+    // may be zeros, so the last known are said.
+    on(canvas, element, "pointercancel", event => {
+        if (event.pointerType === "touch") {
+            return;
+        }
+
+        const [x, y] = canvas.lastPointer ?? pointInCanvas(event);
+
+        for (const button of [...heldBy(canvas, event).keys()]) {
+            release(canvas, event, button, x, y, state.modifiers);
+        }
+
+        canvas.held.delete(event.pointerId);
     });
 
     on(canvas, element, "pointermove", event => {
@@ -717,6 +817,21 @@ function attach(canvas) {
         canvas.lastPointer = [x, y];
 
         push(Kind.mouseMoved, canvas.handle, event.timeStamp, modifiersOf(event), x, y, dx, dy, 0, 0, 0);
+
+        // pointerdown and pointerup are the first press and the last release alone. What changes
+        // between them, a button pressed or let go while another is held, comes as a move whose
+        // `button` is not -1 ("Chorded button interactions" in the Pointer Events specification).
+        const changed = Buttons[event.button] ?? 0;
+
+        if (changed === 0) {
+            return;
+        }
+
+        if (isHeldNow(event, changed)) {
+            press(canvas, event, x, y);
+        } else {
+            release(canvas, event, changed, x, y, modifiersOf(event));
+        }
     });
 
     on(canvas, element, "pointerenter", event => {
@@ -742,6 +857,8 @@ function attach(canvas) {
     // would take the focus from the field, break the composition, and have the field reopened
     // the next frame: so the press is kept from moving it.
     on(canvas, element, "mousedown", event => {
+        countClicks(event);
+
         if (holdsTextInput(canvas)) {
             event.preventDefault();
         }

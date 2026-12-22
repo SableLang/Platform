@@ -413,24 +413,84 @@ near(buffer[3 * RECORD + 7], 0, "…and no vertical scroll");
 
 // ── Mouse: role, not side; offset, not a layout read ─────────────────────────────────────────
 
-fire(canvasElement, "pointerdown", {
-    pointerType: "mouse", button: 2, offsetX: 5, offsetY: 6, detail: 2, timeStamp: 3, pointerId: 1
-});
+// What a browser sends for the mouse, by the Pointer Events specification: the pointer event, whose
+// `detail` is 0, and right after it the mouse event, whose `detail` is the click count.
+const mouse = (type, button, buttons, x, y, detail) => {
+    const event = { button, buttons, offsetX: x, offsetY: y, timeStamp: 3 };
+    fire(canvasElement, type, { ...event, pointerType: "mouse", pointerId: 1, detail: 0 });
+
+    if (button >= 0) {
+        // buttons 1, 2, 4 are the primary, the secondary and the middle one, whose `button` is 0, 2, 1.
+        const isDown = (buttons & [1, 4, 2][button]) !== 0;
+        fire(canvasElement, isDown ? "mousedown" : "mouseup", { ...event, detail });
+    }
+};
+
+mouse("pointerdown", 2, 2, 5, 6, 1);
 
 taken = platform.drainEvents(buffer);
 
 equal(taken, 1, "a mouse button");
 equal(buffer[0], Kind.mouseButtonDown, "…down");
 equal(buffer[9], 2, "PointerEvent.button 2 is MouseButton.Secondary");
-equal(buffer[10], 2, "the system's own click count, not one derived from timestamps");
+equal(buffer[10], 1, "…pressed once");
 equal(buffer[4], 5, "the position comes from offsetX");
 equal(buffer[5], 6, "…and offsetY");
 
-fire(canvasElement, "pointermove", { pointerType: "mouse", offsetX: 8, offsetY: 10, timeStamp: 4 });
-platform.drainEvents(buffer);
+mouse("pointermove", -1, 2, 8, 10);
+equal(platform.drainEvents(buffer), 1, "a move with a button held is a move alone");
 equal(buffer[0], Kind.mouseMoved, "a move");
 equal(buffer[6], 3, "…whose delta is the difference from the last position");
 equal(buffer[7], 4, "…on both axes");
+
+mouse("pointerup", 2, 0, 8, 10, 1);
+equal(platform.drainEvents(buffer), 1, "the button let go");
+equal(buffer[0], Kind.mouseButtonUp, "…is its release");
+equal(buffer[9], 2, "…of the same button");
+
+// The count is the system's own, not one derived from timestamps.
+for (const clicks of [1, 2, 3]) {
+    mouse("pointerdown", 0, 1, 5, 6, clicks);
+    mouse("pointerup", 0, 0, 5, 6, clicks);
+}
+
+equal(platform.drainEvents(buffer), 6, "three clicks are six events");
+
+for (const clicks of [1, 2, 3]) {
+    const at = (clicks - 1) * 2 * RECORD;
+    equal(buffer[at + 10], clicks, `press ${clicks} says it is the ${clicks}. click`);
+    equal(buffer[at + RECORD + 10], clicks, "…and so does its release");
+}
+
+// A drain that takes only what came before the press leaves the press to be counted.
+mouse("pointermove", -1, 0, 5, 6);
+fire(canvasElement, "pointerdown", { pointerType: "mouse", button: 0, buttons: 1, offsetX: 5, offsetY: 6, detail: 0, timeStamp: 3, pointerId: 1 });
+equal(platform.drainEvents(new Float64Array(RECORD)), 1, "the move is taken");
+fire(canvasElement, "mousedown", { button: 0, buttons: 1, detail: 2 });
+equal(platform.drainEvents(buffer), 1, "…then the press");
+equal(buffer[10], 2, "…with its count");
+mouse("pointerup", 0, 0, 5, 6, 2);
+platform.drainEvents(buffer);
+
+// ── Several buttons: pointerdown and pointerup are the first and the last alone ──────────────
+
+mouse("pointerdown", 0, 1, 5, 6, 1);
+mouse("pointermove", 2, 3, 5, 6, 1);
+mouse("pointermove", 0, 2, 5, 6, 1);
+mouse("pointerup", 2, 0, 5, 6, 1);
+
+taken = platform.drainEvents(buffer);
+const chord = [];
+
+for (let index = 0; index < taken; index++) {
+    if (buffer[index * RECORD] !== Kind.mouseMoved) {
+        chord.push(`${buffer[index * RECORD]}:${buffer[index * RECORD + 9]}`);
+    }
+}
+
+equal(chord.join(" "),
+    `${Kind.mouseButtonDown}:1 ${Kind.mouseButtonDown}:2 ${Kind.mouseButtonUp}:1 ${Kind.mouseButtonUp}:2`,
+    "each press and each release is reported once, a button pressed while another is held among them");
 
 fire(canvasElement, "pointerdown", {
     pointerType: "touch", button: 0, offsetX: 1, offsetY: 1, timeStamp: 4, pointerId: 2
@@ -455,6 +515,21 @@ equal(buffer[0], Kind.mouseButtonDown, "…as the mouse's");
 equal(buffer[9], 1, "…the primary button");
 equal(buffer[RECORD + 0], Kind.mouseMoved, "…then a move");
 equal(buffer[2 * RECORD + 0], Kind.mouseButtonUp, "…then the release");
+
+// The browser takes the pen over, for a scroll or a palm: a pointercancel and no pointerup.
+fire(canvasElement, "pointerdown", {
+    pointerType: "pen", button: 0, buttons: 1, offsetX: 7, offsetY: 8, detail: 0, timeStamp: 4, pointerId: 3
+});
+fire(canvasElement, "pointercancel", {
+    pointerType: "pen", button: 0, buttons: 0, offsetX: 0, offsetY: 0, detail: 0, timeStamp: 5, pointerId: 3
+});
+equal(platform.drainEvents(buffer), 2, "a press the browser cancels is let go");
+equal(buffer[RECORD + 0], Kind.mouseButtonUp, "…as a release");
+equal(buffer[RECORD + 9], 1, "…of the button that was held");
+equal(buffer[RECORD + 4], 7, "…where the pen last was, a cancel having no position");
+fire(canvasElement, "pointercancel", { pointerType: "pen", button: 0, buttons: 0, offsetX: 0, offsetY: 0, timeStamp: 5, pointerId: 3 });
+fire(canvasElement, "pointercancel", { pointerType: "touch", button: 0, buttons: 0, offsetX: 0, offsetY: 0, timeStamp: 5, pointerId: 4 });
+equal(platform.drainEvents(buffer), 0, "…once, and nothing where nothing was held");
 
 fire(canvasElement, "touchstart", {
     changedTouches: [{ identifier: 5, clientX: 1, clientY: 1, force: 0.5, touchType: "stylus" }], timeStamp: 4
