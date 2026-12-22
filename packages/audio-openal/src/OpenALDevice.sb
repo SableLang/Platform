@@ -26,6 +26,12 @@ import Sable.Time
 /// `OpenALBackend.openLoopbackDevice`) has no thread: `renderLoopback` mixes
 /// the next frames into the caller's buffer, refilling as it goes.
 ///
+/// **A device that goes away is noticed** where OpenAL says so
+/// (ALC_EXT_disconnect, which every OpenAL Soft has): it stops pulling, so
+/// `isRunning` is false though nobody called `stop`, `isConnected` is false,
+/// and it does not start again. Open another. Where OpenAL cannot say so, the
+/// source is pulled at the rate it would have played, and nothing is heard.
+///
 /// ```sable
 /// class Hum: AudioRenderSource {
 ///     fn prepare(_ format: AudioFormat, maxFrames: Int) { }
@@ -61,6 +67,25 @@ public final class OpenALDevice: AudioDevice {
     var pump: JoinHandle<(), Never>? = none
     var disposed: Bool = false
 
+    // Whether OpenAL says when the device goes away, and whether it did.
+    let reportsLoss: Bool
+    let gone: Atomic<Bool> = Atomic(false)
+
+    // Between a start and the stop that undoes it, which a device that went
+    // away still needs.
+    var started: Bool = false
+
+    // The buffers go round in their order: the next to be filled, and how
+    // many from it are off the queue, waiting to be.
+    var next: Int = 0
+    var empty: Int = 0
+    var taken: CUnsignedInt[]
+
+    // Whether a refill is under way, and whether the last found that OpenAL
+    // does not play what it is told to.
+    var refilling: Bool = false
+    var stalled: Bool = false
+
     init(_ al: OpenAL, device: RawPtr<ALCdevice>, context: RawPtr<ALCcontext>, source: CUnsignedInt, buffers: CUnsignedInt[], info: AudioDeviceInfo, format: AudioFormat, bufferFrames: Int, floatOutput: Bool, loopback: Bool) {
         self.al = al
         self.device = device
@@ -72,6 +97,8 @@ public final class OpenALDevice: AudioDevice {
         self.bufferFrames = bufferFrames
         self.isFloatOutput = floatOutput
         self.loopback = loopback
+        reportsLoss = al.contextExtension("ALC_EXT_disconnect", device: device)
+        taken = CUnsignedInt[](repeating: 0, count: buffers.count)
         mix = F32[](repeating: 0, count: bufferFrames * format.channels)
         quantised = floatOutput ? [] : I16[](repeating: 0, count: bufferFrames * format.channels)
     }
@@ -156,8 +183,13 @@ public final class OpenALDevice: AudioDevice {
     /// than to a speaker.
     public var isLoopback: Bool => loopback
 
-    /// Whether it is pulling.
+    /// Whether it is pulling: no longer, once the device has gone away.
     public var isRunning: Bool => running.load()
+
+    /// Whether the device is still there, as far as OpenAL has said: false
+    /// once it was found unplugged while it played, after which this one
+    /// never plays again.
+    public var isConnected: Bool => !gone.load()
 
     /// How many times the source had played every queued buffer before the
     /// refill reached it: each an audible gap.
@@ -178,8 +210,16 @@ public final class OpenALDevice: AudioDevice {
             throw .Refused("The device is already running.")
         }
 
+        // One that went away while it ran ended on its own.
+        stop()
+        if isLost() {
+            throw .Refused("The OpenAL device is no longer connected.")
+        }
+
         self.renderSource = renderSource
         renderSource.prepare(format, maxFrames: bufferFrames)
+        next = 0
+        empty = 0
         let failure = al.current(context) {
             for buffer in buffers {
                 fill(buffer)
@@ -207,6 +247,7 @@ public final class OpenALDevice: AudioDevice {
             throw .Refused("OpenAL reported \(reason) while starting the device.")
         }
 
+        started = true
         running.store(true)
         if !loopback {
             // The thread refills on this device, which is not Sendable: it
@@ -223,7 +264,8 @@ public final class OpenALDevice: AudioDevice {
     /// Stops pulling: the thread is joined, the source stopped, and its
     /// queue emptied, so that a `start` begins afresh.
     public fn stop() {
-        if !running.exchange(false) {
+        running.store(false)
+        if !started {
             return
         }
 
@@ -233,6 +275,7 @@ public final class OpenALDevice: AudioDevice {
 
         pump = none
         unqueue()
+        started = false
     }
 
     /// Stops, and lets go of the source, the buffers, the context and the
@@ -251,6 +294,10 @@ public final class OpenALDevice: AudioDevice {
     /// device's format), as many whole frames as it holds, refilling the
     /// queue as it goes, and says how many frames that was. Zero, and
     /// `destination` untouched, where this is not a running loopback device.
+    ///
+    /// Called by the source from its own `render`, it mixes what is queued
+    /// and refills nothing, as a speaker plays on while a source is slow:
+    /// how a render that takes longer than the queue is tested.
     @discardable
     public fn renderLoopback(_ destination: inout F32[:]) -> Int {
         if !loopback || !running.load() {
@@ -261,7 +308,7 @@ public final class OpenALDevice: AudioDevice {
         let frames = destination.count / channels
         var done = 0
         al.current(context) {
-            while done < frames {
+            while done < frames && running.load() {
                 // A block at a time, so that the queue is never asked for
                 // more than it holds between refills.
                 let block = bufferFrames.min(other: frames - done)
@@ -277,7 +324,9 @@ public final class OpenALDevice: AudioDevice {
                 }
 
                 done += block
-                _ = refill()
+                if !refilling {
+                    _ = refill()
+                }
             }
         }
 
@@ -298,50 +347,98 @@ public final class OpenALDevice: AudioDevice {
     }
 
     // The thread: refills what OpenAL has played, waking several times a
-    // block so the queue never drains while it sleeps through a refill.
+    // block so the queue never drains while it sleeps through a refill. Where
+    // OpenAL plays nothing it is told to, a turn is a block, and the sleep is
+    // as long as the block would have played.
     fn pumpLoop() {
+        let block = format.durationOf(frames: bufferFrames)
         al.current(context) {
             while running.load() {
-                if refill() == 0 {
+                let refilled = refill()
+                if stalled {
+                    Thread.sleep(block)
+                } else if refilled == 0 {
                     Thread.sleep(.milliseconds(1))
                 }
             }
         }
     }
 
-    // One turn of the pump, with the context current: each buffer OpenAL has
-    // played is unqueued, refilled and queued again; where the source had
-    // stopped (it ran out of queued buffers first), that is an underrun, and
-    // it is started again. Says how many buffers were refilled.
+    // Whether the device went away, as OpenAL says where it can.
+    fn isLost() -> Bool {
+        if !gone.load() && reportsLoss && al.integer(ALC_CONNECTED, device: device) == 0 {
+            gone.store(true)
+        }
+
+        return gone.load()
+    }
+
+    // Takes the first `count` buffers, which were played, off the queue.
+    fn takeOff(_ count: Int) {
+        if count <= 0 {
+            return
+        }
+
+        taken.withMutablePointer { place in
+            unsafe {
+                al.api.alSourceUnqueueBuffers(source, CInt(count), place)
+            }
+        }
+
+        empty += count
+    }
+
+    // One turn of the pump, with the context current: the buffers OpenAL has
+    // played are taken off the queue, and each is refilled and queued again.
+    // Says how many were refilled: at most each once, so that a source slower
+    // than its own sound cannot keep the thread from being stopped.
+    //
+    // The source stops where it runs out of queued buffers, which a slow
+    // render may let it do at any of them. That is an underrun, and it is
+    // started again; but it starts at the head of its queue, so all but the
+    // buffer just queued, which were played, are taken off first, or they
+    // would be heard again.
     fn refill() -> Int {
-        var processed = al.source(source, AL_BUFFERS_PROCESSED)
-        let refilled = processed
-        if processed == 0 {
+        refilling = true
+        defer {
+            refilling = false
+        }
+
+        stalled = false
+        if isLost() {
+            running.store(false)
             return 0
         }
 
-        while processed > 0 {
-            var buffer: CUnsignedInt = 0
-            Memory.withPointer(to: &buffer) { place in
-                unsafe {
-                    al.api.alSourceUnqueueBuffers(source, 1, place)
-                }
-            }
-
-            fill(buffer)
+        takeOff(al.source(source, AL_BUFFERS_PROCESSED))
+        var refilled = 0
+        while empty > 0 && refilled < buffers.count {
+            fill(buffers[next])
+            var buffer = buffers[next]
             Memory.withPointer(to: &buffer) { place in
                 unsafe {
                     al.api.alSourceQueueBuffers(source, 1, place)
                 }
             }
 
-            processed -= 1
-        }
+            next = (next + 1) % buffers.count
+            empty -= 1
+            refilled += 1
+            if al.source(source, AL_SOURCE_STATE) == AL_PLAYING {
+                continue
+            }
 
-        if al.source(source, AL_SOURCE_STATE) != AL_PLAYING {
             dryRuns.add(1)
+            takeOff(buffers.count - empty - 1)
             unsafe {
                 al.api.alSourcePlay(source)
+            }
+
+            // Stopped again at once: the device has gone and OpenAL has no
+            // way to say so. One block a turn, and the turn as long.
+            if al.source(source, AL_SOURCE_STATE) != AL_PLAYING {
+                stalled = true
+                return refilled
             }
         }
 
@@ -406,8 +503,8 @@ public final class OpenALDevice: AudioDevice {
             _ = al.error()
         }
 
+        al.destroy(context)
         unsafe {
-            al.api.alcDestroyContext(context)
             _ = al.api.alcCloseDevice(device)
         }
     }

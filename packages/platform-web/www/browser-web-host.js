@@ -61,11 +61,14 @@ export function imports(program) {
     return {
         platformWeb: {
             initialise: () => platform.initialise(),
+            shutDown: () => platform.shutDown(),
+            isPageHidden: () => platform.isPageHidden(),
             drainEvents: (address, count) => platform.drainEvents(doubles(address, count)),
             droppedEvents: () => platform.droppedEvents(),
             now: () => platform.now(),
             colorScheme: () => platform.colorScheme(),
             isCrossOriginIsolated: () => platform.isCrossOriginIsolated(),
+            isApple: () => platform.isApple(),
             modifiers: () => platform.modifiers(),
             takeString: handle => hold(platform.takeString(handle)),
             createCanvas: (address, count) => platform.createCanvas(text(address, count)),
@@ -116,6 +119,8 @@ export function imports(program) {
             screenHeight: () => platform.screenHeight(),
             screenAvailWidth: () => platform.screenAvailWidth(),
             screenAvailHeight: () => platform.screenAvailHeight(),
+            screenAvailLeft: () => platform.screenAvailLeft(),
+            screenAvailTop: () => platform.screenAvailTop(),
             isHdr: () => platform.isHdr(),
             hasBattery: () => platform.hasBattery(),
             batteryLevel: () => platform.batteryLevel(),
