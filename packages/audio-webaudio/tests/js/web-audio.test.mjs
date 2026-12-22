@@ -367,6 +367,25 @@ test("a page that slept is caught up by a second and no more", () => {
 
 // ── Stopping, and letting go ─────────────────────────────────────────────────────────────────
 
+test("a block longer than a second is rendered in silence when it is due", () => {
+    browser.allowsSound = false;
+    const output = started({ frames: 96000 });
+    clock = 1500;
+    tick();
+    assert.deepEqual(output.asked, [], "none is due before its two seconds are by");
+    clock = 2000;
+    tick();
+    assert.deepEqual(output.asked, [1]);
+    clock = 3000;
+    tick();
+    clock = 4500;
+    tick();
+    assert.deepEqual(output.asked, [1, 1], "and the next two seconds later");
+    clock = 60000;
+    tick();
+    assert.deepEqual(output.asked, [1, 1, 1], "a page that slept is caught up by a block and no more");
+});
+
 test("stop silences what is queued, and start begins afresh", () => {
     const output = started();
     tick();

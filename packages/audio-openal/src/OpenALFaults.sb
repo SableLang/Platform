@@ -2,39 +2,94 @@ module Platform.Audio.OpenAL
 
 import Sable.Interop
 
-// Calls a backend made with `OpenALBackend(failing:)` makes fail, once each,
-// as a driver that refuses them would: the call does nothing, and the next
-// error query (alGetError for an AL call, alcGetError for an ALC one) says
-// so. Everything else is the real OpenAL, so what a failed start leaves
-// behind (buffers queued on a source) is what the real library holds.
+// What a backend made with `OpenALBackend(failing:)` has wrong with it, put in
+// front of the real library's functions. Everything else is the real OpenAL,
+// so what a failed start leaves behind (buffers queued on a source) is what
+// the real library holds.
 //
-// The calls are those whose failure a device must undo: alSourcePlay, when a
-// device starts playing, and alcCaptureStart, when a microphone starts.
+// Three kinds, by name: a call that fails once, as a driver that refuses it
+// would (it does nothing, and the next error query, alGetError for an AL call
+// and alcGetError for an ALC one, says so); an extension the library lacks;
+// and a machine that is not this one: a device pulled out as it plays, no
+// devices to list, a microphone. `OpenALBackend(failing:)` says what each is.
 final class OpenALFaults {
-    static let failable: String[] = ["alSourcePlay", "alcCaptureStart"]
+    static let known: String[] = ["alSourcePlay", "alcCaptureStart", "ALC_EXT_thread_local_context", "ALC_EXT_disconnect", "ALC_ENUMERATE_ALL_EXT", "ALC_ENUMERATION_EXT", "ALC_CONNECTED", "ALC_ALL_DEVICES_SPECIFIER", "ALC_CAPTURE_DEVICE_SPECIFIER", "microphone"]
 
+    // The microphone's handle, which is no address of the library's, and what
+    // it hears as it is stopped.
+    static let microphoneAddress: Int = 0x4D49_4330
+    static let heardFrames: Int = 1500
+
+    let names: String[]
     let play: Atomic<Bool>
     let capture: Atomic<Bool>
     let pendingAL: Atomic<Int> = Atomic(0)
     let pendingALC: Atomic<Int> = Atomic(0)
 
-    init(_ calls: String[:]) {
-        for call in calls {
-            precondition(OpenALFaults.failable.contains(call), "OpenALBackend(failing:) cannot fail \(call): only \(OpenALFaults.failable.joined(separator: ", ")).")
+    // Whether a device was unplugged: from its first play.
+    let unplugged: Atomic<Bool> = Atomic(false)
+
+    // The microphone's channels, the frames waiting in it, and its next
+    // sample.
+    let channels: Atomic<Int> = Atomic(1)
+    let waiting: Atomic<Int> = Atomic(0)
+    let nextSample: Atomic<Int> = Atomic(0)
+
+    // Lists as ALC lends them, each name ended by a NUL and the list by
+    // another: none, the microphones, and the default one.
+    let noNames: RawPtr<CChar> = OpenALFaults.lent("\0")
+    let microphones: RawPtr<CChar> = OpenALFaults.lent("Desk\0Webcam\0\0")
+    let defaultMicrophone: RawPtr<CChar> = OpenALFaults.lent("Webcam\0")
+
+    init(_ names: String[:]) {
+        for name in names {
+            precondition(OpenALFaults.known.contains(name), "OpenALBackend(failing:) cannot fail \(name): only \(OpenALFaults.known.joined(separator: ", ")).")
         }
 
-        play = Atomic(calls.contains("alSourcePlay"))
-        capture = Atomic(calls.contains("alcCaptureStart"))
+        self.names = names.map { $0 }
+        play = Atomic(names.contains("alSourcePlay"))
+        capture = Atomic(names.contains("alcCaptureStart"))
     }
 
-    // The library's functions, with the failing ones and the two error
+    deinit {
+        unsafe {
+            noNames.deallocate()
+            microphones.deallocate()
+            defaultMicrophone.deallocate()
+        }
+    }
+
+    // Whether a fault is one of these; of an extension, whether it is lacked.
+    fn lacks(_ name: String) -> Bool => names.contains(name)
+
+    static fn lent(_ text: String) -> RawPtr<CChar> {
+        unsafe {
+            let place: RawPtr<CChar> = .allocate(count: text.utf8Count)
+            var at = 0
+            for byte in text.utf8 {
+                place.store(.truncating(byte), at: at)
+                at += 1
+            }
+
+            return place
+        }
+    }
+
+    // The library's functions, with the faulty ones and the two error
     // queries put in front of the real ones.
     fn wrap(_ real: OpenALFunctions) -> OpenALFunctions {
         var api = real
         let realPlay = real.PFN_alSourcePlay
-        let realCapture = real.PFN_alcCaptureStart
+        let realStop = real.PFN_alSourceStop
         let realError = real.PFN_alGetError
         let realDeviceError = real.PFN_alcGetError
+        let realExtension = real.PFN_alcIsExtensionPresent
+        let realString = real.PFN_alcGetString
+        let realInteger = real.PFN_alcGetIntegerv
+        let unplugs = lacks("ALC_CONNECTED")
+        let noOutputs = lacks("ALC_ALL_DEVICES_SPECIFIER")
+        let noMicrophones = lacks("ALC_CAPTURE_DEVICE_SPECIFIER")
+        let microphone = lacks("microphone")
         api.PFN_alSourcePlay = { source in
             if self.play.exchange(false) {
                 self.pendingAL.store(AL_INVALID_OPERATION)
@@ -42,15 +97,10 @@ final class OpenALFaults {
             }
 
             realPlay!(source)
-        }
-
-        api.PFN_alcCaptureStart = { device in
-            if self.capture.exchange(false) {
-                self.pendingALC.store(ALC_INVALID_DEVICE)
-                return
+            if unplugs {
+                self.unplugged.store(true)
+                realStop!(source)
             }
-
-            realCapture!(device)
         }
 
         api.PFN_alGetError = {
@@ -61,10 +111,127 @@ final class OpenALFaults {
 
         api.PFN_alcGetError = { device in
             let pending = self.pendingALC.exchange(0)
+            if device.address == OpenALFaults.microphoneAddress {
+                return CInt(pending)
+            }
+
             let actual = realDeviceError!(device)
             return pending != 0 ? CInt(pending) : actual
         }
 
+        api.PFN_alcIsExtensionPresent = { device, name in
+            unsafe {
+                let asked = CStr.viewing(name).string
+                if self.lacks(asked) {
+                    return 0
+                }
+
+                if microphone && asked == "ALC_EXT_CAPTURE" {
+                    return 1
+                }
+            }
+
+            return realExtension!(device, name)
+        }
+
+        api.PFN_alcGetString = { device, param in
+            let asked = Int(param)
+            if (noOutputs && asked == ALC_ALL_DEVICES_SPECIFIER) || (noMicrophones && asked == ALC_CAPTURE_DEVICE_SPECIFIER) {
+                return self.noNames
+            }
+
+            if microphone && asked == ALC_CAPTURE_DEVICE_SPECIFIER {
+                return self.microphones
+            }
+
+            if microphone && asked == ALC_CAPTURE_DEFAULT_DEVICE_SPECIFIER {
+                return self.defaultMicrophone
+            }
+
+            return realString!(device, param)
+        }
+
+        api.PFN_alcGetIntegerv = { device, param, size, values in
+            unsafe {
+                if device.address == OpenALFaults.microphoneAddress {
+                    values.store(Int(param) == ALC_CAPTURE_SAMPLES ? CInt(self.waiting.load()) : 0)
+                    return
+                }
+
+                if Int(param) == ALC_CONNECTED && self.unplugged.load() {
+                    values.store(0)
+                    return
+                }
+            }
+
+            realInteger!(device, param, size, values)
+        }
+
+        if lacks("ALC_EXT_thread_local_context") {
+            let current = real.PFN_alcGetCurrentContext
+            let destroy = real.PFN_alcDestroyContext
+            api.PFN_alcDestroyContext = { context in
+                precondition(current!().address != context.address, "A context was destroyed while it was current, which OpenAL forbids.")
+                destroy!(context)
+            }
+        }
+
+        wrapCapture(&api, real, microphone: microphone)
         return api
+    }
+
+    // The functions of a microphone: its start, which may fail, and all of
+    // them where the microphone is the one made up here.
+    fn wrapCapture(_ api: inout OpenALFunctions, _ real: OpenALFunctions, microphone: Bool) {
+        let realStart = real.PFN_alcCaptureStart
+        api.PFN_alcCaptureStart = { device in
+            if self.capture.exchange(false) {
+                self.pendingALC.store(ALC_INVALID_DEVICE)
+                return
+            }
+
+            if !microphone {
+                realStart!(device)
+            }
+        }
+
+        if !microphone {
+            return
+        }
+
+        api.PFN_alcCaptureOpenDevice = { name, _, format, _ in
+            unsafe {
+                if !name.isNull {
+                    let asked = CStr.viewing(name).string
+                    if asked != "Desk" && asked != "Webcam" {
+                        return .null
+                    }
+                }
+            }
+
+            self.channels.store(Int(format) == AL_FORMAT_STEREO16 ? 2 : 1)
+            return RawPtr(address: OpenALFaults.microphoneAddress)
+        }
+
+        api.PFN_alcCaptureStop = { _ in
+            self.waiting.add(OpenALFaults.heardFrames)
+        }
+
+        api.PFN_alcCaptureSamples = { _, buffer, frames in
+            let count = Int(frames)
+            unsafe {
+                let samples = buffer.cast(to: I16.self)
+                for index in 0..<count * self.channels.load() {
+                    samples.store(.truncating(self.nextSample.load()), at: index)
+                    self.nextSample.add(1)
+                }
+            }
+
+            self.waiting.add(-count)
+        }
+
+        api.PFN_alcCaptureCloseDevice = { _ in
+            return 1
+        }
     }
 }

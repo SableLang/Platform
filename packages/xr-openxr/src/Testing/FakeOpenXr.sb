@@ -4,6 +4,7 @@ import OpenXR as C
 import Platform.Xr
 import Platform.Xr.OpenXR
 import Sable.Interop
+import Sable.Text
 import Vulkan
 
 /// An OpenXR runtime that is not there: the table of functions a backend
@@ -23,10 +24,16 @@ import Vulkan
 /// from `queue`, and from what a runtime does by itself: the first frame
 /// ended in a begun session moves it on through synchronised and visible
 /// to focused, an exit asked for is answered with stopping, and ending the
-/// session with idle (then exiting, after an exit). The events of all its
-/// sessions are in one queue, each naming its own. A synced action is active
-/// on both hands where `actionsAreActive`, and a space is located at the
-/// origin, at any time but 0 or less, which a runtime refuses.
+/// session with idle (then exiting, after an exit). Each session has its own
+/// state, and the events of all of them are in one queue, each naming its
+/// own. A synced action is active on both hands where `actionsAreActive`, a
+/// float action's value then 0.5 and a two-axis one's (0.25, -0.5), and a
+/// space is located at the origin, at any time but 0 or less, which a runtime
+/// refuses.
+///
+/// What it offers and says of itself is a headset's, and may be set before a
+/// backend is made: its formats, its blend modes, its view configurations,
+/// and how well it tracks.
 ///
 /// ```sable
 /// let fake = FakeOpenXr()
@@ -47,10 +54,7 @@ public final class FakeOpenXr {
     var paths: String[] = []
     var acquired: Int[] = []
     var instanceDestroyed: Bool = false
-    var exitRequested: Bool = false
-    var framed: Bool = false
-    var session: C.XrSession = .null
-    var sessionsMade: C.XrSession[] = []
+    var sessionsMade: FakeSession[] = []
 
     /// Every function called, by name, in order.
     public private(set) var calls: String[] = []
@@ -65,8 +69,12 @@ public final class FakeOpenXr {
     /// which a backend that destroys in order never does.
     public private(set) var destroyedWithInstance: Int = 0
 
-    /// Whether a session is begun and not ended.
-    public private(set) var sessionRunning: Bool = false
+    /// Whether any session is begun and not ended.
+    public var sessionRunning: Bool => sessionsMade.contains(where: { $0.running })
+
+    /// Whether the `index`th session made, counted from 0, is begun and not
+    /// ended.
+    public fn isRunning(session index: Int) -> Bool => sessionsMade[index].running
 
     /// How many frames were ended.
     public private(set) var framesEnded: Int = 0
@@ -88,6 +96,37 @@ public final class FakeOpenXr {
     /// The times spaces were located at.
     public private(set) var locatedAt: I64[] = []
 
+    /// The view configurations of its device, in the runtime's order: a
+    /// headset's two eyes. One of a single view is a phone.
+    public var viewConfigurations: C.XrViewConfigurationType[] = [.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO]
+
+    /// The blend modes it offers, in its order.
+    public var blendModes: C.XrEnvironmentBlendMode[] = [.XR_ENVIRONMENT_BLEND_MODE_OPAQUE]
+
+    /// The formats it offers a swapchain, `VkFormat`s, in its order:
+    /// VK_FORMAT_R8G8B8A8_SRGB and VK_FORMAT_B8G8R8A8_SRGB.
+    public var swapchainFormats: I64[] = [43, 50]
+
+    /// What it says of the views' poses: that they are known and tracked.
+    /// Where they are not known, it gives poses that mean nothing.
+    public var viewFlags: C.XrViewStateFlags = [.XR_VIEW_STATE_POSITION_VALID_BIT, .XR_VIEW_STATE_ORIENTATION_VALID_BIT, .XR_VIEW_STATE_POSITION_TRACKED_BIT, .XR_VIEW_STATE_ORIENTATION_TRACKED_BIT]
+
+    /// What it says of where a space is: that it is known and tracked.
+    public var spaceFlags: C.XrSpaceLocationFlags = [.XR_SPACE_LOCATION_POSITION_VALID_BIT, .XR_SPACE_LOCATION_ORIENTATION_VALID_BIT, .XR_SPACE_LOCATION_POSITION_TRACKED_BIT, .XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT]
+
+    /// The flags of each layer of the frame ended last.
+    public private(set) var layerFlags: C.XrCompositionLayerFlags[] = []
+
+    /// The blend mode of the frame ended last.
+    public private(set) var frameBlendMode: C.XrEnvironmentBlendMode? = none
+
+    /// The names, in the user's language, of the action sets and actions
+    /// made, in order.
+    public private(set) var localisedNames: String[] = []
+
+    /// The haptic pulses played: how long each was, in nanoseconds.
+    public private(set) var pulses: I64[] = []
+
     /// A runtime with a stereo headset named "Fake", offering
     /// XR_KHR_vulkan_enable and XR_MND_headless.
     public init() { }
@@ -108,13 +147,14 @@ public final class FakeOpenXr {
     /// Queues a state change of the session made last, for the next
     /// `xrPollEvent`s.
     public fn queue(_ state: C.XrSessionState) {
-        events.append((session: session, state: state))
+        let last = sessionsMade.last
+        events.append((session: last.map { $0.handle } ?? .null, state: state))
     }
 
     /// Queues a state change of the `index`th session made, counted from 0,
     /// which may have been destroyed.
     public fn queue(_ state: C.XrSessionState, session index: Int) {
-        events.append((session: sessionsMade[index], state: state))
+        events.append((session: sessionsMade[index].handle, state: state))
     }
 
     /// Has the runtime say, once its queue is empty, that the instance is
@@ -207,15 +247,37 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrEnumerateViewConfigurationViews = { _, _, _, capacity, count, views in
-            if let failed = self.enter("xrEnumerateViewConfigurationViews") {
+        api.PFN_xrEnumerateViewConfigurations = { _, _, capacity, count, configurations in
+            if let failed = self.enter("xrEnumerateViewConfigurations") {
                 return failed
             }
 
             unsafe {
-                count.store(2)
+                count.store(U32(self.viewConfigurations.count))
                 if capacity > 0 {
-                    for index in 0..<2 {
+                    for (index, configuration) in self.viewConfigurations.enumerated() {
+                        configurations.store(configuration, at: index)
+                    }
+                }
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrEnumerateViewConfigurationViews = { _, _, configuration, capacity, count, views in
+            if let failed = self.enter("xrEnumerateViewConfigurationViews") {
+                return failed
+            }
+
+            if !self.viewConfigurations.contains(configuration) {
+                return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
+            }
+
+            let offered = FakeOpenXr.viewCount(configuration)
+            unsafe {
+                count.store(U32(offered))
+                if capacity > 0 {
+                    for index in 0..<offered {
                         views.store(C.XrViewConfigurationView(recommendedImageRectWidth: 1024, maxImageRectWidth: 2048, recommendedImageRectHeight: 1024, maxImageRectHeight: 2048, recommendedSwapchainSampleCount: 1, maxSwapchainSampleCount: 4), at: index)
                     }
                 }
@@ -224,15 +286,21 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrEnumerateEnvironmentBlendModes = { _, _, _, capacity, count, modes in
+        api.PFN_xrEnumerateEnvironmentBlendModes = { _, _, configuration, capacity, count, modes in
             if let failed = self.enter("xrEnumerateEnvironmentBlendModes") {
                 return failed
             }
 
+            if !self.viewConfigurations.contains(configuration) {
+                return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
+            }
+
             unsafe {
-                count.store(1)
+                count.store(U32(self.blendModes.count))
                 if capacity > 0 {
-                    modes.store(.XR_ENVIRONMENT_BLEND_MODE_OPAQUE)
+                    for (index, mode) in self.blendModes.enumerated() {
+                        modes.store(mode, at: index)
+                    }
                 }
             }
 
@@ -287,10 +355,10 @@ public final class FakeOpenXr {
                 return failed
             }
 
-            self.session = C.XrSession(raw: self.make("session"))
-            self.sessionsMade.append(self.session)
+            let session = FakeSession(C.XrSession(raw: self.make("session")))
+            self.sessionsMade.append(session)
             unsafe {
-                made.store(self.session)
+                made.store(session.handle)
             }
 
             return .XR_SUCCESS
@@ -302,53 +370,63 @@ public final class FakeOpenXr {
             }
 
             self.destroy(made.raw)
-            self.sessionRunning = false
+            self.session(made)?.running = false
             return .XR_SUCCESS
         }
 
-        api.PFN_xrBeginSession = { _, _ in
+        api.PFN_xrBeginSession = { handle, info in
             if let failed = self.enter("xrBeginSession") {
                 return failed
             }
 
-            if self.sessionRunning {
+            guard let session = self.session(handle) else {
+                return .XR_ERROR_HANDLE_INVALID
+            }
+
+            if session.running {
                 return .XR_ERROR_SESSION_RUNNING
             }
 
-            self.sessionRunning = true
-            self.framed = false
+            unsafe {
+                if !self.viewConfigurations.contains(info.load().primaryViewConfigurationType) {
+                    return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
+                }
+            }
+
+            session.running = true
+            session.framed = false
             return .XR_SUCCESS
         }
 
-        api.PFN_xrEndSession = { _ in
+        api.PFN_xrEndSession = { handle in
             if let failed = self.enter("xrEndSession") {
                 return failed
             }
 
-            if !self.sessionRunning {
+            guard let session = self.session(handle), session.running else {
                 return .XR_ERROR_SESSION_NOT_RUNNING
             }
 
-            self.sessionRunning = false
-            self.queue(.XR_SESSION_STATE_IDLE)
-            if self.exitRequested {
-                self.queue(.XR_SESSION_STATE_EXITING)
+            session.running = false
+            self.queue(.XR_SESSION_STATE_IDLE, of: session)
+            if session.exitRequested {
+                self.queue(.XR_SESSION_STATE_EXITING, of: session)
             }
 
             return .XR_SUCCESS
         }
 
-        api.PFN_xrRequestExitSession = { _ in
+        api.PFN_xrRequestExitSession = { handle in
             if let failed = self.enter("xrRequestExitSession") {
                 return failed
             }
 
-            if !self.sessionRunning {
+            guard let session = self.session(handle), session.running else {
                 return .XR_ERROR_SESSION_NOT_RUNNING
             }
 
-            self.exitRequested = true
-            self.queue(.XR_SESSION_STATE_STOPPING)
+            session.exitRequested = true
+            self.queue(.XR_SESSION_STATE_STOPPING, of: session)
             return .XR_SUCCESS
         }
 
@@ -373,12 +451,12 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrWaitFrame = { _, _, frame in
+        api.PFN_xrWaitFrame = { handle, _, frame in
             if let failed = self.enter("xrWaitFrame") {
                 return failed
             }
 
-            if !self.sessionRunning {
+            guard let session = self.session(handle), session.running else {
                 return .XR_ERROR_SESSION_NOT_RUNNING
             }
 
@@ -393,37 +471,55 @@ public final class FakeOpenXr {
             return self.enter("xrBeginFrame") ?? C.XrResult.XR_SUCCESS
         }
 
-        api.PFN_xrEndFrame = { _, _ in
+        api.PFN_xrEndFrame = { handle, info in
             if let failed = self.enter("xrEndFrame") {
                 return failed
             }
 
+            var flags: C.XrCompositionLayerFlags[] = []
+            unsafe {
+                let ended = info.load()
+                self.frameBlendMode = ended.environmentBlendMode
+                for index in 0..<Int(ended.layerCount) {
+                    flags.append(ended.layers.load(at: index).load().layerFlags)
+                }
+            }
+
+            self.layerFlags = flags
             self.framesEnded += 1
 
             // A runtime synchronises a session once it has seen a frame.
-            if !self.framed {
-                self.framed = true
-                self.queue(.XR_SESSION_STATE_SYNCHRONIZED)
-                self.queue(.XR_SESSION_STATE_VISIBLE)
-                self.queue(.XR_SESSION_STATE_FOCUSED)
+            if let session = self.session(handle), !session.framed {
+                session.framed = true
+                self.queue(.XR_SESSION_STATE_SYNCHRONIZED, of: session)
+                self.queue(.XR_SESSION_STATE_VISIBLE, of: session)
+                self.queue(.XR_SESSION_STATE_FOCUSED, of: session)
             }
 
             return .XR_SUCCESS
         }
 
-        // Both eyes at the origin, looking down -Z, 45° each way: valid, and
-        // not where a test would mistake them for a real head.
-        api.PFN_xrLocateViews = { _, _, state, capacity, count, views in
+        // Every eye at the origin, looking down -Z, 45° each way: valid, and
+        // not where a test would mistake them for a real head. Where the pose
+        // is not known, it is somewhere else, which nobody should look at.
+        api.PFN_xrLocateViews = { _, info, state, capacity, count, views in
             if let failed = self.enter("xrLocateViews") {
                 return failed
             }
 
             unsafe {
-                state.store(C.XrViewState(viewStateFlags: [.XR_VIEW_STATE_POSITION_VALID_BIT, .XR_VIEW_STATE_ORIENTATION_VALID_BIT]))
-                count.store(2)
+                let configuration = info.load().viewConfigurationType
+                if !self.viewConfigurations.contains(configuration) {
+                    return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
+                }
+
+                let known = self.viewFlags.contains(.XR_VIEW_STATE_POSITION_VALID_BIT)
+                let shown = FakeOpenXr.viewCount(configuration)
+                state.store(C.XrViewState(viewStateFlags: self.viewFlags))
+                count.store(U32(shown))
                 if capacity > 0 {
-                    for index in 0..<Int(capacity.min(other: 2)) {
-                        views.store(C.XrView(pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1)), fov: C.XrFovf(angleLeft: -0.785, angleRight: 0.785, angleUp: 0.785, angleDown: -0.785)), at: index)
+                    for index in 0..<shown.min(other: Int(capacity)) {
+                        views.store(C.XrView(pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1), position: C.XrVector3f(x: known ? 0 : 99, y: 0, z: 0)), fov: C.XrFovf(angleLeft: -0.785, angleRight: 0.785, angleUp: 0.785, angleDown: -0.785)), at: index)
                     }
                 }
             }
@@ -436,12 +532,12 @@ public final class FakeOpenXr {
                 return failed
             }
 
-            // VK_FORMAT_R8G8B8A8_SRGB and VK_FORMAT_B8G8R8A8_SRGB.
             unsafe {
-                count.store(2)
+                count.store(U32(self.swapchainFormats.count))
                 if capacity > 0 {
-                    formats.store(43, at: 0)
-                    formats.store(50, at: 1)
+                    for (index, format) in self.swapchainFormats.enumerated() {
+                        formats.store(format, at: index)
+                    }
                 }
             }
 
@@ -522,12 +618,13 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrCreateActionSet = { _, _, made in
+        api.PFN_xrCreateActionSet = { _, info, made in
             if let failed = self.enter("xrCreateActionSet") {
                 return failed
             }
 
             unsafe {
+                self.localisedNames.append(FakeOpenXr.text(info.load().localizedActionSetName))
                 made.store(C.XrActionSet(raw: self.make("actionSet")))
             }
 
@@ -543,7 +640,7 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrCreateAction = { _, _, made in
+        api.PFN_xrCreateAction = { _, info, made in
             if let failed = self.enter("xrCreateAction") {
                 return failed
             }
@@ -551,6 +648,7 @@ public final class FakeOpenXr {
             // An action is destroyed with its set; it is not counted live.
             self.next += 16
             unsafe {
+                self.localisedNames.append(FakeOpenXr.text(info.load().localizedActionName))
                 made.store(C.XrAction(raw: RawPtr(address: self.next)))
             }
 
@@ -611,6 +709,42 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
+        api.PFN_xrGetActionStateFloat = { _, _, state in
+            if let failed = self.enter("xrGetActionStateFloat") {
+                return failed
+            }
+
+            unsafe {
+                state.store(self.actionsAreActive ? C.XrActionStateFloat(currentState: 0.5, isActive: 1) : C.XrActionStateFloat())
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrGetActionStateVector2f = { _, _, state in
+            if let failed = self.enter("xrGetActionStateVector2f") {
+                return failed
+            }
+
+            unsafe {
+                state.store(self.actionsAreActive ? C.XrActionStateVector2f(currentState: C.XrVector2f(x: 0.25, y: -0.5), isActive: 1) : C.XrActionStateVector2f())
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrApplyHapticFeedback = { _, _, feedback in
+            if let failed = self.enter("xrApplyHapticFeedback") {
+                return failed
+            }
+
+            unsafe {
+                self.pulses.append(feedback.cast(to: C.XrHapticVibration.self).load().duration)
+            }
+
+            return .XR_SUCCESS
+        }
+
         api.PFN_xrGetActionStatePose = { _, _, state in
             if let failed = self.enter("xrGetActionStatePose") {
                 return failed
@@ -634,7 +768,7 @@ public final class FakeOpenXr {
 
             self.locatedAt.append(time)
             unsafe {
-                location.store(C.XrSpaceLocation(locationFlags: [.XR_SPACE_LOCATION_POSITION_VALID_BIT, .XR_SPACE_LOCATION_ORIENTATION_VALID_BIT], pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1))))
+                location.store(C.XrSpaceLocation(locationFlags: self.spaceFlags, pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1))))
             }
 
             return .XR_SUCCESS
@@ -644,7 +778,95 @@ public final class FakeOpenXr {
             return self.enter("xrAttachSessionActionSets") ?? C.XrResult.XR_SUCCESS
         }
 
+        fillVulkan(&api)
         return api
+    }
+
+    // XR_KHR_vulkan_enable's functions: Vulkan 1.0 to 1.3, two extensions of
+    // the instance's and one of the device's, and one physical device.
+    fn fillVulkan(_ api: inout C.XrInstanceDispatch) {
+        api.PFN_xrGetVulkanGraphicsRequirementsKHR = { _, _, requirements in
+            if let failed = self.enter("xrGetVulkanGraphicsRequirementsKHR") {
+                return failed
+            }
+
+            unsafe {
+                requirements.store(C.XrGraphicsRequirementsVulkanKHR(minApiVersionSupported: OpenXrBackend.packVersion(1, 0, 0), maxApiVersionSupported: OpenXrBackend.packVersion(1, 3, 0)))
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrGetVulkanInstanceExtensionsKHR = { _, _, capacity, count, names in
+            return self.enter("xrGetVulkanInstanceExtensionsKHR") ?? FakeOpenXr.give("VK_KHR_external_memory_capabilities VK_KHR_get_physical_device_properties2", capacity, count, names)
+        }
+
+        api.PFN_xrGetVulkanDeviceExtensionsKHR = { _, _, capacity, count, names in
+            return self.enter("xrGetVulkanDeviceExtensionsKHR") ?? FakeOpenXr.give("VK_KHR_external_memory", capacity, count, names)
+        }
+
+        api.PFN_xrGetVulkanGraphicsDeviceKHR = { _, _, _, device in
+            if let failed = self.enter("xrGetVulkanGraphicsDeviceKHR") {
+                return failed
+            }
+
+            unsafe {
+                device.store(Vulkan.VkPhysicalDevice(raw: RawPtr(address: 0x9000)))
+            }
+
+            return .XR_SUCCESS
+        }
+    }
+
+    // A text as OpenXR gives one: its length with its nul, and the bytes
+    // where there is room for them.
+    static fn give(_ text: String, _ capacity: U32, _ count: RawPtr<U32>, _ place: RawPtr<CChar>) -> C.XrResult {
+        let chars = bytes(text)
+        unsafe {
+            count.store(U32(chars.count + 1))
+            if capacity == 0 {
+                return .XR_SUCCESS
+            }
+
+            if Int(capacity) <= chars.count {
+                return .XR_ERROR_SIZE_INSUFFICIENT
+            }
+
+            for (index, char) in chars.enumerated() {
+                place.store(char, at: index)
+            }
+
+            place.store(0, at: chars.count)
+        }
+
+        return .XR_SUCCESS
+    }
+
+    // The text of a fixed-size field, up to its nul.
+    static fn text<S: Sequence>(_ chars: S) -> String where S.Element == CChar, S.Failure == Never {
+        var found: U8[] = []
+        for char in chars {
+            if char == 0 {
+                break
+            }
+
+            found.append(.truncating(char))
+        }
+
+        return .fromUtf8Lossy(found)
+    }
+
+    // How many views a configuration has.
+    static fn viewCount(_ configuration: C.XrViewConfigurationType) -> Int {
+        return configuration == .XR_VIEW_CONFIGURATION_TYPE_PRIMARY_MONO ? 1 : (configuration == .XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO ? 2 : 4)
+    }
+
+    fn session(_ handle: C.XrSession) -> FakeSession? {
+        return sessionsMade.first { made in made.handle.raw.address == handle.raw.address }
+    }
+
+    fn queue(_ state: C.XrSessionState, of session: FakeSession) {
+        events.append((session: session.handle, state: state))
     }
 
     // Writes the call down, and gives the failure asked for it, if any,
@@ -690,5 +912,17 @@ public final class FakeOpenXr {
         }
 
         return chars
+    }
+}
+
+// A session of the fake's, and where it is.
+final class FakeSession {
+    let handle: C.XrSession
+    var running: Bool = false
+    var framed: Bool = false
+    var exitRequested: Bool = false
+
+    init(_ handle: C.XrSession) {
+        self.handle = handle
     }
 }

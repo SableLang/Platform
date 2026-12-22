@@ -19,7 +19,9 @@ import Sable.Math.Geometry
 /// it: what `Platform.Graphics.Null` catches (a draw outside a pass, a copy
 /// or a dispatch inside one, a list finished mid-pass, a debug group
 /// straddling a pass), each of which WebGPU would refuse too, in an
-/// implementation's own words and a frame later. So does what WebGPU does
+/// implementation's own words and a frame later; so does a dispatch in a
+/// transfer list, which WebGPU's one queue would run and other APIs' would
+/// not. So does what WebGPU does
 /// not have: more than one draw from an indirect call, a count buffer, a
 /// depth resolve, a clear or a resolve of part of a target
 /// (`beginRenderPass`), an upload to a 32-bit float depth, a buffer copy
@@ -161,7 +163,7 @@ public final class WebGpuCommandList: CommandList {
         }
 
         var depthIndex = -1
-        if let depth = description.depthStencil {
+        if let depth = description.depthStencil?.effective {
             // WebGPU has no depth resolve: a depth attachment carries no
             // resolve target. A depth resolve quietly dropped leaves the
             // target holding last frame's, which reads as a picture that is
@@ -310,13 +312,17 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .DrawIndexed, a: indexCount, b: instanceCount, c: firstIndex, d: firstInstance, e: vertexOffset))
     }
 
-    /// Draws one command's worth from a buffer. More than one traps: WebGPU
-    /// has no multi-draw indirect, which `features.hasMultiDrawIndirect`
-    /// reports.
+    /// Draws one command's worth from a buffer, or nothing for a count of 0,
+    /// as an empty batch gives. More than one traps: WebGPU has no multi-draw
+    /// indirect, which `features.hasMultiDrawIndirect` reports.
     public fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
         checkInPass("drawIndexedIndirect")
-        precondition(drawCount == 1, "An indirect draw of \(drawCount) was asked for. WebGPU has no multi-draw indirect: one call is one draw, which is what features.hasMultiDrawIndirect reports. Issue the draws separately, or ask the capability and take the other path.")
+        precondition(drawCount == 0 || drawCount == 1, "An indirect draw of \(drawCount) was asked for. WebGPU has no multi-draw indirect: one call is one draw, which is what features.hasMultiDrawIndirect reports. Issue the draws separately, or ask the capability and take the other path.")
         let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect draw arguments", for: self) }
+        if drawCount == 0 {
+            return
+        }
+
         checkInside(resolved, offset, "indirect draw arguments")
         add(WebGpuCommand(kind: .DrawIndexedIndirect, e: offset, object0: resolved.handle))
     }
@@ -331,12 +337,14 @@ public final class WebGpuCommandList: CommandList {
 
     public fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
         checkRecording()
+        checkCanDispatch()
         precondition(!inRenderPass, "A dispatch inside a render pass. Compute work belongs between passes: no API allows it inside one, and a tiled GPU would have to resolve the tile to run it.")
         add(WebGpuCommand(kind: .Dispatch, a: groupsX, b: groupsY, c: groupsZ))
     }
 
     public fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
         checkRecording()
+        checkCanDispatch()
         precondition(!inRenderPass, "An indirect dispatch inside a render pass.")
         let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect dispatch arguments", for: self) }
         checkInside(resolved, offset, "indirect dispatch arguments")
@@ -375,12 +383,18 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .CopyBuffer, e: sourceOffset, f: destinationOffset, g: (size + 3) & ~3, object0: from.handle, object1: to.handle))
     }
 
+    /// Copies texels from a buffer into a texture. Nothing for a size of 0
+    /// along any axis; a negative one traps.
     public fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
         checkCopying()
         let from = trapping { () throws(GraphicsError) in try device.resolveBuffer(source, "a copy source", for: self) }
         let to = trapping { () throws(GraphicsError) in try device.resolveTexture(destination.texture, "a copy destination", for: self) }
         WebGpuCommandList.checkHasBytes(to)
         precondition(WebGpuFormats.canCopyFromBuffer(to.description.format), "Texture '\(to.description.name)' is \(to.description.format), which WebGPU copies into a buffer and not out of one. Upload an R32Float texture, and write the depth from it in a pass.")
+        if !WebGpuCommandList.isSomething(size, from.description.name, to.description.name) {
+            return
+        }
+
         let blocks = WebGpuCommandList.wholeBlocks(size, to.description.format)
         let bufferIndex = bufferCopies.count
         bufferCopies.append(WebGpuCommandList.linearLayout(from.handle, sourceOffset, to.description.format, size))
@@ -389,12 +403,18 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .CopyBufferToTexture, a: bufferIndex, b: textureIndex, e: blocks.width, f: blocks.height, g: Int(size.z)))
     }
 
+    /// Copies texels from a texture into a buffer. Nothing for a size of 0
+    /// along any axis; a negative one traps.
     public fn copyTextureToBuffer(_ source: TextureRegion, size: Int3, to destination: BufferHandle, destinationOffset: Int) {
         checkCopying()
         let from = trapping { () throws(GraphicsError) in try device.resolveTexture(source.texture, "a copy source", for: self) }
         WebGpuCommandList.checkHasBytes(from)
-        let blocks = WebGpuCommandList.wholeBlocks(size, from.description.format)
         let to = trapping { () throws(GraphicsError) in try device.resolveBuffer(destination, "a copy destination", for: self) }
+        if !WebGpuCommandList.isSomething(size, from.description.name, to.description.name) {
+            return
+        }
+
+        let blocks = WebGpuCommandList.wholeBlocks(size, from.description.format)
         let textureIndex = textureCopies.count
         textureCopies.append(WebGpuCommandList.copyRegion(from, source))
         let bufferIndex = bufferCopies.count
@@ -402,10 +422,16 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .CopyTextureToBuffer, a: textureIndex, b: bufferIndex, e: blocks.width, f: blocks.height, g: Int(size.z)))
     }
 
+    /// Copies texels between textures. Nothing for a size of 0 along any
+    /// axis; a negative one traps.
     public fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
         checkCopying()
         let from = trapping { () throws(GraphicsError) in try device.resolveTexture(source.texture, "a copy source", for: self) }
         let to = trapping { () throws(GraphicsError) in try device.resolveTexture(destination.texture, "a copy destination", for: self) }
+        if !WebGpuCommandList.isSomething(size, from.description.name, to.description.name) {
+            return
+        }
+
         let sourceIndex = textureCopies.count
         // Every plane: WebGPU copies all of a combined depth-stencil format
         // from one texture to another, or nothing.
@@ -469,6 +495,13 @@ public final class WebGpuCommandList: CommandList {
     static fn copyRegion(_ texture: WebGpuTexture, _ area: TextureRegion, aspect: WgpuTextureAspect? = none) -> WgpuTexelCopyTextureInfo {
         return WgpuTexelCopyTextureInfo(texture: texture.handle, mipLevel: area.mipLevel, originX: Int(area.origin.x), originY: Int(area.origin.y),
             originZ: texture.description.dimension == .Texture3D ? Int(area.origin.z) : area.arrayLayer, aspect: aspect ?? WebGpuFormats.sampledAspect(of: texture.description.format))
+    }
+
+    // Whether a texture copy of this size copies anything, which none with an
+    // axis of 0 does; a trap for a negative one, which is no size.
+    static fn isSomething(_ size: Int3, _ source: String, _ destination: String) -> Bool {
+        precondition(size.x >= 0 && size.y >= 0 && size.z >= 0, "A copy of \(size.x)×\(size.y)×\(size.z) texels was asked for, from '\(source)' to '\(destination)'.")
+        return size.x > 0 && size.y > 0 && size.z > 0
     }
 
     // A copy's size with its edges rounded up to whole blocks: WebGPU has a
@@ -552,6 +585,10 @@ public final class WebGpuCommandList: CommandList {
     fn checkInPass(_ operation: String) {
         checkRecording()
         precondition(inRenderPass, "\(operation) outside a render pass. WebGPU's viewport, scissor, vertex bindings and draws all belong to a pass encoder, so there is nothing to record it on.")
+    }
+
+    fn checkCanDispatch() {
+        precondition(kind.canDispatch, "'\(name)' is a \(kind) list, which cannot dispatch. WebGPU's one queue would run it, and a transfer queue of another API does not: begin a Compute or a Graphics list.")
     }
 
     fn checkCopying() {

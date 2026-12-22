@@ -473,6 +473,12 @@ const rendered = await evaluate(program("renderedFrames"));
 await evaluate("new Promise(done => setTimeout(done, 100))");
 check(await evaluate(program("renderedFrames")) === rendered && !(await evaluate(program("isPlaying"))), "and nothing is rendered any more");
 
+// The microphone again, after the close: another is opened.
+const before = await evaluate("window.webAudio.heard");
+await click("microphone");
+await until("window.webAudio.heard", value => value >= before + 4800, "the microphone is heard again after a close");
+check(true, "the microphone is heard again after a close");
+
 // A browser that runs at its own rate, whatever it is asked for.
 const printed = await evaluate("window.webAudio.output");
 await open(true);
