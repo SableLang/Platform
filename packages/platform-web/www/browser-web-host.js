@@ -68,6 +68,7 @@ export function imports(program) {
             now: () => platform.now(),
             colorScheme: () => platform.colorScheme(),
             isCrossOriginIsolated: () => platform.isCrossOriginIsolated(),
+            isApple: () => platform.isApple(),
             modifiers: () => platform.modifiers(),
             takeString: handle => hold(platform.takeString(handle)),
             createCanvas: (address, count) => platform.createCanvas(text(address, count)),

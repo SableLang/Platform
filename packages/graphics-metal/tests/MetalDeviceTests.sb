@@ -390,6 +390,89 @@ fn manyFramesRunWithoutHanging() throws {
 }
 
 @test
+fn itsFramesAreCountedAsTheyBegin() throws {
+    try MetalTestDevice.run { device in
+        expect(FrameCounting.wrong(on: device) == [])
+    }
+}
+
+// What one thread destroys while another waits was submitted after the wait
+// began, perhaps, and is freed by a later one: whichever way the two fall,
+// nothing the GPU reads through a descriptor set is freed. What it read is
+// added up.
+@test
+fn waitingFreesNothingAnotherThreadHasJustSubmitted() throws {
+    try MetalTestDevice.run { device in
+        let count = 1 << 16
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            struct Data { device uint* sum [[id(0)]]; device const uint* added [[id(1)]]; };
+            kernel void add(constant Data& data [[buffer(0)]], uint i [[thread_position_in_grid]]) { data.sum[i] += data.added[i]; }
+            """), name: "add")
+        let bindings = [0, 1].map { DescriptorBinding(binding: $0 as U32, kind: .StorageBuffer, stages: .Compute) }
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: bindings, name: "data"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "add"))
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "add", workgroupSize: Int3(64, 1, 1)))
+        let sum = try device.createBuffer(BufferDescription(size: count * 4, usage: [.Storage, .CopySource, .CopyDestination], name: "sum"))
+        let zeroes = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopySource, access: .HostUpload, name: "zeroes"))
+        try device.write(zeroes, offset: 0, U8[](repeating: 0, count: count * 4))
+        let clear = device.beginCommandList(.Graphics, name: "clear")
+        clear.copyBuffer(zeroes, sourceOffset: 0, to: sum, destinationOffset: 0, size: count * 4)
+        clear.finish()
+        device.graphicsQueue.submit([clear])
+        let alive = device.liveResourceCount
+        let done = Atomic(false)
+        Thread.scope { scope in
+            unsafe {
+                scope.spawn {
+                    for index in 0..<100 {
+                        let added = try! device.createBuffer(BufferDescription(size: count * 4, usage: .Storage, access: .HostUpload, name: "added"))
+                        try! device.write(added, offset: 0, U8[](repeating: U8(index), count: count * 4))
+                        let descriptors = try! device.createDescriptorSet(setLayout, name: "step")
+                        try! device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, sum), DescriptorWrite.storage(1, added)])
+                        let list = device.beginCommandList(.Graphics, name: "step \(index)")
+                        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: sum, before: .ShaderWrite, after: .ShaderWrite)]))
+                        list.bindPipeline(pipeline)
+                        list.bindDescriptorSet(.PerFrame, descriptors)
+                        list.dispatch(count / 64)
+                        list.finish()
+                        device.graphicsQueue.submit([list])
+                        device.destroy(descriptors)
+                        device.destroy(added)
+                    }
+
+                    done.store(true)
+                }
+
+                scope.spawn {
+                    while !done.load() {
+                        device.waitIdle()
+                    }
+                }
+            }
+        }
+
+        let readback = try device.createBuffer(BufferDescription(size: count * 4, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        let list = device.beginCommandList(.Graphics, name: "read")
+        list.copyBuffer(sum, sourceOffset: 0, to: readback, destinationOffset: 0, size: count * 4)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        var read = U8[](repeating: 0, count: count * 4)
+        try device.read(readback, offset: 0, into: &read)
+        device.destroy(readback)
+        expect(device.liveResourceCount == alive)
+        // Each was a word of one byte four times over, from 0 to 99.
+        let expected = U32((4950 * 0x0101_0101 as U64) % (1 << 32))
+        var wrong = 0
+        for i in 0..<count where read.readU32(at: i * 4, endian: .Little) != expected {
+            wrong += 1
+        }
+
+        expect(wrong == 0, "\(wrong) of \(count) sums are wrong")
+    }
+}
+
+@test
 fn listsRecordOnManyThreadsAtOnce() throws {
     try MetalTestDevice.run { device in
         let buffer = try device.createBuffer(BufferDescription(size: 1024, usage: [.CopySource, .CopyDestination], name: "shared"))
@@ -652,6 +735,67 @@ fn aShaderIsTheOneFunctionOfItsStage() throws {
     }
 }
 
+// How SPIRV-Cross writes a specialization constant. Metal ends the process
+// over a pipeline of a function that was not specialised.
+@test
+fn aFunctionConstantHasItsDefault() throws {
+    try MetalTestDevice.run { device in
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            constant uint n_tmp [[function_constant(0)]];
+            constant uint n = is_function_constant_defined(n_tmp) ? n_tmp : 4u;
+            struct Data { device uint* values [[id(0)]]; };
+            kernel void constants(constant Data& data [[buffer(0)]], uint i [[thread_position_in_grid]]) { data.values[i] = n + i; }
+            """), name: "constants")
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "data"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "constants"))
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "constants", workgroupSize: Int3(64, 1, 1)))
+        let data = try device.createBuffer(BufferDescription(size: 256, usage: [.Storage, .CopySource], name: "data"))
+        let readback = try device.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        let descriptors = try device.createDescriptorSet(setLayout, name: "data")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, data)])
+        let list = device.beginCommandList()
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.dispatch(1)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: data, before: .ShaderWrite, after: .CopySource)]))
+        list.copyBuffer(data, sourceOffset: 0, to: readback, destinationOffset: 0, size: 256)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        var read = U8[](repeating: 0, count: 256)
+        try device.read(readback, offset: 0, into: &read)
+        expect(read.readU32(at: 0, endian: .Little) == 4 && read.readU32(at: 252, endian: .Little) == 67)
+    }
+}
+
+@test
+fn aFunctionConstantOfAGraphicsPipelineHasItsDefault() throws {
+    try MetalTestDevice.run { device in
+        let constant = "constant float g_tmp [[function_constant(3)]];\nconstant float g = is_function_constant_defined(g_tmp) ? g_tmp : 1.0;\n"
+        let vertex = try device.createShader(.Vertex, TestShaders.source(constant + "vertex float4 all_of_it(uint id [[vertex_id]]) { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, g); }"), name: "all of it")
+        let fragment = try device.createShader(.Fragment, TestShaders.source(constant + "fragment float4 green() { return float4(0, g, 0, 1); }"), name: "green")
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "nothing"))
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "green"))
+        let picture = try TestPicture.draw(device) { list in
+            list.bindPipeline(pipeline)
+            list.draw(3)
+        }
+
+        expect(picture.isNear(16, 16, [0, 255, 0, 255]))
+    }
+}
+
+@test
+fn aFunctionConstantOfNoDefaultIsRefused() throws {
+    try MetalTestDevice.run { device in
+        let refused = refusal {
+            _ = try device.createShader(.Compute, TestShaders.source("constant uint n [[function_constant(0)]];\nkernel void needs(device uint* values [[buffer(0)]], uint i [[thread_position_in_grid]]) { values[i] = n; }"), name: "needs one")
+        }
+        expect(refused.contains("'needs one' has a function constant with no default"), refused)
+        expect(device.liveResourceCount == 0)
+    }
+}
+
 @test
 fn theNativeHandlesAreTheDevicesOwn() throws {
     try MetalTestDevice.run { device in
@@ -785,10 +929,10 @@ fn aForeignCacheIsLetGo() throws {
     }
 }
 
-// A cache whose place is a directory cannot be written over: the device
-// still opens, and says so.
+// A cache whose place is a directory can be neither read nor written over: the
+// device still opens, and says both, and leaves nothing beside it.
 @test
-fn aCacheThatCannotBeWrittenIsAWarning() throws {
+fn aCacheThatCannotBeReadOrWrittenIsAWarning() throws {
     let directory = try Temp.directory()
     let path = directory.path.appending("pipelines.metalcache")
     try Directory.create(path)
@@ -801,7 +945,34 @@ fn aCacheThatCannotBeWrittenIsAWarning() throws {
         try compile(device, salt: 13)
     }
 
+    expect(logged(log, Level.Warning, ["'\(path)'", "could not be read"]), "\(log.messages(at: .Warning))")
     expect(logged(log, Level.Warning, ["'\(path)'", "could not be written"]), "\(log.messages(at: .Warning))")
+    expect(!File.exists(directory.path.appending("pipelines.metalcache.tmp")))
+}
+
+// A path that cannot be written is asked for once; an archive whose pipelines
+// Metal has not compiled yet, again and again, and not for ever.
+@test(arguments: [("no such folder", 1), ("not compiled yet", 25)])
+fn onlyAnArchiveNotReadyIsWrittenAgain(_ what: String, _ writes: Int) throws {
+    let directory = try Temp.directory()
+    let log = recording()
+    var options = MetalDeviceOptions()
+    options.logger = log
+    if writes == 1 {
+        options.pipelineCachePath = directory.path.appending("missing").appending("pipelines.metalcache")
+    } else {
+        options.pipelineCachePath = directory.path.appending("pipelines.metalcache")
+        options.refusedCall = "serializeToURL"
+    }
+
+    let device = try MetalTestDevice.run(options) { device in
+        try compile(device, salt: 14)
+        return device
+    }
+
+    expect(device.pipelineCacheWrites == writes, "\(what): \(device.pipelineCacheWrites)")
+    // That there is no file yet is no fault of the file's.
+    expect(log.messages(at: Level.Warning).count == 1 && logged(log, Level.Warning, ["could not be written"]), "\(log.messages(at: .Warning))")
 }
 
 // The line worth having in every bug report, at Info.
@@ -849,6 +1020,31 @@ fn workTheGpuGaveUpOnLosesTheDevice() throws {
         device.graphicsQueue.waitIdle()
     }
 
+    expect(device.diagnostics.isClean, device.diagnostics.report)
+}
+
+// The submission after the loss finds it, with nothing else having looked.
+@test
+fn theNextSubmissionFindsTheLoss() throws {
+    var options = MetalDeviceOptions()
+    options.refusedCall = "commit"
+    let device = try MetalTestDevice.make(options)
+    let list = device.beginCommandList() as! MetalCommandList
+    list.finish()
+    device.graphicsQueue.submit([list])
+    unsafe {
+        list.buffer.waitUntilCompleted()
+    }
+
+    let next = device.beginCommandList()
+    next.finish()
+    expect(device.lossReason == none)
+    expectPanic("The Metal device was lost") {
+        device.graphicsQueue.submit([next])
+    }
+
+    next.dispose()
+    device.dispose()
     expect(device.diagnostics.isClean, device.diagnostics.report)
 }
 

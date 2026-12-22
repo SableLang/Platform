@@ -302,8 +302,8 @@ function modifiersOf(event) {
     return mask;
 }
 
-/** Whether this is a Mac, an iPhone or an iPad, whose Option key types. */
-function isApple() {
+/** Whether this is a Mac, an iPhone or an iPad, whose Option key types and whose Command key hides keyups. */
+export function isApple() {
     return /mac|iphone|ipad/i.test(globalThis.navigator?.platform ?? "");
 }
 
