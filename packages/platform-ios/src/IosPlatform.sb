@@ -1,0 +1,361 @@
+module Platform.iOS
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Time
+import Platform
+
+/// An iPhone or iPad, as the platform.
+///
+/// Made and driven by an `IosApplication`, which gives it what
+/// UIKit says; an application is handed one, makes its window and pumps
+/// its events once a frame.
+///
+/// **One window**, the scene's: `MultiWindow` is absent, and asking for a
+/// second while the first is open is a mistake.
+///
+/// ```sable
+/// // An application's first moments: its window, and its frame.
+/// fn begin(on platform: IosPlatform) -> () -> Void {
+///     let window = platform.createWindow(WindowOptions(title: "Game"))
+///     return {
+///         for event in platform.pumpEvents() {
+///             if event.kind == .TouchDown {
+///                 platform.textInput.activate(window)
+///             }
+///         }
+///
+///         _ = window.surface.handle
+///     }
+/// }
+/// ```
+public final class IosPlatform: Platform {
+    let host: any IosHost
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let clock: () -> Instant
+    let native: IosSurface = IosSurface()
+    let touches: TouchTracker = TouchTracker()
+    let heldInput: MobileInputSource = MobileInputSource()
+    let mobileLifecycle: MobileLifecycle
+    var pressed: Key[] = []
+    let boxes: IosDialogs = IosDialogs()
+    let typedText: IosTextInput
+    var current: IosWindow? = none
+    var nextWindowId: U32 = 1
+    var hasFocus: Bool = false
+    var scale: F32
+    var safeArea: RectF
+    var storedScheme: SystemColorScheme
+    var disposed: Bool = false
+
+    /// The screen, and its safe area.
+    public let displays: any Displays
+
+    /// The clipboard's text.
+    public let clipboard: any Clipboard
+
+    /// Message boxes.
+    public var dialogs: any NativeDialogs => boxes
+
+    /// The application's container.
+    public let fileSystem: any FileSystemHost
+
+    /// The battery and the thermal state.
+    public let power: any PowerInfo
+
+    init(_ host: any IosHost, clock: @escaping () -> Instant) {
+        self.host = host
+        self.clock = clock
+        mobileLifecycle = MobileLifecycle(events: events, clock: clock)
+        typedText = IosTextInput(host: host)
+        displays = IosDisplays(host: host)
+        clipboard = IosClipboard(host: host)
+        fileSystem = IosFileSystemHost(host: host)
+        power = IosPowerInfo(host: host)
+        scale = host.scale
+        safeArea = host.safeArea
+        native.scale = scale
+
+        // Read here, not at the first pump: an application picks its colours
+        // before it draws, and a first frame in the wrong ones is a flash.
+        storedScheme = IosPlatform.scheme(host.userInterfaceStyle)
+    }
+
+    /// "iOS 26.0 on iPhone".
+    public var name: String => "\(host.systemName) \(host.systemVersion) on \(host.model)"
+
+    /// Windowing, the display, the clipboard, text input, power and
+    /// suspension.
+    public var capabilities: PlatformCapabilities => [.Windowing, .DisplayEnumeration, .Clipboard, .TextInput, .PowerInfo, .Suspension]
+
+    /// The window, if one was made and is open (or closed since the last
+    /// pump).
+    public var windows: (any Window)[] {
+        get {
+            if let window = current {
+                return [window]
+            }
+
+            return []
+        }
+    }
+
+    /// Whether the system is in its dark theme, as of the last pump. A change
+    /// queues `SystemColorSchemeChanged`.
+    public var colorScheme: SystemColorScheme => storedScheme
+
+    /// Unknown: not asked.
+    public var accessibility: SystemAccessibility => .unknown
+
+    /// Unknown: not asked.
+    public var accent: SystemAccent => .unknown
+
+    /// The lifecycle the scene's callbacks drive.
+    public var lifecycle: any Lifecycle => mobileLifecycle
+
+    /// The keys held.
+    public var input: any InputSource => heldInput
+
+    /// Typed text and the on-screen keyboard.
+    public var textInput: any TextInput => typedText
+
+    /// Makes the window over the scene's view. It is on screen whatever
+    /// the options say, and as big as the system makes it.
+    public fn createWindow(_ options: WindowOptions) -> any Window {
+        checkUsable()
+        if let existing = current {
+            precondition(existing.isClosed, "an iOS application has one window; this platform has no MultiWindow, which is the question to ask first")
+        }
+
+        let window = IosWindow(id: nextWindowId, host: host, events: events, clock: clock, native: native, title: options.title, focused: hasFocus)
+        nextWindowId += 1
+        current = window
+        return window
+    }
+
+    /// The window of an id, closed or not, until the pump after it closed.
+    public fn window(id: U32) -> (any Window)? {
+        if let window = current {
+            if window.id == id {
+                return window
+            }
+        }
+
+        return none
+    }
+
+    /// What UIKit said since the last pump, in order.
+    public fn pumpEvents() -> PlatformEvent[] {
+        checkUsable()
+        if let window = current {
+            if window.isClosed {
+                current = none
+            }
+        }
+
+        boxes.showNext(on: host)
+        let scheme = IosPlatform.scheme(host.userInterfaceStyle)
+        if scheme != storedScheme {
+            storedScheme = scheme
+            events.post(.application(.SystemColorSchemeChanged, at: clock()))
+        }
+
+        let delivered = events.drain()
+        for event in delivered {
+            heldInput.observe(event)
+        }
+
+        return delivered
+    }
+
+    /// Shows a URL in what the user has set to handle it; false where nothing
+    /// does.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        checkUsable()
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        return host.openUrl(url)
+    }
+
+    /// Queues an event, as UIKit's callbacks do: false where the queue was
+    /// full.
+    @discardable
+    public fn post(_ event: PlatformEvent) -> Bool {
+        return events.post(event)
+    }
+
+    /// Closes the window. Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        host.stopFrames()
+        mobileLifecycle.stopping()
+        heldInput.clear()
+        typedText.deactivate()
+        boxes.close()
+        if let window = current {
+            window.dispose()
+        }
+
+        current = none
+        events.clear()
+    }
+
+    // What follows is IosApplication's: what UIKit said.
+
+    var openWindow: IosWindow? {
+        get {
+            if let window = current {
+                return window.isClosed ? none : window
+            }
+
+            return none
+        }
+    }
+
+    // The view was laid out: at its size in points, over its layer.
+    fn laidOut(_ metalLayer: Int, _ size: Vector2) {
+        native.metalLayer = metalLayer
+        let now = host.scale
+        let units = Int2(size.x.rounded() as I32, size.y.rounded() as I32)
+        let pixels = IosPlatform.pixels(size, scale: now)
+        native.scale = now
+        if now != scale {
+            scale = now
+            if let window = openWindow {
+                events.post(.windowDpiChanged(window: window.id, at: clock(), scale: now, contentScale: 1))
+            }
+        }
+
+        if units != native.size || pixels != native.pixelSize {
+            native.size = units
+            native.pixelSize = pixels
+            if let window = openWindow {
+                events.post(.windowResized(window: window.id, at: clock(), size: units, pixelSize: pixels))
+            }
+        }
+
+        arrangementChanged()
+    }
+
+    // A size in points as pixels.
+    static fn pixels(_ size: Vector2, scale: F32) -> Int2 {
+        return Int2((size.x * scale).rounded() as I32, (size.y * scale).rounded() as I32)
+    }
+
+    // The safe area may be another.
+    fn arrangementChanged() {
+        let clear = host.safeArea
+        if clear != safeArea {
+            safeArea = clear
+            events.post(.application(.DisplaysChanged, at: clock()))
+        }
+    }
+
+    fn focused(_ gained: Bool) {
+        if gained == hasFocus {
+            return
+        }
+
+        hasFocus = gained
+        if !gained {
+            releaseTouches()
+            pressed = []
+        }
+
+        if let window = openWindow {
+            window.focused = gained
+            events.post(.window(gained ? .WindowFocusGained : .WindowFocusLost, window: window.id, at: clock()))
+        }
+    }
+
+    // Whether the key is one the platform knows.
+    fn press(_ press: IosPress) -> Bool {
+        let key = IosKeys.key(press.usage)
+        guard key != .Unknown, let window = openWindow else { return false }
+        if press.isDown {
+            if !pressed.contains(key) {
+                pressed.append(key)
+            }
+        } else {
+            pressed = pressed.filter { $0 != key }
+        }
+
+        events.post(.keyboard(press.isDown ? .KeyDown : .KeyUp, window: window.id, at: clock(), key: key, modifiers: IosKeys.modifiers(press.modifierFlags, holding: pressed)))
+        return true
+    }
+
+    // What the keyboard commits. A return or a tab of a keyboard plugged in
+    // is told of by its press, which comes first; on the screen's, this is
+    // the key.
+    fn inserted(_ text: String) {
+        guard let window = openWindow else { return }
+        match text {
+            case ""         => { }
+            case "\n", "\r" => { tapped(.Enter) }
+            case "\t"       => { tapped(.Tab) }
+            case _          => { events.post(.textInput(window: window.id, at: clock(), text: text)) }
+        }
+    }
+
+    // A key of the on-screen keyboard, down and up, unless it is one held on
+    // a keyboard plugged in.
+    fn tapped(_ key: Key) {
+        guard !pressed.contains(key), let window = openWindow else { return }
+        events.post(.keyboard(.KeyDown, window: window.id, at: clock(), key: key, modifiers: .None))
+        events.post(.keyboard(.KeyUp, window: window.id, at: clock(), key: key, modifiers: .None))
+    }
+
+    fn touched(_ phase: IosTouchPhase, _ fingers: IosTouch[]) {
+        guard let window = openWindow else { return }
+        for touch in fingers {
+            let at = touch.position
+            match phase {
+                case .Began => {
+                    if let finger = touches.begin(touch.id, at: at) {
+                        events.post(.touch(.TouchDown, window: window.id, at: clock(), finger: finger, position: at, pressure: touch.pressure))
+                    }
+                }
+                case .Moved => {
+                    if touches.position(of: touch.id) == at {
+                        // Pressed harder, where it was.
+                        continue
+                    }
+
+                    if let moved = touches.move(touch.id, to: at) {
+                        events.post(.touch(.TouchMoved, window: window.id, at: clock(), finger: moved.finger, position: at, delta: moved.delta, pressure: touch.pressure))
+                    }
+                }
+                case .Ended, .Cancelled => {
+                    if let finger = touches.end(touch.id) {
+                        events.post(.touch(.TouchUp, window: window.id, at: clock(), finger: finger, position: at, pressure: touch.pressure))
+                    }
+                }
+            }
+        }
+    }
+
+    fn releaseTouches() {
+        let fingers = touches.clear()
+        if let window = openWindow {
+            for finger in fingers {
+                events.post(.touch(.TouchUp, window: window.id, at: clock(), finger: finger, position: .zero))
+            }
+        }
+    }
+
+    static fn scheme(_ style: Int) -> SystemColorScheme {
+        return match style {
+            case 1 => .Light
+            case 2 => .Dark
+            case _ => .Unknown
+        }
+    }
+
+    fn checkUsable() {
+        precondition(!disposed, "the platform has been disposed")
+    }
+}
