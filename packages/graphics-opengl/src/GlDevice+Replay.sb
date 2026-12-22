@@ -226,7 +226,7 @@ extension GlDevice {
         gl.readBuffer((GL_COLOR_ATTACHMENT0 + index) as U32)
         let resolved = readbackTarget()
         state.bindDrawFramebuffer(resolved)
-        gl.framebufferTexture2D(GL_DRAW_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, target.target, target.name, level: target.level)
+        target.attach(to: GL_DRAW_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
         gl.drawBuffers([GL_COLOR_ATTACHMENT0 as U32])
         state.toggle(GL_SCISSOR_TEST as U32, false)
         gl.blitFramebuffer(sourceX0: 0, sourceY0: 0, sourceX1: width, sourceY1: height, destinationX0: 0, destinationY0: 0, destinationX1: width, destinationY1: height, mask: GL_COLOR_BUFFER_BIT as U32, filter: GL_NEAREST as U32)
@@ -240,7 +240,7 @@ extension GlDevice {
     fn attachmentTarget(_ handle: TextureViewHandle) throws(GraphicsError) -> GlAttachmentTarget {
         let view = try resolve(handle)
         let texture = try resolve(view.texture)
-        return GlAttachmentTarget(name: texture.name, target: texture.target, level: view.baseMipLevel, layer: view.baseArrayLayer, layered: texture.isLayered, format: view.format)
+        return texture.attachment(level: view.baseMipLevel, layer: view.baseArrayLayer)
     }
 
     // Pipelines, bindings and draws
@@ -608,12 +608,24 @@ extension GlDevice {
         precondition(!(format.hasDepth && format.hasStencil), "Texture '\(texture.description.name)' is \(format): a buffer copy moves its depth plane alone, and GL moves depth and stencil together in a layout of its own. Use Depth32Float for depth a buffer copy reaches.")
     }
 
-    // An upload from a buffer, in one call and with no row flip. The
-    // engine's clip space is +Y up, which is why Vulkan renders through a
-    // negative-height viewport; GL's flips the other way from the other
-    // default, and both land clip y = +1 at texel row zero, which is what
-    // the interface calls the top. So rows are stored the same way up on
-    // both, and an upload needs no flip.
+    // Which layers of a texture a copy covers: `size.z` of them, slices of a
+    // volume or layers of an array or a cube, from `origin.z + arrayLayer`
+    // up. A texture has to have them all: GL would drop the copy with an
+    // error nobody asked it for.
+    static fn slices(of texture: GlTexture, _ place: TextureRegion, _ size: Int3, _ what: String) -> (first: Int, count: Int) {
+        let count = (size.z as Int).max(other: 1)
+        let first = (place.origin.z as Int).saturatingAdd(place.arrayLayer)
+        let has = texture.layers(at: place.mipLevel)
+        precondition(first >= 0 && first < has && count <= has - first, "\(what) \(count) deep from layer \(first) was recorded on texture '\(texture.description.name)', which has \(has == 1 ? "one layer" : "\(has) layers") there.")
+        return (first: first, count: count)
+    }
+
+    // An upload from a buffer, in one call (one a face, of a cube) and with
+    // no row flip. The engine's clip space is +Y up, which is why Vulkan
+    // renders through a negative-height viewport; GL's flips the other way
+    // from the other default, and both land clip y = +1 at texel row zero,
+    // which is what the interface calls the top. So rows are stored the same
+    // way up on both, and an upload needs no flip.
     fn copyBufferToTexture(_ source: BufferHandle, _ sourceOffset: Int, _ destination: TextureRegion, _ size: Int3) {
         let buffer = live(source)
         let texture = live(destination.texture)
@@ -623,13 +635,21 @@ extension GlDevice {
             return try GlFormats.of(texture.description.format, profile)
         }
 
-        storeRows(texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: size.z as Int), unpack: true)
+        let slices = GlDevice.slices(of: texture, destination, size, "An upload")
+        let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices.count)
+        storeRows(layout, unpack: true)
         state.bindBuffer(GL_PIXEL_UNPACK_BUFFER as U32, buffer.name)
         state.activeTexture(0)
         gl.bindTexture(texture.target, texture.name)
         let origin = destination.origin
-        if texture.isLayered {
-            gl.texSubImage3D(texture.target, level: destination.mipLevel, x: origin.x as Int, y: origin.y as Int, z: (origin.z as Int) + destination.arrayLayer, width: size.x as Int, height: size.y as Int, depth: size.z as Int, format: format.format, type: format.type, bufferOffset: sourceOffset)
+        if texture.target == GL_TEXTURE_CUBE_MAP as U32 {
+            // A cube is written a face at a time, each by its own target:
+            // glTexSubImage3D takes no cube but a cube array.
+            for i in 0..<slices.count {
+                gl.texSubImage2D(GlEnums.cubeFace(slices.first + i), level: destination.mipLevel, x: origin.x as Int, y: origin.y as Int, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: sourceOffset + i * layout.imagePitch)
+            }
+        } else if GlEnums.isLayered(texture.target) {
+            gl.texSubImage3D(texture.target, level: destination.mipLevel, x: origin.x as Int, y: origin.y as Int, z: slices.first, width: size.x as Int, height: size.y as Int, depth: slices.count, format: format.format, type: format.type, bufferOffset: sourceOffset)
         } else {
             gl.texSubImage2D(texture.target, level: destination.mipLevel, x: origin.x as Int, y: origin.y as Int, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: sourceOffset)
         }
@@ -656,18 +676,12 @@ extension GlDevice {
         // one slice of a volume, so a region `size.z` deep is that many
         // reads, from `origin.z + arrayLayer` up as the upload counts them,
         // each an image pitch after the last in the buffer.
-        let slices = (size.z as Int).max(other: 1)
-        precondition(slices == 1 || texture.isLayered, "A readback \(slices) deep was recorded from texture '\(texture.description.name)', which has one layer: only an array, a cube or a volume has more than one to read.")
-        let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices)
+        let slices = GlDevice.slices(of: texture, source, size, "A readback")
+        let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices.count)
         storeRows(layout, unpack: false)
         let sliceBytes = layout.imagePitch
-        for slice in 0..<slices {
-            if texture.isLayered {
-                gl.framebufferTextureLayer(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.name, level: source.mipLevel, layer: (source.origin.z as Int) + source.arrayLayer + slice)
-            } else {
-                gl.framebufferTexture2D(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.target, texture.name, level: source.mipLevel)
-            }
-
+        for slice in 0..<slices.count {
+            texture.attachment(level: source.mipLevel, layer: slices.first + slice).attach(to: GL_READ_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
             gl.readBuffer(GL_COLOR_ATTACHMENT0 as U32)
             let status = gl.checkFramebufferStatus(GL_READ_FRAMEBUFFER as U32)
             precondition(status == GL_FRAMEBUFFER_COMPLETE as U32, "Texture '\(texture.description.name)' cannot be read back: attached for reading, it is an incomplete framebuffer (status \(status)). GL reads only what it can render to, so a readback source has to be a colour format.")
@@ -682,7 +696,9 @@ extension GlDevice {
         precondition(profile.hasCompute, "A texture-to-texture copy was recorded, and \(profile) has no glCopyImageSubData. Draw the source through a full-screen pass instead, which every profile can.")
         let from = live(source.texture)
         let to = live(destination.texture)
-        gl.copyImageSubData(source: from.name, sourceTarget: from.target, sourceLevel: source.mipLevel, sourceX: source.origin.x as Int, sourceY: source.origin.y as Int, sourceZ: (source.origin.z as Int) + source.arrayLayer, destination: to.name, destinationTarget: to.target, destinationLevel: destination.mipLevel, destinationX: destination.origin.x as Int, destinationY: destination.origin.y as Int, destinationZ: (destination.origin.z as Int) + destination.arrayLayer, width: size.x as Int, height: size.y as Int, depth: size.z as Int)
+        let read = GlDevice.slices(of: from, source, size, "A copy")
+        let written = GlDevice.slices(of: to, destination, size, "A copy")
+        gl.copyImageSubData(source: from.name, sourceTarget: from.target, sourceLevel: source.mipLevel, sourceX: source.origin.x as Int, sourceY: source.origin.y as Int, sourceZ: read.first, destination: to.name, destinationTarget: to.target, destinationLevel: destination.mipLevel, destinationX: destination.origin.x as Int, destinationY: destination.origin.y as Int, destinationZ: written.first, width: size.x as Int, height: size.y as Int, depth: read.count)
     }
 
     // Blits a texture onto framebuffer zero, which is how GL presents: see
@@ -690,7 +706,7 @@ extension GlDevice {
     fn blitToDefaultFramebuffer(_ handle: TextureHandle, _ size: Int2) {
         let texture = live(handle)
         state.bindReadFramebuffer(readbackTarget())
-        gl.framebufferTexture2D(GL_READ_FRAMEBUFFER as U32, GL_COLOR_ATTACHMENT0 as U32, texture.target, texture.name, level: 0)
+        texture.attachment(level: 0, layer: 0).attach(to: GL_READ_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
         gl.readBuffer(GL_COLOR_ATTACHMENT0 as U32)
         state.bindDrawFramebuffer(0)
         // The scissor off, or a blit takes the last pass's rectangle and
