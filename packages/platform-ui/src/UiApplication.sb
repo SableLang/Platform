@@ -174,6 +174,12 @@ public final class UiApplication {
     var moved: Duration = .zero
     var wanted: Bool = false
 
+    // Where the caller is in `begin`, `turnFrame` and `end`, and the time of
+    // the last frame begun.
+    var hasBegun: Bool = false
+    var hasEnded: Bool = false
+    var previous: Duration = .zero
+
     /// The platform the application runs on.
     public let platform: any Platform
 
@@ -209,7 +215,7 @@ public final class UiApplication {
 
     /// The last picture drawn, in the window's pixels; none before the
     /// first. Where the GPU draws, asking for it waits for the GPU and reads
-    /// it back, and there is none once `run` has ended.
+    /// it back, and there is none once the application has ended.
     public var lastFrame: Image<Rgba8>? {
         get {
             if let drawn = picture {
@@ -231,7 +237,8 @@ public final class UiApplication {
     public static let windowStyle: String = "root { flex-direction: column; align-items: stretch; }"
 
     /// Builds an application over a platform and a window somebody else
-    /// made, and puts the options' content in its document. `run` runs it.
+    /// made, and puts the options' content in its document. `run` runs it, or
+    /// `begin`, `turnFrame` and `end` a frame at a time.
     public init(_ options: UiApplicationOptions, platform: any Platform, window: any Platform.Window) {
         self.options = options
         self.platform = platform
@@ -472,46 +479,115 @@ public final class UiApplication {
         return true
     }
 
-    /// Runs the loop until it is stopped — by `stop`, a quit or a close of
-    /// the window nothing refused (`quit(_:)`), or
-    /// `UiApplicationOptions.frames` — and gives the exit code.
+    /// Whether there is another frame to turn: not once the application was
+    /// stopped — by `stop`, a quit or a close of the window nothing refused
+    /// (`quit(_:)`) — or has turned the options' `frames`, or `end` was
+    /// called.
+    public var isRunning: Bool => running && !hasEnded && (options.frames == 0 || frameCount < options.frames)
+
+    /// Runs the loop until it is stopped (`isRunning`), and gives the exit
+    /// code: `begin`, `turnFrame` while there is one with the loop's rest
+    /// after each, and `end`.
     public fn run() -> Int {
+        begin()
+        while turnFrame() {
+            wait()
+        }
+
+        return end()
+    }
+
+    /// Does what `run` does before its first frame, the options' `started`
+    /// last: for a caller that turns the frames itself (`turnFrame`). Once
+    /// for an application.
+    public fn begin() {
+        precondition(!hasBegun, "An application is begun once.")
+        hasBegun = true
+
         // Before the first frame: the platform posts no event for the
         // settings it already had at start.
         PlatformInput.applyColorScheme(platform.colorScheme, to: document)
         PlatformInput.applyAccessibility(platform.accessibility, to: document)
-        let clock = options.clock
-        let origin = Instant.origin
         // What is begun before the first frame begins now, not at zero.
-        document.advance(to: clock() - origin)
+        document.advance(to: options.clock() - Instant.origin)
         if let started = options.started {
             started(self)
         }
 
-        var previous = Duration.zero
         // The first frame begins now.
         limiter.wait(interval)
-        while running && (options.frames == 0 || frameCount < options.frames) {
-            let now = clock() - origin
-            let delta = frameCount == 0 ? .zero : now - previous
-            previous = now
-            pump()
-            if !running {
-                break
-            }
+    }
 
-            if let frame = options.frame {
-                frame(self, UiFrame(now: now, delta: delta))
-            }
-
-            step(at: now)
-            frameCount += 1
-            if !running || (options.frames != 0 && frameCount >= options.frames) {
-                break
-            }
-
-            wait(from: origin)
+    /// Turns the loop by one frame, one of `run`'s: the platform's events,
+    /// the options' `frame`, the passes, and every window drawn. Says whether
+    /// there is another to turn (`isRunning`); where there was none already,
+    /// it does nothing.
+    ///
+    /// It comes back at once, or with `keepingPace` when the display is due
+    /// the next frame, as `run` keeps it while the document wants frames. It
+    /// never waits for an event, as `run` does at rest: the caller may be the
+    /// one to make it.
+    ///
+    /// So a test drives a whole application from top to bottom:
+    ///
+    /// ```sable
+    /// import Anbu
+    ///
+    /// // Turns frames until the element is there, a hundred at most.
+    /// fn shown(_ name: String, in application: UiApplication, watched: Bool) -> Bool {
+    ///     for _ in 0..<100 {
+    ///         if application.document.root.children.contains(where: { $0.type == name }) {
+    ///             return true
+    ///         }
+    ///
+    ///         if !application.turnFrame(keepingPace: watched) {
+    ///             return false
+    ///         }
+    ///     }
+    ///
+    ///     return false
+    /// }
+    /// ```
+    @discardable
+    public fn turnFrame(keepingPace: Bool = false) -> Bool {
+        precondition(hasBegun, "A frame is turned after `begin`.")
+        if !isRunning {
+            return false
         }
+
+        let now = options.clock() - Instant.origin
+        let delta = frameCount == 0 ? .zero : now - previous
+        previous = now
+        pump()
+        if !running {
+            return false
+        }
+
+        if let frame = options.frame {
+            frame(self, UiFrame(now: now, delta: delta))
+        }
+
+        step(at: now)
+        frameCount += 1
+        if !isRunning {
+            return false
+        }
+
+        if keepingPace {
+            pace()
+        }
+
+        return true
+    }
+
+    /// Does what `run` does after its last frame, stopped or not, and gives
+    /// the exit code: 1 where a capture asked for wrote nothing, otherwise 0.
+    /// The options' `stopping` is called, and the windows the document opened
+    /// are closed. Once, after `begin`; the platform and the main window stay
+    /// the caller's.
+    public fn end() -> Int {
+        precondition(hasBegun && !hasEnded, "An application is ended once, after `begin`.")
+        hasEnded = true
 
         // Text input is the process's, not the window's: left on, a second
         // application in the same process would find the keyboard already
@@ -571,12 +647,11 @@ public final class UiApplication {
     // Waits for the next frame: for the platform's next event first where
     // the document wants no frames or changes nothing in those it has, no
     // longer than until a window is to be offered its picture again, then
-    // for the limiter. A present that waited for the display has paced the
-    // frame already, and is held only where it runs ahead. A platform that
-    // cannot wait comes back at once, and the limiter keeps its loop from
-    // turning as fast as the processor allows.
-    fn wait(from origin: Instant) {
-        let now = options.clock() - origin
+    // for the display (`pace`). A platform that cannot wait comes back at
+    // once, and the pace keeps its loop from turning as fast as the
+    // processor allows.
+    fn wait() {
+        let now = options.clock() - Instant.origin
         let owed = owedWait(at: now)
         if !document.wantsFrames {
             platform.waitForEvents(timeout: owed)
@@ -584,6 +659,13 @@ public final class UiApplication {
             platform.waitForEvents(timeout: owed.map { $0 < doze ? $0 : doze } ?? doze)
         }
 
+        pace()
+    }
+
+    // Waits until the display is due the next frame. A present that waited
+    // for the display has paced the frame already, and is held only where it
+    // runs ahead.
+    fn pace() {
         if !presented || options.frameInterval != none {
             limiter.wait(interval)
         } else if refresh != none {
