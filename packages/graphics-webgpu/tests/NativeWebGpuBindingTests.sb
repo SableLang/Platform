@@ -1120,3 +1120,206 @@ fn storageTexturesOfTheirOwnFormatsAreStoredTo() throws {
     expect(word(bytes, 256) == 0x40003C00 && word(bytes, 257) == 0x44004200, "\(word(bytes, 256)) \(word(bytes, 257))")
     clean(device, binding)
 }
+
+// Draws green over a target where the stencil is a value, and says what came
+// of it.
+fn stencilled(_ device: WebGpuDevice, _ format: PixelFormat, _ depth: TextureViewHandle, equals value: U32) throws -> Picture {
+    let equal = StencilFaceState(compare: .Equal)
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, TestShaders.vertexCovering, name: "Covering"), fragment: try device.createShader(.Fragment, TestShaders.fragment, name: "Green"),
+        layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided,
+        depthStencil: DepthStencilState(depthTest: false, depthWrite: false, depthCompare: .Always, stencilTest: true, front: equal, back: equal), depthFormat: format, name: "Stencilled"))
+    let (x, viewX) = try target(device, "Stencilled")
+    let list = device.beginCommandList(.Graphics, name: "Stencilled")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX, clearColour: Vector4(1, 0, 0, 1))],
+        depthStencil: DepthStencilAttachment(view: depth, depthLoad: .Load, stencilLoad: .Load, stencilStore: .Store), name: "Stencilled"))
+    list.bindPipeline(made)
+    list.setStencilReference(value)
+    list.draw(3)
+    list.endRenderPass()
+    list.finish()
+    device.graphicsQueue.submit([list])
+    return try picture(device, x)
+}
+
+// A combined texture cleared to a depth of a half and a stencil of 7.
+fn combined(_ device: WebGpuDevice, _ format: PixelFormat) throws -> (texture: TextureHandle, view: TextureViewHandle) {
+    let texture = try device.createTexture(TextureDescription(format: format, width: size, height: size, usage: [.DepthStencilTarget, .Sampled, .CopySource, .CopyDestination], name: "Combined"))
+    let view = try device.createTextureView(texture)
+    let list = device.beginCommandList(.Graphics, name: "Clear")
+    list.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: view, clearDepth: 0.5, stencilLoad: .Clear, stencilStore: .Store, clearStencil: 7), name: "Clear"))
+    list.endRenderPass()
+    list.finish()
+    device.graphicsQueue.submit([list])
+    return (texture: texture, view: view)
+}
+
+// Whether the texture holds what `combined` put there, in both planes.
+fn expectCombined(_ device: WebGpuDevice, _ format: PixelFormat, _ view: TextureViewHandle) throws {
+    expect(try stencilled(device, format, view, equals: 7).at(32, 32) == green)
+    expect(try stencilled(device, format, view, equals: 6).at(32, 32) == red)
+    let (setLayout, made) = try covering(device, TestShaders.fragmentHalfDepth, [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, sampleType: .Depth)])
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Depth")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, view)])
+    expect(try drawn(device, made, descriptors).at(32, 32) == green)
+}
+
+// One view is both attached, stencil and all, and sampled (#206).
+@test(arguments: [PixelFormat.Depth24UNormStencil8, .Depth32FloatStencil8])
+fn aDepthStencilTextureIsAttachedAndItsDepthSampled(_ format: PixelFormat) throws {
+    let (device, binding) = try devicePair()
+    try skip(if: format == .Depth32FloatStencil8 && !binding.hasFeature(.Depth32FloatStencil8), "the adapter has no depth32float-stencil8")
+    let (_, view) = try combined(device, format)
+    try expectCombined(device, format, view)
+    clean(device, binding)
+}
+
+// Copied from texture to texture, both planes arrive (#213).
+@test(arguments: [PixelFormat.Depth24UNormStencil8, .Depth32FloatStencil8])
+fn aDepthStencilTextureIsCopiedWhole(_ format: PixelFormat) throws {
+    let (device, binding) = try devicePair()
+    try skip(if: format == .Depth32FloatStencil8 && !binding.hasFeature(.Depth32FloatStencil8), "the adapter has no depth32float-stencil8")
+    let (texture, _) = try combined(device, format)
+    let copy = try device.createTexture(TextureDescription(format: format, width: size, height: size, usage: [.DepthStencilTarget, .Sampled, .CopyDestination], name: "Copy"))
+    let list = device.beginCommandList(.Transfer, name: "Copy")
+    list.copyTexture(TextureRegion(texture: texture), to: TextureRegion(texture: copy), size: Int3(I32(size), I32(size), 1))
+    list.finish()
+    device.transferQueue.submit([list])
+    try expectCombined(device, format, try device.createTextureView(copy))
+    clean(device, binding)
+}
+
+// The pixels a scissor leaves are the ones of its part of the target (#203):
+// past each edge, wholly outside, and with no rectangle in range at all.
+@test(arguments: [(ScissorRect(x: -32, y: -32, width: 64, height: 64), 8, 8), (ScissorRect(x: 32, y: 32, width: 64, height: 64), 48, 48), (ScissorRect(x: 64, y: 0, width: 8, height: 8), -1, -1),
+    (ScissorRect(x: -8, y: -8, width: 8, height: 8), -1, -1), (ScissorRect(x: 32, y: 32, width: .max, height: .max), 48, 48)])
+fn aScissorPastTheTargetDrawsInItsPartOfIt(_ scissor: ScissorRect, _ x: Int, _ y: Int) throws {
+    let (device, binding) = try devicePair()
+    let (texture, view) = try target(device, "Target")
+    let made = try greenPipeline(device)
+    let list = device.beginCommandList(.Graphics, name: "Scissor")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(1, 0, 0, 1))], name: "Scissor"))
+    list.bindPipeline(made)
+    list.setScissor(scissor)
+    list.draw(3)
+    list.endRenderPass()
+    list.finish()
+    device.graphicsQueue.submit([list])
+    let seen = try picture(device, texture)
+    for at in [8, 48] {
+        expect(seen.at(at, at) == (at == x && at == y ? green : red), "(\(at), \(at)) is \(seen.at(at, at))")
+    }
+
+    clean(device, binding)
+}
+
+// A pipeline that draws green over the whole target.
+fn greenPipeline(_ device: WebGpuDevice) throws -> PipelineHandle {
+    return try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, TestShaders.vertexCovering, name: "Covering"), fragment: try device.createShader(.Fragment, TestShaders.fragment, name: "Green"),
+        layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty")), colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "Green"))
+}
+
+// A pass over part of a target draws there, and leaves the pixels outside
+// what they were (#212), even where it does not care to load them.
+@test(arguments: [LoadAction.Load, .DontCare])
+fn aPassWithARenderAreaLeavesTheRestAlone(_ load: LoadAction) throws {
+    let (device, binding) = try devicePair()
+    let (texture, view) = try target(device, "Target")
+    let made = try greenPipeline(device)
+    let list = device.beginCommandList(.Graphics, name: "Area")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(1, 0, 0, 1))], name: "Red"))
+    list.endRenderPass()
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, load: load)], name: "Area", renderArea: ScissorRect(x: 0, y: 0, width: 16, height: 16)))
+    list.bindPipeline(made)
+    list.draw(3)
+    list.endRenderPass()
+    list.finish()
+    device.graphicsQueue.submit([list])
+    let seen = try picture(device, texture)
+    expect(seen.at(4, 4) == green && seen.at(40, 40) == red && seen.at(4, 40) == red && seen.at(40, 4) == red)
+    clean(device, binding)
+}
+
+// Two layers in one copy (#198), up, across and back, of an array and of a
+// cube: size.z counts them from the region's layer.
+@test(arguments: [(TextureDimension.Texture2D, 4), (TextureDimension.TextureCube, 6)])
+fn twoLayersAreCopiedAtOnce(_ dimension: TextureDimension, _ layers: Int) throws {
+    let (device, binding) = try devicePair()
+    let up = try staging(device, [0xFF00FF00, 0xFF0000FF])
+    let from = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.CopySource, .CopyDestination], arrayLayers: layers, dimension: dimension, name: "From"))
+    let to = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.CopySource, .CopyDestination], arrayLayers: layers, dimension: dimension, name: "To"))
+    let bytes = size * size * 4
+    let down = try device.createBuffer(BufferDescription(size: 2 * bytes, usage: .CopyDestination, access: .HostReadback, name: "Down"))
+    let two = Int3(I32(size), I32(size), 2)
+    let list = device.beginCommandList(.Transfer, name: "Layers")
+    list.copyBufferToTexture(up, sourceOffset: 0, to: TextureRegion(texture: from, arrayLayer: 1), size: two)
+    list.copyTexture(TextureRegion(texture: from, arrayLayer: 1), to: TextureRegion(texture: to, arrayLayer: 2), size: two)
+    list.copyTextureToBuffer(TextureRegion(texture: to, arrayLayer: 2), size: two, to: down, destinationOffset: 0)
+    list.finish()
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var read = U8[](repeating: 0, count: 2 * bytes)
+    try device.read(down, offset: 0, into: &read)
+    expect(word(read, 0) == 0xFF00FF00 && word(read, size * size - 1) == 0xFF00FF00 && word(read, size * size) == 0xFF0000FF && word(read, 2 * size * size - 1) == 0xFF0000FF)
+    clean(device, binding)
+}
+
+// Every level of a compressed texture (#210), those smaller than a block and
+// all, up, across and back.
+@test
+fn aCompressedChainIsCopiedToItsLastLevel() throws {
+    let (device, binding) = try devicePair()
+    try skip(if: !binding.hasFeature(.TextureCompressionBc), "the adapter has no BC formats")
+    fn chain(_ name: String) throws -> TextureHandle {
+        return try device.createTexture(TextureDescription(format: .Bc1RgbaUNorm, width: 8, height: 8, usage: [.Sampled, .CopySource, .CopyDestination], mipLevels: 0, name: name))
+    }
+
+    let from = try chain("From")
+    let to = try chain("To")
+    // A row of blocks to each 256 bytes, and two rows to a level.
+    var bytes: U8[] = []
+    for index in 0..<2048 {
+        bytes.append(U8(index * 7 % 251))
+    }
+
+    let up = try device.createBuffer(BufferDescription(size: 2048, usage: .CopySource, access: .HostUpload, name: "Up"))
+    let down = try device.createBuffer(BufferDescription(size: 2048, usage: .CopyDestination, access: .HostReadback, name: "Down"))
+    try device.write(up, offset: 0, bytes)
+    let list = device.beginCommandList(.Transfer, name: "Chain")
+    for level in 0..<4 {
+        let edge = I32(8 >> level)
+        list.copyBufferToTexture(up, sourceOffset: level * 512, to: TextureRegion(texture: from, mipLevel: level), size: Int3(edge, edge, 1))
+        list.copyTexture(TextureRegion(texture: from, mipLevel: level), to: TextureRegion(texture: to, mipLevel: level), size: Int3(edge, edge, 1))
+        list.copyTextureToBuffer(TextureRegion(texture: to, mipLevel: level), size: Int3(edge, edge, 1), to: down, destinationOffset: level * 512)
+    }
+
+    list.finish()
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var read = U8[](repeating: 0, count: 2048)
+    try device.read(down, offset: 0, into: &read)
+    // The first block of each level, and the last of the first.
+    for start in [0, 264, 512, 1024, 1536] {
+        expect(read[start..<(start + 8)].toArray() == bytes[start..<(start + 8)].toArray(), "at \(start)")
+    }
+
+    clean(device, binding)
+}
+
+// Five bytes, staged and copied on (#215).
+@test
+fn anOddNumberOfBytesIsCopiedToTheEnd() throws {
+    let (device, binding) = try devicePair()
+    let up = try device.createBuffer(BufferDescription(size: 5, usage: .CopySource, access: .HostUpload, name: "Up"))
+    let down = try device.createBuffer(BufferDescription(size: 5, usage: .CopyDestination, access: .HostReadback, name: "Down"))
+    try device.write(up, offset: 0, [1, 2, 3, 4, 5])
+    let list = device.beginCommandList(.Transfer, name: "Five")
+    list.copyBuffer(up, sourceOffset: 0, to: down, destinationOffset: 0, size: 5)
+    list.finish()
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[](repeating: 0, count: 5)
+    try device.read(down, offset: 0, into: &bytes)
+    expect(bytes == [1, 2, 3, 4, 5], "\(bytes)")
+    clean(device, binding)
+}
