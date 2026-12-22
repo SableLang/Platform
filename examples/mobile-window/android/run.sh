@@ -81,9 +81,10 @@ said() {
     "$adb" logcat -d -v raw -s "$tag:I"
 }
 
-# expect <pattern>: waits for a line, or fails with all there were.
+# expect <pattern> [<seconds>]: waits for a line, 60 seconds unless it says
+# otherwise, or fails with all there were.
 expect() {
-    for _ in $(seq 60); do
+    for _ in $(seq "${2:-60}"); do
         if said | grep -qE "$1"; then
             echo "said: $1"
             return
@@ -96,7 +97,8 @@ expect() {
     exit 1
 }
 
-expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Android$'
+# The first launch after an emulator boots can take minutes.
+expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Android$' 300
 expect '^clipboard copied 🎈$'
 expect '^first frame$'
 expect '^WindowFocusGained$'
@@ -123,7 +125,15 @@ expect '^answered .*None$'
 "$adb" exec-out screencap -p > "$out/after.png"
 
 # Away and back: the surface goes and comes under the application.
-"$adb" shell input keyevent KEYCODE_HOME
+# Home is pressed until it is: soon after a boot, with no launcher yet, it
+# goes nowhere.
+for _ in $(seq 12); do
+    "$adb" shell input keyevent KEYCODE_HOME
+    sleep 5
+    if said | grep -q '^Suspending$'; then
+        break
+    fi
+done
 expect '^Suspending$'
 "$adb" shell am start -W -n "$package/android.app.NativeActivity" >/dev/null
 expect '^Resumed$'

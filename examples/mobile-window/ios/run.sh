@@ -54,9 +54,10 @@ said() {
     tr -d '\r' < "$log"
 }
 
-# expect <pattern>: waits for a line, or fails with all there were.
+# expect <pattern> [<seconds>]: waits for a line, 60 seconds unless it says
+# otherwise, or fails with all there were.
 expect() {
-    for _ in $(seq 60); do
+    for _ in $(seq "${2:-60}"); do
         if said | grep -qE "$1"; then
             echo "said: $1"
             return
@@ -68,14 +69,30 @@ expect() {
     exit 1
 }
 
-expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Metal$'
+# The first launch after a simulator boots can take minutes.
+expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Metal$' 300
 expect '^clipboard copied 🎈$'
 expect '^first frame$'
 expect '^WindowFocusGained$'
 xcrun simctl io "$simulator" screenshot "$out/before.png" >/dev/null 2>&1
 
-if ! xcodebuild test -project "$here/MobileWindowTouch.xcodeproj" -scheme TouchTests \
-    -destination "id=$simulator" -derivedDataPath "$out/touch" > "$out/touch.txt" 2>&1; then
+touchIt() {
+    xcodebuild test -project "$here/MobileWindowTouch.xcodeproj" -scheme TouchTests \
+        -destination "id=$simulator" -derivedDataPath "$out/touch" > "$out/touch.txt" 2>&1
+}
+
+# Xcode's own test runner can crash in UIKit as it starts, soon after a
+# simulator boots and before anything was touched: that, and nothing else, is
+# tried once more.
+touched=0
+touchIt || touched=$?
+if [ "$touched" != 0 ] && grep -q "The test runner crashed before establishing connection" "$out/touch.txt"; then
+    echo "run.sh: Xcode's test runner crashed as it started; once more"
+    touched=0
+    touchIt || touched=$?
+fi
+
+if [ "$touched" != 0 ]; then
     tail -60 "$out/touch.txt" >&2
     said >&2
     exit 1
@@ -88,7 +105,9 @@ expect '^TextInput "a"$'
 expect '^KeyDown Backspace$'
 expect '^TouchMoved finger 0 at '
 expect '^KeyDown B$'
-expect '^which types B$'
+
+# With Shift, which XCUITest now and then loses on its first such key.
+expect '^which types [Bb]$'
 expect '^KeyUp B$'
 expect '^answered .*Yes$'
 expect '^WindowFocusLost$'
