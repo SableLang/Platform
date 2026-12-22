@@ -591,6 +591,11 @@ equal(buffer[4], 30, "the position, from the bounding rect TouchEvent has no off
 fire(canvasElement, "touchcancel", { changedTouches: [{ identifier: 99, clientX: 30, clientY: 40 }], timeStamp: 5 });
 platform.drainEvents(buffer);
 equal(buffer[0], Kind.touchUp, "a cancel lets the finger go");
+equal(buffer[9], 1, "…and says that it was one");
+fire(canvasElement, "touchend", { changedTouches: [{ identifier: 99, clientX: 30, clientY: 40 }], timeStamp: 6 });
+platform.drainEvents(buffer);
+equal(buffer[0], Kind.touchUp, "a finger lifted");
+equal(buffer[9], 0, "…is no cancel");
 
 // ── Focus ────────────────────────────────────────────────────────────────────────────────────
 

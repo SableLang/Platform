@@ -908,7 +908,7 @@ function attach(canvas) {
     // for the life of a finger. The program's TouchTracker turns that into the small dense id the event
     // stream promises.
 
-    const touch = (kind, event) => {
+    const touch = (kind, event, cancelled = 0) => {
         const rect = element.getBoundingClientRect();
 
         for (const point of event.changedTouches) {
@@ -919,7 +919,7 @@ function attach(canvas) {
 
             push(kind, canvas.handle, event.timeStamp, state.modifiers,
                 point.clientX - rect.left, point.clientY - rect.top,
-                0, 0, point.force || 1, 0, point.identifier);
+                0, 0, point.force || 1, cancelled, point.identifier);
         }
 
         event.preventDefault();
@@ -938,8 +938,9 @@ function attach(canvas) {
 
     // A cancel is the browser taking the gesture — a system edge swipe, a call. Reported as an up
     // so that whatever was being dragged is let go of; an application never told a finger left
-    // keeps drawing the line it was drawing.
-    on(canvas, element, "touchcancel", event => touch(Kind.touchUp, event), { passive: false });
+    // keeps drawing the line it was drawing. The code says that it was a cancel, so that nothing
+    // under the finger is pressed.
+    on(canvas, element, "touchcancel", event => touch(Kind.touchUp, event, 1), { passive: false });
 
     // ── Keyboard ─────────────────────────────────────────────────────────────────────────────
 
