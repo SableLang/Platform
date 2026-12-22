@@ -29,7 +29,7 @@ public final class VulkanAdapter: GraphicsAdapter {
     /// Discrete, integrated, software or unknown.
     public let kind: AdapterKind
 
-    /// The driver's version, as `AdapterSelection.describe` writes it.
+    /// The driver's version, as `AdapterSelection.describeDriver` writes it.
     public let driverVersion: String
 
     /// Its largest heap of device-local memory, in bytes.
@@ -54,7 +54,8 @@ public final class VulkanAdapter: GraphicsAdapter {
     /// Which family does what.
     public let queues: QueueFamilyPlan
 
-    /// Whether any family can present to the surface it was enumerated for.
+    /// Whether any family can both draw and present to the surface it was
+    /// enumerated for.
     public let canPresent: Bool
 
     /// Whether any family can draw.
@@ -72,10 +73,13 @@ public final class VulkanAdapter: GraphicsAdapter {
     let indexing: VkPhysicalDeviceDescriptorIndexingFeatures
     let indexingLimits: VkPhysicalDeviceDescriptorIndexingProperties
 
+    // What a build's scratch address is a multiple of; 1 without ray tracing.
+    let scratchAlignment: Int
+
     init(name: String, kind: AdapterKind, driverVersion: String, deviceMemory: U64, features: GraphicsDeviceFeatures, handle: VkPhysicalDevice, properties: VkPhysicalDeviceProperties, usableApiVersion: U32,
         extensions: String[], queues: QueueFamilyPlan, canPresent: Bool, hasGraphicsQueue: Bool, memory: VkPhysicalDeviceMemoryProperties, supported: VkPhysicalDeviceFeatures,
         acceleration: VkPhysicalDeviceAccelerationStructureFeaturesKHR, rayQuery: VkPhysicalDeviceRayQueryFeaturesKHR, addressing: VkPhysicalDeviceBufferDeviceAddressFeatures, timeline: VkPhysicalDeviceTimelineSemaphoreFeatures,
-        indexing: VkPhysicalDeviceDescriptorIndexingFeatures, indexingLimits: VkPhysicalDeviceDescriptorIndexingProperties, maxBufferSize: U64) {
+        indexing: VkPhysicalDeviceDescriptorIndexingFeatures, indexingLimits: VkPhysicalDeviceDescriptorIndexingProperties, scratchAlignment: Int, maxBufferSize: U64) {
         self.name = name
         self.kind = kind
         self.driverVersion = driverVersion
@@ -96,6 +100,7 @@ public final class VulkanAdapter: GraphicsAdapter {
         self.timeline = timeline
         self.indexing = indexing
         self.indexingLimits = indexingLimits
+        self.scratchAlignment = scratchAlignment
         self.maxBufferSize = maxBufferSize
     }
 
@@ -126,15 +131,15 @@ public final class VulkanAdapter: GraphicsAdapter {
         return adapters
     }
 
-    /// The adapter adapter selection chooses among these; or
-    /// `GraphicsError.Unsupported` saying why each was refused.
-    public static fn select(_ adapters: VulkanAdapter[:], presentRequired: Bool, denied: GpuDenyList) throws(GraphicsError) -> VulkanAdapter {
+    /// The adapter adapter selection chooses among these, of a name where one
+    /// is given; or `GraphicsError.Unsupported` saying why each was refused.
+    public static fn select(_ adapters: VulkanAdapter[:], named name: String = "", presentRequired: Bool, denied: GpuDenyList) throws(GraphicsError) -> VulkanAdapter {
         var candidates: AdapterCandidate[] = []
         for adapter in adapters {
             candidates.append(adapter.candidate)
         }
 
-        return adapters[try AdapterSelection.select(candidates, presentRequired: presentRequired, denied: denied)]
+        return adapters[try AdapterSelection.select(candidates, named: name, presentRequired: presentRequired, denied: denied)]
     }
 
     /// The kind of a Vulkan device type: a CPU or a virtual GPU is software.
@@ -179,7 +184,7 @@ public final class VulkanAdapter: GraphicsAdapter {
         let name = fixedString(propertiesOut.cast(to: U8.self).advanced(by: 20))
         let extensions = deviceExtensions(api, device)
         let families = queueFamilies(api, device, surface)
-        var plan = QueueFamilyPlan(graphics: 0, compute: 0, transfer: 0, present: 0)
+        var plan = QueueFamilyPlan(graphics: 0, compute: 0, transfer: 0)
         var planned = false
         if let made = try? QueueFamilySelection.plan(families, presentRequired: !surface.raw.isNull) {
             plan = made
@@ -205,6 +210,7 @@ public final class VulkanAdapter: GraphicsAdapter {
         var acceleration = VkPhysicalDeviceAccelerationStructureFeaturesKHR()
         var rayQuery = VkPhysicalDeviceRayQueryFeaturesKHR()
         var addressing = VkPhysicalDeviceBufferDeviceAddressFeatures()
+        var scratchAlignment = 1
         if requirementsMet && VulkanFeatures.hasRayTracingExtensions(extensions, usable) {
             let a = arena.put(VkPhysicalDeviceAccelerationStructureFeaturesKHR())
             var r = VkPhysicalDeviceRayQueryFeaturesKHR()
@@ -214,7 +220,10 @@ public final class VulkanAdapter: GraphicsAdapter {
             b.chain(rp)
             let bp = arena.put(b)
             query(api, device, bp)
+            let builds = arena.put(VkPhysicalDeviceAccelerationStructurePropertiesKHR())
+            queryProperties(api, device, builds)
             unsafe {
+                scratchAlignment = Int(builds.load().minAccelerationStructureScratchOffsetAlignment).max(other: 1)
                 acceleration = a.load()
                 rayQuery = rp.load()
                 addressing = bp.load()
@@ -263,7 +272,7 @@ public final class VulkanAdapter: GraphicsAdapter {
         var timestampBits: U32 = 0
         for family in families {
             hasGraphics = hasGraphics || family.flags.contains(.VK_QUEUE_GRAPHICS_BIT)
-            canPresent = canPresent || family.canPresent
+            canPresent = canPresent || family.queueCount > 0 && family.flags.contains(.VK_QUEUE_GRAPHICS_BIT) && family.canPresent
             if planned && family.index == plan.graphics {
                 timestampBits = family.timestampValidBits
             }
@@ -271,9 +280,9 @@ public final class VulkanAdapter: GraphicsAdapter {
 
         let features = VulkanFeatures.translate(supported, properties.limits, extensions: extensions, apiVersion: usable, queues: plan, unifiedMemory: VulkanFeatures.hasUnifiedMemory(memory, kind),
             timestampValidBits: timestampBits, indexing: indexing, indexingLimits: indexingLimits, acceleration: acceleration, rayQuery: rayQuery, addressing: addressing, atomics: atomics, timeline: timeline, depthResolve: depthResolve)
-        return VulkanAdapter(name: name.isEmpty ? "(unnamed device)" : name, kind: kind, driverVersion: AdapterSelection.describe(properties.driverVersion), deviceMemory: localMemory(memory), features: features,
+        return VulkanAdapter(name: name.isEmpty ? "(unnamed device)" : name, kind: kind, driverVersion: driverVersion(properties), deviceMemory: localMemory(memory), features: features,
             handle: device, properties: properties, usableApiVersion: usable, extensions: extensions, queues: plan, canPresent: canPresent, hasGraphicsQueue: hasGraphics, memory: memory, supported: supported,
-            acceleration: acceleration, rayQuery: rayQuery, addressing: addressing, timeline: timeline, indexing: indexing, indexingLimits: indexingLimits,
+            acceleration: acceleration, rayQuery: rayQuery, addressing: addressing, timeline: timeline, indexing: indexing, indexingLimits: indexingLimits, scratchAlignment: scratchAlignment,
             maxBufferSize: requirementsMet ? largestBuffer(api, device, usable) : .max)
     }
 
@@ -313,6 +322,14 @@ public final class VulkanAdapter: GraphicsAdapter {
         unsafe {
             api.vkGetPhysicalDeviceProperties2(device, arena.put(properties))
         }
+    }
+
+    static fn driverVersion(_ properties: VkPhysicalDeviceProperties) -> String {
+        #if os(windows)
+        return AdapterSelection.describeDriver(properties.driverVersion, vendor: properties.vendorID, onWindows: true)
+        #else
+        return AdapterSelection.describeDriver(properties.driverVersion, vendor: properties.vendorID, onWindows: false)
+        #endif
     }
 
     static fn localMemory(_ memory: VkPhysicalDeviceMemoryProperties) -> U64 {
