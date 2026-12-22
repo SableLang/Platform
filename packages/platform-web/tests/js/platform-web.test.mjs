@@ -270,6 +270,7 @@ const calls = {
     now: ["now"],
     colorScheme: ["colorScheme"],
     isCrossOriginIsolated: ["isCrossOriginIsolated"],
+    isApple: ["isApple"],
     modifiers: ["modifiers"],
     takeString: ["takeString"],
     createCanvas: ["createCanvas"],
@@ -1177,7 +1178,9 @@ equal(typed.modifiers, Mod.rightAlt, "a key typed with AltGr has the right Alt, 
 equal(typed.value, 0x40, "…and its character");
 press(canvasElement, { code: "KeyQ", key: "q", ctrlKey: true, altKey: true });
 equal(queued()[0].modifiers, Mod.leftControl | Mod.leftAlt, "Ctrl+Alt is what it was");
+check(!platform.isApple(), "a browser that names no Mac is on none");
 navigator.platform = "MacIntel";
+check(platform.isApple(), "…and one that does is");
 press(canvasElement, { code: "KeyQ", key: "œ", altKey: true, getModifierState: altGraph });
 equal(queued()[0].modifiers, Mod.leftAlt, "a Mac's Option is Alt, whatever Firefox calls it");
 delete navigator.platform;
