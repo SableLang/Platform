@@ -1,0 +1,194 @@
+module Platform.Terminal.System
+
+import Sable.Concurrency
+import Sable.Core
+import Sable.IO
+import Sable.Interop
+
+#if !os(windows)
+// The tasks that wait for a descriptor to be readable or writable, and one
+// thread in poll() for them all, however many terminals and pseudoterminals
+// there are. Sable's own reactor watches only what its library opened, and
+// has no way to be given a descriptor.
+//
+// The thread is one of the blocking pool's, there only while a task waits:
+// an idle program has none, and one whose main has returned with nothing
+// waiting ends.
+@immutable
+final class DescriptorPoller: Sendable {
+    static let shared: DescriptorPoller = DescriptorPoller()
+
+    let state: Mutex<PollerState>
+
+    init() {
+        state = Mutex(PollerState())
+    }
+
+    // Waits until the descriptor can be read, or written, or has ended or
+    // failed, which the next call on it says; or until it is woken. Throws
+    // Cancelled once the task is.
+    fn wait(_ descriptor: CInt, writable: Bool) async throws(IoError) {
+        let ready = Channel<Bool>(capacity: 1, fullMode: .DropWrite)
+        let (id, begins) = try add(descriptor, writable, ready)
+        if begins {
+            _ = Task.detached { await Task.blocking { DescriptorPoller.shared.run() } }
+        }
+
+        if await ready.receive() == none {
+            remove(id)
+            throw .Cancelled
+        }
+    }
+
+    // Has every task that waits for the descriptor look again: it was
+    // stopped, or is about to be closed.
+    fn wake(_ descriptor: CInt) {
+        state.withLock { (state: inout PollerState) in
+            for waiter in state.waiters {
+                if waiter.descriptor == descriptor {
+                    waiter.ready.trySend(true)
+                }
+            }
+
+            state.waiters.removeAll { $0.descriptor == descriptor }
+            state.interrupt()
+        }
+    }
+
+    // The waiter's number, and whether a thread is to be begun for it.
+    fn add(_ descriptor: CInt, _ writable: Bool, _ ready: Channel<Bool>) throws(IoError) -> (Int, Bool) {
+        return try state.withLock { (state: inout PollerState) throws(IoError) in
+            try state.open()
+            let id = state.nextId
+            state.nextId += 1
+            state.waiters.append(PollWaiter(id: id, descriptor: descriptor, writable: writable, ready: ready))
+            let begins = !state.isRunning
+            state.isRunning = true
+            if !begins {
+                state.interrupt()
+            }
+
+            return (id, begins)
+        }
+    }
+
+    fn remove(_ id: Int) {
+        state.withLock { (state: inout PollerState) in
+            state.waiters.removeAll { $0.id == id }
+            state.interrupt()
+        }
+    }
+
+    // On the thread: until no task waits.
+    fn run() {
+        while true {
+            let waiters = state.withLock { (state: inout PollerState) in
+                state.isRunning = !state.waiters.isEmpty
+                return state.waiters
+            }
+
+            if waiters.isEmpty {
+                return
+            }
+
+            var entries: PollEntry[] = []
+            var wake = PollEntry()
+            wake.descriptor = state.withLock { (state: inout PollerState) in state.wakeRead }
+            wake.wanted = pollReadable
+            entries.append(wake)
+            for waiter in waiters {
+                var entry = PollEntry()
+                entry.descriptor = waiter.descriptor
+                entry.wanted = waiter.writable ? pollWritable : pollReadable
+                entries.append(entry)
+            }
+
+            let count = entries.count
+            let found = entries.withMutablePointer { at in
+                Posix.retrying {
+                    unsafe {
+                        #if os(macos)
+                        return Int(poll(at.cast(to: pollfd.self), CUnsignedInt(count), -1))
+                        #else
+                        return Int(poll(at.cast(to: pollfd.self), CUnsignedLong(count), -1))
+                        #endif
+                    }
+                }
+            }
+
+            // It fails for want of memory alone: every task looks again.
+            var done: Int[] = []
+            for (index, waiter) in waiters.enumerated() {
+                if found < 0 || entries[index + 1].found != 0 {
+                    waiter.ready.trySend(true)
+                    done.append(waiter.id)
+                }
+            }
+
+            let interrupted = entries[0].found != 0
+            state.withLock { (state: inout PollerState) in
+                state.waiters.removeAll { done.contains($0.id) }
+                if interrupted {
+                    state.settle()
+                }
+            }
+        }
+    }
+}
+
+// A task that waits, and what says that it need not.
+struct PollWaiter: Sendable {
+    let id: Int
+    let descriptor: CInt
+    let writable: Bool
+    let ready: Channel<Bool>
+}
+
+// What the lock guards. The pipe interrupts poll(): made once, and there for
+// as long as the program is.
+struct PollerState {
+    var waiters: PollWaiter[] = []
+    var nextId: Int = 0
+    var isRunning: Bool = false
+    var wakeRead: CInt = -1
+    var wakeWrite: CInt = -1
+
+    mutating fn open() throws(IoError) {
+        if wakeRead >= 0 {
+            return
+        }
+
+        var ends: CInt[] = [-1, -1]
+        let made = ends.withMutablePointer { at in
+            unsafe {
+                return pipe(at) == 0
+            }
+        }
+
+        if !made {
+            throw Posix.failure("a pipe")
+        }
+
+        for end in ends {
+            unsafe {
+                _ = fcntl(end, setDescriptorFlags, closeOnExec)
+                _ = fcntl(end, setStatusFlags, fcntl(end, getStatusFlags) | openNonblocking)
+            }
+        }
+
+        wakeRead = ends[0]
+        wakeWrite = ends[1]
+    }
+
+    // Has poll() return. A full pipe has it return already.
+    fn interrupt() {
+        if isRunning && wakeWrite >= 0 {
+            _ = try? Posix.put([0], wakeWrite, "a pipe")
+        }
+    }
+
+    fn settle() {
+        _ = try? Posix.take(wakeRead, "a pipe")
+    }
+}
+#endif

@@ -1,0 +1,96 @@
+module Platform.Terminal.System
+
+import Sable.Concurrency
+import Sable.Core
+import Sable.IO
+import Sable.Interop
+
+#if !os(windows)
+// A descriptor of a terminal or of a pseudoterminal's own side, that does not
+// block: a task waits for it, not a thread. Closed once let go of, or before.
+@immutable
+final class PosixDescriptor: Sendable {
+    // -1 once closed. Used under its lock, so that no call is made on a
+    // number that has become another file's.
+    let held: Mutex<CInt>
+    let path: String
+
+    init(taking descriptor: CInt, path: String) {
+        held = Mutex(descriptor)
+        self.path = path
+    }
+
+    deinit {
+        close()
+    }
+
+    var isClosed: Bool => held.withLock { (descriptor: inout CInt) in descriptor < 0 }
+
+    // The call made on the descriptor while it is open.
+    fn with<R>(_ body: (CInt) throws(IoError) -> R) throws(IoError) -> R {
+        return try held.withLock { (descriptor: inout CInt) throws(IoError) in
+            if descriptor < 0 {
+                throw .InvalidInput(path: path)
+            }
+
+            return try body(descriptor)
+        }
+    }
+
+    // What is there now: none for nothing yet, empty at the end.
+    fn take() throws(IoError) -> U8[]? {
+        return try with { (descriptor) throws(IoError) in try Posix.take(descriptor, path) }
+    }
+
+    fn waitUntilReadable() async throws(IoError) {
+        try await DescriptorPoller.shared.wait(try with { $0 }, writable: false)
+    }
+
+    // Every byte, waiting while it takes no more.
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        var from = 0
+        while from < bytes.count {
+            let put = try with { (descriptor) throws(IoError) in try Posix.put(bytes[from...], descriptor, path) }
+            from += put
+            if put == 0 {
+                try await DescriptorPoller.shared.wait(try with { $0 }, writable: true)
+            }
+        }
+    }
+
+    // Every byte, holding the thread, but for no longer than a second where
+    // it takes no more (a terminal stopped with Ctrl+S): for the last bytes
+    // before the program ends.
+    fn writeNow(_ bytes: U8[:]) {
+        var from = 0
+        while from < bytes.count {
+            guard let put = try? with({ (descriptor) throws(IoError) in try Posix.put(bytes[from...], descriptor, path) }) else {
+                return
+            }
+
+            from += put
+            if put == 0 {
+                let ready = try? with { Posix.isReady($0, pollWritable, milliseconds: 1000) }
+                if ready != true {
+                    return
+                }
+            }
+        }
+    }
+
+    // Has whoever waits for it look again.
+    fn wake() {
+        _ = try? with { DescriptorPoller.shared.wake($0) }
+    }
+
+    fn close() {
+        held.withLock { (descriptor: inout CInt) in
+            if descriptor >= 0 {
+                DescriptorPoller.shared.wake(descriptor)
+                Posix.closeNow(descriptor)
+                descriptor = -1
+            }
+        }
+    }
+}
+#endif
