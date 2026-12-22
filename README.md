@@ -153,7 +153,8 @@ the default device and the microphone skip where there is none, and play
 silence where there is.
 
 `platform-terminal`'s tests run themselves again in a pseudoterminal, and skip
-with the reason where there is none. `platform-clipboard`'s use a pasteboard of
+with the reason where there is none; on Windows two of them share the console
+the tests are run in, if there is one. `platform-clipboard`'s use a pasteboard of
 their own on macOS; the test of the real clipboard, the only one there is on
 Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
 with a clipboard set it, and puts back the text that was there.
