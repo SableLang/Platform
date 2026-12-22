@@ -1,0 +1,134 @@
+module Platform.Terminal
+
+import Sable.Concurrency
+import Sable.IO
+
+/// What a terminal sent and its program has not taken yet: the bytes, and
+/// what it told. For what implements `Terminal`, whose system hands these
+/// over on a thread of its own or a test pushes them in; the program's side
+/// is `bytes()` and `event()`, which are `Terminal.read` and `nextEvent`.
+///
+/// Pushing is safe from any thread and never waits. One task at a time waits
+/// for bytes, and one for events.
+///
+/// ```sable
+/// let inbox = TerminalInbox()
+/// inbox.push([0x61])
+/// inbox.push([0x62])
+/// assert(try! await inbox.bytes() == [0x61, 0x62])
+/// inbox.resize(to: TerminalSize(columns: 80, rows: 24))
+/// inbox.resize(to: TerminalSize(columns: 100, rows: 30))
+/// assert(await inbox.event() == .Resized(TerminalSize(columns: 100, rows: 30)))
+/// ```
+@immutable
+public final class TerminalInbox: Sendable {
+    let held: Mutex<TerminalInboxContents>
+
+    // One token each at most, which says to look again: a push to a full one
+    // is already said.
+    let bytesCame: Channel<Bool>
+    let eventCame: Channel<Bool>
+
+    /// An empty one.
+    public init() {
+        held = Mutex(TerminalInboxContents())
+        bytesCame = Channel(capacity: 1, fullMode: .DropWrite)
+        eventCame = Channel(capacity: 1, fullMode: .DropWrite)
+    }
+
+    /// Adds bytes the terminal sent.
+    public fn push(_ bytes: U8[:]) {
+        held.withLock { (contents: inout TerminalInboxContents) in contents.bytes.append(contentsOf: bytes) }
+        bytesCame.trySend(true)
+    }
+
+    /// Says that the terminal's size is now this, in place of a size not
+    /// taken yet.
+    public fn resize(to size: TerminalSize) {
+        held.withLock { (contents: inout TerminalInboxContents) in contents.resized = size }
+        eventCame.trySend(true)
+    }
+
+    /// Says that the terminal is the program's again (`TerminalEvent.Continued`).
+    public fn resume() {
+        held.withLock { (contents: inout TerminalInboxContents) in contents.continued = true }
+        eventCame.trySend(true)
+    }
+
+    /// Says that there will be no more: what came is still there to take, and
+    /// then each side is told so.
+    public fn end() {
+        setEnded(true)
+    }
+
+    /// Undoes `end`, as a terminal is started again.
+    public fn reopen() {
+        setEnded(false)
+    }
+
+    fn setEnded(_ ended: Bool) {
+        held.withLock { (contents: inout TerminalInboxContents) in contents.ended = ended }
+        bytesCame.trySend(true)
+        eventCame.trySend(true)
+    }
+
+    /// Every byte not taken yet, waiting until there is one; empty at the
+    /// end. A task cancelled while it waits throws Cancelled.
+    public fn bytes() async throws(IoError) -> U8[] {
+        while true {
+            let found = held.withLock { (contents: inout TerminalInboxContents) -> U8[]? in
+                if contents.bytes.isEmpty {
+                    return contents.ended ? [] : none
+                }
+
+                let taken = contents.bytes
+                contents.bytes = []
+                return taken
+            }
+
+            if let bytes = found {
+                return bytes
+            }
+
+            if await bytesCame.receive() == none {
+                throw .Cancelled
+            }
+        }
+    }
+
+    /// The next event not taken yet, waiting for it: `.Continued` before a
+    /// size. None at the end, or once the task is cancelled.
+    public fn event() async -> TerminalEvent? {
+        while true {
+            let (found, ended) = held.withLock { (contents: inout TerminalInboxContents) -> (TerminalEvent?, Bool) in
+                if contents.continued {
+                    contents.continued = false
+                    return (.Continued, false)
+                }
+
+                if let size = contents.resized {
+                    contents.resized = none
+                    return (.Resized(size), false)
+                }
+
+                return (none, contents.ended)
+            }
+
+            if found != none || ended {
+                return found
+            }
+
+            if await eventCame.receive() == none {
+                return none
+            }
+        }
+    }
+}
+
+// What the lock guards.
+struct TerminalInboxContents {
+    var bytes: U8[] = []
+    var resized: TerminalSize? = none
+    var continued: Bool = false
+    var ended: Bool = false
+}
