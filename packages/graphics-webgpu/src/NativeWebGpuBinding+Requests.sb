@@ -155,10 +155,16 @@ extension NativeWebGpuBinding {
 
     // Makes an object inside a validation and an out-of-memory error scope,
     // and throws what either caught: the object, which WebGPU hands back
-    // invalid, is released first. `what` names the call in the message.
+    // invalid, is released first. `what` names the call in the message. A
+    // lost device is in no scope, and is asked about apart.
     fn created(_ kind: WebGpuObjectKind, _ what: String, _ label: String, _ make: () -> RawPtr<Opaque>) throws(GraphicsError) -> WebGpuObject {
+        if errors.deviceLost {
+            throw NativeWebGpuBinding.lost(what, label)
+        }
+
         // Under a lock: a device's error scopes are one stack, so two
         // threads making objects at once would catch each other's errors.
+        // Every other call that raises one takes the lock too (`raising`).
         let (made, refusal) = scopes.withLock { (_: inout Int) in
             unsafe {
                 api.wgpuDevicePushErrorScope(device, .WGPUErrorFilter_Validation)
@@ -178,11 +184,49 @@ extension NativeWebGpuBinding {
             throw .Invalid("WebGPU refused \(what)\(name): \(said)")
         }
 
+        if errors.deviceLost {
+            release(kind, made)
+            throw NativeWebGpuBinding.lost(what, label)
+        }
+
         if !made.isValid {
             throw .Invalid("WebGPU made no \(what)\(label.isEmpty ? "" : " '\(label)'"), and said nothing about why.")
         }
 
         return made
+    }
+
+    static fn lost(_ what: String, _ label: String) -> GraphicsError {
+        return .Refused("WebGPU could not make \(what)\(label.isEmpty ? "" : " '\(label)'"): the device was lost.")
+    }
+
+    // Makes a call that may raise an error nobody asked about, under the
+    // lock `created` opens its scopes under: a device's scopes are not a
+    // thread's, so one open for another thread's object would catch the
+    // error, throw it there and lose it here. Every call on the device that
+    // can raise one goes through this or `created`, and neither inside the
+    // other.
+    fn raising<T>(_ call: () -> T) -> T {
+        return scopes.withLock { (_: inout Int) in call() }
+    }
+
+    // Whether the device is lost, asked rather than remembered. wgpu-native
+    // tells of a loss only to a call that can fail, and ends the process on
+    // one that cannot (a submit, a configure, an acquire, a wait), so before
+    // such a call one of the first kind is made: a command encoder, which
+    // looks at the device before all else and is let go of unused.
+    fn isLost() -> Bool {
+        if errors.deviceLost {
+            return true
+        }
+
+        raising {
+            unsafe {
+                api.wgpuCommandEncoderRelease(api.wgpuDeviceCreateCommandEncoder(device, RawPtr<WGPUCommandEncoderDescriptor>.null))
+            }
+        }
+
+        return errors.deviceLost
     }
 
     // Pops the innermost error scope: what it caught, or none.
@@ -241,7 +285,14 @@ fn reportDevice(_ status: WGPURequestDeviceStatus, _ device: WGPUDevice, _ messa
     }
 }
 
-fn reportMapped(_ status: WGPUMapAsyncStatus, _ _message: WGPUStringView, _ _user: RawPtr<Opaque>, _ result: RawPtr<Opaque>) {
+fn reportMapped(_ status: WGPUMapAsyncStatus, _ message: WGPUStringView, _ user: RawPtr<Opaque>, _ result: RawPtr<Opaque>) {
+    // The reason before the status, which is what is waited for.
+    if status != .WGPUMapAsyncStatus_Success {
+        if let errors = NativeWebGpuErrors.find(user) {
+            errors.explain(result.address, text(of: message))
+        }
+    }
+
     unsafe {
         result.cast(to: WGPUMapAsyncStatus.self).store(status)
     }
