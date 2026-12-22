@@ -1,0 +1,167 @@
+module Platform.SystemClipboard
+
+import Sable.Concurrency
+import Sable.Core
+import Sable.Interop
+import Sable.Text
+import Sable.Time
+
+// Win32's clipboard, whose text is UTF-16 (CF_UNICODETEXT). One program has
+// it open at a time, so opening it is tried again until the time is up.
+final class WindowsClipboard: ClipboardSystem {
+    let win32: Win32
+    let limit: Duration
+    let calls: BoundedCall
+
+    init(_ win32: Win32, _ limit: Duration) {
+        self.win32 = win32
+        self.limit = limit
+        calls = BoundedCall(limit: limit)
+    }
+
+    static fn make(_ limit: Duration) -> WindowsClipboard? => Win32.shared.map { WindowsClipboard($0, limit) }
+
+    fn read() -> String? {
+        let api = win32.api
+        let limit = limit
+        return (calls.make { () -> String? in
+            unsafe {
+                if api.IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || !WindowsClipboard.open(api, .null, limit) {
+                    return none
+                }
+
+                defer {
+                    _ = api.CloseClipboard()
+                }
+
+                // Its owner may be asked for the text only now, and one that
+                // hangs never gives it.
+                let owner = api.GetClipboardOwner()
+                if !owner.isNull && api.IsHungAppWindow(owner) != 0 {
+                    return none
+                }
+
+                let memory = api.GetClipboardData(CF_UNICODETEXT)
+                if memory.isNull {
+                    return none
+                }
+
+                let at = api.GlobalLock(memory)
+                if at.isNull {
+                    return none
+                }
+
+                defer {
+                    _ = api.GlobalUnlock(memory)
+                }
+
+                // To its NUL, or to the end of its memory.
+                let units = at.cast(to: U16.self)
+                let room = Int(api.GlobalSize(memory)) / 2
+                var text: U16[] = []
+                while text.count < room && units.load(at: text.count) != 0 {
+                    text.append(units.load(at: text.count))
+                }
+
+                return .fromUtf16Lossy(text)
+            }
+        }) ?? none
+    }
+
+    fn write(_ text: String) -> Bool {
+        let api = win32.api
+        let limit = limit
+        return calls.make {
+            unsafe {
+                // The clipboard is emptied for a window, which it is then
+                // that window's to fill: one that is never shown, only a
+                // place for messages (HWND_MESSAGE), and gone with this call.
+                let window = WindowsClipboard.wide("STATIC").withPointer { kind in
+                    unsafe {
+                        return api.CreateWindowExW(0, kind, .null, 0, 0, 0, 0, 0, RawPtr(address: -3), .null, .null, .null)
+                    }
+                }
+
+                if window.isNull {
+                    return false
+                }
+
+                defer {
+                    _ = api.DestroyWindow(window)
+                }
+
+                if !WindowsClipboard.open(api, window, limit) {
+                    return false
+                }
+
+                defer {
+                    _ = api.CloseClipboard()
+                }
+
+                if api.EmptyClipboard() == 0 {
+                    return false
+                }
+
+                return text.isEmpty || WindowsClipboard.put(api, WindowsClipboard.wide(text))
+            }
+        } ?? false
+    }
+
+    // The units put in memory that is the clipboard's once it takes it.
+    static fn put(_ api: Win32Functions, _ units: U16[]) -> Bool {
+        unsafe {
+            let memory = api.GlobalAlloc(GMEM_MOVEABLE, SIZE_T(units.count * 2))
+            if memory.isNull {
+                return false
+            }
+
+            let at = api.GlobalLock(memory)
+            if at.isNull {
+                _ = api.GlobalFree(memory)
+                return false
+            }
+
+            let place = at.cast(to: U16.self)
+            for (index, unit) in units.enumerated() {
+                place.store(unit, at: index)
+            }
+
+            _ = api.GlobalUnlock(memory)
+            if api.SetClipboardData(CF_UNICODETEXT, memory).isNull {
+                _ = api.GlobalFree(memory)
+                return false
+            }
+
+            return true
+        }
+    }
+
+    static fn open(_ api: Win32Functions, _ window: RawPtr<Opaque>, _ limit: Duration) -> Bool {
+        let until = Instant.now() + limit
+        while true {
+            unsafe {
+                if api.OpenClipboard(window) != 0 {
+                    return true
+                }
+            }
+
+            // So that this gives up before it is given up on.
+            if Instant.now() + Duration.milliseconds(20) >= until {
+                return false
+            }
+
+            Thread.sleep(.milliseconds(10))
+        }
+    }
+
+    // As UTF-16, with the NUL that ends it.
+    static fn wide(_ text: String) -> U16[] {
+        var units: U16[] = []
+        for unit in text.utf16 {
+            units.append(unit)
+        }
+
+        units.append(0)
+        return units
+    }
+}

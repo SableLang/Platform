@@ -47,6 +47,7 @@ what is waiting on Sable.
 | `graphics-null` | `Platform.Graphics.Null`, `.Testing` | no GPU: every command recorded, and assertions over the record | `Vixen.Graphics.Null` (2.1k), `Vixen.Testing`'s `RecordingBackend` | ported |
 | `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows through SDL 3, each system's accent, palette, accessibility settings and power, and its trash, file manager and recent items | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | ported (its live windows required in CI on Linux under Xvfb and weston, on macOS and on Windows) |
 | `platform-terminal` | `Platform.Terminal.System` | the terminal a program runs in, on termios and signals (macOS, Linux) and the console's API (Windows), and pseudoterminals | none | new (macOS run, and Linux in CI; undoing what was written after a crash waits on [Rikarin/Sable#958](https://github.com/Rikarin/Sable/issues/958), and running a program with a pseudoterminal as its controlling terminal, or in one on Windows at all, on [Rikarin/Sable#959](https://github.com/Rikarin/Sable/issues/959)) |
+| `platform-clipboard` | `Platform.SystemClipboard` | the system's clipboard, text alone, for a program with no window and without SDL: called directly on macOS and Windows, and through `wl-clipboard`, `xclip` or `xsel` on Linux and PowerShell on WSL | none: Vixen's is SDL's | new (macOS run; Windows and X11 in CI; Wayland and WSL not run) |
 | `platform-web` | `Platform.Web`, `.Testing` | the browser: a canvas as the window, the DOM's keyboard, mouse, touch and gamepads as the platform's events, the page's visibility as the lifecycle, and `requestAnimationFrame` as the frame loop; everything above its seam to JavaScript (`WebHost`) tested on a fake, the JavaScript (`www/platform-web.js`) under Node, and `BrowserWebHost`, the seam over it in a `wasm32-browser` build, in headless Chromium | `Vixen.Platform.Web` (4.8k) | ported (`examples/web-canvas` run in headless Chromium in CI; `BrowserWebHost`'s tests run from JavaScript, since Sable's runner builds no package for the browser yet, [#44](https://github.com/SableLang/Platform/issues/44)) |
 | `platform-android`, `platform-ios` | `Platform.Android`, `Platform.iOS` | phones | `Vixen.Platform.Android`, `.iOS` (3.1k) | planned |
 | `graphics-vulkan` | `Platform.Graphics.Vulkan`, `.Testing` | Vulkan, and MoltenVK on Apple; its tests required on lavapipe in CI, on Linux and Windows | `Vixen.Graphics.Vulkan` (10.3k) | ported (Linux and Windows on lavapipe and macOS on MoltenVK run) |
@@ -149,7 +150,10 @@ the default device and the microphone skip where there is none, and play
 silence where there is.
 
 `platform-terminal`'s tests run themselves again in a pseudoterminal, and skip
-with the reason where there is none.
+with the reason where there is none. `platform-clipboard`'s use a pasteboard of
+their own on macOS; the test of the real clipboard, the only one there is on
+Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
+with a clipboard set it, and puts back the text that was there.
 
 `platform-web`'s Sable tests run on a fake of the page everywhere. Its JavaScript
 half has tests of its own, run under Node (`node --test
