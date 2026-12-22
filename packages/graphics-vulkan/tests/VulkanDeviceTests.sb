@@ -490,6 +490,82 @@ fn listsRecordOnManyThreadsAtOnce() throws {
     }
 }
 
+// What one thread destroys while another waits was submitted after the wait
+// began, perhaps, and is freed by a later one: whichever way the two fall, the
+// layer sees nothing freed in use.
+@test
+fn waitingFreesNothingAnotherThreadHasJustSubmitted() throws {
+    try VulkanTestDevice.run { device in
+        let size = 1 << 20
+        let down = try device.createBuffer(BufferDescription(size: size, usage: .CopyDestination, name: "down"))
+        let done = Atomic(false)
+        Thread.scope { scope in
+            unsafe {
+                scope.spawn {
+                    for index in 0..<100 {
+                        let up = try! device.createBuffer(BufferDescription(size: size, usage: .CopySource, access: .HostUpload, name: "up"))
+                        let list = device.beginCommandList(.Graphics, name: "copy \(index)")
+                        list.copyBuffer(up, sourceOffset: 0, to: down, destinationOffset: 0, size: size)
+                        list.finish()
+                        device.graphicsQueue.submit([list])
+                        device.destroy(up)
+                    }
+
+                    done.store(true)
+                }
+
+                scope.spawn {
+                    while !done.load() {
+                        device.waitIdle()
+                    }
+                }
+            }
+        }
+
+        device.waitIdle()
+        expect(device.liveResourceCount == 1)
+        device.destroy(down)
+    }
+}
+
+// A thread that has ended leaves its pool to the next, and a burst of them
+// leaves no more pools behind than the frames after it need.
+@test
+fn commandPoolsOfEndedThreadsAreUsedAgain() throws {
+    try VulkanTestDevice.run { device in
+        fn frame(threads: Int) {
+            device.beginFrame()
+            Thread.scope { scope in
+                for index in 0..<threads {
+                    unsafe {
+                        scope.spawn {
+                            let list = device.beginCommandList(.Graphics, name: "thread \(index)")
+                            list.finish()
+                            device.graphicsQueue.submit([list])
+                        }
+                    }
+                }
+            }
+
+            device.endFrame()
+        }
+
+        for _ in 0..<50 {
+            frame(threads: 1)
+        }
+
+        expect(device.commandPoolCount <= device.framesInFlight + 1, "\(device.commandPoolCount) pools after a thread each of 50 frames")
+        frame(threads: 8)
+        expect(device.commandPoolCount >= 8)
+        for _ in 0..<20 {
+            frame(threads: 1)
+        }
+
+        expect(device.commandPoolCount <= device.framesInFlight + 1, "\(device.commandPoolCount) pools long after eight threads at once")
+        device.waitIdle()
+    }
+}
+
 @test(arguments: [false, true])
 fn aClearedRenderPassIsTheClearColour(_ renderPassObjects: Bool) throws {
     try VulkanTestDevice.run(options(renderPassObjects: renderPassObjects)) { device in
@@ -722,6 +798,235 @@ fn aTextureLargerThanTheDeviceIsRefused() throws {
     }
 }
 
+@test
+fn aTexturePastTheDevicesLayersDepthOrSamplesIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        expect(refusal {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, arrayLayers: 1 << 20, name: "tall stack"))
+        }.contains("'tall stack' has 1048576 array layers"))
+        expect(refusal {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, depth: 1 << 20, dimension: .Texture3D, name: "deep"))
+        }.contains("'deep' is 4×4×1048576"))
+        for samples in [64, 128] {
+            expect(refusal {
+                _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .ColourTarget, sampleCount: samples, name: "smooth"))
+            }.contains("'smooth' asked for \(samples) samples"))
+        }
+
+        expect(device.liveResourceCount == 0)
+    }
+}
+
+@test
+fn aViewInAnUnrelatedFormatIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, name: "albedo"))
+        for format in [PixelFormat.Bgra8UNorm, .R32UInt, .Bgra8UNormSrgb, .Depth32Float] {
+            expect(refusal {
+                _ = try device.createTextureView(texture, format: format, baseMipLevel: 0, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0)
+            }.contains("'albedo' asked for \(format) of a texture of Rgba8UNorm"))
+        }
+
+        device.destroy(texture)
+    }
+}
+
+// Written by a compute shader in linear bytes and drawn or sampled as sRGB.
+@test
+fn aStorageTextureIsViewedAsSrgbForItsOtherUses() throws {
+    try VulkanTestDevice.run { device in
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.Sampled, .Storage], name: "painted"))
+        let view = try device.createTextureView(texture, format: .Rgba8UNormSrgb, baseMipLevel: 0, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0)
+        device.destroy(view)
+        device.destroy(texture)
+    }
+}
+
+@test
+fn aTableOfStorageTexturesIsMadeWhereTheDeviceHasThem() throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.hasBindless, "'\(device.adapter.name)' has no bindless tables")
+        var made: DescriptorSetLayoutHandle? = none
+        let refused = refusal {
+            made = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .Bindless, bindings: [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Compute, count: 0)], name: "paintings", bindlessCapacity: 16))
+        }
+
+        if let layout = made {
+            let pipelineLayout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout], name: "paintings"))
+            let table = try device.createDescriptorSet(layout, name: "paintings")
+            let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Storage, name: "painting"))
+            let view = try device.createTextureView(texture)
+            try device.updateDescriptorSet(table, [.storageImage(0, view, arrayIndex: 15)])
+            device.destroy(view)
+            device.destroy(texture)
+            device.destroy(table)
+            device.destroy(pipelineLayout)
+            device.destroy(layout)
+        } else {
+            expect(refused.contains("table of storage textures, which"), refused)
+        }
+    }
+}
+
+// Whether a call threw GraphicsError.Invalid; anything else it did fails the
+// test with its name, and a trap ends it.
+fn expectInvalid(_ call: String, _ body: () throws -> Void) {
+    do {
+        try body()
+        expect(false, "\(call) was taken")
+    } catch let error as GraphicsError {
+        if case .Invalid(_) = error {
+            return
+        }
+
+        expect(false, "\(call) threw \(error)")
+    } catch {
+        expect(false, "\(call) threw \(error)")
+    }
+}
+
+// Numbers that overflow a sum, that no smaller type holds, and that are
+// negative: each is what the call throws for, and never a trap.
+@test(arguments: [Int.max, Int.max - 1, -1, Int.min])
+fn aNumberOutOfRangeIsRefusedAndNeverTraps(_ number: Int) throws {
+    try VulkanTestDevice.run { device in
+        let up = try device.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "up"))
+        let down = try device.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "down"))
+        expectInvalid("write") {
+            try device.write(up, offset: number, [1, 2, 3, 4])
+        }
+        expectInvalid("read") {
+            var back: U8[] = [0, 0, 0, 0]
+            try device.read(down, offset: number, into: &back)
+        }
+
+        expectInvalid("createBuffer") {
+            _ = try device.createBuffer(BufferDescription(size: number, usage: .Storage, name: "large"))
+        }
+
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, arrayLayers: 2, name: "layers"))
+        for (level, levels, layer, layers) in [(number, 1, 0, 1), (0, number, 0, 1), (0, 1, number, 1), (0, 1, 0, number), (1, number, 1, number), (number, 0, number, 0)] {
+            expectInvalid("createTextureView \(level) \(levels) \(layer) \(layers)") {
+                _ = try device.createTextureView(texture, format: .Undefined, baseMipLevel: level, mipLevelCount: levels, baseArrayLayer: layer, arrayLayerCount: layers)
+            }
+        }
+
+        expectInvalid("createTexture width") {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: number, height: 4, usage: .Sampled, name: "wide"))
+        }
+        expectInvalid("createTexture height") {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: number, usage: .Sampled, name: "tall"))
+        }
+        expectInvalid("createTexture depth") {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, depth: number, dimension: .Texture3D, name: "deep"))
+        }
+        expectInvalid("createTexture layers") {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, arrayLayers: number, name: "many"))
+        }
+        expectInvalid("createTexture levels") {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, mipLevels: number, name: "chain"))
+        }
+        expectInvalid("createTexture samples") {
+            _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, sampleCount: number, name: "samples"))
+        }
+
+        expectInvalid("createDescriptorSetLayout") {
+            _ = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex, count: number)], name: "array"))
+        }
+        if device.features.hasBindless {
+            expectInvalid("createDescriptorSetLayout capacity") {
+                _ = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .Bindless, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 0)], name: "table", bindlessCapacity: number))
+            }
+        }
+
+        expectInvalid("createPipelineLayout offset") {
+            _ = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: number, size: 16)], name: "push"))
+        }
+        expectInvalid("createPipelineLayout size") {
+            _ = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 16, size: number)], name: "push"))
+        }
+
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)], name: "one"))
+        let descriptors = try device.createDescriptorSet(setLayout, name: "one")
+        for (offset, size) in [(number, 0), (0, number), (number, number), (32, number)] {
+            expectInvalid("updateDescriptorSet \(offset) \(size)") {
+                try device.updateDescriptorSet(descriptors, [.uniform(0, up, offset: offset, size: size)])
+            }
+        }
+
+        expectInvalid("updateDescriptorSet at the end") {
+            try device.updateDescriptorSet(descriptors, [.uniform(0, up, offset: 64)])
+        }
+        expectInvalid("updateDescriptorSet element") {
+            var write = DescriptorWrite.uniform(0, up)
+            write.arrayIndex = number
+            try device.updateDescriptorSet(descriptors, [write])
+        }
+
+        if device.features.hasTimestampQueries {
+            expectInvalid("createQueryPool") {
+                _ = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: number, name: "times"))
+            }
+
+            let pool = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 4, name: "times"))
+            expectInvalid("resolveQueries") {
+                var times: U64[] = [0, 0]
+                _ = try device.resolveQueries(pool, first: number, into: &times)
+            }
+
+            device.destroy(pool)
+        }
+
+        let vertex = try device.createShader(.Vertex, TestShaders.meshVertex, name: "mesh vertex")
+        let fragment = try device.createShader(.Fragment, TestShaders.meshFragment, name: "mesh fragment")
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 8)], name: "mesh"))
+        for (stride, offset, samples) in [(number, 0, 1), (32, number, 1), (Int.max, number, 1), (32, 8, number)] {
+            expectInvalid("createGraphicsPipeline \(stride) \(offset) \(samples)") {
+                _ = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+                    vertexBuffers: [VertexBufferLayout(stride: stride, attributes: [VertexElement(location: 0, format: .Float32X2, offset: offset)])], depthStencil: .disabled, sampleCount: samples, name: "mesh"))
+            }
+        }
+
+        device.destroy(layout)
+        device.destroy(fragment)
+        device.destroy(vertex)
+        device.destroy(descriptors)
+        device.destroy(setLayout)
+        device.destroy(texture)
+        device.destroy(down)
+        device.destroy(up)
+        expect(device.liveResourceCount == 0, "a refused call left something behind")
+    }
+}
+
+// Clamped to what the device has, as any number past it is.
+@test(arguments: [F32.infinity, F32.nan, -F32.infinity, -1])
+fn anAnisotropyOfAnyNumberMakesASampler(_ anisotropy: F32) throws {
+    try VulkanTestDevice.run { device in
+        let sampler = try device.createSampler(SamplerDescription(anisotropy: anisotropy, name: "any"))
+        device.destroy(sampler)
+    }
+}
+
+// The layer refuses the view where the feature was not turned on.
+@test
+fn anArrayOfCubesIsMadeWhereTheDeviceHasThem() throws {
+    try VulkanTestDevice.run { device in
+        var made: TextureHandle? = none
+        let refused = refusal {
+            made = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], arrayLayers: 12, dimension: .TextureCube, name: "probes"))
+        }
+
+        if let cubes = made {
+            let view = try device.createTextureView(cubes)
+            device.destroy(view)
+            device.destroy(cubes)
+        } else {
+            expect(refused.contains("no cube arrays"), refused)
+        }
+    }
+}
+
 // A compute pipeline, made through the device's pipeline cache.
 fn compile(_ device: VulkanDevice) throws {
     let shader = try device.createShader(.Compute, TestShaders.compute, name: "multiply")
@@ -787,8 +1092,8 @@ fn aCacheWrittenByOneDeviceSeedsTheNext() throws {
 
     expect(written.messages(at: Level.Warning).isEmpty, "\(written.messages(at: .Warning))")
     expect(File.exists(cold.pipelineCachePath!), "no pipeline cache was written to \(cold.pipelineCachePath!) on '\(adapter)', but one was with a pipeline")
-    let nothing = try File.readBytes(cold.pipelineCachePath!).count
-    let learned = try File.readBytes(warm.pipelineCachePath!).count
+    let nothing = try File.readBytes(cold.pipelineCachePath!).count - VulkanPipelineCacheFile.headerSize
+    let learned = try File.readBytes(warm.pipelineCachePath!).count - VulkanPipelineCacheFile.headerSize
     let growth = PipelineCacheGrowth.decide(nothing: nothing, learned: learned)
     let verdict = growth.describe(adapter: adapter, nothing: nothing, learned: learned)
     expect(growth == .Grew || growth == .StoresNothing, verdict)
@@ -815,7 +1120,7 @@ fn aForeignCacheIsLetGoRatherThanHandedToTheDriver() throws {
     foreign.writeU32(1, at: 4, endian: .Little)
     foreign.writeU32(0x10DE, at: 8, endian: .Little)
     foreign.writeU32(0x2204, at: 12, endian: .Little)
-    try File.writeBytes(path, foreign)
+    try File.writeBytes(path, VulkanPipelineCacheFile.wrap(foreign))
     let log = recording()
     var options = VulkanDeviceOptions()
     options.pipelineCachePath = path
@@ -825,6 +1130,72 @@ fn aForeignCacheIsLetGoRatherThanHandedToTheDriver() throws {
     }
 
     expect(logged(log, Level.Debug, ["'\(path)' was discarded", "vendor 4318 device 8708"]), "\(log.messages(at: .Debug))")
+}
+
+// A cache this device would take, as far as its header says: the header the
+// driver's own blob has, and bytes of no meaning after it.
+fn plausible(_ device: VulkanDevice) -> U8[] {
+    let properties = device.vulkanAdapter.properties
+    var blob = U8[](repeating: 0, count: 4096)
+    blob.writeU32(32, at: 0, endian: .Little)
+    blob.writeU32(1, at: 4, endian: .Little)
+    blob.writeU32(properties.vendorID, at: 8, endian: .Little)
+    blob.writeU32(properties.deviceID, at: 12, endian: .Little)
+    for i in 0..<VulkanPipelineCacheBlob.uuidSize {
+        blob[16 + i] = properties.pipelineCacheUUID[i]
+    }
+
+    return blob
+}
+
+// Cut short, or with a byte changed, a saved cache never reaches the driver:
+// some refuse it, and MoltenVK has crashed on it.
+@test(arguments: [false, true])
+fn aDamagedCacheIsLetGoAndReplaced(_ cut: Bool) throws {
+    let directory = try Temp.directory()
+    let path = directory.path.appending("pipelines.vkcache")
+    var file = VulkanPipelineCacheFile.wrap(try VulkanTestDevice.run { device in plausible(device) })
+    if cut {
+        var kept: U8[] = []
+        kept.append(contentsOf: file[0..<(file.count / 2)])
+        file = kept
+    } else {
+        file[file.count - 100] = 0x5A
+    }
+
+    try File.writeBytes(path, file)
+    let log = recording()
+    var options = VulkanDeviceOptions()
+    options.pipelineCachePath = path
+    options.logger = log
+    try VulkanTestDevice.run(options) { device in
+        expect(device.pipelineCacheSeedBytes == 0)
+        try compile(device)
+    }
+
+    expect(logged(log, Level.Debug, ["'\(path)' was discarded", cut ? "of a cache of 4096" : "changed since"]), "\(log.messages(at: .Debug))")
+    // Written again as the device went, unless its driver gives back no
+    // cache worth keeping, which is logged.
+    let replaced = try File.readBytes(path)
+    expect(VulkanPipelineCacheFile.damage(replaced) == none || logged(log, Level.Warning, ["could not be written"]))
+}
+
+@test
+fn aSeedTheDriverRefusesIsLetGo() throws {
+    let directory = try Temp.directory()
+    let path = directory.path.appending("pipelines.vkcache")
+    try File.writeBytes(path, VulkanPipelineCacheFile.wrap(try VulkanTestDevice.run { device in plausible(device) }))
+    let log = recording()
+    var options = VulkanDeviceOptions()
+    options.pipelineCachePath = path
+    options.logger = log
+    options.refusedCall = "vkCreatePipelineCache with a seed"
+    try VulkanTestDevice.run(options) { device in
+        expect(device.pipelineCacheSeedBytes == 0)
+        try compile(device)
+    }
+
+    expect(logged(log, Level.Debug, ["'\(path)' was discarded", "the driver refused it with VK_ERROR_INITIALIZATION_FAILED"]), "\(log.messages(at: .Debug))")
 }
 
 // A cache where a directory is can be neither read nor written over: the

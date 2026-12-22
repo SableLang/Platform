@@ -40,6 +40,9 @@ public final class VulkanCommandList: CommandList {
     let slot: Int
     var inRenderPass: Bool = false
     var usingRenderPassObject: Bool = false
+
+    // The size of the open pass's attachments, which a scissor stays inside.
+    var passExtent: VkExtent2D = VkExtent2D()
     var bound: VulkanPipeline? = none
     var disposed: Bool = false
 
@@ -109,6 +112,7 @@ public final class VulkanCommandList: CommandList {
         }
 
         inRenderPass = true
+        passExtent = extent
         setViewport(Viewport(width: F32(extent.width), height: F32(extent.height)))
         setScissor(ScissorRect(x: 0, y: 0, width: Int(extent.width), height: Int(extent.height)))
     }
@@ -119,12 +123,12 @@ public final class VulkanCommandList: CommandList {
             fatalError("'\(name)' ended a render pass it never began.")
         }
 
-        unsafe {
-            if usingRenderPassObject {
+        if usingRenderPassObject {
+            unsafe {
                 api.vkCmdEndRenderPass(buffer)
-            } else {
-                api.vkCmdEndRendering(buffer)
             }
+        } else {
+            device.endRendering(buffer)
         }
 
         inRenderPass = false
@@ -140,10 +144,20 @@ public final class VulkanCommandList: CommandList {
         }
     }
 
+    /// Limits drawing to a rectangle, held to the open pass's attachments: a
+    /// part outside them is cut off, and one wholly outside draws nothing.
+    /// A pass begins with all of its attachments, so outside one this is not
+    /// recorded.
     public fn setScissor(_ scissor: ScissorRect) {
         refuseRecorded()
+        if !inRenderPass {
+            return
+        }
+
         let arena = CArena()
-        let rect = VkRect2D(offset: VkOffset2D(x: CInt(scissor.x), y: CInt(scissor.y)), extent: VkExtent2D(width: U32(scissor.width.max(other: 0)), height: U32(scissor.height.max(other: 0))))
+        let (x, width) = VulkanCommandList.span(scissor.x, scissor.width, within: Int(passExtent.width))
+        let (y, height) = VulkanCommandList.span(scissor.y, scissor.height, within: Int(passExtent.height))
+        let rect = VkRect2D(offset: VkOffset2D(x: CInt(x), y: CInt(y)), extent: VkExtent2D(width: U32(width), height: U32(height)))
         unsafe {
             api.vkCmdSetScissor(buffer, 0, 1, arena.put(rect))
         }
@@ -253,8 +267,13 @@ public final class VulkanCommandList: CommandList {
 
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
         let counted = trapping { () throws(GraphicsError) in try device.resolve(count) }
+        // Core from 1.2; below it, only the extension's name is there.
         unsafe {
-            api.vkCmdDrawIndexedIndirectCount(buffer, resolved.handle, U64(offset), counted.handle, U64(countOffset), U32(maxDrawCount), U32(stride))
+            if api.PFN_vkCmdDrawIndexedIndirectCount != none {
+                api.vkCmdDrawIndexedIndirectCount(buffer, resolved.handle, U64(offset), counted.handle, U64(countOffset), U32(maxDrawCount), U32(stride))
+            } else {
+                api.vkCmdDrawIndexedIndirectCountKHR(buffer, resolved.handle, U64(offset), counted.handle, U64(countOffset), U32(maxDrawCount), U32(stride))
+            }
         }
     }
 
@@ -354,7 +373,7 @@ public final class VulkanCommandList: CommandList {
             let range = VkImageSubresourceRange(aspectMask: VulkanFormats.aspect(of: texture.description.format), baseMipLevel: U32(barrier.baseMipLevel), levelCount: barrier.mipLevelCount > 0 ? U32(barrier.mipLevelCount) : .max,
                 baseArrayLayer: U32(barrier.baseArrayLayer), layerCount: barrier.arrayLayerCount > 0 ? U32(barrier.arrayLayerCount) : .max)
             imageBarriers.append(VkImageMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
-                oldLayout: VulkanBarriers.layout(of: barrier.before), newLayout: VulkanBarriers.layout(of: barrier.after), srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination,
+                oldLayout: VulkanBarriers.layout(of: barrier.before, for: texture.description), newLayout: VulkanBarriers.layout(of: barrier.after, for: texture.description), srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination,
                 image: texture.handle, subresourceRange: range))
         }
 
@@ -381,7 +400,7 @@ public final class VulkanCommandList: CommandList {
         let texture = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
         let arena = CArena()
         unsafe {
-            api.vkCmdCopyBufferToImage(buffer, from.handle, texture.handle, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, arena.put(VulkanCommandList.copyRegion(texture, destination, sourceOffset, size)))
+            api.vkCmdCopyBufferToImage(buffer, from.handle, texture.handle, VulkanBarriers.layout(of: .CopyDestination, for: texture.description), 1, arena.put(VulkanCommandList.copyRegion(texture, destination, sourceOffset, size)))
         }
     }
 
@@ -391,7 +410,7 @@ public final class VulkanCommandList: CommandList {
         let to = trapping { () throws(GraphicsError) in try device.resolve(destination) }
         let arena = CArena()
         unsafe {
-            api.vkCmdCopyImageToBuffer(buffer, texture.handle, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.handle, 1, arena.put(VulkanCommandList.copyRegion(texture, source, destinationOffset, size)))
+            api.vkCmdCopyImageToBuffer(buffer, texture.handle, VulkanBarriers.layout(of: .CopySource, for: texture.description), to.handle, 1, arena.put(VulkanCommandList.copyRegion(texture, source, destinationOffset, size)))
         }
     }
 
@@ -399,12 +418,13 @@ public final class VulkanCommandList: CommandList {
         refuseRecorded()
         let from = trapping { () throws(GraphicsError) in try device.resolve(source.texture) }
         let to = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
-        let copy = VkImageCopy(srcSubresource: VulkanCommandList.imageLayers(from, source), srcOffset: VkOffset3D(x: source.origin.x, y: source.origin.y, z: source.origin.z),
-            dstSubresource: VulkanCommandList.imageLayers(to, destination), dstOffset: VkOffset3D(x: destination.origin.x, y: destination.origin.y, z: destination.origin.z),
-            extent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: U32(size.z)))
+        let depth = from.description.dimension == .Texture3D || to.description.dimension == .Texture3D ? U32(size.z) : 1
+        let copy = VkImageCopy(srcSubresource: VulkanCommandList.imageLayers(from, source, size), srcOffset: VkOffset3D(x: source.origin.x, y: source.origin.y, z: source.origin.z),
+            dstSubresource: VulkanCommandList.imageLayers(to, destination, size), dstOffset: VkOffset3D(x: destination.origin.x, y: destination.origin.y, z: destination.origin.z),
+            extent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: depth))
         let arena = CArena()
         unsafe {
-            api.vkCmdCopyImage(buffer, from.handle, .VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.handle, .VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, arena.put(copy))
+            api.vkCmdCopyImage(buffer, from.handle, VulkanBarriers.layout(of: .CopySource, for: from.description), to.handle, VulkanBarriers.layout(of: .CopyDestination, for: to.description), 1, arena.put(copy))
         }
     }
 
@@ -482,10 +502,11 @@ public final class VulkanCommandList: CommandList {
         for attachment in description.colourAttachments {
             let view = trapping { () throws(GraphicsError) in try device.resolve(attachment.view) }
             var info = VkRenderingAttachmentInfo(imageView: view.handle, imageLayout: .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, loadOp: VulkanEnums.toVulkan(attachment.load), storeOp: VulkanEnums.toVulkan(attachment.store),
-                clearValue: VulkanCommandList.clear(attachment.clearColour))
+                clearValue: VulkanCommandList.clear(attachment.clearColour, view.format))
             if attachment.store.resolves && attachment.resolveView.isValid {
                 let resolveView = trapping { () throws(GraphicsError) in try device.resolve(attachment.resolveView) }
-                info.resolveMode = [.VK_RESOLVE_MODE_AVERAGE_BIT]
+                // Integers have no average: theirs is the first sample.
+                info.resolveMode = view.format.sampleType == .UInt || view.format.sampleType == .SInt ? [.VK_RESOLVE_MODE_SAMPLE_ZERO_BIT] : [.VK_RESOLVE_MODE_AVERAGE_BIT]
                 info.resolveImageView = resolveView.handle
                 info.resolveImageLayout = .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
             }
@@ -497,7 +518,8 @@ public final class VulkanCommandList: CommandList {
         var stencil = RawPtr<VkRenderingAttachmentInfo>.null
         if let target = description.depthStencil {
             let view = trapping { () throws(GraphicsError) in try device.resolve(target.view) }
-            let layout: VkImageLayout = target.isReadOnly ? .VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : .VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            let texture = trapping { () throws(GraphicsError) in try device.resolve(view.texture) }
+            let layout = target.isReadOnly ? VulkanBarriers.layout(of: .DepthStencilRead, for: texture.description) : .VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             let clear = VkClearValue(depthStencil: VkClearDepthStencilValue(depth: target.clearDepth, stencil: U32(target.clearStencil)))
             var info = VkRenderingAttachmentInfo(imageView: view.handle, imageLayout: layout, loadOp: VulkanEnums.toVulkan(target.depthLoad), storeOp: VulkanEnums.toVulkan(target.depthStore, isReadOnly: target.isReadOnly), clearValue: clear)
             if view.format.hasStencil {
@@ -515,9 +537,7 @@ public final class VulkanCommandList: CommandList {
         }
 
         let info = VkRenderingInfo(renderArea: VulkanCommandList.area(description, extent), layerCount: 1, colorAttachmentCount: U32(attachments.count), pColorAttachments: arena.array(attachments), pDepthAttachment: depth, pStencilAttachment: stencil)
-        unsafe {
-            api.vkCmdBeginRendering(buffer, arena.put(info))
-        }
+        device.beginRendering(buffer, arena.put(info))
     }
 
     fn beginWithPassObject(_ description: RenderPassDescription, _ extent: VkExtent2D) {
@@ -539,7 +559,7 @@ public final class VulkanCommandList: CommandList {
             let texture = trapping { () throws(GraphicsError) in try device.resolve(view.texture) }
             keys.append(AttachmentKey(format: VulkanFormats.toVulkan(view.format), samples: VulkanFormats.sampleCount(texture.description.sampleCount), load: VulkanEnums.toVulkan(attachment.load), store: VulkanEnums.toVulkan(attachment.store)))
             views.append(view.handle)
-            clears.append(VulkanCommandList.clear(attachment.clearColour))
+            clears.append(VulkanCommandList.clear(attachment.clearColour, view.format))
         }
 
         var depthKey: AttachmentKey? = none
@@ -547,7 +567,8 @@ public final class VulkanCommandList: CommandList {
             let view = trapping { () throws(GraphicsError) in try device.resolve(target.view) }
             let texture = trapping { () throws(GraphicsError) in try device.resolve(view.texture) }
             depthKey = AttachmentKey(format: VulkanFormats.toVulkan(view.format), samples: VulkanFormats.sampleCount(texture.description.sampleCount), load: VulkanEnums.toVulkan(target.depthLoad), store: VulkanEnums.toVulkan(target.depthStore, isReadOnly: target.isReadOnly),
-                stencilLoad: VulkanEnums.toVulkan(target.stencilLoad), stencilStore: VulkanEnums.toVulkan(target.stencilStore, isReadOnly: target.isReadOnly), readOnly: target.isReadOnly)
+                stencilLoad: VulkanEnums.toVulkan(target.stencilLoad), stencilStore: VulkanEnums.toVulkan(target.stencilStore, isReadOnly: target.isReadOnly), readOnly: target.isReadOnly,
+                readOnlyLayout: VulkanBarriers.layout(of: .DepthStencilRead, for: texture.description))
             views.append(view.handle)
             clears.append(VkClearValue(depthStencil: VkClearDepthStencilValue(depth: target.clearDepth, stencil: U32(target.clearStencil))))
         }
@@ -560,8 +581,15 @@ public final class VulkanCommandList: CommandList {
         }
     }
 
-    static fn clear(_ colour: Vector4) -> VkClearValue {
-        return VkClearValue(color: VkClearColorValue(float32: [colour.x, colour.y, colour.z, colour.w]))
+    // The clear value of a target of the format, which reads the member of
+    // its own kind of number: an integer one is cleared to the integers the
+    // floats are, held to what 32 bits hold.
+    static fn clear(_ colour: Vector4, _ format: PixelFormat) -> VkClearValue {
+        return match format.sampleType {
+            case .UInt => VkClearValue(color: VkClearColorValue(uint32: [.clamping(colour.x), .clamping(colour.y), .clamping(colour.z), .clamping(colour.w)]))
+            case .SInt => VkClearValue(color: VkClearColorValue(int32: [.clamping(colour.x), .clamping(colour.y), .clamping(colour.z), .clamping(colour.w)]))
+            case _     => VkClearValue(color: VkClearColorValue(float32: [colour.x, colour.y, colour.z, colour.w]))
+        }
     }
 
     static fn unresolvable(_ what: String) -> String {
@@ -582,6 +610,19 @@ public final class VulkanCommandList: CommandList {
         return VkRect2D(offset: VkOffset2D(x: CInt(x), y: CInt(y)), extent: VkExtent2D(width: U32(width), height: U32(height)))
     }
 
+    // The part of a run of pixels inside 0..<limit, of any numbers: nothing,
+    // at an edge, where none of it is.
+    static fn span(_ start: Int, _ length: Int, within limit: Int) -> (start: Int, length: Int) {
+        let first = start.clamped(to: 0...limit)
+        if length <= 0 || start >= limit {
+            return (start: first, length: 0)
+        }
+
+        // A negative number and a positive one, so this cannot overflow.
+        let left = start < 0 ? (start + length).max(other: 0) : length
+        return (start: first, length: left.min(other: limit - first))
+    }
+
     // The size of the first attachment, at its view's level.
     fn extent(_ description: RenderPassDescription) -> VkExtent2D {
         let handle = description.colourAttachments.isEmpty ? description.depthStencil!.view : description.colourAttachments[0].view
@@ -595,20 +636,27 @@ public final class VulkanCommandList: CommandList {
     // in texels, as a row length and an image height.
     static fn copyRegion(_ texture: VulkanTexture, _ place: TextureRegion, _ offset: Int, _ size: Int3) -> VkBufferImageCopy {
         let layout = texture.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
-        return VkBufferImageCopy(bufferOffset: U64(offset), bufferRowLength: U32(layout.rowLength), bufferImageHeight: U32(layout.imageHeight), imageSubresource: layers(texture, place), imageOffset: VkOffset3D(x: place.origin.x, y: place.origin.y, z: place.origin.z),
-            imageExtent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: U32(size.z)))
+        return VkBufferImageCopy(bufferOffset: U64(offset), bufferRowLength: U32(layout.rowLength), bufferImageHeight: U32(layout.imageHeight), imageSubresource: layers(texture, place, size), imageOffset: VkOffset3D(x: place.origin.x, y: place.origin.y, z: place.origin.z),
+            imageExtent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: texture.description.dimension == .Texture3D ? U32(size.z) : 1))
     }
 
-    // The layer of a buffer-image copy: one aspect, which for a depth and
+    // How many layers a copy covers, from its region's: a copy's `size.z`
+    // is the depth of a volume, which has one layer, and the layers of
+    // anything else, a cube's faces among them.
+    static fn layerCount(_ texture: VulkanTexture, _ size: Int3) -> U32 {
+        return texture.description.dimension == .Texture3D ? 1 : U32(size.z)
+    }
+
+    // The layers of a buffer-image copy: one aspect, which for a depth and
     // stencil format is depth (Vulkan copies one aspect at a time between a
     // buffer and an image).
-    static fn layers(_ texture: VulkanTexture, _ place: TextureRegion) -> VkImageSubresourceLayers {
-        return VkImageSubresourceLayers(aspectMask: VulkanFormats.singleAspect(of: texture.description.format), mipLevel: U32(place.mipLevel), baseArrayLayer: U32(place.arrayLayer), layerCount: 1)
+    static fn layers(_ texture: VulkanTexture, _ place: TextureRegion, _ size: Int3) -> VkImageSubresourceLayers {
+        return VkImageSubresourceLayers(aspectMask: VulkanFormats.singleAspect(of: texture.description.format), mipLevel: U32(place.mipLevel), baseArrayLayer: U32(place.arrayLayer), layerCount: layerCount(texture, size))
     }
 
-    // The layer of an image-to-image copy: every aspect of the format.
-    static fn imageLayers(_ texture: VulkanTexture, _ place: TextureRegion) -> VkImageSubresourceLayers {
-        return VkImageSubresourceLayers(aspectMask: VulkanFormats.aspect(of: texture.description.format), mipLevel: U32(place.mipLevel), baseArrayLayer: U32(place.arrayLayer), layerCount: 1)
+    // The layers of an image-to-image copy: every aspect of the format.
+    static fn imageLayers(_ texture: VulkanTexture, _ place: TextureRegion, _ size: Int3) -> VkImageSubresourceLayers {
+        return VkImageSubresourceLayers(aspectMask: VulkanFormats.aspect(of: texture.description.format), mipLevel: U32(place.mipLevel), baseArrayLayer: U32(place.arrayLayer), layerCount: layerCount(texture, size))
     }
 
     // Which half of an ownership transfer this list records: the release on
@@ -632,8 +680,8 @@ public final class VulkanCommandList: CommandList {
 
     fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int) -> VulkanQueryPool {
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(pool) }
-        if first < 0 || count < 0 || first + count > resolved.count {
-            fatalError("Queries \(first)..<\(first + count) are outside a pool of \(resolved.count). Vulkan's behaviour there is undefined rather than an error.")
+        if first < 0 || count < 0 || count > resolved.count - first {
+            fatalError("\(count) queries from \(first) are outside a pool of \(resolved.count). Vulkan's behaviour there is undefined rather than an error.")
         }
 
         return resolved
