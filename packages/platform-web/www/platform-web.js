@@ -595,12 +595,13 @@ export function requestFullscreen(handle) {
     }
 
     const request = element.requestFullscreen || element.webkitRequestFullscreen;
-    request?.call(element).catch(() => { });
+    // The prefixed one returns no promise.
+    request?.call(element)?.catch(() => { });
 }
 
 export function exitFullscreen() {
     const exit = document.exitFullscreen || document.webkitExitFullscreen;
-    exit?.call(document).catch(() => { });
+    exit?.call(document)?.catch(() => { });
 }
 
 export function isFullscreen(handle) {
@@ -1507,9 +1508,11 @@ export function hasOnScreenKeyboard() {
  * Where the on-screen keyboard is, as four numbers written into the caller's buffer: x, y, width,
  * height in CSS pixels relative to the viewport, all zero when nothing is covered.
  *
- * VirtualKeyboard is Chromium-only and needs overlaysContent set; visualViewport is the portable
- * approximation and is what everything else gets. Both are real measurements — no guess is made
- * from window heights, which is the trick that misreports split-screen and hardware keyboards.
+ * VirtualKeyboard is Chromium-only and measures nothing until a page sets overlaysContent, which
+ * also has the keyboard no longer shorten the visual viewport: so it is asked where the page set it,
+ * which is the page's choice, and visualViewport everywhere else. Both are real measurements — no
+ * guess is made from window heights, which is the trick that misreports split-screen and hardware
+ * keyboards.
  */
 export function onScreenKeyboardArea(view) {
     if (view.length < 4) {
@@ -1521,7 +1524,7 @@ export function onScreenKeyboardArea(view) {
 
     const keyboard = navigator.virtualKeyboard;
 
-    if (keyboard?.boundingRect) {
+    if (keyboard?.overlaysContent && keyboard.boundingRect) {
         const rect = keyboard.boundingRect;
         write(rect.x, rect.y, rect.width, rect.height);
         return rect.width > 0 && rect.height > 0;
@@ -1679,9 +1682,22 @@ export function batteryDischargingTime() {
 }
 
 export function openUrl(url) {
-    // noopener, always: without it the opened page gets a handle to this one through
-    // window.opener and can navigate it somewhere else.
-    return !!globalThis.open(url, "_blank", "noopener,noreferrer");
+    // Not with "noopener": window.open then returns null for a tab it opened as for one the pop-up
+    // blocker refused, by the HTML Standard. The opened page still gets no handle to this one, with
+    // which it could navigate it somewhere else: its opener is taken away before this script ends,
+    // and so before the page is loaded. A javascript: URL is no page and would run as this one.
+    if (!URL.canParse(url, document.baseURI) || new URL(url, document.baseURI).protocol === "javascript:") {
+        return false;
+    }
+
+    const opened = globalThis.open(url, "_blank");
+
+    if (!opened) {
+        return false;
+    }
+
+    opened.opener = null;
+    return true;
 }
 
 // ── Dropped files ────────────────────────────────────────────────────────────────────────────

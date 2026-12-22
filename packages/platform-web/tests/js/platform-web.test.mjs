@@ -698,6 +698,69 @@ const area = new Float64Array(4);
 check(!platform.onScreenKeyboardArea(area), "no on-screen keyboard is measured here");
 equal(area[2], 0, "…and the area written is empty");
 
+// Chromium's VirtualKeyboard measures nothing until the page sets overlaysContent.
+platform.activateTextInput(handle);
+globalThis.visualViewport = { height: 300, offsetTop: 0 };
+const virtualKeyboard = { overlaysContent: false, boundingRect: { x: 0, y: 0, width: 0, height: 0 } };
+navigator.virtualKeyboard = virtualKeyboard;
+check(platform.onScreenKeyboardArea(area), "a keyboard is seen by the visual viewport it shortens");
+equal(area.join(), "0,300,800,300", "…and covers the rest of the window");
+virtualKeyboard.overlaysContent = true;
+virtualKeyboard.boundingRect = { x: 0, y: 350, width: 800, height: 250 };
+check(platform.onScreenKeyboardArea(area), "…and by the browser's own measure, where the page asked for it");
+equal(area.join(), "0,350,800,250", "…which is what is written");
+delete navigator.virtualKeyboard;
+delete globalThis.visualViewport;
+platform.deactivateTextInput();
+platform.drainEvents(buffer);
+
+// ── A URL in a new tab ───────────────────────────────────────────────────────────────────────
+
+let blocked = false;
+const tabs = [];
+globalThis.open = (url, target, features = "") => {
+    if (blocked) {
+        return null;
+    }
+
+    const tab = { url, target, opener: globalThis };
+    tabs.push(tab);
+
+    // By the HTML Standard, for a tab that was opened all the same.
+    return /noopener|noreferrer/.test(features) ? null : tab;
+};
+check(platform.openUrl("https://example.org/"), "a URL opened says so");
+equal(tabs.length, 1, "…in one tab");
+equal(tabs[0].target, "_blank", "…a new one");
+equal(tabs[0].opener, null, "…which has no handle to this page");
+blocked = true;
+check(!platform.openUrl("https://example.org/"), "…and one the pop-up blocker refused says so");
+blocked = false;
+check(!platform.openUrl("javascript:alert(1)"), "a script is no page to open");
+check(!platform.openUrl("https://["), "…nor is what is no URL");
+equal(tabs.length, 1, "…and neither opens a tab");
+
+// ── Full screen, where only the prefixed functions are there ─────────────────────────────────
+//
+// WebKit's return nothing, where the standard's return a promise.
+
+const { requestFullscreen } = canvasElement;
+const { exitFullscreen } = document;
+delete canvasElement.requestFullscreen;
+delete document.exitFullscreen;
+canvasElement.webkitRequestFullscreen = function () { document.webkitFullscreenElement = this; };
+document.webkitExitFullscreen = () => { document.webkitFullscreenElement = null; };
+platform.requestFullscreen(handle);
+check(platform.isFullscreen(handle), "the prefixed function fills the screen");
+platform.exitFullscreen();
+check(!platform.isFullscreen(handle), "…and leaves it");
+delete canvasElement.webkitRequestFullscreen;
+delete document.webkitExitFullscreen;
+platform.requestFullscreen(handle);
+platform.exitFullscreen();
+Object.assign(canvasElement, { requestFullscreen });
+Object.assign(document, { exitFullscreen });
+
 // ── The pasted image ─────────────────────────────────────────────────────────────────────────
 //
 // ImageData.data is a Uint8ClampedArray, and the route is the paste listener rather than a poke at
