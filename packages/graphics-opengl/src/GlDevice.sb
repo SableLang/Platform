@@ -20,17 +20,22 @@ import Sable.Text
 /// on: the one that makes the device, makes its objects and submits.
 /// Command lists are recorded anywhere.
 ///
-/// **Destruction is deferred for nothing.** `glDelete*` unbinds a name and
-/// the driver keeps the object until nothing that was submitted uses it, so
-/// destroying what an in-flight frame reads is safe here without a queue of
-/// retirements.
+/// **Destruction waits for lists, not for frames.** The driver keeps what
+/// `glDelete*` is given until nothing that was submitted uses it, so what an
+/// in-flight frame reads may go at once. A list still to be submitted is
+/// another matter, since GL has heard nothing of it: an object destroyed while
+/// one is out is deleted once each list begun before has been submitted or
+/// disposed.
 ///
 /// **What it refuses**, by name, where a renderer that asked the features
 /// first would never be: storage buffers and compute below GLES 3.2, an
 /// unbounded (bindless) binding, a view that reinterprets a format (GL 4.3
 /// has `glTextureView` and GLES has not, so it is offered on no profile),
-/// wireframe on GLES, SPIR-V (the bytecode is GLSL, in UTF-8), a draw from
-/// an instance other than zero below 4.5 core, queries, and ray tracing.
+/// wireframe and depth clamping on GLES, SPIR-V (the bytecode is GLSL, in
+/// UTF-8), a draw from an instance other than zero below 4.5 core or from a
+/// base vertex other than zero below GLES 3.2, queries, and ray tracing. A
+/// texture the driver cannot make is refused too: past its limits, in a format
+/// its profile has not for that use, or where it says so itself.
 ///
 /// ```sable
 /// // Uploads four bytes on whatever context the entry points are of.
@@ -46,7 +51,10 @@ public final class GlDevice: GraphicsDevice {
     static let vertexSlots: Int = 8
 
     let gl: any GlApi
-    let present: (() -> Void)?
+    let present: (() -> GlSwapStatus)?
+    let setSwapInterval: ((Int) -> Int)?
+    let limits: GlLimits
+    let window: GlWindowPresenter
     let tables: Mutex<GlDeviceTables> = Mutex(GlDeviceTables())
     let state: GlStateCache
     let framebuffers: GlFramebufferCache
@@ -56,6 +64,9 @@ public final class GlDevice: GraphicsDevice {
     var depthResolveFramebuffer: U32 = 0
     var disposed: Bool = false
 
+    // The barrier bits issued for each resource since a shader wrote it.
+    var written: GlWrittenResources = GlWrittenResources()
+
     /// Which dialect the device drives.
     public let profile: GlProfile
 
@@ -63,7 +74,7 @@ public final class GlDevice: GraphicsDevice {
     /// says them.
     public let adapter: any GraphicsAdapter
 
-    /// What the profile can do.
+    /// What the profile can do, within the driver's own limits.
     public let features: GraphicsDeviceFeatures
 
     /// The one queue GL has. The compute and transfer queues are this one,
@@ -79,16 +90,24 @@ public final class GlDevice: GraphicsDevice {
     /// Whether a frame has begun and not ended.
     public private(set) var isFrameOpen: Bool = false
 
+    /// GL's errors that were there before a call whose own error this device
+    /// reads, in order, sixteen at the most: reading one takes it from
+    /// `glGetError`, and it is some earlier call's, not that one's.
+    public private(set) var strayErrors: U32[] = []
+
     /// A device over a context's entry points, which must be current on
     /// this thread. Sets Vulkan's clip space where the profile can be told
-    /// (`glClipControl`), the sRGB switch where there is one, and
-    /// primitive restart at the fixed index.
+    /// (`glClipControl`), and on the desktop the three switches GLES has not,
+    /// being always so: sRGB encoding, a point's size from its shader, and
+    /// cube maps filtered across their edges.
     public init(_ options: GlDeviceOptions) {
         gl = options.api
         present = options.present
+        setSwapInterval = options.setSwapInterval
         framesInFlight = options.framesInFlight.max(other: 1)
         profile = gl.profile
-        features = profile.features
+        limits = GlLimits(gl)
+        features = limits.applied(to: profile.features)
         var name = "OpenGL (\(profile))"
         var version = "unknown"
         if let native = gl as? NativeGlApi {
@@ -100,6 +119,7 @@ public final class GlDevice: GraphicsDevice {
         state = GlStateCache(gl)
         framebuffers = GlFramebufferCache(gl, state)
         programs = GlProgramCache(gl, state)
+        window = GlWindowPresenter(gl, state)
         let submitter = GlSubmitter()
         graphicsQueue = submitter
         submitter.owner = self
@@ -108,25 +128,35 @@ public final class GlDevice: GraphicsDevice {
         }
 
         // sRGB encoding is a property of a format in the interface; desktop
-        // GL gates it behind a global switch, turned on once and left on (a
+        // GL gates it behind a global switch, on but for the present's copy (a
         // linear attachment is unaffected), and GLES has no such switch.
         if profile.hasFramebufferSrgbControl {
-            gl.enable(GL_FRAMEBUFFER_SRGB as U32)
+            state.toggle(GL_FRAMEBUFFER_SRGB as U32, true)
         }
 
-        // Strip restart at the fixed index, the only choice GLES 3.0 has and
-        // the one every other API makes.
-        gl.enable(GL_PRIMITIVE_RESTART_FIXED_INDEX as U32)
+        // GLES takes gl_PointSize and filters a cube map across its edges
+        // always, as Vulkan does, and has a switch for neither.
+        if !profile.isEmbedded {
+            state.toggle(GL_PROGRAM_POINT_SIZE as U32, true)
+            state.toggle(GL_TEXTURE_CUBE_MAP_SEAMLESS as U32, true)
+        }
     }
 
     /// A device over a window's context (`Platform.GlContext`), made
-    /// current on this thread, presenting with its `swapBuffers`. Throws
+    /// current on this thread, presenting with its `swapBuffers` at the
+    /// `swapInterval` a swapchain's present mode asks for. Throws
     /// `GraphicsError.Unsupported` for a context this backend cannot drive
     /// (see `NativeGlApi.init(context:)`).
     public static fn create(context: any GlContext, framesInFlight: Int = 2) throws(GraphicsError) -> GlDevice {
         context.makeCurrent()
         let api = try NativeGlApi(context: context)
-        return GlDevice(GlDeviceOptions(api: api, present: { context.swapBuffers() }, framesInFlight: framesInFlight))
+        return GlDevice(GlDeviceOptions(api: api, present: {
+            return context.swapBuffers()
+        }, setSwapInterval: { interval in
+            var presented = context
+            presented.swapInterval = interval
+            return presented.swapInterval
+        }, framesInFlight: framesInFlight))
     }
 
     /// The compute queue: the graphics one.
@@ -199,23 +229,19 @@ public final class GlDevice: GraphicsDevice {
 
     /// Makes a texture, its storage immutable (`glTexStorage*`) and its mip
     /// range said: GL's default is a full chain, and a texture sampled past
-    /// the levels it has is incomplete, which samples as black.
+    /// the levels it has is incomplete, which samples as black. So is an
+    /// integer texture that filters, which is GL's default too, so a texture's
+    /// own filters are nearest: they count where it is bound with no sampler,
+    /// for a shader that reads it with `texelFetch`.
+    ///
+    /// Throws `GraphicsError.Invalid` for one larger than the driver makes,
+    /// `Unsupported` for one the profile has not, or the driver refuses, and
+    /// `Refused` for one it has no memory for.
     public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
         try description.validate()
-        if description.width > features.maxTextureSize || description.height > features.maxTextureSize {
-            throw .Invalid("Texture '\(description.name)' is \(description.width)×\(description.height), larger than this device's \(features.maxTextureSize) limit.")
-        }
-
         // Said here because each is a number GL takes 32 bits of, and a texture
         // it would not make is one that is there and has no storage.
-        if description.arrayLayers > features.maxTextureArrayLayers {
-            throw .Invalid("Texture '\(description.name)' has \(description.arrayLayers) layers, more than this device's \(features.maxTextureArrayLayers).")
-        }
-
-        if description.depth > features.maxTextureSize {
-            throw .Invalid("Texture '\(description.name)' is \(description.depth) deep, more than this device's \(features.maxTextureSize) limit.")
-        }
-
+        try limits.check(description)
         if !features.supportsSampleCount(description.sampleCount) {
             throw .Unsupported("Texture '\(description.name)' has \(description.sampleCount) samples, which \(profile) does not offer. Ask features.supportsSampleCount.")
         }
@@ -225,7 +251,9 @@ public final class GlDevice: GraphicsDevice {
         }
 
         let format = try GlFormats.of(description.format, profile)
+        try GlFormats.check(description, profile, hasFloatTargets: limits.hasFloatTargets)
         let target = try GlEnums.textureTarget(description, profile)
+        drainStrayErrors()
         let name = gl.genTexture()
         state.activeTexture(0)
         gl.bindTexture(target, name)
@@ -238,11 +266,29 @@ public final class GlDevice: GraphicsDevice {
             gl.texStorage2DMultisample(target, samples: description.sampleCount, format.sized, width: description.width, height: description.height)
         } else if isLayered {
             gl.texStorage3D(target, levels: levels, format.sized, width: description.width, height: description.height, depth: depth)
+        } else if target == GL_TEXTURE_1D as U32 {
+            gl.texStorage1D(target, levels: levels, format.sized, width: description.width)
         } else {
-            gl.texStorage2D(target, levels: levels, format.sized, width: description.width, height: description.height)
+            // An array of lines has them for rows.
+            let rows = target == GL_TEXTURE_1D_ARRAY as U32 ? description.arrayLayers : description.height
+            gl.texStorage2D(target, levels: levels, format.sized, width: description.width, height: rows)
+        }
+
+        let error = gl.getError()
+        if error != 0 {
+            gl.deleteTexture(name)
+            state.invalidate()
+            let what = "Texture '\(description.name)', \(description.width)×\(description.height)×\(depth) of \(description.format) at \(description.sampleCount) sample(s) and \(levels) level(s), could not be made: GL's error is 0x\(error:04X)"
+            if error == GL_OUT_OF_MEMORY as U32 {
+                throw .Refused("\(what), out of memory.")
+            }
+
+            throw .Unsupported("\(what), so this driver has no such texture.")
         }
 
         if description.sampleCount == 1 {
+            gl.texParameter(target, GL_TEXTURE_MIN_FILTER as U32, levels > 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST)
+            gl.texParameter(target, GL_TEXTURE_MAG_FILTER as U32, GL_NEAREST)
             gl.texParameter(target, GL_TEXTURE_BASE_LEVEL as U32, 0)
             gl.texParameter(target, GL_TEXTURE_MAX_LEVEL as U32, levels - 1)
         }
@@ -252,6 +298,21 @@ public final class GlDevice: GraphicsDevice {
         // sampled binding alone, and the cache is told.
         state.invalidate()
         return tables.withLock { TextureHandle($0.textures.insert(GlTexture(name: name, description: description, target: target))) }
+    }
+
+    // Reads what errors are there, so that the next one read is of what is
+    // called next. Sixteen, since a lost context may have no end of them.
+    fn drainStrayErrors() {
+        for _ in 0..<16 {
+            let error = gl.getError()
+            if error == 0 {
+                return
+            }
+
+            if strayErrors.count < 16 {
+                strayErrors.append(error)
+            }
+        }
     }
 
     /// Makes a view of part of a texture. A view in another format is
@@ -287,12 +348,12 @@ public final class GlDevice: GraphicsDevice {
     }
 
     /// Makes a sampler object. A border colour is set where the profile has
-    /// border clamping, a bias on the desktop, and anisotropy where it is
-    /// core.
+    /// border clamping, and the edge clamped to where it has not; a bias on
+    /// the desktop; and anisotropy where the driver has it.
     public fn createSampler(_ description: SamplerDescription) throws(GraphicsError) -> SamplerHandle {
-        let wrapS = try GlEnums.address(description.addressU, profile)
-        let wrapT = try GlEnums.address(description.addressV, profile)
-        let wrapR = try GlEnums.address(description.addressW, profile)
+        let wrapS = GlEnums.address(description.addressU, profile)
+        let wrapT = GlEnums.address(description.addressV, profile)
+        let wrapR = GlEnums.address(description.addressW, profile)
         let name = gl.genSampler()
         gl.samplerParameter(name, GL_TEXTURE_MIN_FILTER as U32, int: GlEnums.minFilter(description.minFilter, description.mipFilter, hasMips: description.maxLod > 0) as Int)
         gl.samplerParameter(name, GL_TEXTURE_MAG_FILTER as U32, int: GlEnums.magFilter(description.magFilter) as Int)
@@ -309,7 +370,7 @@ public final class GlDevice: GraphicsDevice {
             gl.samplerParameter(name, GL_TEXTURE_LOD_BIAS as U32, float: description.lodBias)
         }
 
-        if description.anisotropy > 1 && profile.hasAnisotropy {
+        if description.anisotropy > 1 && features.hasAnisotropicFiltering {
             gl.samplerParameter(name, GL_TEXTURE_MAX_ANISOTROPY as U32, float: description.anisotropy)
         }
 
@@ -341,6 +402,11 @@ public final class GlDevice: GraphicsDevice {
             throw .Invalid("Shader '\(name)' is not UTF-8, so it is not GLSL source.")
         }
 
+        // GL takes a C string, which one would end.
+        if bytecode.contains(0) {
+            throw .Invalid("Shader '\(name)' has a NUL in it, which no GLSL source has. One at its end is a C string's, and not a part of the source.")
+        }
+
         return tables.withLock { ShaderHandle($0.shaders.insert(GlShader(stage: stage, source: source, name: name))) }
     }
 
@@ -348,11 +414,11 @@ public final class GlDevice: GraphicsDevice {
     /// needs bindless descriptors, which no GL profile has in core.
     public fn createDescriptorSetLayout(_ description: DescriptorSetLayoutDescription) throws(GraphicsError) -> DescriptorSetLayoutHandle {
         try description.validate()
-        // Two bytes of index are what the state cache keys a unit by, and far
-        // more than any GL has.
+        // Two bytes of index are what the state cache keys a texture unit by,
+        // and far more than any GL has.
         _ = try GlBindingPlan.build([description], pushConstantBytes: 0)
         for binding in description.bindings {
-            if binding.count == 0 {
+            if binding.isUnbounded {
                 throw .Unsupported("Binding \(binding.binding) in '\(description.name)' is unbounded, which needs bindless descriptors. No OpenGL profile has them in core: ask features.hasBindless.")
             }
         }
@@ -399,8 +465,8 @@ public final class GlDevice: GraphicsDevice {
     ///
     /// A view to be sampled has to cover every layer of its texture: GL binds
     /// the whole texture to a unit, and only `glTextureView`, which GLES has
-    /// not, could bind some of it. A view of some layers is for an attachment
-    /// or a storage image, which take one.
+    /// not, could bind some of it. A storage image is bound whole or a layer
+    /// at a time, so a view of one covers every layer or one.
     public fn updateDescriptorSet(_ descriptors: DescriptorSetHandle, _ writes: DescriptorWrite[:]) throws(GraphicsError) {
         try tables.withLock { (t: inout GlDeviceTables) throws(GraphicsError) in
             let slot = descriptors.slot(of: GlDescriptorSet.self)
@@ -430,8 +496,9 @@ public final class GlDevice: GraphicsDevice {
     }
 
     // That what a write names is there, that a buffer's range is inside it,
-    // and that a view to be sampled is of all its texture's layers: of fewer,
-    // the shader would be given the others too, from layer 0.
+    // and that a view to be sampled is of all its texture's layers, and a
+    // storage view of them all or of one: of others, the shader would be given
+    // the rest too, from layer 0.
     static fn checkNamed(_ write: DescriptorWrite, _ tables: GlDeviceTables, _ set: String) throws(GraphicsError) {
         match write.kind {
             case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
@@ -452,18 +519,15 @@ public final class GlDevice: GraphicsDevice {
                     throw .Invalid("Binding \(write.binding) of descriptor set '\(set)' was written a texture view that does not exist, or has been destroyed.")
                 }
 
-                if write.kind == .StorageTexture {
-                    return
-                }
-
-                if write.sampler.isValid && !tables.samplers.contains(write.sampler.slot(of: GlSampler.self)) {
+                let isStorage = write.kind == .StorageTexture
+                if !isStorage && write.sampler.isValid && !tables.samplers.contains(write.sampler.slot(of: GlSampler.self)) {
                     throw .Invalid("Binding \(write.binding) of descriptor set '\(set)' was written a texture with a sampler that does not exist, or has been destroyed.")
                 }
 
                 let view = tables.views[place]
                 let description = tables.textures[view.texture.slot(of: GlTexture.self)].description
-                if view.arrayLayerCount != description.arrayLayers {
-                    throw .Unsupported("Descriptor set '\(set)' was written a view of \(view.arrayLayerCount) layer(s) of '\(description.name)' from layer \(view.baseArrayLayer), to be sampled, and the texture has \(description.arrayLayers). GL samples a whole texture: GL 4.3's glTextureView could take part of one and GLES cannot, so this backend offers it on no profile. Bind a view of every layer and give the shader the layer's number.")
+                if view.arrayLayerCount != description.arrayLayers && !(isStorage && view.arrayLayerCount == 1) {
+                    throw .Unsupported("Descriptor set '\(set)' was written a view of \(view.arrayLayerCount) layer(s) of '\(description.name)' from layer \(view.baseArrayLayer), \(isStorage ? "as a storage image" : "to be sampled"), and the texture has \(description.arrayLayers). GL \(isStorage ? "binds a whole texture or one layer" : "samples a whole texture"): GL 4.3's glTextureView could take part of one and GLES cannot, so this backend offers it on no profile. Bind a view of every layer and give the shader the layer's number.")
                 }
             }
             case .Sampler => {
@@ -482,6 +546,10 @@ public final class GlDevice: GraphicsDevice {
         try description.validate()
         if description.rasterizer.fill == .Wireframe && !profile.hasWireframe {
             throw .Unsupported("Pipeline '\(description.name)' asks for wireframe fill, and GLES has no glPolygonMode. Ask features.hasWireframe.")
+        }
+
+        if description.rasterizer.depthClamp && !features.hasDepthClamp {
+            throw .Unsupported("Pipeline '\(description.name)' clamps depth, which \(profile) does not: it clips whatever it is told, having no GL_DEPTH_CLAMP. Ask features.hasDepthClamp.")
         }
 
         if description.colourTargets.count > features.maxColourAttachments {
@@ -506,6 +574,11 @@ public final class GlDevice: GraphicsDevice {
         if description.fragment.isValid {
             let fragment = try GlDevice.stageOf(try resolve(description.fragment), .Fragment, description.name)
             stages.append(GlProgramStage(stage: .Fragment, source: fragment.source, name: fragment.name))
+        } else if profile.isEmbedded {
+            // A program of GLES needs both stages to link (ES 3.2, section
+            // 7.3), so one that writes depth alone is given a fragment shader
+            // that writes nothing more.
+            stages.append(GlProgramStage(stage: .Fragment, source: "void main() { }\n", name: "\(description.name) (depth alone)"))
         }
 
         let key = GlProgramKey(vertex: description.vertex, fragment: description.fragment, layout: description.layout)
@@ -538,9 +611,11 @@ public final class GlDevice: GraphicsDevice {
         return try resolve(handle)
     }
 
-    /// Makes the swapchain: a texture the frame is rendered into, blitted to
+    /// Makes the swapchain: a texture the frame is rendered into, copied to
     /// the default framebuffer and presented with the device's `present`
-    /// (`GlSwapChain`). The surface is the context's, not the description's.
+    /// (`GlSwapChain`). The surface is the context's, not the description's,
+    /// and the present mode the one its swap interval gives: `Fifo`, or
+    /// `Immediate` where that was asked for and the driver takes it.
     public fn createSwapChain(_ description: SwapChainDescription) throws(GraphicsError) -> any SwapChain {
         return try GlSwapChain(device: self, description: description)
     }
@@ -568,34 +643,48 @@ public final class GlDevice: GraphicsDevice {
         throw .Unsupported("The OpenGL backend has no ray tracing, so no acceleration structure exists to address.")
     }
 
-    // Destruction: nothing to defer (see above), and a handle that names
-    // nothing is let go of quietly, so that a clean-up path is not a second
-    // failure.
+    // Destruction: at once, or once the lists that may name the object are
+    // done (see above). A handle that names nothing is let go of quietly, so
+    // that a clean-up path is not a second failure.
 
     public fn destroy(_ handle: BufferHandle) {
-        if let buffer = tables.withLock({ $0.buffers.remove(handle.slot(of: GlBuffer.self)) }) {
-            state.forget(buffer: buffer.name)
-            gl.deleteBuffer(buffer.name)
+        tables.withLock { (t: inout GlDeviceTables) in
+            if let buffer = t.buffers.remove(handle.slot(of: GlBuffer.self)) {
+                t.retired.buffers.keep(handle, buffer, last: t.begun)
+            }
         }
+
+        collect()
     }
 
     public fn destroy(_ handle: TextureHandle) {
-        if let texture = tables.withLock({ $0.textures.remove(handle.slot(of: GlTexture.self)) }) {
-            state.forget(texture: texture.name)
-            gl.deleteTexture(texture.name)
+        tables.withLock { (t: inout GlDeviceTables) in
+            if let texture = t.textures.remove(handle.slot(of: GlTexture.self)) {
+                t.retired.textures.keep(handle, texture, last: t.begun)
+            }
         }
+
+        collect()
     }
 
     public fn destroy(_ handle: TextureViewHandle) {
-        framebuffers.forget(handle)
-        tables.withLock { _ = $0.views.remove(handle.slot(of: GlTextureView.self)) }
+        tables.withLock { (t: inout GlDeviceTables) in
+            if let view = t.views.remove(handle.slot(of: GlTextureView.self)) {
+                t.retired.views.keep(handle, view, last: t.begun)
+            }
+        }
+
+        collect()
     }
 
     public fn destroy(_ handle: SamplerHandle) {
-        if let sampler = tables.withLock({ $0.samplers.remove(handle.slot(of: GlSampler.self)) }) {
-            state.forget(sampler: sampler.name)
-            gl.deleteSampler(sampler.name)
+        tables.withLock { (t: inout GlDeviceTables) in
+            if let sampler = t.samplers.remove(handle.slot(of: GlSampler.self)) {
+                t.retired.samplers.keep(handle, sampler, last: t.begun)
+            }
         }
+
+        collect()
     }
 
     public fn destroy(_ handle: ShaderHandle) {
@@ -607,14 +696,13 @@ public final class GlDevice: GraphicsDevice {
     /// cache's, and very likely another pipeline's too: it goes with the last
     /// pipeline, shader or layout it could be asked for by.
     public fn destroy(_ handle: PipelineHandle) {
-        if let pipeline = tables.withLock({ $0.pipelines.remove(handle.slot(of: GlPipeline.self)) }) {
-            if pipeline.vertexArray != 0 {
-                state.forget(vertexArray: pipeline.vertexArray)
-                gl.deleteVertexArray(pipeline.vertexArray)
+        tables.withLock { (t: inout GlDeviceTables) in
+            if let pipeline = t.pipelines.remove(handle.slot(of: GlPipeline.self)) {
+                t.retired.pipelines.keep(handle, pipeline, last: t.begun)
             }
-
-            programs.release(pipeline.programKey)
         }
+
+        collect()
     }
 
     public fn destroy(_ handle: PipelineLayoutHandle) {
@@ -627,7 +715,13 @@ public final class GlDevice: GraphicsDevice {
     }
 
     public fn destroy(_ handle: DescriptorSetHandle) {
-        tables.withLock { _ = $0.sets.remove(handle.slot(of: GlDescriptorSet.self)) }
+        tables.withLock { (t: inout GlDeviceTables) in
+            if let descriptors = t.sets.remove(handle.slot(of: GlDescriptorSet.self)) {
+                t.retired.sets.keep(handle, descriptors, last: t.begun)
+            }
+        }
+
+        collect()
     }
 
     /// Nothing can have been made, so nothing is destroyed.
@@ -636,25 +730,57 @@ public final class GlDevice: GraphicsDevice {
     /// Nothing can have been made, so nothing is destroyed.
     public fn destroy(_ handle: AccelerationStructureHandle) { }
 
+    // Deletes the destroyed objects no list can name any more: on the
+    // context's thread, as each of its callers is, where a list let go of on
+    // another only says that it is.
+    fn collect() {
+        let unnamed = tables.withLock { $0.takeUnnamed() }
+        for (handle, buffer) in unnamed.buffers.objects {
+            written.forget(handle)
+            state.forget(buffer: buffer.object.name)
+            gl.deleteBuffer(buffer.object.name)
+        }
+
+        for (handle, _) in unnamed.views.objects {
+            framebuffers.forget(handle)
+        }
+
+        for (handle, texture) in unnamed.textures.objects {
+            written.forget(handle)
+            state.forget(texture: texture.object.name)
+            gl.deleteTexture(texture.object.name)
+        }
+
+        for (_, sampler) in unnamed.samplers.objects {
+            state.forget(sampler: sampler.object.name)
+            gl.deleteSampler(sampler.object.name)
+        }
+
+        for (_, pipeline) in unnamed.pipelines.objects {
+            if pipeline.object.vertexArray != 0 {
+                state.forget(vertexArray: pipeline.object.vertexArray)
+                gl.deleteVertexArray(pipeline.object.vertexArray)
+            }
+
+            programs.release(pipeline.object.programKey)
+        }
+    }
+
     // Frames and submission
 
     /// Begins a command list, one of the pool's where there is one.
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
         precondition(!disposed, "A command list was begun on a disposed OpenGL device.")
-        let pooled = tables.withLock { (t: inout GlDeviceTables) -> GlCommandList? in
-            if t.pool.isEmpty {
-                return none
-            }
-
-            return t.pool.removeLast()
+        let begun = tables.withLock { (t: inout GlDeviceTables) in
+            return (number: t.begin(), pooled: t.pool.isEmpty ? none : t.pool.removeLast())
         }
 
-        if let recycled = pooled {
-            recycled.rearm(kind: kind, name: name)
+        if let recycled = begun.pooled {
+            recycled.rearm(kind: kind, name: name, number: begun.number)
             return recycled
         }
 
-        return GlCommandList(device: self, kind: kind, name: name)
+        return GlCommandList(device: self, kind: kind, name: name, number: begun.number)
     }
 
     /// Begins a frame. GL has one implicit queue and nothing to wait for
@@ -662,6 +788,7 @@ public final class GlDevice: GraphicsDevice {
     /// interface promises them.
     public fn beginFrame() {
         precondition(!disposed, "A frame was begun on a disposed OpenGL device.")
+        collect()
         isFrameOpen = true
         frameCount += 1
     }
@@ -674,6 +801,7 @@ public final class GlDevice: GraphicsDevice {
     /// `glFinish`: the only wait GL has, and a full drain.
     public fn waitIdle() {
         gl.finish()
+        collect()
     }
 
     /// Lets go of everything made on the device. The context is the
@@ -685,6 +813,10 @@ public final class GlDevice: GraphicsDevice {
 
         disposed = true
         gl.finish()
+        // No list can be submitted any more, so nothing is kept for one.
+        tables.withLock { $0.outstanding = [] }
+        collect()
+        window.dispose()
         for framebuffer in [readbackFramebuffer, depthResolveFramebuffer] where framebuffer != 0 {
             state.forget(framebuffer: framebuffer)
             gl.deleteFramebuffer(framebuffer)
@@ -723,9 +855,17 @@ public final class GlDevice: GraphicsDevice {
         state.invalidate()
     }
 
-    // A list back into the pool, up to 32 of them.
+    // A list submitted: what it named may go.
+    fn submitted(_ list: GlCommandList) {
+        tables.withLock { $0.end(list.number) }
+        collect()
+    }
+
+    // A list back into the pool, up to 32 of them, on whatever thread it was
+    // recorded: what it named goes at the next call made on the context's.
     fn recycle(_ list: GlCommandList) {
         tables.withLock { (t: inout GlDeviceTables) in
+            t.end(list.number)
             if t.pool.count < 32 {
                 t.pool.append(list)
             }
@@ -754,8 +894,18 @@ public final class GlDevice: GraphicsDevice {
     // Names an object for a debugger, where the profile has KHR_debug.
     fn label(_ identifier: U32, _ name: U32, _ text: String) {
         if !text.isEmpty && profile.hasDebugOutput {
-            gl.objectLabel(identifier, name, text)
+            gl.objectLabel(identifier, name, GlDevice.untilNul(text))
         }
+    }
+
+    // A name for a debugger, up to a NUL where it has one: GL takes a C
+    // string, and a name is no reason to refuse what is named.
+    static fn untilNul(_ text: String) -> String {
+        guard let end = text.firstIndex(of: '\0') else {
+            return text
+        }
+
+        return "\(text[text.startIndex..<end])"
     }
 
     // A shader, made for the stage it is linked as: GL compiles it as that
