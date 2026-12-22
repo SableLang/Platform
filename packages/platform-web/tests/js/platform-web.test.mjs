@@ -809,6 +809,41 @@ equal(pixels[3], 40, "…its alpha, so the channel order survived");
 equal(pixels[15], 160, "…and the last byte of the last pixel");
 check(!platform.readClipboardImage(new Uint8Array(15)), "…and a view one byte short is refused rather than half-filled");
 
+const pasteText = text => fire(globalThis.document, "paste", {
+    clipboardData: { types: ["text/plain"], getData: () => text, items: [{ type: "text/plain" }] }
+});
+const pasteImage = () => fire(globalThis.document, "paste", {
+    clipboardData: { types: ["Files"], getData: () => "", items: [{ type: "image/png", getAsFile: () => ({}) }] }
+});
+
+pasteText("hello");
+equal(platform.clipboardImageWidth(), 0, "a paste of text forgets the image before it");
+equal(platform.clipboardText(), "hello", "…and brings its text");
+
+// Decodes that end when the test says.
+const decodes = [];
+globalThis.createImageBitmap = () => new Promise(resolve => decodes.push(width => resolve({ width, height: 2, close() { } })));
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+pasteImage();
+decodes.shift()(2);
+await turn();
+equal(platform.clipboardImageWidth(), 2, "an image is there once decoded");
+pasteImage();
+equal(platform.clipboardImageWidth(), 0, "a second one forgets the first at once");
+pasteImage();
+decodes[1](3);
+await turn();
+decodes[0](2);
+await turn();
+equal(platform.clipboardImageWidth(), 3, "a decode that ends after a later paste's puts nothing back");
+
+navigator.clipboard = { writeText: () => Promise.resolve() };
+check(platform.setClipboardText("copied"), "text is written");
+equal(platform.clipboardImageWidth(), 0, "…and forgets the image");
+equal(platform.clipboardData("text/plain"), "copied", "…and is the one format there");
+delete navigator.clipboard;
+
 platform.clearClipboard();
 equal(platform.clipboardText(), "", "clearing forgets the paste");
 

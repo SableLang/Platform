@@ -117,6 +117,8 @@ const state = {
     composing: false,
     clipboardText: "",
     clipboardImage: null,
+    // Counted up whenever the image is forgotten, so that a decode still going puts none back.
+    clipboardImageTurn: 0,
     clipboardData: new Map(),
     battery: null,
     droppedFiles: []
@@ -1259,6 +1261,7 @@ function attachDocumentListeners() {
 
         state.clipboardText = data.getData("text/plain") ?? "";
         state.clipboardData.clear();
+        forgetClipboardImage();
 
         for (const type of data.types ?? []) {
             if (type !== "Files") {
@@ -1275,13 +1278,27 @@ function attachDocumentListeners() {
     });
 }
 
+function forgetClipboardImage() {
+    state.clipboardImage = null;
+    state.clipboardImageTurn++;
+}
+
 async function decodeClipboardImage(file) {
     if (!file || !globalThis.createImageBitmap) {
         return;
     }
 
+    const turn = state.clipboardImageTurn;
+
     try {
         const bitmap = await createImageBitmap(file);
+
+        // Pasted over, or cleared, meanwhile.
+        if (turn !== state.clipboardImageTurn) {
+            bitmap.close();
+            return;
+        }
+
         const surface = new OffscreenCanvas(bitmap.width, bitmap.height);
         const context = surface.getContext("2d");
         context.drawImage(bitmap, 0, 0);
@@ -1290,7 +1307,7 @@ async function decodeClipboardImage(file) {
         state.clipboardImage = { width: bitmap.width, height: bitmap.height, pixels: image.data };
         bitmap.close();
     } catch {
-        state.clipboardImage = null;
+        // An image this browser cannot decode: none, as it is since the paste.
     }
 }
 
@@ -1306,6 +1323,9 @@ export function setClipboardText(text) {
     // the strongest true statement available from a synchronous call.
     navigator.clipboard.writeText(text).catch(() => { });
     state.clipboardText = text;
+    state.clipboardData.clear();
+    state.clipboardData.set("text/plain", text);
+    forgetClipboardImage();
     return true;
 }
 
@@ -1332,7 +1352,7 @@ export function clipboardData(format) {
 
 export function clearClipboard() {
     state.clipboardText = "";
-    state.clipboardImage = null;
+    forgetClipboardImage();
     state.clipboardData.clear();
     navigator.clipboard?.writeText?.("").catch(() => { });
 }
