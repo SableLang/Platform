@@ -849,3 +849,136 @@ fn aSlotLastUsedOnTheComputeQueueIsNotLentToAnotherGraph() throws {
     expect(pool.inUse == 0)
     pool.dispose()
 }
+
+// ── Waiting for a change of state ───────────────────────────────────────
+
+// "draw" writes a texture, the compute pass "ao" reads it, and the graphics
+// pass "light" reads it too, in a state.
+fn readOnBothQueues(_ last: ResourceState) throws(RenderGraphError) -> RenderGraphSegment[] {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let gbuffer = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled, .CopySource], name: "gbuffer"))
+    let occlusion = try graph.createTexture(storage("occlusion"))
+    try graph.addPass("draw") { pass in
+        try pass.colourAttachment(gbuffer)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("ao") { pass in
+        pass.kind = .Compute
+        try pass.reads(gbuffer)
+        try pass.writes(occlusion)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("light") { pass in
+        try pass.reads(gbuffer, state: last)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    return require(graph.schedule).segments
+}
+
+// The compute segment puts the texture in the state the graphics one reads
+// it in, or in one the graphics one changes.
+@test(arguments: [ResourceState.ShaderRead, ResourceState.CopySource])
+fn aReadWaitsForTheQueueThatChangedTheState(_ last: ResourceState) throws {
+    let segments = try readOnBothQueues(last)
+    require(segments.count == 3)
+    expect(segments[0].waitsOn.isEmpty)
+    expect(segmentsAre(segments[1].waitsOn, segments[0]))
+    expect(segmentsAre(segments[2].waitsOn, segments[1]))
+}
+
+// Written on graphics, read there and on compute in one state, and then read
+// on graphics in another: the change waits for the compute queue's reader.
+@test
+fn aChangeOfStateWaitsForTheOtherQueuesReaders() throws {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    let shared = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.Storage, .Sampled, .CopySource], name: "shared"))
+    let aside = try graph.createTexture(storage("aside"))
+    try graph.addPass("write") { pass in
+        try pass.writes(shared)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("read") { pass in
+        try pass.reads(shared)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("compute") { pass in
+        pass.kind = .Compute
+        try pass.reads(shared)
+        try pass.writes(aside)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("read alongside") { pass in
+        try pass.reads(shared)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("compute again") { pass in
+        pass.kind = .Compute
+        try pass.writes(aside)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("copy") { pass in
+        try pass.reads(shared, state: .CopySource)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    let segments = require(graph.schedule).segments
+    require(segments.count == 5)
+    expect(segmentsAre(segments[1].waitsOn, segments[0]))
+    // It finds the state it wants, so it overlaps the compute segment.
+    expect(segments[2].waitsOn.isEmpty)
+    expect(segmentsAre(segments[4].waitsOn, segments[1]))
+}
+
+fn concurrentImport(_ entry: ResourceState, _ exit: ResourceState, _ setup: (RenderGraphPassBuilder, GraphTexture) throws(RenderGraphError) -> Void) throws(RenderGraphError) -> RenderGraphSegment[] {
+    let graph = RenderGraph(recordingDevice())
+    graph.scheduling = .Async
+    var description = storage("history")
+    description.sharing = .Concurrent
+    let aside = try graph.createTexture(storage("aside"))
+    let imported = try graph.importTexture(.null, view: .null, description, entry: entry, exit: exit)
+    try graph.addPass("simulate") { pass in
+        pass.kind = .Compute
+        try setup(pass, imported)
+        try pass.writes(aside)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.compile()
+    return require(graph.schedule).segments
+}
+
+// The owner used it on graphics before the frame and does again after it,
+// and a concurrent import has no handover to order either.
+@test
+fn aConcurrentImportIsTakenAndGivenBackInOrder() throws {
+    let written = try concurrentImport(.ShaderRead, .ShaderRead) { pass, imported in try pass.writes(imported) }
+    require(written.count == 3)
+    expect(segmentsAre(written[1].waitsOn, written[0]))
+    expect(segmentsAre(written[2].waitsOn, written[1]))
+
+    // Only read, and in the state it is to be left in: nothing to restore,
+    // and still in use.
+    let read = try concurrentImport(.ShaderRead, .ShaderRead) { pass, imported in try pass.reads(imported) }
+    require(read.count == 3)
+    expect(segmentsAre(read[2].waitsOn, read[1]))
+}

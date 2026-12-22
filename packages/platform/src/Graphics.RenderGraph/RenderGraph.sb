@@ -500,8 +500,8 @@ public final class RenderGraph {
     }
 
     // VX2101: a kept pass overwrites what an earlier one wrote before
-    // anything read it. A loaded attachment declares its read before its
-    // write, so a real read-modify-write is not one.
+    // anything read it. A pass that reads it too, as one that loads an
+    // attachment does, does not discard it.
     fn lint() {
         var lastWriter: Int[] = []
         var consumed: Bool[] = []
@@ -511,10 +511,13 @@ public final class RenderGraph {
         }
 
         for pass in passes where pass.survives {
-            for use in pass.uses {
+            for use in pass.combinedUses {
                 let index = use.resource
-                if !use.isWrite {
+                if use.isRead {
                     consumed[index] = true
+                }
+
+                if !use.isWrite {
                     continue
                 }
 
@@ -649,14 +652,23 @@ public final class RenderGraph {
         return count
     }
 
+    // Follows each resource from use to use. A use that writes it, changes
+    // its state or takes it from another queue changes it: it waits for the
+    // change before and for whoever has read it since, and whoever comes
+    // after waits for it. A use that finds it as it wants it waits for the
+    // last change alone, so that reads overlap.
     fn planBarriers() {
         handovers = 0
         for resource in resources {
             resource.currentState = resource.isImported ? resource.entryState : .Undefined
             resource.currentQueue = .Graphics
             resource.currentSegment = 0
-            resource.lastWriteSegment = -1
+            // An import comes from its owner on the graphics queue, where a
+            // frame that has one begins: what its owner did to it is before
+            // the first segment.
+            resource.changeSegment = resource.isImported ? 0 : -1
             resource.readerSegments = []
+            resource.justWritten = false
         }
 
         for segment in segments {
@@ -671,21 +683,20 @@ public final class RenderGraph {
             }
 
             let segment = segments[pass.segment]
-            for use in pass.uses {
+            for use in pass.combinedUses {
                 let index = use.resource
                 let resource = resources[index]
-                if resource.lastWriteSegment >= 0 {
-                    RenderGraph.addWait(segment, segments[resource.lastWriteSegment])
-                }
-
-                if use.isWrite {
-                    for reader in resource.readerSegments {
-                        RenderGraph.addWait(segment, segments[reader])
-                    }
+                if resource.changeSegment >= 0 {
+                    RenderGraph.addWait(segment, segments[resource.changeSegment])
                 }
 
                 let crosses = resource.sharing == .Exclusive && resource.currentQueue != pass.queue
-                if crosses || resource.currentState != use.state || use.isWrite {
+                let changes = crosses || resource.currentState != use.state || use.isWrite || resource.justWritten
+                if changes {
+                    for reader in resource.readerSegments {
+                        RenderGraph.addWait(segment, segments[reader])
+                    }
+
                     let transfers = crosses && resource.currentState != .Undefined
                     let from = transfers ? resource.currentQueue : pass.queue
                     let barrier = PlannedBarrier(resource: index, before: resource.currentState, after: use.state, from: from, to: pass.queue)
@@ -697,14 +708,14 @@ public final class RenderGraph {
                     }
 
                     resource.currentState = use.state
+                    resource.changeSegment = pass.segment
+                    resource.readerSegments = []
                 }
 
                 resource.currentQueue = pass.queue
                 resource.currentSegment = pass.segment
-                if use.isWrite {
-                    resource.lastWriteSegment = pass.segment
-                    resource.readerSegments = []
-                } else if !resource.readerSegments.contains(pass.segment) {
+                resource.justWritten = use.isWrite
+                if !changes && !resource.readerSegments.contains(pass.segment) {
                     resource.readerSegments.append(pass.segment)
                 }
             }
@@ -714,14 +725,19 @@ public final class RenderGraph {
         reduceWaits()
     }
 
-    // Puts each import back as its owner expects: in its exit state, and on
-    // the graphics queue.
+    // Puts each import back as its owner expects: in its exit state, on the
+    // graphics queue, and with every other queue done with it.
     fn planRestores() {
         let last = segments[segments.count - 1]
         for index in 0..<resources.count {
             let resource = resources[index]
             if !resource.isImported {
                 continue
+            }
+
+            RenderGraph.addWait(last, segments[resource.changeSegment])
+            for reader in resource.readerSegments {
+                RenderGraph.addWait(last, segments[reader])
             }
 
             let wantsState = resource.exitState != .Undefined && resource.currentState != resource.exitState
