@@ -33,8 +33,17 @@ public final class PingPongTextures {
     public static let restingState: ResourceState = .ShaderRead
 
     let device: any GraphicsDevice
+
+    // What the pair is called, on the device and in a graph.
+    let name: String
     var textures: TextureHandle[] = []
     var views: TextureViewHandle[] = []
+
+    // A view of each level of each layer of each texture, the first level of
+    // the first layer first, to draw into; the texture's own where it has one
+    // of each, and none where it is no colour target.
+    var attachments: TextureViewHandle[][] = [[], []]
+    var primed: Bool = false
     var states: ResourceState[] = [.Undefined, .Undefined]
     var builds: PingPongBuild[] = []
     var parity: Int = 0
@@ -46,23 +55,31 @@ public final class PingPongTextures {
     /// How many times it has been advanced.
     public private(set) var stepCount: Int = 0
 
-    /// Whether the texture to read holds something: it has been cleared, or
-    /// a step has run.
-    public private(set) var hasHistory: Bool = false
+    /// Whether the texture to read holds something: a frame that cleared the
+    /// pair has been executed, or a step has run and `advance` has said so. A
+    /// clear in a build that was reset without executing cleared nothing.
+    public var hasHistory: Bool {
+        get {
+            settle()
+            return primed
+        }
+    }
 
     /// Two textures of a description on a device, named `name 0` and
-    /// `name 1`. Throws what the description or the device throws.
+    /// `name 1`, and "pingpong" where it has no name. Throws what the description or the device throws.
     public init(_ device: any GraphicsDevice, _ description: TextureDescription) throws(GraphicsError) {
         try description.validate()
         self.device = device
         self.description = description
+        name = description.name.isEmpty ? "pingpong" : description.name
         do {
             for index in 0..<2 {
                 var named = description
-                named.name = description.name.isEmpty ? "pingpong \(index)" : "\(description.name) \(index)"
+                named.name = "\(name) \(index)"
                 let texture = try device.createTexture(named)
                 textures.append(texture)
                 views.append(try device.createTextureView(texture))
+                try makeAttachments(index)
             }
         } catch {
             dispose()
@@ -82,33 +99,45 @@ public final class PingPongTextures {
         return PingPongPair(read: try bring(graph, parity), write: try bring(graph, parity ^ 1))
     }
 
-    /// Clears both textures in a frame's graph, so that the first step reads
-    /// a defined value. Clearing is a render pass, so the textures must be
-    /// colour targets: throws `RenderGraphError.Graph` where they are not.
+    /// Clears both textures in a frame's graph, every level and layer of them,
+    /// so that the first step reads a defined value. Clearing is a render
+    /// pass, so the textures must be colour targets: throws
+    /// `RenderGraphError.Graph` where they are not.
     public fn clear(in graph: RenderGraph, to colour: Vector4 = Vector4(repeating: 0)) throws(RenderGraphError) {
         precondition(!disposed, "a ping-pong pair was used after it was disposed")
         if !description.usage.contains(.ColourTarget) {
-            throw .Graph("The ping-pong '\(description.name)' cannot be cleared, because clearing is a render pass and its textures were not declared as colour targets. Add ColourTarget to the usage, or have the simulation's first step write every texel rather than reading one it has not written.")
+            throw .Graph("The ping-pong '\(name)' cannot be cleared, because clearing is a render pass and its textures were not declared as colour targets. Add ColourTarget to the usage, or have the simulation's first step write every texel rather than reading one it has not written.")
         }
 
         for index in 0..<2 {
             let texture = try bring(graph, index)
-            try graph.addPass("\(description.name) clear \(index)") { pass in
-                try pass.colourAttachment(texture, load: .Clear, clear: colour)
+            let passName = "\(name) clear \(index)"
+            let targets = attachments[index]
+            try graph.addPass(passName) { pass in
+                // Passes of its own, as the graph attaches one level of one
+                // layer.
+                try pass.writes(texture, state: .ColourTarget)
                 pass.sideEffect()
-                pass.execute { _ in }
+                pass.execute { context in
+                    for target in targets {
+                        context.commandList.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: target, load: .Clear, clearColour: colour)], name: passName))
+                        context.commandList.endRenderPass()
+                    }
+                }
             }
         }
 
-        hasHistory = true
+        buildOf(graph).cleared = true
     }
 
     /// Swaps the two, once a step has written: what was written is now read.
+    /// The caller's word for it that the step ran, or will before anything
+    /// reads the pair.
     public fn advance() {
         precondition(!disposed, "a ping-pong pair was used after it was disposed")
         parity ^= 1
         stepCount += 1
-        hasHistory = true
+        primed = true
     }
 
     /// Destroys both textures. Called once; a second call does nothing.
@@ -118,12 +147,35 @@ public final class PingPongTextures {
         }
 
         disposed = true
+        for index in 0..<views.count {
+            for attachment in attachments[index] where attachment != views[index] {
+                device.destroy(attachment)
+            }
+        }
+
         for view in views {
             device.destroy(view)
         }
 
         for texture in textures {
             device.destroy(texture)
+        }
+    }
+
+    fn makeAttachments(_ index: Int) throws(GraphicsError) {
+        if !description.usage.contains(.ColourTarget) {
+            return
+        }
+
+        if description.effectiveMipLevels == 1 && description.arrayLayers == 1 {
+            attachments[index] = [views[index]]
+            return
+        }
+
+        for layer in 0..<description.arrayLayers {
+            for level in 0..<description.effectiveMipLevels {
+                attachments[index].append(try device.createTextureView(textures[index], format: .Undefined, baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1))
+            }
         }
     }
 
@@ -137,8 +189,8 @@ public final class PingPongTextures {
         }
 
         var named = description
-        named.name = "\(description.name) \(index)"
-        let imported = try graph.importTexture(textures[index], view: views[index], named, entry: states[index], exit: PingPongTextures.restingState)
+        named.name = "\(name) \(index)"
+        let imported = try graph.importTexture(textures[index], view: views[index], named, entry: states[index], exit: PingPongTextures.restingState, attachment: attachments[index].first ?? .null)
         build.textures[index] = imported
         return imported
     }
@@ -153,8 +205,8 @@ public final class PingPongTextures {
         return made
     }
 
-    // What an executed build imported rests now, as its restores left it,
-    // however many builds ago that was; a build reset without executing is
+    // What an executed build imported rests now, as its restores left it, and
+    // is cleared if it did that, however many builds ago that was; a build reset without executing is
     // forgotten, having changed nothing.
     fn settle() {
         var pending: PingPongBuild[] = []
@@ -163,6 +215,8 @@ public final class PingPongTextures {
                 for index in 0..<2 where known.textures[index].isValid {
                     states[index] = PingPongTextures.restingState
                 }
+
+                primed = primed || known.cleared
             } else if known.graph.build === known.build {
                 pending.append(known)
             }
@@ -177,6 +231,7 @@ final class PingPongBuild {
     let graph: RenderGraph
     let build: GraphBuild
     var textures: GraphTexture[] = [.null, .null]
+    var cleared: Bool = false
 
     init(_ graph: RenderGraph) {
         self.graph = graph
