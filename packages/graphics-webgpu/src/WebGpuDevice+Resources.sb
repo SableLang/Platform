@@ -144,7 +144,7 @@ extension WebGpuDevice {
         }
 
         let handle = try binding.createPipelineLayout(WgpuPipelineLayoutDescriptor(bindGroupLayouts: groups as WebGpuObject[], label: description.name))
-        let record = WebGpuPipelineLayout(handle: handle, pushConstantGroup: wantsPushConstants ? sets.count : -1)
+        let record = WebGpuPipelineLayout(handle: handle, pushConstantGroup: wantsPushConstants ? sets.count : -1, setCount: sets.count)
         return state.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(record)) }
     }
 
@@ -165,7 +165,10 @@ extension WebGpuDevice {
     /// one, makes its bind group, retiring the one before.
     ///
     /// A WebGPU bind group cannot change and a descriptor set can, so a set
-    /// is rebuilt rather than patched: one object per update, which is why
+    /// is rebuilt rather than patched, from what was written before and still
+    /// exists: a binding whose resource was destroyed since is one with
+    /// nothing written, and the set cannot be bound until it is written
+    /// again. That is one object per update, which is why
     /// per-draw data belongs at a dynamic offset into one buffer
     /// (`DescriptorKind.DynamicUniformBuffer`) rather than in a set written
     /// per draw. A sampled texture is checked against the sample type its
@@ -181,6 +184,7 @@ extension WebGpuDevice {
 
             var set = s.sets[slot]
             let bindings = set.resolved.bindings
+            var written = WgpuBindGroupEntry?[](repeating: none, count: bindings.count)
             for write in writes {
                 var index = -1
                 for candidate in 0..<bindings.count where bindings[candidate].binding == write.binding {
@@ -200,17 +204,33 @@ extension WebGpuDevice {
                     throw .Unsupported("Binding \(write.binding) of '\(set.name)' was written at array index \(write.arrayIndex). WebGPU has no binding arrays.")
                 }
 
-                set.entries[index] = try WebGpuDevice.entry(set.name, bindings[index], write, &s)
-                set.filled[index] = true
+                written[index] = try WebGpuDevice.entry(set.name, bindings[index], write, &s)
+                set.written[index] = write
             }
 
-            if !set.isComplete {
-                s.sets[slot] = set
-                return WebGpuObject.null
+            // The rest are what earlier calls wrote, looked up again: by
+            // handle, so that one whose resource was destroyed since is a
+            // binding with nothing in it, and not an object WebGPU has freed
+            // or, worse, whatever was made in its place.
+            var entries: WgpuBindGroupEntry[] = []
+            for index in 0..<bindings.count {
+                if let entry = written[index] {
+                    entries.append(entry)
+                } else if let earlier = set.written[index] {
+                    if WebGpuDevice.names(earlier, s) {
+                        entries.append(try WebGpuDevice.entry(set.name, bindings[index], earlier, &s))
+                    } else {
+                        set.written[index] = none
+                    }
+                }
             }
 
             let previous = set.handle
-            set.handle = try binding.createBindGroup(WgpuBindGroupDescriptor(layout: set.resolved.handle, entries: set.entries as WgpuBindGroupEntry[], label: set.name))
+            set.handle = .null
+            if entries.count == bindings.count {
+                set.handle = try binding.createBindGroup(WgpuBindGroupDescriptor(layout: set.resolved.handle, entries: entries, label: set.name))
+            }
+
             s.sets[slot] = set
             return previous
         }
@@ -361,60 +381,80 @@ extension WebGpuDevice {
     }
 
     // What the command lists resolve their handles through, as they are
-    // recorded.
+    // recorded, and which each list then holds until it is submitted or
+    // dropped (`WebGpuDeviceState.hold`).
 
-    fn resolveBuffer(_ handle: BufferHandle, _ what: String) throws(GraphicsError) -> WebGpuBuffer {
+    fn resolveBuffer(_ handle: BufferHandle, _ what: String, for list: WebGpuCommandList? = none) throws(GraphicsError) -> WebGpuBuffer {
         return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
             let slot = handle.slot(of: WebGpuBuffer.self)
             if !s.buffers.contains(slot) {
                 throw .Invalid("The buffer used as \(what) does not exist, or has been destroyed.")
             }
 
-            return s.buffers[slot]
+            let found = s.buffers[slot]
+            if let recording = list {
+                s.hold(found.handle, &recording.held)
+            }
+
+            return found
         }
     }
 
-    fn resolveTexture(_ handle: TextureHandle, _ what: String) throws(GraphicsError) -> WebGpuTexture {
+    fn resolveTexture(_ handle: TextureHandle, _ what: String, for list: WebGpuCommandList? = none) throws(GraphicsError) -> WebGpuTexture {
         return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
             let slot = handle.slot(of: WebGpuTexture.self)
             if !s.textures.contains(slot) {
                 throw .Invalid("The texture used as \(what) does not exist, or has been destroyed.")
             }
 
-            return s.textures[slot]
+            let found = s.textures[slot]
+            if let recording = list {
+                s.hold(found.handle, &recording.held)
+            }
+
+            return found
         }
     }
 
-    fn resolveView(_ handle: TextureViewHandle, _ what: String) throws(GraphicsError) -> WebGpuTextureView {
+    fn resolveView(_ handle: TextureViewHandle, _ what: String, for list: WebGpuCommandList? = none) throws(GraphicsError) -> WebGpuTextureView {
         return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
             let slot = handle.slot(of: WebGpuTextureView.self)
             if !s.views.contains(slot) {
                 throw .Invalid("The view used as \(what) does not exist, or has been destroyed.")
             }
 
-            return s.views[slot]
+            let found = s.views[slot]
+            if let recording = list {
+                s.hold(found.handle, &recording.held)
+            }
+
+            return found
         }
     }
 
-    fn resolvePipeline(_ handle: PipelineHandle) throws(GraphicsError) -> WebGpuPipeline {
+    fn resolvePipeline(_ handle: PipelineHandle, for list: WebGpuCommandList) throws(GraphicsError) -> WebGpuPipeline {
         return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
             let slot = handle.slot(of: WebGpuPipeline.self)
             if !s.pipelines.contains(slot) {
                 throw .Invalid("The pipeline does not exist, or has been destroyed.")
             }
 
-            return s.pipelines[slot]
+            let found = s.pipelines[slot]
+            s.hold(found.handle, &list.held)
+            return found
         }
     }
 
-    fn resolveDescriptorSet(_ handle: DescriptorSetHandle) throws(GraphicsError) -> WebGpuDescriptorSet {
+    fn resolveDescriptorSet(_ handle: DescriptorSetHandle, for list: WebGpuCommandList) throws(GraphicsError) -> WebGpuDescriptorSet {
         return try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
             let slot = handle.slot(of: WebGpuDescriptorSet.self)
             if !s.sets.contains(slot) {
                 throw .Invalid("The descriptor set does not exist, or has been destroyed.")
             }
 
-            return s.sets[slot]
+            let found = s.sets[slot]
+            s.hold(found.handle, &list.held)
+            return found
         }
     }
 
@@ -431,6 +471,16 @@ extension WebGpuDevice {
             let textureHandle = TextureHandle(s.textures.insert(WebGpuTexture(handle: texture, description: description, owned: false)))
             let viewHandle = TextureViewHandle(s.views.insert(WebGpuTextureView(handle: view, format: format, owned: true)))
             return (texture: textureHandle, view: viewHandle)
+        }
+    }
+
+    // Whether the resource a write names still exists.
+    static fn names(_ write: DescriptorWrite, _ s: WebGpuDeviceState) -> Bool {
+        return match write.kind {
+            case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => s.buffers.contains(write.buffer.slot(of: WebGpuBuffer.self))
+            case .SampledTexture, .StorageTexture                                             => s.views.contains(write.textureView.slot(of: WebGpuTextureView.self))
+            case .Sampler                                                                     => s.samplers.contains(write.sampler.slot(of: WebGpuSampler.self))
+            case .AccelerationStructure                                                       => false
         }
     }
 

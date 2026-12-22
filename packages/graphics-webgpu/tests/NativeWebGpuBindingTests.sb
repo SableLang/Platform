@@ -775,3 +775,237 @@ fn aDepthTestedPassDrawsWhatPassesTheTest(_ format: PixelFormat, _ readOnly: Boo
     expect((picture.at(32, 40) == green) == passes && picture.at(1, 1) == red, "centre \(picture.at(32, 40))")
     clean(device, binding)
 }
+
+// A layout of one binding at 0, a pipeline that draws over the whole target
+// with a fragment shader that reads it, and what they are made for.
+fn covering(_ device: WebGpuDevice, _ fragment: U8[], _ read: DescriptorBinding, _ format: PixelFormat = .Rgba8UNorm) throws -> (set: DescriptorSetLayoutHandle, pipeline: PipelineHandle) {
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [read], name: "Read"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Read"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, TestShaders.vertexCovering, name: "Covering"), fragment: try device.createShader(.Fragment, fragment, name: "Read"),
+        layout: layout, colourTargets: [ColourTargetState(format: format)], rasterizer: .twoSided, depthStencil: .disabled, name: "Read"))
+    return (set: setLayout, pipeline: made)
+}
+
+fn texelBinding() -> DescriptorBinding => DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)
+
+fn target(_ device: WebGpuDevice, _ name: String) throws -> (texture: TextureHandle, view: TextureViewHandle) {
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.ColourTarget, .Sampled, .CopySource, .CopyDestination], name: name))
+    return (texture: texture, view: try device.createTextureView(texture))
+}
+
+// What a 64×64 Rgba8UNorm texture holds.
+fn picture(_ device: WebGpuDevice, _ texture: TextureHandle, layer: Int = 0) throws -> Picture {
+    let readback = try device.createBuffer(BufferDescription(size: size * size * 4, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let list = device.beginCommandList(.Transfer, name: "Read back")
+    list.copyTextureToBuffer(TextureRegion(texture: texture, arrayLayer: layer), size: Int3(I32(size), I32(size), 1), to: readback, destinationOffset: 0)
+    list.finish()
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[](repeating: 0, count: size * size * 4)
+    try device.read(readback, offset: 0, into: &bytes)
+    return Picture(bytes: bytes)
+}
+
+// Two steps of a blur (#207): what one pass sampled, the next draws into.
+@test
+fn aTextureSampledInOnePassIsDrawnIntoInTheNext() throws {
+    let (device, binding) = try devicePair()
+    let (setLayout, copy) = try covering(device, TestShaders.fragmentTexel, texelBinding())
+    let (x, viewX) = try target(device, "X")
+    let (_, viewY) = try target(device, "Y")
+    let readX = try device.createDescriptorSet(setLayout, name: "Read X")
+    let readY = try device.createDescriptorSet(setLayout, name: "Read Y")
+    try device.updateDescriptorSet(readX, [DescriptorWrite.texture(0, viewX)])
+    try device.updateDescriptorSet(readY, [DescriptorWrite.texture(0, viewY)])
+    let list = device.beginCommandList(.Graphics, name: "Blur")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX, clearColour: Vector4(0, 1, 0, 1))], name: "Fill X"))
+    list.endRenderPass()
+    for (into, from) in [(viewY, readX), (viewX, readY)] {
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: into, clearColour: Vector4(1, 0, 0, 1))], name: "Step"))
+        list.bindPipeline(copy)
+        list.bindDescriptorSet(.PerFrame, from)
+        list.draw(3)
+        list.endRenderPass()
+    }
+
+    list.finish()
+    device.graphicsQueue.submit([list])
+    expect(try picture(device, x).at(32, 32) == green)
+    clean(device, binding)
+}
+
+// The same across two lists in one submission: the second, which binds
+// nothing, clears what the first sampled.
+@test
+fn aListIsNotGivenWhatTheOneBeforeItBound() throws {
+    let (device, binding) = try devicePair()
+    let (setLayout, copy) = try covering(device, TestShaders.fragmentTexel, texelBinding())
+    let (x, viewX) = try target(device, "X")
+    let (y, viewY) = try target(device, "Y")
+    let readX = try device.createDescriptorSet(setLayout, name: "Read X")
+    try device.updateDescriptorSet(readX, [DescriptorWrite.texture(0, viewX)])
+    let one = device.beginCommandList(.Graphics, name: "One")
+    one.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX, clearColour: Vector4(0, 1, 0, 1))], name: "Fill X"))
+    one.endRenderPass()
+    one.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewY)], name: "Copy"))
+    one.bindPipeline(copy)
+    one.bindDescriptorSet(.PerFrame, readX)
+    one.draw(3)
+    one.endRenderPass()
+    one.finish()
+    let two = device.beginCommandList(.Graphics, name: "Two")
+    two.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX, clearColour: Vector4(1, 0, 0, 1))], name: "Clear X"))
+    two.endRenderPass()
+    two.finish()
+    device.graphicsQueue.submit([one, two])
+    expect(try picture(device, y).at(32, 32) == green)
+    expect(try picture(device, x).at(32, 32) == red)
+    clean(device, binding)
+}
+
+// A mistake only WebGPU sees (#205): the list is dropped, what was wrong with
+// it reaches the logger, and the device goes on.
+@test
+fn aBadListIsLoggedAndTheNextOneRuns() throws {
+    let log = FakeLogger()
+    let binding = try WebGpuRequirement.binding(NativeWebGpuOptions(logger: log))
+    let device = WebGpuDevice(binding)
+    let bad = try device.createBuffer(BufferDescription(size: 64, usage: .Uniform, access: .HostUpload, name: "Not a copy source"))
+    let good = try device.createBuffer(BufferDescription(size: 64, usage: .CopySource, access: .HostUpload, name: "A copy source"))
+    let down = try device.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, access: .HostReadback, name: "Down"))
+    try device.write(good, offset: 0, [1, 2, 3, 4])
+    for source in [bad, good] {
+        let list = device.beginCommandList(.Transfer, name: "Copy")
+        list.copyBuffer(source, sourceOffset: 0, to: down, destinationOffset: 0, size: 64)
+        list.finish()
+        device.transferQueue.submit([list])
+        device.waitIdle()
+    }
+
+    var bytes = U8[](repeating: 0, count: 4)
+    try device.read(down, offset: 0, into: &bytes)
+    expect(bytes == [1, 2, 3, 4], "\(bytes)")
+    let logged = log.messages(at: Level.Error)
+    require(logged.count == 1)
+    expect(logged[0].contains("'Copy'") && logged[0].contains("Not a copy source"), logged[0])
+    device.dispose()
+}
+
+// The same for a mistake inside a pass, a draw whose sets were never bound.
+@test
+fn aBadDrawIsLoggedAndTheNextListRuns() throws {
+    let (device, binding) = try devicePair()
+    let (_, copy) = try covering(device, TestShaders.fragmentTexel, texelBinding())
+    let (x, viewX) = try target(device, "X")
+    let bad = device.beginCommandList(.Graphics, name: "Bad")
+    bad.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX)], name: "Unbound"))
+    bad.bindPipeline(copy)
+    bad.draw(3)
+    bad.endRenderPass()
+    bad.finish()
+    device.graphicsQueue.submit([bad])
+    expect(!binding.errors.isClean)
+    binding.errors.reset()
+    let next = device.beginCommandList(.Graphics, name: "Next")
+    next.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX, clearColour: Vector4(0, 1, 0, 1))], name: "Clear"))
+    next.endRenderPass()
+    next.finish()
+    device.graphicsQueue.submit([next])
+    expect(try picture(device, x).at(32, 32) == green)
+    clean(device, binding)
+}
+
+// A set whose resources are replaced one at a time, the old ones released
+// and others made in their places first (#208).
+@test
+fn aSetsResourcesAreReplacedOneAtATime() throws {
+    let (device, binding) = try devicePair()
+    let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Fragment), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute),
+        DescriptorBinding(binding: 2, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 3, kind: .Sampler, stages: .Fragment)], name: "Mixed"))
+    let descriptors = try device.createDescriptorSet(layout, name: "Mixed")
+    var old: (uniform: BufferHandle, storage: BufferHandle, view: TextureViewHandle, sampler: SamplerHandle)? = none
+    for turn in 0..<3 {
+        let uniform = try device.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "Uniform \(turn)"))
+        let storage = try device.createBuffer(BufferDescription(size: 64, usage: .Storage, name: "Storage \(turn)"))
+        let (_, view) = try target(device, "Texture \(turn)")
+        let sampler = try device.createSampler(.linearClamp)
+        if let gone = old {
+            device.destroy(gone.uniform)
+            device.destroy(gone.storage)
+            device.destroy(gone.view)
+            device.destroy(gone.sampler)
+            device.waitIdle()
+            for stranger in 0..<8 {
+                _ = try device.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "Stranger \(stranger)"))
+            }
+        }
+
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.uniform(0, uniform)])
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(1, storage)])
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(2, view)])
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.samplerAt(3, sampler)])
+        // Whole again, or binding it would trap.
+        device.beginCommandList(.Compute, name: "Bound").bindDescriptorSet(.PerFrame, descriptors)
+        old = (uniform: uniform, storage: storage, view: view, sampler: sampler)
+    }
+
+    clean(device, binding)
+}
+
+// A buffer destroyed after it was recorded, and waited for, is still the one
+// copied from (#220).
+@test
+fn aBufferDestroyedBeforeItsListIsSubmittedIsStillCopiedFrom() throws {
+    let (device, binding) = try devicePair()
+    let up = try device.createBuffer(BufferDescription(size: 4, usage: .CopySource, access: .HostUpload, name: "Up"))
+    let down = try device.createBuffer(BufferDescription(size: 4, usage: .CopyDestination, access: .HostReadback, name: "Down"))
+    try device.write(up, offset: 0, [1, 2, 3, 4])
+    let list = device.beginCommandList(.Transfer, name: "Copy")
+    list.copyBuffer(up, sourceOffset: 0, to: down, destinationOffset: 0, size: 4)
+    list.finish()
+    device.destroy(up)
+    for _ in 0..<4 {
+        device.waitIdle()
+        device.beginFrame()
+        device.endFrame()
+    }
+
+    device.transferQueue.submit([list])
+    device.waitIdle()
+    var bytes = U8[](repeating: 0, count: 4)
+    try device.read(down, offset: 0, into: &bytes)
+    expect(bytes == [1, 2, 3, 4], "\(bytes)")
+    clean(device, binding)
+}
+
+// More pushes than the ring has slots, by a program that waits and never
+// begins a frame (#216).
+@test
+fn aProgramThatOnlyWaitsNeverRunsOutOfPushConstants() throws {
+    let (device, binding) = try devicePair()
+    let vertex = try device.createShader(.Vertex, TestShaders.vertexPushed, name: "Vertex")
+    let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "Fragment")
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "Pushed"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
+        rasterizer: .twoSided, depthStencil: .disabled, name: "Pushed"))
+    let (x, viewX) = try target(device, "X")
+    for turn in 0..<3 {
+        let list = device.beginCommandList(.Graphics, name: "Turn \(turn)")
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: viewX, clearColour: Vector4(1, 0, 0, 1))], name: "Turn"))
+        list.bindPipeline(made)
+        for push in 0..<700 {
+            // Off the target, all but the last.
+            list.pushConstants(.Vertex, offset: 0, words([F32(push == 699 ? 0.5 : 9).bits]))
+            list.draw(3)
+        }
+
+        list.endRenderPass()
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+    }
+
+    let drawn = try picture(device, x)
+    expect(drawn.at(48, 36) == green && drawn.at(16, 36) == red)
+    clean(device, binding)
+}
