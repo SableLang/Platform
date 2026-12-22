@@ -1,0 +1,368 @@
+module Platform.Android
+
+import Sable.Math.Geometry
+import Sable.Time
+import Platform
+
+/// An Android phone, as the platform.
+///
+/// Made and driven by an `AndroidApplication`, which gives it what the
+/// activity is told; an application is handed one, makes its window and pumps
+/// its events once a frame.
+///
+/// **One window**, the activity's: `MultiWindow` is absent, and asking for a
+/// second while the first is open is a mistake.
+///
+/// ```sable
+/// // An application's first moments: its window, and its frame.
+/// fn begin(on platform: AndroidPlatform) -> () -> Void {
+///     let window = platform.createWindow(WindowOptions(title: "Game"))
+///     return {
+///         for event in platform.pumpEvents() {
+///             if event.kind == .KeyDown && event.key == .Back {
+///                 platform.finish()
+///             }
+///         }
+///
+///         _ = window.surface.handle
+///     }
+/// }
+/// ```
+public final class AndroidPlatform: Platform {
+    let host: any AndroidHost
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let clock: () -> Instant
+    let native: AndroidSurface = AndroidSurface()
+    let touches: TouchTracker = TouchTracker()
+    let heldInput: MobileInputSource = MobileInputSource()
+    let mobileLifecycle: MobileLifecycle
+    let typedText: AndroidTextInput
+    var current: AndroidWindow? = none
+    var nextWindowId: U32 = 1
+    var hasFocus: Bool = false
+    var toldPixels: Int2 = .zero
+    var toldUnits: Int2 = .zero
+    var density: F32
+    var insets: AndroidInsets
+    var storedScheme: SystemColorScheme
+    var disposed: Bool = false
+
+    /// The screen, and its safe area.
+    public let displays: any Displays
+
+    /// The clipboard's text.
+    public let clipboard: any Clipboard
+
+    /// No dialogs.
+    public let dialogs: any NativeDialogs = AndroidDialogs()
+
+    /// The application's container.
+    public let fileSystem: any FileSystemHost
+
+    /// The battery and the thermal state.
+    public let power: any PowerInfo
+
+    init(_ host: any AndroidHost, clock: @escaping () -> Instant) {
+        self.host = host
+        self.clock = clock
+        mobileLifecycle = MobileLifecycle(events: events, clock: clock)
+        typedText = AndroidTextInput(host: host, native: native)
+        displays = AndroidDisplays(host: host)
+        clipboard = AndroidClipboard(host: host)
+        fileSystem = AndroidFileSystemHost(host: host)
+        power = AndroidPowerInfo(host: host)
+        density = host.density
+        insets = host.insets
+
+        // Read here, not at the first pump: an application picks its colours
+        // before it draws, and a first frame in the wrong ones is a flash.
+        storedScheme = AndroidPlatform.scheme(host.uiMode)
+    }
+
+    /// "Android 16 on Google Pixel 9".
+    public var name: String => "Android \(host.release) on \(host.manufacturer) \(host.model)"
+
+    /// Windowing, the display, the clipboard, text input, power and
+    /// suspension.
+    public var capabilities: PlatformCapabilities => [.Windowing, .DisplayEnumeration, .Clipboard, .TextInput, .PowerInfo, .Suspension]
+
+    /// The window, if one was made and is open (or closed since the last
+    /// pump).
+    public var windows: (any Window)[] {
+        get {
+            if let window = current {
+                return [window]
+            }
+
+            return []
+        }
+    }
+
+    /// Whether the system is in its dark theme, as of the last pump. A change
+    /// queues `SystemColorSchemeChanged`, where the manifest's
+    /// `configChanges` has `uiMode`; without it the system makes the activity
+    /// anew instead.
+    public var colorScheme: SystemColorScheme => storedScheme
+
+    /// Unknown: not asked.
+    public var accessibility: SystemAccessibility => .unknown
+
+    /// Unknown: not asked.
+    public var accent: SystemAccent => .unknown
+
+    /// The lifecycle the activity's callbacks drive.
+    public var lifecycle: any Lifecycle => mobileLifecycle
+
+    /// The keys held.
+    public var input: any InputSource => heldInput
+
+    /// Typed text and the on-screen keyboard.
+    public var textInput: any TextInput => typedText
+
+    /// Makes the window over the activity's surface. It is on screen whatever
+    /// the options say, and as big as the system makes it.
+    public fn createWindow(_ options: WindowOptions) -> any Window {
+        checkUsable()
+        if let existing = current {
+            precondition(existing.isClosed, "an Android activity has one window; this platform has no MultiWindow, which is the question to ask first")
+        }
+
+        let window = AndroidWindow(id: nextWindowId, host: host, events: events, clock: clock, native: native, title: options.title, focused: hasFocus)
+        nextWindowId += 1
+        current = window
+        return window
+    }
+
+    /// The window of an id, closed or not, until the pump after it closed.
+    public fn window(id: U32) -> (any Window)? {
+        if let window = current {
+            if window.id == id {
+                return window
+            }
+        }
+
+        return none
+    }
+
+    /// What the activity was told since the last pump, in order.
+    public fn pumpEvents() -> PlatformEvent[] {
+        checkUsable()
+        if let window = current {
+            if window.isClosed {
+                current = none
+            }
+        }
+
+        let scheme = AndroidPlatform.scheme(host.uiMode)
+        if scheme != storedScheme {
+            storedScheme = scheme
+            events.post(.application(.SystemColorSchemeChanged, at: clock()))
+        }
+
+        let delivered = events.drain()
+        for event in delivered {
+            heldInput.observe(event)
+        }
+
+        return delivered
+    }
+
+    /// Shows a URL in what the user has set to handle it; false where nothing
+    /// does.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        checkUsable()
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        return host.openUrl(url)
+    }
+
+    /// Queues an event, as the activity would: false where the queue was
+    /// full.
+    @discardable
+    public fn post(_ event: PlatformEvent) -> Bool {
+        return events.post(event)
+    }
+
+    /// Ends the activity, as Back from the first screen does: what an
+    /// application calls when it is done with. `Quit` follows, in a last
+    /// frame. The system may keep the process for the next start.
+    public fn finish() {
+        checkUsable()
+        host.finish()
+    }
+
+    /// Closes the window. Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        host.stopFrames()
+        mobileLifecycle.stopping()
+        heldInput.clear()
+        typedText.deactivate()
+        if let window = current {
+            window.dispose()
+        }
+
+        current = none
+        events.clear()
+    }
+
+    // What follows is AndroidApplication's: what the activity was told.
+
+    var openWindow: AndroidWindow? {
+        get {
+            if let window = current {
+                return window.isClosed ? none : window
+            }
+
+            return none
+        }
+    }
+
+    fn surfaceCame(_ nativeWindow: Int, _ size: Int2) {
+        native.nativeWindow = nativeWindow
+        resized(size)
+    }
+
+    fn surfaceWent() {
+        native.nativeWindow = 0
+    }
+
+    fn resized(_ size: Int2) {
+        native.size = size
+        tellSize()
+    }
+
+    // The window's size where it is another than was last told: in pixels, or
+    // in units alone where the density is what changed.
+    fn tellSize() {
+        let units = AndroidWindow.units(native.size, density: host.density)
+        if native.size == toldPixels && units == toldUnits {
+            return
+        }
+
+        toldPixels = native.size
+        toldUnits = units
+        if let window = openWindow {
+            events.post(.windowResized(window: window.id, at: clock(), size: units, pixelSize: native.size))
+        }
+    }
+
+    fn focused(_ gained: Bool) {
+        if gained == hasFocus {
+            return
+        }
+
+        hasFocus = gained
+        if !gained {
+            releaseTouches()
+        }
+
+        if let window = openWindow {
+            window.focused = gained
+            events.post(.window(gained ? .WindowFocusGained : .WindowFocusLost, window: window.id, at: clock()))
+        }
+    }
+
+    // The configuration or the insets may have changed: what of them did.
+    fn arrangementChanged() {
+        let now = host.density
+        if now != density {
+            density = now
+            if let window = openWindow {
+                events.post(.windowDpiChanged(window: window.id, at: clock(), scale: now, contentScale: 1))
+            }
+        }
+
+        tellSize()
+
+        let covered = host.insets
+        if covered != insets {
+            insets = covered
+            events.post(.application(.DisplaysChanged, at: clock()))
+        }
+    }
+
+    // Whether the key is one the platform knows. One it does not is the
+    // system's still: the volume.
+    fn key(_ event: AndroidKeyEvent) -> Bool {
+        let key = AndroidKeys.key(event.keyCode)
+        let text = typedText.typed(event)
+        guard let window = openWindow else { return false }
+        if key != .Unknown {
+            events.post(.keyboard(event.isDown ? .KeyDown : .KeyUp, window: window.id, at: clock(), key: key, modifiers: AndroidKeys.modifiers(event.metaState), isRepeat: event.repeatCount > 0))
+        }
+
+        if let typed = text {
+            events.post(.textInput(window: window.id, at: clock(), text: typed))
+        }
+
+        return key != .Unknown || text != none
+    }
+
+    fn motion(_ event: AndroidMotionEvent) -> Bool {
+        guard let window = openWindow else { return false }
+        match event.action {
+            case .Down, .PointerDown => {
+                if event.action == .Down {
+                    // The first finger of a gesture: any still down is one
+                    // whose end never came.
+                    releaseTouches()
+                }
+
+                let pointer = event.pointers[event.index]
+                let at = pointer.position / host.density
+                if let finger = touches.begin(pointer.id, at: at) {
+                    events.post(.touch(.TouchDown, window: window.id, at: clock(), finger: finger, position: at, pressure: pointer.pressure))
+                }
+            }
+            case .Moved => {
+                for pointer in event.pointers {
+                    let at = pointer.position / host.density
+                    if touches.position(of: pointer.id) == at {
+                        // One that stayed while another moved.
+                        continue
+                    }
+
+                    if let moved = touches.move(pointer.id, to: at) {
+                        events.post(.touch(.TouchMoved, window: window.id, at: clock(), finger: moved.finger, position: at, delta: moved.delta, pressure: pointer.pressure))
+                    }
+                }
+            }
+            case .Up, .PointerUp => {
+                let pointer = event.pointers[event.index]
+                if let finger = touches.end(pointer.id) {
+                    events.post(.touch(.TouchUp, window: window.id, at: clock(), finger: finger, position: pointer.position / host.density, pressure: pointer.pressure))
+                }
+            }
+            case .Cancelled => { releaseTouches() }
+            case _          => { return false }
+        }
+
+        return true
+    }
+
+    fn releaseTouches() {
+        let fingers = touches.clear()
+        if let window = openWindow {
+            for finger in fingers {
+                events.post(.touch(.TouchUp, window: window.id, at: clock(), finger: finger, position: .zero))
+            }
+        }
+    }
+
+    static fn scheme(_ uiMode: Int) -> SystemColorScheme {
+        return match uiMode & 0x30 {
+            case 0x10 => .Light
+            case 0x20 => .Dark
+            case _    => .Unknown
+        }
+    }
+
+    fn checkUsable() {
+        precondition(!disposed, "the platform has been disposed")
+    }
+}
