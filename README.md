@@ -72,7 +72,8 @@ spatial audio and ECS systems of `Vixen.Audio`, and the components of
 signal processing (`Dsp/`) and decoders and streaming (`Streaming/`, but for
 its ring buffer), which go with the mixer that uses them; and `Vixen.Input`,
 the engine's input management (action maps, bindings, rebinding), which is
-the engine's own.
+the engine's own. Of `Core/Vixen.App.Hosting` only the `FrameLimiter` is
+here, in `platform`, and `platform-ui` paces its loop with it.
 
 Nothing here depends on Anbu except `platform-ui`, its window host, which
 translates the platform's events into `Anbu.Input`'s, and
