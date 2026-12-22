@@ -92,7 +92,7 @@ const memory = new WebAssembly.Memory({ initial: 1 });
 const ticks = [];
 const program = {
     memory,
-    exports: { platformWebFrame: time => ticks.push(time) },
+    exports: { platformWebFrame: time => ticks.push(time), platformWebWoken: () => ticks.push("woken") },
     bytes: (address, count) => new Uint8Array(memory.buffer, address >>> 0, count),
     string: (address, count) => new TextDecoder().decode(new Uint8Array(memory.buffer, address >>> 0, count))
 };
@@ -187,6 +187,10 @@ equal(frames.length, 1, "starting the loop asks for an animation frame");
 frames.shift()(16.5);
 equal(ticks.join(), "16.5", "the frame calls the module's platformWebFrame with the time");
 host.stopFrameLoop();
+host.wakeSoon();
+await Promise.resolve();
+equal(ticks.at(-1), "woken", "a ring of the program's waker calls the module's platformWebWoken");
+check(source.includes('@export("js", "platformWebWoken")'), "…which the module exports");
 
 // The import names in the doc comment's page are the script's.
 check(source.includes('import { imports } from "./browser-web-host.js"'), "BrowserWebHost's doc comment loads this script by its name");

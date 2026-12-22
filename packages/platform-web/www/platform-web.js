@@ -126,6 +126,7 @@ const state = {
     // Those shown, by tag: held, since a browser may collect one nothing refers to, and its onclick
     // with it.
     notifications: new Map(),
+    waking: false,
     droppedFiles: []
 };
 
@@ -1197,6 +1198,22 @@ export function stopFrameLoop() {
         state.frameHandle = 0;
         state.frameCallback = null;
     }
+}
+
+/**
+ * Calls back once the program has returned to the page, and once however often it was asked to before
+ * then. A microtask and not a frame or a timer: a hidden tab has none of the one and few of the other.
+ */
+export function wakeSoon(callback) {
+    if (state.waking) {
+        return;
+    }
+
+    state.waking = true;
+    queueMicrotask(() => {
+        state.waking = false;
+        callback();
+    });
 }
 
 /** The display's refresh rate, measured. Zero until enough frames have gone by to be sure. */

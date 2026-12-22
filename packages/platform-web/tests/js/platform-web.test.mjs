@@ -278,6 +278,8 @@ const calls = {
     isPointerLocked: ["isPointerLocked"],
     startFrameLoop: ["startFrameLoop"],
     stopFrameLoop: ["stopFrameLoop"],
+    waker: ["wakeSoon"],
+    whenWoken: [],
     refreshRate: ["refreshRate"],
     clipboardText: ["clipboardText"],
     setClipboardText: ["setClipboardText"],
@@ -332,6 +334,18 @@ for (const name of Object.keys(platform)) {
 for (const member of Object.keys(calls)) {
     check(members.includes(member), `${member}, named here, is still a WebHost member`);
 }
+
+// ── Waking the program ───────────────────────────────────────────────────────────────────────
+
+let wakes = 0;
+platform.wakeSoon(() => wakes++);
+platform.wakeSoon(() => wakes++);
+equal(wakes, 0, "the program is not called from inside its own call");
+await Promise.resolve();
+equal(wakes, 1, "…but once it has returned, with no frame, and once for two rings");
+platform.wakeSoon(() => wakes++);
+await Promise.resolve();
+equal(wakes, 2, "a ring after that calls it again");
 
 // ── The canvas ───────────────────────────────────────────────────────────────────────────────
 

@@ -23,7 +23,8 @@
 //  - a string the program is given comes back in two calls: the export's
 //    result is held here, encoded, and its byte count returned (-1 for null),
 //    and `received` copies it to where the program made room for it;
-//  - the frame loop's callback is the module's export `platformWebFrame`.
+//  - the frame loop's callback is the module's export `platformWebFrame`, and what a ring of the
+//    program's waker calls is `platformWebWoken`.
 //
 // Nothing else is here: what an export does is platform-web.js's, and tested
 // there. tests/js/browser-web-host.test.mjs holds the names here, the
@@ -91,6 +92,7 @@ export function imports(program) {
             isPointerLocked: handle => platform.isPointerLocked(handle),
             startFrameLoop: () => platform.startFrameLoop(time => program.exports.platformWebFrame(time)),
             stopFrameLoop: () => platform.stopFrameLoop(),
+            wakeSoon: () => platform.wakeSoon(() => program.exports.platformWebWoken()),
             refreshRate: () => platform.refreshRate(),
             clipboardText: () => hold(platform.clipboardText()),
             setClipboardText: (address, count) => platform.setClipboardText(text(address, count)),
