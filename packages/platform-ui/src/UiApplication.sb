@@ -75,20 +75,47 @@ import Sable.Time
 /// **It redraws only what changed.** A frame whose passes drew nothing, in a
 /// window whose size did not change, presents nothing: the window keeps
 /// showing the last picture. A window that had no image to show it on is
-/// given it with the next frame, changed or not. While something moves with
-/// the time (`Document.wantsFrames`), the time it is told each frame is a
-/// change, so a running transition is drawn and presented every frame, and a
-/// document at rest not at all.
+/// given it with the next frame, changed or not, and one that has none then
+/// either is asked less and less often, twice a second at the least. While
+/// something moves with the time (`Document.wantsFrames`), the time it is
+/// told each frame is a change, so a running transition is drawn and
+/// presented every frame, and a document at rest not at all.
 ///
 /// **It keeps the display's pace, and rests when nothing moves.** While the
 /// document wants frames, the next begins at the display's next refresh:
 /// where the GPU presented, its present has waited for it already, and
 /// otherwise the loop waits out the display's refresh interval, or the
-/// options' `frameInterval` where the application set a limit. A document
-/// that wants none has nothing to draw until something happens, and the
+/// options' `frameInterval` where the application set a limit
+/// (`FrameLimiter`). A present that waits for nothing, as one to a window
+/// others cover may, is held to the display's interval as well. A document
+/// that wants no frames has nothing to draw until something happens, and the
 /// loop waits for the platform's next event (`Platform.waitForEvents`)
 /// instead of turning: a frame hook that needs the next frame regardless
 /// asks the document for it (`Document.requestFrames(for:)`).
+///
+/// A document may want frames and change nothing in them: a caret between
+/// two blinks, a tooltip in its delay. The loop then turns less often the
+/// longer that lasts, a quarter of that time late at most and never more
+/// than `longestDoze`, and an event still ends the wait at once. Where every
+/// frame is wanted, drawn or not, the options' `frameInterval` says so: the
+/// loop keeps to one it is given.
+///
+/// **Another thread wakes it.** What a thread leaves for the interface (a
+/// file read, an `EffectScheduler`'s post) is taken in by the frame hook,
+/// which a resting loop does not run, so the thread then wakes the platform
+/// (`Platform.waker`):
+///
+/// ```sable
+/// import Sable.Concurrency
+///
+/// fn count(in application: UiApplication, into found: Atomic<Int>) {
+///     let waker = application.platform.waker
+///     _ = Thread.spawn {
+///         found.add(1)
+///         waker.wake()
+///     }
+/// }
+/// ```
 ///
 /// **What it puts in the document before the content:** the control theme
 /// (unless told not to), a user-agent sheet making the root a column that
@@ -123,10 +150,21 @@ public final class UiApplication {
     var drawnFonts: Int = -1
 
     // Whether the GPU presented to a window this frame, and the interval
-    // between the refreshes of the display the window is on, read again
-    // when the window or the displays move.
+    // between the refreshes of the display the window is on, none where it
+    // does not say, read again when the window or the displays move.
     var presented: Bool = false
     var refresh: Duration? = none
+    var isRefreshRead: Bool = false
+
+    // What holds the loop to its interval; it only sleeps, a millisecond
+    // late being nothing to an interface, and a spin a cost to one at rest.
+    var limiter: FrameLimiter
+
+    // The time of the frame, and when the document last changed something in
+    // one or began to want them.
+    var turn: Duration = .zero
+    var moved: Duration = .zero
+    var wanted: Bool = false
 
     /// The platform the application runs on.
     public let platform: any Platform
@@ -190,6 +228,7 @@ public final class UiApplication {
         self.options = options
         self.platform = platform
         self.window = window
+        limiter = FrameLimiter(clock: options.clock, sleep: options.sleep, spinning: .zero)
         document = Document()
         if options.installControlTheme {
             ControlTheme.install(in: document)
@@ -294,11 +333,18 @@ public final class UiApplication {
             return false
         }
 
+        // Resting, for want of an image: drawn as it is by then.
+        if shown.isOwed && turn < shown.retryAt {
+            return true
+        }
+
         do {
             // A window whose drawing did not change is not drawn again.
             let drew = try drawing.draw(list, size, scale: scale, ground: options.ground, into: shown)
             // One the window had no image for waited for no display.
             presented = presented || drew && !options.isOffscreen && !shown.isOwed
+            // Frames that wait for nothing are no reason to spin on it.
+            shown.answered(at: turn, interval: interval > .zero ? interval : UiApplication.defaultInterval)
             return true
         } catch {
             Console.writeErrorLine("the GPU stopped drawing the interface, and software goes on: \(error.message)")
@@ -435,7 +481,8 @@ public final class UiApplication {
         }
 
         var previous = Duration.zero
-        var pacer = FramePacer(interval, from: clock() - origin)
+        // The first frame begins now.
+        limiter.wait(interval)
         while running && (options.frames == 0 || frameCount < options.frames) {
             let now = clock() - origin
             let delta = frameCount == 0 ? .zero : now - previous
@@ -455,7 +502,7 @@ public final class UiApplication {
                 break
             }
 
-            wait(&pacer, from: origin)
+            wait(from: origin)
         }
 
         // Text input is the process's, not the window's: left on, a second
@@ -484,20 +531,29 @@ public final class UiApplication {
         return 0
     }
 
-    // Whether a window had no image for the last picture drawn for it: the
-    // next frame gives it that, and is not to wait for an event.
-    var owesPicture: Bool {
-        get {
-            if (picture?.isOwed ?? false) && UiApplication.canShow(window) {
-                return true
+    // How long until the first window that had no image for its last picture
+    // is to be offered it again (`GpuPicture.retryAt`), a frame at least;
+    // none where none is owed one it may have now.
+    fn owedWait(at now: Duration) -> Duration? {
+        var next = UiApplication.canShow(window) ? picture?.retry : none
+        for opened in host.windows where !opened.isClosed && UiApplication.canShow(opened.window) {
+            if let time = opened.picture?.retry {
+                next = next.map { $0 < time ? $0 : time } ?? time
             }
-
-            for opened in host.windows where !opened.isClosed && opened.isOwed && UiApplication.canShow(opened.window) {
-                return true
-            }
-
-            return false
         }
+
+        let interval = self.interval
+        return next.map { $0 - now > interval ? $0 - now : interval }
+    }
+
+    // Whether a window is to be given, in this frame, the picture it had no
+    // image for.
+    fn isOwed(_ picture: GpuPicture?, _ window: any Platform.Window) -> Bool {
+        if let time = picture?.retry {
+            return time <= turn && UiApplication.canShow(window)
+        }
+
+        return false
     }
 
     // Whether a window may have an image for a picture now: one hidden,
@@ -508,29 +564,52 @@ public final class UiApplication {
     }
 
     // Waits for the next frame: for the platform's next event first where
-    // the document wants no frames, no longer than a frame's time where a
-    // window is still to be given its picture, then for the pacer, unless a
-    // present that waited for the display has paced the frame already. A
-    // platform that cannot wait comes back at once, and the pacer keeps its
-    // loop from turning as fast as the processor allows.
-    fn wait(_ pacer: inout FramePacer, from origin: Instant) {
+    // the document wants no frames or changes nothing in those it has, no
+    // longer than until a window is to be offered its picture again, then
+    // for the limiter. A present that waited for the display has paced the
+    // frame already, and is held only where it runs ahead. A platform that
+    // cannot wait comes back at once, and the limiter keeps its loop from
+    // turning as fast as the processor allows.
+    fn wait(from origin: Instant) {
+        let now = options.clock() - origin
+        let owed = owedWait(at: now)
         if !document.wantsFrames {
-            platform.waitForEvents(timeout: owesPicture ? interval : none)
+            platform.waitForEvents(timeout: owed)
+        } else if let doze = doze(at: now) {
+            platform.waitForEvents(timeout: owed.map { $0 < doze ? $0 : doze } ?? doze)
         }
 
-        if pacer.interval != interval {
-            pacer = FramePacer(interval, from: options.clock() - origin)
-        }
-
-        let rest = pacer.wait(at: options.clock() - origin)
-        if presented && options.frameInterval == none {
-            return
-        }
-
-        if !rest.isZero {
-            Thread.sleep(rest)
+        if !presented || options.frameInterval != none {
+            limiter.wait(interval)
+        } else if refresh != none {
+            limiter.wait(interval, ahead: interval * UiApplication.queued)
         }
     }
+
+    // How many frames a present may be given before it waits for the
+    // display: the images of a swapchain.
+    static let queued: Int = 3
+
+    // How long the loop may wait for an event though the document wants
+    // frames: a quarter of the time it has changed nothing in them; none
+    // where that is less than a frame, or where the application set the
+    // frames' interval.
+    fn doze(at now: Duration) -> Duration? {
+        if options.frameInterval != none {
+            return none
+        }
+
+        let quarter = (now - moved) / 4
+        if quarter <= interval {
+            return none
+        }
+
+        return quarter < UiApplication.longestDoze ? quarter : UiApplication.longestDoze
+    }
+
+    /// The longest the loop waits for an event while the document wants
+    /// frames and changes nothing in them.
+    public static let longestDoze: Duration = .milliseconds(50)
 
     // A frame's time on a display that says no refresh rate: 60 Hz's.
     static let defaultInterval: Duration = .nanoseconds(16_666_667)
@@ -543,11 +622,12 @@ public final class UiApplication {
                 return limit
             }
 
-            if refresh == none {
-                refresh = platform.displays.display(for: window)?.currentMode.refreshInterval ?? UiApplication.defaultInterval
+            if !isRefreshRead {
+                refresh = platform.displays.display(for: window)?.currentMode.refreshInterval
+                isRefreshRead = true
             }
 
-            return refresh!
+            return refresh ?? UiApplication.defaultInterval
         }
     }
 
@@ -556,6 +636,13 @@ public final class UiApplication {
         for event in platform.pumpEvents() {
             if let heard = options.event {
                 heard(self, event)
+            }
+
+            // Whatever happened to a window, it may have an image now.
+            if event.windowId == window.id {
+                picture?.retryAt = .zero
+            } else {
+                host.showing(window: event.windowId)?.picture?.retryAt = .zero
             }
 
             match event.kind {
@@ -585,12 +672,12 @@ public final class UiApplication {
                     host.handle(event)
                     // Maybe on another display, at another refresh rate.
                     if event.windowId == window.id && event.kind != .WindowResized {
-                        refresh = none
+                        isRefreshRead = false
                     }
                 }
 
                 case .DisplaysChanged => {
-                    refresh = none
+                    isRefreshRead = false
                     host.dispatch(event)
                 }
 
@@ -633,6 +720,7 @@ public final class UiApplication {
         menuBar?.update()
         titleBar?.update()
         presented = false
+        turn = now
         // Every window drawn this frame on the GPU in one frame of the device.
         gpu?.beginFrame()
         defer {
@@ -662,6 +750,12 @@ public final class UiApplication {
         // value it is leaving, and a toast for ever.
         document.advance(to: now)
         let ran = document.update()
+        let wants = document.wantsFrames
+        if ran != .None || wants && !wanted {
+            moved = now
+        }
+
+        wanted = wants
         PlatformCursor.apply(host)
         textInput.apply(host)
         let drew = ran.contains(.Draw)
@@ -674,7 +768,7 @@ public final class UiApplication {
         }
 
         // A window that had no image for its last picture is given it now.
-        if !drew && size == presentedSize && !(picture?.isOwed ?? false) {
+        if !drew && size == presentedSize && !isOwed(picture, window) {
             return
         }
 
@@ -712,7 +806,7 @@ public final class UiApplication {
             return
         }
 
-        if !drew && size == opened.presentedSize && !opened.isOwed && (gpu != none || opened.softwareFrame != none) {
+        if !drew && size == opened.presentedSize && !isOwed(opened.picture, opened.window) && (gpu != none || opened.softwareFrame != none) {
             return
         }
 
