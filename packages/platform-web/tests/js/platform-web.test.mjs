@@ -812,6 +812,24 @@ check(!platform.readClipboardImage(new Uint8Array(15)), "…and a view one byte 
 platform.clearClipboard();
 equal(platform.clipboardText(), "", "clearing forgets the paste");
 
+// ── Leaving the page, for good or not ────────────────────────────────────────────────────────
+
+platform.drainEvents(buffer);
+fire(globalThis, "pagehide", { persisted: true });
+equal(platform.drainEvents(buffer), 1, "the page goes into the back/forward cache");
+equal(buffer[0], Kind.pageHidden, "…which is hidden, not over");
+fire(globalThis, "pageshow", { persisted: true });
+equal(platform.drainEvents(buffer), 1, "…and comes back");
+equal(buffer[0], Kind.pageVisible, "…visible");
+document.visibilityState = "hidden";
+fire(globalThis, "pageshow", { persisted: true });
+document.visibilityState = "visible";
+fire(globalThis, "pageshow", { persisted: false });
+equal(platform.drainEvents(buffer), 0, "nothing for one in a tab not looked at, nor for a page's first showing");
+fire(globalThis, "pagehide", { persisted: false });
+platform.drainEvents(buffer);
+equal(buffer[0], Kind.pageUnloading, "a page that cannot come back is over");
+
 // ── The modifiers held as the canvas gains the focus ─────────────────────────────────────────
 //
 // A focus event carries none, so the window's own listeners keep what the rest of the page heard.

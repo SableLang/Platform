@@ -1204,9 +1204,18 @@ function attachDocumentListeners() {
 
     // pagehide, not beforeunload. beforeunload is unreliable on mobile — a tab discarded under
     // memory pressure never fires it — and it is the event browsers are progressively restricting.
-    // pagehide fires in the cases that actually happen, including bfcache.
-    globalThis.addEventListener("pagehide", () => {
-        push(Kind.pageUnloading, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    // pagehide fires in the cases that actually happen, including the back/forward cache. There
+    // `persisted` says the page may come back as it was, and it is hidden and not over; where it
+    // does come back, pageshow says so with `persisted` too.
+    globalThis.addEventListener("pagehide", event => {
+        push(event.persisted ? Kind.pageHidden : Kind.pageUnloading,
+            0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    });
+
+    globalThis.addEventListener("pageshow", event => {
+        if (event.persisted && document.visibilityState !== "hidden") {
+            push(Kind.pageVisible, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        }
     });
 
     // The modifiers, wherever in the page the focus is: Shift+Tab into a canvas, or a Ctrl-press of
