@@ -1,0 +1,143 @@
+#!/bin/bash
+# Builds the example for the emulator or phone adb lists, makes its APK,
+# installs it, and starts it, printing what it says until it ends:
+#
+#     examples/mobile-window/android/run.sh
+#
+# With --check it is not left running: it is touched and typed at (adb shell
+# input), put away and brought back, and ended with Back, and the script fails
+# unless it said it was told of each. With --build the APK is made and nothing
+# more (SABLE_ANDROID_ABI, arm64-v8a or x86_64, says for what).
+#
+# ANDROID_SERIAL names the device where there are several. Needs the SDK
+# (ANDROID_HOME, or ~/Library/Android/sdk) with build-tools, a platform and an
+# NDK, and a JDK's keytool.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+example=$(dirname "$here")
+mode=${1:-run}
+sdk=${ANDROID_HOME:-$HOME/Library/Android/sdk}
+tools=$sdk/build-tools/$(ls "$sdk/build-tools" | sort -V | tail -1)
+platform=$sdk/platforms/$(ls "$sdk/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)
+adb=$sdk/platform-tools/adb
+package=dev.sable.mobilewindow
+tag=mobile-window
+
+abi=${SABLE_ANDROID_ABI:-$("$adb" shell getprop ro.product.cpu.abi | tr -d '\r')}
+case $abi in
+    x86_64) target=x86_64-linux-android ;;
+    arm64-v8a) target=aarch64-linux-android ;;
+    *) echo "run.sh: no build for the ABI '$abi'" >&2; exit 1 ;;
+esac
+
+(cd "$example" && sable build --target "$target")
+out=$example/target/android/$abi
+rm -rf "$out"
+mkdir -p "$out/stage/lib/$abi"
+cp "$example/target/$target/dev/libmobile_window.so" "$out/stage/lib/$abi/"
+"$tools/aapt2" link -o "$out/unaligned.apk" --manifest "$here/AndroidManifest.xml" -I "$platform/android.jar"
+
+# Stored, not compressed, and on a page's boundary: the system maps the
+# library from inside the APK.
+(cd "$out/stage" && zip -q -0 -r ../unaligned.apk lib)
+"$tools/zipalign" -f -P 16 4 "$out/unaligned.apk" "$out/aligned.apk"
+
+# A key for this machine's builds, which an update must be signed with again.
+key=$example/target/android/debug.keystore
+if [ ! -f "$key" ]; then
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias debug \
+        -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=mobile-window" -noprompt 2>/dev/null
+fi
+"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --key-pass pass:android \
+    --out "$out/mobile-window.apk" "$out/aligned.apk" 2>/dev/null
+echo "$out/mobile-window.apk"
+if [ "$mode" = --build ]; then
+    exit 0
+fi
+
+"$adb" uninstall "$package" >/dev/null 2>&1 || true
+"$adb" install "$out/mobile-window.apk" >/dev/null
+"$adb" logcat -c
+"$adb" shell am start -W -n "$package/android.app.NativeActivity" >/dev/null
+if [ "$mode" != --check ]; then
+    exec "$adb" logcat -v raw -s "$tag:I"
+fi
+
+# An emulator has a hardware keyboard, beside which the one on the screen
+# stays away unless this says otherwise.
+setting=show_ime_with_hard_keyboard
+before=$("$adb" shell settings get secure $setting | tr -d '\r')
+"$adb" shell settings put secure $setting 1
+restore() {
+    if [ "$before" = null ]; then
+        "$adb" shell settings delete secure $setting >/dev/null
+    else
+        "$adb" shell settings put secure $setting "$before"
+    fi
+}
+trap restore EXIT
+
+said() {
+    "$adb" logcat -d -v raw -s "$tag:I"
+}
+
+# expect <pattern>: waits for a line, or fails with all there were.
+expect() {
+    for _ in $(seq 60); do
+        if said | grep -qE "$1"; then
+            echo "said: $1"
+            return
+        fi
+        sleep 1
+    done
+    echo "run.sh: it never said '$1'. It said:" >&2
+    said >&2
+    "$adb" logcat -d -b crash >&2
+    exit 1
+}
+
+expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Android$'
+expect '^clipboard copied 🎈$'
+expect '^first frame$'
+expect '^WindowFocusGained$'
+"$adb" exec-out screencap -p > "$out/before.png"
+
+# One touch at a place, in pixels, that comes back in the window's units.
+"$adb" shell input tap 420 1050
+density=$("$adb" shell wm density | sed -n 's/^.*density: *\([0-9]*\).*$/\1/p' | tail -1 | tr -d '\r')
+place=$(awk "BEGIN { printf \"%d\", 420 * 160 / $density }")
+expect "^TouchDown finger 0 at $place(\.[0-9]+)?,"
+expect '^TouchUp finger 0 at '
+expect '^keyboard from [1-9]'
+"$adb" shell input swipe 300 1100 600 1100 1000
+expect '^TouchMoved finger 0 at '
+
+# The first touch turned text input on: a key is a key, and what it types.
+"$adb" shell input keyevent KEYCODE_A
+expect '^KeyDown A$'
+expect '^TextInput "a"$'
+expect '^KeyUp A$'
+"$adb" shell input keyevent KEYCODE_Q
+expect '^answered .*None$'
+"$adb" exec-out screencap -p > "$out/after.png"
+
+# Away and back: the surface goes and comes under the application.
+"$adb" shell input keyevent KEYCODE_HOME
+expect '^Suspending$'
+"$adb" shell am start -W -n "$package/android.app.NativeActivity" >/dev/null
+expect '^Resumed$'
+expect '^WindowFocusLost$'
+
+# Back puts the on-screen keyboard away first, where it is up.
+"$adb" shell input keyevent KEYCODE_BACK
+sleep 2
+if ! said | grep -q '^KeyUp Back$'; then
+    "$adb" shell input keyevent KEYCODE_BACK
+fi
+expect '^KeyUp Back$'
+expect '^Quit$'
+if [ -n "$("$adb" logcat -d -b crash | grep "$package" || true)" ]; then
+    "$adb" logcat -d -b crash >&2
+    exit 1
+fi
+echo "run.sh: the window ran, and was told of a touch, a key, a suspension and its end"
