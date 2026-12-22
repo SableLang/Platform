@@ -295,8 +295,10 @@ function tapAudio(refusesRates) {
     };
 
     AudioBufferSourceNode.prototype.start = function (when, ...rest) {
-        const { sampleRate } = this.context;
+        const { sampleRate, currentTime } = this.context;
         tap.blocks.push({
+            // How far its end is ahead of the speaker, in seconds, as it is scheduled.
+            ahead: when + this.buffer.duration - currentTime,
             frame: Math.round(when * sampleRate),
             samples: [0, 1].map(channel => this.buffer.getChannelData(channel).slice())
         });
@@ -341,6 +343,11 @@ function tapAudio(refusesRates) {
      * where the last ended, and how far any sample is from the program's tone.
      * Where the tone was when the first was scheduled is not known (the program
      * rendered in silence before), so it is the phase that fits the first.
+     *
+     * Looking for it, and through every sample, holds the page's one thread for
+     * longer than the queue is on a slow machine: the queue runs dry meanwhile,
+     * as an underrun that is counted. So it is asked for once and not polled,
+     * and says nothing of where the queue is now.
      */
     tap.scheduled = () => {
         const rate = tap.contexts[0].sampleRate;
@@ -366,7 +373,7 @@ function tapAudio(refusesRates) {
             at += block.samples[0].length;
         }
 
-        return { count: tap.blocks.length, breaks, worst, ahead: end / rate - tap.contexts[0].currentTime };
+        return { count: tap.blocks.length, breaks, worst };
     };
 }
 
@@ -431,7 +438,9 @@ await hears("the program's tone reaches the destination");
 
 // The queue, as it goes on.
 await until("tap.blocks.length", value => value >= 200, "the queue is kept filled");
-await until("tap.scheduled().ahead", value => value > 0, "the queue is ahead of the speaker");
+// The last 200, so past the first few of a page still starting. Each says it for when it was
+// scheduled: a runner that keeps the page waiting afterwards takes nothing from it.
+await until("Math.max(...tap.blocks.slice(-200).map(block => block.ahead))", value => value > 0, "the queue is ahead of the speaker");
 const scheduled = await evaluate(`({ ...tap.scheduled(), underruns: ${program("underruns")} })`);
 check(scheduled.worst < 1e-3, `${scheduled.count} blocks were scheduled, every sample of them the program's tone (off by ${scheduled.worst.toExponential(1)} at the most)`);
 check(scheduled.breaks === scheduled.underruns, `each begins where the last ended, but after the ${scheduled.underruns} underruns counted`);
