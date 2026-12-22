@@ -28,6 +28,11 @@ import { readFileSync } from "node:fs";
 const listeners = new Map();
 const keyOf = (target, type) => `${target.__id}:${type}`;
 
+/** Takes a listener off, whatever its options: no test here has one listener twice. */
+function removeEventListener(type, listener) {
+    listeners.set(keyOf(this, type), (listeners.get(keyOf(this, type)) ?? []).filter(kept => kept !== listener));
+}
+
 let nextId = 1;
 
 function makeElement(tag) {
@@ -47,7 +52,7 @@ function makeElement(tag) {
         addEventListener(type, listener) {
             listeners.set(keyOf(this, type), (listeners.get(keyOf(this, type)) ?? []).concat(listener));
         },
-        removeEventListener() { },
+        removeEventListener,
         focus() { globalThis.document.activeElement = this; },
         blur() { globalThis.document.activeElement = null; },
         removed: false,
@@ -55,7 +60,12 @@ function makeElement(tag) {
         appendChild() { },
         requestPointerLock() { },
         requestFullscreen: () => Promise.resolve(),
-        setPointerCapture() { },
+        setPointerCapture() {
+            // As the Pointer Events specification has it.
+            if (document.pointerLockElement) {
+                throw new DOMException("the pointer is locked", "InvalidStateError");
+            }
+        },
         releasePointerCapture() { }
     };
 }
@@ -80,6 +90,9 @@ globalThis.document = {
     body,
     activeElement: null,
     visibilityState: "visible",
+    // Whether the page has the focus, which activeElement does not say.
+    focused: true,
+    hasFocus() { return this.focused; },
     title: "",
     fullscreenElement: null,
     pointerLockElement: null,
@@ -88,7 +101,7 @@ globalThis.document = {
     addEventListener(type, listener) {
         listeners.set(keyOf(this, type), (listeners.get(keyOf(this, type)) ?? []).concat(listener));
     },
-    removeEventListener() { },
+    removeEventListener,
     exitPointerLock() { this.pointerLockExits = (this.pointerLockExits ?? 0) + 1; },
     exitFullscreen: () => Promise.resolve()
 };
@@ -113,6 +126,7 @@ globalThis.ResizeObserver = class {
 const observe = element => observers.filter(o => o.element === element && !o.disconnected).forEach(o => o.callback([]));
 globalThis.__id = -1;
 globalThis.addEventListener = document.addEventListener;
+globalThis.removeEventListener = removeEventListener;
 globalThis.requestAnimationFrame = () => 1;
 globalThis.cancelAnimationFrame = () => { };
 globalThis.innerWidth = 800;
@@ -249,6 +263,8 @@ for (const [code, usage] of Object.entries(Keys)) {
 
 const calls = {
     initialise: ["initialise"],
+    shutDown: ["shutDown"],
+    isPageHidden: ["isPageHidden"],
     drainEvents: ["drainEvents"],
     droppedEvents: ["droppedEvents"],
     now: ["now"],
@@ -301,6 +317,7 @@ const calls = {
     hasRumble: ["hasRumble"],
     screenSize: ["screenWidth", "screenHeight"],
     screenAvailableSize: ["screenAvailWidth", "screenAvailHeight"],
+    screenAvailableOrigin: ["screenAvailLeft", "screenAvailTop"],
     isHdr: ["isHdr"],
     hasBattery: ["hasBattery"],
     batteryLevel: ["batteryLevel"],
@@ -894,6 +911,9 @@ navigator.clipboard = { writeText: () => Promise.resolve() };
 check(platform.setClipboardText("copied"), "text is written");
 equal(platform.clipboardImageWidth(), 0, "…and forgets the image");
 equal(platform.clipboardData("text/plain"), "copied", "…and is the one format there");
+check(platform.setClipboardText(""), "empty text is written");
+equal(platform.clipboardData("text/plain"), null, "…and leaves no text there, as clearing does");
+check(platform.setClipboardText("copied"), "…and text after it");
 delete navigator.clipboard;
 
 platform.clearClipboard();
@@ -985,6 +1005,8 @@ equal(canvasElement.style.touchAction, "", "…and its touch-action");
 equal(canvasElement.style.opacity, "", "…and its opacity");
 equal(mediaListeners.size, 0, "…and the scale's media query no longer listened to");
 check(!canvasElement.removed, "…and stays in the page, which owns it");
+equal(canvasElement.style.width, "", "…and the CSS size setClientSize wrote is taken back");
+equal(canvasElement.style.height, "", "…on both axes");
 
 // ── An adopted canvas with no CSS size does not grow ─────────────────────────────────────────
 
@@ -1003,8 +1025,8 @@ platform.destroyCanvas(bare);
 equal(bareElement.style.width, "", "…and is unpinned when destroyed");
 equal(bareElement.style.height, "", "…on both axes");
 
-// The CSS-sized canvas was not pinned: its width is the one setClientSize asked for.
-equal(canvasElement.style.width, "320px", "a canvas sized by CSS is not pinned");
+equal(bareElement.width, 300, "…and has the store it had, which it is laid out by");
+equal(bareElement.height, 150, "…on both axes");
 
 // ── A canvas made is a canvas removed ────────────────────────────────────────────────────────
 
@@ -1076,5 +1098,376 @@ check(shown[0].closed, "…and the notification goes");
 
 Notification.throws = true;
 check(!platform.showNotification("8", "Built", ""), "a browser that lets only a service worker post is said to refuse");
+
+// ── The issues found by reading the script against a browser's rules ─────────────────────────
+//
+// Each on a canvas adopted anew, with what the ring said since the last look.
+
+platform.drainEvents(buffer);
+Object.assign(canvasElement.style, { cursor: "help", visibility: "", opacity: "0.9", width: "50%", height: "40%" });
+canvasElement.width = 640;
+canvasElement.height = 480;
+const view = platform.createCanvas("#view");
+const kindNames = new Map(Object.entries(Kind).map(([name, value]) => [value, name]));
+
+/** What was queued since the last look, as objects. */
+const queued = () => {
+    const found = [];
+
+    for (let count = platform.drainEvents(buffer); count > 0; count = platform.drainEvents(buffer)) {
+        for (let index = 0; index < count; index++) {
+            const [kind, window, , modifiers, x, y, dx, dy, value, code, device] = buffer.slice(index * RECORD, (index + 1) * RECORD);
+            found.push({ kind: kindNames.get(kind), window, modifiers, x, y, dx, dy, value, code, device });
+        }
+    }
+
+    return found;
+};
+const kinds = () => queued().map(record => record.kind).join(" ");
+
+/** Fires an event, and says whether its default was prevented. */
+const prevents = (element, type, event) => {
+    let stopped = false;
+    fire(element, type, { preventDefault() { stopped = true; }, getModifierState: () => false, timeStamp: 1, ...event });
+    return stopped;
+};
+
+// Only a change of visibility is an event.
+queued();
+platform.setVisible(view, true);
+equal(kinds(), "", "showing a canvas that is shown is no event");
+platform.setVisible(view, false);
+platform.setVisible(view, false);
+equal(kinds(), "windowHidden", "hiding it is one, once");
+platform.setVisible(view, true);
+equal(kinds(), "windowShown", "and showing it again");
+
+// The focus is the page's as well as the canvas's.
+platform.focus(view);
+check(platform.isFocused(view), "the canvas has the focus");
+document.focused = false;
+fire(canvasElement, "blur", {});
+equal(kinds(), "windowFocusLost", "the user goes to another program");
+check(!platform.isFocused(view), "…and it has the focus no more, though it stays the active element");
+document.focused = true;
+check(platform.isFocused(view), "…until they come back");
+
+// A press under a pointer lock, where setPointerCapture throws.
+document.pointerLockElement = canvasElement;
+fire(canvasElement, "pointerdown", { pointerType: "mouse", button: 0, buttons: 1, offsetX: 5, offsetY: 6, timeStamp: 1, pointerId: 1 });
+fire(canvasElement, "pointerup", { pointerType: "mouse", button: 0, buttons: 0, offsetX: 5, offsetY: 6, timeStamp: 1, pointerId: 1 });
+document.pointerLockElement = null;
+equal(kinds(), "mouseButtonDown mouseButtonUp", "a click under a pointer lock is a press and a release");
+
+// A button pressed elsewhere in the page and let go over the canvas.
+fire(canvasElement, "pointermove", { pointerType: "mouse", button: -1, buttons: 1, offsetX: 5, offsetY: 6, timeStamp: 1, pointerId: 1 });
+fire(canvasElement, "pointermove", { pointerType: "mouse", button: 2, buttons: 3, offsetX: 5, offsetY: 6, timeStamp: 1, pointerId: 1 });
+fire(canvasElement, "pointermove", { pointerType: "mouse", button: 2, buttons: 1, offsetX: 5, offsetY: 6, timeStamp: 1, pointerId: 1 });
+fire(canvasElement, "pointerup", { pointerType: "mouse", button: 0, buttons: 0, offsetX: 5, offsetY: 6, timeStamp: 1, pointerId: 1 });
+equal(queued().filter(record => record.kind !== "mouseMoved").map(record => `${record.kind}:${record.code}`).join(" "),
+    "mouseButtonDown:2 mouseButtonUp:2", "a button not pressed on the canvas is not let go there; one pressed there meanwhile is");
+
+// A finger lifted presses nothing.
+for (const [type, force] of [["touchstart", 0.3], ["touchmove", 0], ["touchend", 0], ["touchstart", 0], ["touchend", 0.2]]) {
+    fire(canvasElement, type, { changedTouches: [{ identifier: 1, clientX: 1, clientY: 1, force }], timeStamp: 1 });
+}
+equal(queued().map(record => record.value).join(), "0.3,1,0,1,0.2",
+    "a force of 0 is one not measured, but for a finger lifted, which has what the browser gives");
+
+// The keys the browser is kept from, on the canvas.
+for (const code of ["Tab", "F1", "F3", "Space", "Backspace", "ArrowUp", "PageUp", "PageDown", "Home", "End"]) {
+    check(prevents(canvasElement, "keydown", { code }), `${code} is kept from the browser`);
+    check(!prevents(canvasElement, "keydown", { code, altKey: true }), `…and Alt+${code} is not`);
+    check(!prevents(canvasElement, "keydown", { code, ctrlKey: true }), `…nor Ctrl+${code}`);
+}
+for (const code of ["F5", "F11", "F12", "KeyA"]) {
+    check(!prevents(canvasElement, "keydown", { code }), `${code} is the browser's`);
+}
+check(prevents(canvasElement, "keydown", { code: "Numpad3", key: "PageDown" }), "the number pad's PageDown is one too");
+queued();
+
+// AltGr, which Windows says is Control and Alt.
+const press = (element, event) => fire(element, "keydown", { timeStamp: 1, getModifierState: () => false, ...event });
+press(canvasElement, { code: "KeyQ", key: "@", ctrlKey: true, altKey: true, getModifierState: altGraph });
+let [typed] = queued();
+equal(typed.modifiers, Mod.rightAlt, "a key typed with AltGr has the right Alt, and neither left Control nor left Alt");
+equal(typed.value, 0x40, "…and its character");
+press(canvasElement, { code: "KeyQ", key: "q", ctrlKey: true, altKey: true });
+equal(queued()[0].modifiers, Mod.leftControl | Mod.leftAlt, "Ctrl+Alt is what it was");
+navigator.platform = "MacIntel";
+press(canvasElement, { code: "KeyQ", key: "œ", altKey: true, getModifierState: altGraph });
+equal(queued()[0].modifiers, Mod.leftAlt, "a Mac's Option is Alt, whatever Firefox calls it");
+delete navigator.platform;
+
+// ── The text field ───────────────────────────────────────────────────────────────────────────
+
+platform.activateTextInput(view);
+const editor = document.activeElement;
+platform.setCandidateArea(view, 10, 20, 200, 24);
+equal(editor.style.pointerEvents, "none", "a press over the text field is the canvas's");
+check(prevents(canvasElement, "wheel", { deltaMode: 0, deltaX: 0, deltaY: 10, offsetX: 1, offsetY: 1 }), "the wheel is kept from the page while the canvas's text field has the focus");
+queued();
+
+for (const code of ["Tab", "F3"]) {
+    check(prevents(editor, "keydown", { code, key: code }), `${code} is kept from the browser in the text field too`);
+}
+for (const code of ["Space", "Backspace", "ArrowLeft", "Home", "F5"]) {
+    check(!prevents(editor, "keydown", { code, key: code }), `…and ${code} is left to it`);
+}
+queued();
+
+// A paste: the key, and the clipboard, and no text.
+const insert = (value, event = {}) => { editor.value = value; fire(editor, "input", { data: value, ...event }); };
+press(editor, { code: "KeyV", key: "v", ctrlKey: true });
+const paste = { clipboardData: { types: ["text/plain"], getData: () => "pasted", items: [] } };
+check(prevents(document, "paste", { ...paste, target: editor }), "the browser is kept from pasting into the field");
+insert("pasted", { inputType: "insertFromPaste" });
+let records = queued();
+equal(records.map(record => record.kind).join(" "), "keyDown", "a paste is its key, and no text");
+equal(platform.clipboardText(), "pasted", "…and the clipboard's content");
+equal(editor.value, "", "…and leaves nothing in the field");
+check(!prevents(document, "paste", { ...paste, target: body }), "a paste into the page's own is the page's");
+insert("typed", { inputType: "insertText" });
+records = queued();
+equal(records.map(record => platform.takeString(record.value)).join(), "typed", "text typed is text");
+
+// The keys an input method takes.
+fire(editor, "compositionstart", {});
+press(editor, { code: "Enter", key: "Enter", isComposing: true });
+press(editor, { code: "Backspace", key: "Process", keyCode: 229 });
+fire(editor, "keyup", { code: "Backspace", key: "Backspace", isComposing: true, timeStamp: 1 });
+equal(kinds(), "", "a key the input method uses is not the program's, nor its release");
+fire(editor, "compositionupdate", { data: "😀" });
+[typed] = queued();
+equal(typed.code, 1, "the caret is counted in characters");
+equal(platform.takeString(typed.value), "😀", "…of the text composed");
+fire(editor, "compositionend", { data: "😀" });
+fire(editor, "keyup", { code: "Enter", key: "Enter", timeStamp: 1 });
+equal(kinds(), "textEditing textInput", "the word is committed, and the Enter that did it is not a key let go");
+press(editor, { code: "Enter", key: "Enter" });
+fire(editor, "keyup", { code: "Enter", key: "Enter", timeStamp: 1 });
+equal(kinds(), "keyDown keyUp", "the next Enter is the program's");
+
+// An on-screen keyboard, which names what a key does and not where it is, or nothing at all.
+for (const [key, code] of [["Enter", 40], ["Backspace", 42]]) {
+    for (const nameless of ["", "Unidentified"]) {
+        press(editor, { code: nameless, key });
+        const inputType = key === "Enter" ? "insertLineBreak" : "deleteContentBackward";
+        fire(editor, "beforeinput", { inputType, timeStamp: 1 });
+        fire(editor, "keyup", { code: nameless, key, timeStamp: 1 });
+        equal(queued().map(record => `${record.kind}:${record.code}`).join(" "), `keyDown:${code} keyUp:${code}`, `${key} with a code of "${nameless}" arrives once`);
+        press(editor, { code: "", key: "Unidentified", keyCode: 229 });
+        fire(editor, "beforeinput", { inputType, timeStamp: 1 });
+        fire(editor, "keyup", { code: "", key: "Unidentified", keyCode: 229, timeStamp: 1 });
+        equal(queued().map(record => `${record.kind}:${record.code}`).join(" "), `keyDown:${code} keyUp:${code}`, `…and so where only beforeinput says it is ${key}`);
+    }
+}
+press(editor, { code: "", key: "Unidentified", keyCode: 229 });
+fire(editor, "beforeinput", { inputType: "insertText", data: "a", timeStamp: 1 });
+insert("a", { inputType: "insertText" });
+equal(kinds(), "textInput", "a letter of such a keyboard is its text");
+
+// Turning text input off abandons what is composed: the browser ends it as the focus moves.
+const { focus } = canvasElement;
+const endsComposition = function () {
+    editor.value = "かな";
+    fire(editor, "input", { data: "かな", inputType: "insertCompositionText" });
+    fire(editor, "compositionend", { data: "かな" });
+    focus.call(this);
+};
+fire(editor, "compositionstart", {});
+fire(editor, "compositionupdate", { data: "かな" });
+queued();
+canvasElement.focus = endsComposition;
+platform.deactivateTextInput();
+canvasElement.focus = focus;
+records = queued();
+equal(records.map(record => record.kind).join(" "), "textEditing", "deactivating says nothing is composed any more, and no text comes of it");
+equal(platform.takeString(records[0].value), "", "…the composition being empty");
+equal(editor.value, "", "…and the field too");
+
+// The keyboard's area is from the canvas's top left.
+const { getBoundingClientRect } = canvasElement;
+canvasElement.getBoundingClientRect = () => ({ left: 30, top: 100, width: 800, height: 600 });
+platform.activateTextInput(view);
+globalThis.visualViewport = { height: 200, offsetTop: 0 };
+check(platform.onScreenKeyboardArea(area), "a keyboard over a canvas inside the page");
+equal(area.join(), "-30,100,800,400", "…is measured from the canvas");
+navigator.virtualKeyboard = { overlaysContent: true, boundingRect: { x: 0, y: 350, width: 800, height: 250 } };
+platform.onScreenKeyboardArea(area);
+equal(area.join(), "-30,250,800,250", "…by the browser's own measure too");
+delete navigator.virtualKeyboard;
+delete globalThis.visualViewport;
+canvasElement.getBoundingClientRect = getBoundingClientRect;
+platform.deactivateTextInput();
+queued();
+
+// ── A pointer lock and a full screen granted late ────────────────────────────────────────────
+
+const lockExits = () => document.pointerLockExits ?? 0;
+platform.requestPointerLock(view);
+platform.exitPointerLock();
+let exits = lockExits();
+document.pointerLockElement = canvasElement;
+fire(document, "pointerlockchange", {});
+equal(lockExits(), exits + 1, "a lock granted after the pointer was let go is let go too");
+platform.requestPointerLock(view);
+exits = lockExits();
+fire(document, "pointerlockchange", {});
+equal(lockExits(), exits, "…and one still wanted is kept");
+platform.exitPointerLock();
+document.pointerLockElement = null;
+fire(document, "pointerlockchange", {});
+
+let grantFullscreen;
+canvasElement.requestFullscreen = () => new Promise(resolve => { grantFullscreen = resolve; });
+document.exitFullscreen = () => { document.fullscreenElement = null; return Promise.resolve(); };
+platform.requestFullscreen(view);
+platform.exitFullscreen();
+document.fullscreenElement = canvasElement;
+grantFullscreen();
+await turn();
+equal(document.fullscreenElement, null, "so is a full screen granted after it was left");
+document.fullscreenElement = body;
+platform.exitFullscreen();
+equal(document.fullscreenElement, body, "an element of the page's own stays in full screen");
+document.fullscreenElement = null;
+
+// ── Gamepads: forbidden, gone, and swapped ───────────────────────────────────────────────────
+
+const { getGamepads } = navigator;
+const pad = id => ({ index: 0, id, mapping: "standard", axes: [], buttons: [], vibrationActuator: null });
+const numbers = list => {
+    navigator.getGamepads = () => list;
+    return Array.from({ length: platform.pollGamepads(pads) }, (_, slot) => pads[slot * GamepadRecord + 1]).join();
+};
+const first = Number(numbers([pad("Xbox")]));
+check(first > 0, "a pad has a number");
+equal(numbers([pad("Xbox")]), `${first}`, "…which it keeps");
+equal(numbers([pad("DualSense")]), `${first + 1}`, "…and one in its place has another");
+equal(numbers([]), "", "a list that got shorter has no record of the pad that is gone");
+equal(numbers([null, pad("DualSense")]), `0,${first + 2}`, "a number is not given again");
+fire(globalThis, "gamepaddisconnected", { gamepad: { index: 1 } });
+equal(numbers([null, pad("DualSense")]), `0,${first + 3}`, "a pad of the same model put in between two polls is another");
+
+navigator.getGamepads = () => { throw new DOMException("policy", "SecurityError"); };
+equal(platform.pollGamepads(pads), 0, "a page that may not use gamepads has none");
+equal(platform.gamepadName(0), "", "…of no name");
+check(!platform.hasRumble(0) && !platform.rumble(0, 1, 1, 1), "…nor rumble");
+platform.stopRumble(0);
+navigator.getGamepads = getGamepads;
+
+// ── The page: hidden from the start, short of memory, and its screen ─────────────────────────
+
+queued();
+fire(document, "freeze", {});
+records = queued();
+equal(records.map(record => `${record.kind}:${record.value}`).join(" "), "memoryPressure:2", "a freeze, which is fired at the document, is a memory warning");
+check(!platform.isPageHidden(), "a page in front is not hidden");
+document.visibilityState = "hidden";
+check(platform.isPageHidden(), "…and one opened in the background is, before anything changed");
+document.visibilityState = "visible";
+
+equal(platform.screenAvailLeft(), 0, "a browser that does not say where the work area is, says 0");
+Object.assign(screen, { availLeft: 1990, availTop: 25, left: 1920 });
+equal(platform.screenAvailLeft(), 70, "the work area is where it is on its screen");
+equal(platform.screenAvailTop(), 25, "…below a menu bar");
+
+// ── A frame that threw is the last ───────────────────────────────────────────────────────────
+
+let throwing = 0;
+const waitingFrames = new Map();
+let nextFrame = 1;
+globalThis.requestAnimationFrame = callback => { waitingFrames.set(nextFrame, callback); return nextFrame++; };
+globalThis.cancelAnimationFrame = handle => waitingFrames.delete(handle);
+platform.startFrameLoop(() => { throwing++; throw new Error("trap"); });
+
+for (let frame = 0; frame < 3; frame++) {
+    const [due] = waitingFrames;
+
+    if (due) {
+        waitingFrames.delete(due[0]);
+        let error = null;
+        try { due[1](frame * 16); } catch (caught) { error = caught; }
+        equal(error?.message, "trap", "the error is the console's to say");
+    }
+}
+equal(throwing, 1, "a program that stopped is called no more");
+platform.startFrameLoop(() => throwing++);
+equal(waitingFrames.size, 1, "…and a loop may be started again");
+platform.stopFrameLoop();
+
+// ── A full ring keeps nothing of what it refuses ─────────────────────────────────────────────
+
+const strings = [];
+const dropOne = name => fire(canvasElement, "drop", {
+    dataTransfer: { files: [{ name }], getData: () => "" }, offsetX: 1, offsetY: 2, timeStamp: 1
+});
+dropOne("before");
+strings.push(queued().find(record => record.kind === "dropFile").value);
+platform.clearDroppedFiles(1);
+while (platform.droppedEvents() === 0) {
+    fire(canvasElement, "keydown", { code: "KeyA", timeStamp: 1 });
+}
+dropOne("refused");
+equal(platform.droppedFileCount(), 0, "a file whose event was refused is not held");
+check(queued().every(record => record.kind === "keyDown"), "…and no event names it");
+dropOne("after");
+strings.push(queued().find(record => record.kind === "dropFile").value);
+equal(platform.droppedFileCount(), 1, "the next one is");
+equal(strings[1], strings[0] + 1, "and no string was held for the one refused");
+platform.takeString(strings[1]);
+platform.clearDroppedFiles(1);
+
+// ── All that the window changed on the page's canvas is put back ─────────────────────────────
+
+platform.setVisible(view, false);
+platform.setCursor(view, "none");
+platform.setOpacity(view, 0.5);
+platform.setClientSize(view, 320, 200);
+platform.requestFullscreen(view);
+document.fullscreenElement = canvasElement;
+platform.destroyCanvas(view);
+equal(canvasElement.style.visibility, "", "the canvas is seen again");
+equal(canvasElement.style.cursor, "help", "…with the page's cursor");
+equal(canvasElement.style.opacity, "0.9", "…its opacity");
+equal(`${canvasElement.style.width} ${canvasElement.style.height}`, "50% 40%", "…its CSS size");
+equal(`${canvasElement.width} ${canvasElement.height}`, "640 480", "…and its own width and height");
+equal(document.fullscreenElement, null, "…and not in full screen");
+canvasElement.style.visibility = "hidden";
+const shownAgain = platform.createCanvas("#view");
+equal(canvasElement.style.visibility, "", "a window on a canvas the page had hidden is shown, as it says");
+platform.destroyCanvas(shownAgain);
+equal(canvasElement.style.visibility, "hidden", "…and hidden again after it");
+canvasElement.style.visibility = "";
+
+// ── A second platform on the page has none of the first one's events ─────────────────────────
+
+Notification.throws = false;
+platform.showNotification("9", "Built", "");
+const left = shown.at(-1);
+Notification.answer = "granted";
+platform.requestNotificationPermission();
+const last = platform.createCanvas("#view");
+platform.activateTextInput(last);
+const lastField = document.activeElement;
+press(canvasElement, { code: "KeyA" });
+dropOne("left.txt");
+platform.destroyCanvas(last);
+fire(globalThis, "pagehide", { persisted: true });
+platform.shutDown();
+await turn();
+left.onclick?.();
+fire(document, "visibilitychange", {});
+fire(globalThis, "resize", {});
+fire(globalThis, "keydown", { code: "KeyA", shiftKey: true });
+equal(kinds(), "", "what the first queued is gone, and the page is listened to no more");
+equal(platform.droppedFileCount(), 0, "…nor is a file held");
+equal(platform.modifiers(), 0, "…nor a modifier");
+check(lastField.removed, "…and the text field is out of the page");
+platform.initialise();
+platform.initialise();
+fire(document, "visibilitychange", {});
+equal(kinds(), "pageVisible", "a second platform hears the page, once");
 
 console.log(`${passed} assertions passed`);

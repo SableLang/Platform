@@ -61,6 +61,8 @@ export function imports(program) {
     return {
         platformWeb: {
             initialise: () => platform.initialise(),
+            shutDown: () => platform.shutDown(),
+            isPageHidden: () => platform.isPageHidden(),
             drainEvents: (address, count) => platform.drainEvents(doubles(address, count)),
             droppedEvents: () => platform.droppedEvents(),
             now: () => platform.now(),
@@ -117,6 +119,8 @@ export function imports(program) {
             screenHeight: () => platform.screenHeight(),
             screenAvailWidth: () => platform.screenAvailWidth(),
             screenAvailHeight: () => platform.screenAvailHeight(),
+            screenAvailLeft: () => platform.screenAvailLeft(),
+            screenAvailTop: () => platform.screenAvailTop(),
             isHdr: () => platform.isHdr(),
             hasBattery: () => platform.hasBattery(),
             batteryLevel: () => platform.batteryLevel(),

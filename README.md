@@ -166,7 +166,8 @@ call and every function `BrowserWebHost` imports. `BrowserWebHost` itself is
 compiled for `wasm32-browser` alone, and runs in a page: `examples/web-canvas`,
 built for the browser, is loaded in headless Chromium by
 `packages/platform-web/tests/js/browser-page.mjs`, which checks that the canvas
-was drawn and that a click and a key reached the program. The build needs
+was drawn and that a click, one over the hidden text field too, and a key
+reached the program. The build needs
 wasi-libc's sysroot (wasi-sdk's, through `WASI_SDK_PATH`), and the script
 Chromium (`CHROME`, or `google-chrome` on the path).
 
@@ -178,7 +179,7 @@ Chromium by `packages/audio-webaudio/tests/js/browser-audio-page.mjs`. That one
 checks what reaches the `AudioContext`: that nothing does before a click, that
 the program's tone does after it, sample for sample and without a break, that a
 suspended context is resumed, that the microphone is heard (Chromium's made-up
-one), and that closing lets it all go. It needs no sound card and no microphone.
+one), and again after a close, and that closing lets it all go. It needs no sound card and no microphone.
 
 `xr-openxr`'s live tests need an OpenXR loader and runtime, and skip with the
 reason without one (`PLATFORM_REQUIRE_OPENXR=1` makes that a failure, as the CI
