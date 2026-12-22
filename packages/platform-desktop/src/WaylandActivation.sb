@@ -1,0 +1,239 @@
+module Platform.Desktop
+
+import Sable.Interop
+
+/// Brings a window forward on Wayland with a token somebody else was given
+/// for it: `xdg_activation_v1.activate`, as the notification service's
+/// `ActivationToken` is meant to be used.
+///
+/// A Wayland compositor lets no program take the focus by itself. SDL raises
+/// a window with a token it asks for in the program's own name, which a
+/// program that has not the focus gets no good one by. The one it takes from
+/// outside, `XDG_ACTIVATION_TOKEN`, it reads as a hidden window is shown and
+/// not as one is raised. So the request is made here, on SDL's connection.
+///
+/// Everything is made for the one request and let go again, on a queue of its
+/// own: SDL's events stay SDL's to read, and nothing outlives the connection
+/// SDL closes. It waits for one answer of the compositor's, the list of what
+/// it has.
+///
+/// ```sable
+/// unsafe {
+///     // No token, and not a window of Wayland's: nothing is done.
+///     assert(!WaylandActivation.activate(none, display: .null, surface: .null))
+///     assert(!WaylandActivation.activate("token", display: .null, surface: .null))
+/// }
+/// ```
+package struct WaylandActivation {
+    static let name: String = "xdg_activation_v1"
+
+    // The requests, by their place in each protocol's interface.
+    static let displayGetRegistry: U32 = 1
+    static let registryBind: U32 = 0
+    static let activationDestroy: U32 = 0
+    static let activationActivate: U32 = 2
+
+    // The protocol, from xdg-activation-v1.xml, as wayland-scanner would write
+    // it in C: libwayland-client has the core protocol's alone. Never given
+    // back, since a proxy keeps its address.
+    static let interface: RawPtr<wl_interface> = WaylandActivation.makeInterface()
+
+    /// Asks the compositor to activate a `wl_surface` of a `wl_display` with
+    /// a token; whether it was asked. Not without a token, for a window that
+    /// is not Wayland's (null), or of a compositor that has no
+    /// `xdg_activation_v1`: the window is then only raised, as without one.
+    /// What the compositor makes of the token it does not say.
+    ///
+    /// Unsafe: both are pointers of libwayland's, and alive.
+    package unsafe static fn activate(_ token: String?, display: RawPtr<Opaque>, surface: RawPtr<Opaque>) -> Bool {
+        guard let token = token else {
+            return false
+        }
+
+        if display.isNull || surface.isNull {
+            return false
+        }
+
+        unsafe {
+            // By the name SDL opens it by, which gives the one it has: the
+            // pointers are that one's.
+            guard let library = try? DynamicLibrary.open("libwayland-client.so.0"), let registry = library.address(of: "wl_registry_interface") else {
+                return false
+            }
+
+            return request(WaylandFunctions(library), registry.cast(to: wl_interface.self), token, display.cast(to: wl_display.self), surface.cast(to: wl_object.self))
+        }
+    }
+
+    // The same through a table of libwayland's functions, with its
+    // description of wl_registry.
+    unsafe static fn request(_ api: WaylandFunctions, _ registryInterface: RawPtr<wl_interface>, _ token: String, _ display: RawPtr<wl_display>, _ surface: RawPtr<wl_object>) -> Bool {
+        unsafe {
+            let queue = api.wl_display_create_queue(display)
+            if queue.isNull {
+                return false
+            }
+
+            defer {
+                api.wl_event_queue_destroy(queue)
+            }
+
+            let registry = askRegistry(api, registryInterface, display, queue)
+            if registry.isNull {
+                return false
+            }
+
+            defer {
+                api.wl_proxy_destroy(registry)
+            }
+
+            guard let global = find(api, registry, display, queue) else {
+                return false
+            }
+
+            let activation = bind(api, registry, global)
+            if activation.isNull {
+                return false
+            }
+
+            let arguments = RawPtr<wl_argument>.allocate(count: 2)
+            Sdl.shown(token).withCString { text in
+                unsafe {
+                    arguments.initialize(to: wl_argument(s: text.pointer), at: 0)
+                    arguments.initialize(to: wl_argument(o: surface), at: 1)
+                    api.wl_proxy_marshal_array(activation, activationActivate, arguments)
+                }
+            }
+
+            api.wl_proxy_marshal_array(activation, activationDestroy, arguments)
+            api.wl_proxy_destroy(activation)
+            arguments.deallocate()
+            _ = api.wl_display_flush(display)
+            return api.wl_display_get_error(display) == 0
+        }
+    }
+
+    // The compositor's registry, its events on the queue: asked of a wrapper
+    // of the display that is on the queue, so that none can come to SDL's.
+    unsafe static fn askRegistry(_ api: WaylandFunctions, _ interface: RawPtr<wl_interface>, _ display: RawPtr<wl_display>, _ queue: RawPtr<wl_event_queue>) -> RawPtr<wl_proxy> {
+        unsafe {
+            let wrapper = api.wl_proxy_create_wrapper(display.cast(to: Opaque.self))
+            if wrapper.isNull {
+                return .null
+            }
+
+            let proxy = wrapper.cast(to: wl_proxy.self)
+            api.wl_proxy_set_queue(proxy, queue)
+            var arguments = wl_argument(n: 0)
+            let registry = Memory.withPointer(to: &arguments) { place in
+                unsafe {
+                    return api.wl_proxy_marshal_array_constructor(proxy, displayGetRegistry, place, interface)
+                }
+            }
+
+            api.wl_proxy_wrapper_destroy(wrapper)
+            return registry
+        }
+    }
+
+    // The number the compositor has xdg_activation_v1 under; none where it
+    // has none, or went away.
+    unsafe static fn find(_ api: WaylandFunctions, _ registry: RawPtr<wl_proxy>, _ display: RawPtr<wl_display>, _ queue: RawPtr<wl_event_queue>) -> U32? {
+        unsafe {
+            let listener = RawPtr<RawPtr<Opaque>>.allocate(count: 2)
+            listener.initialize(to: cFunction(platformWaylandGlobal).pointer, at: 0)
+            listener.initialize(to: cFunction(platformWaylandGlobalRemove).pointer, at: 1)
+            let found = RawPtr<WaylandGlobal>.allocate(count: 1)
+            found.initialize(to: WaylandGlobal())
+            defer {
+                listener.deallocate()
+                found.deallocate()
+            }
+
+            if api.wl_proxy_add_listener(registry, listener.cast(to: Opaque.self), found.cast(to: Opaque.self)) != 0 {
+                return none
+            }
+
+            if api.wl_display_roundtrip_queue(display, queue) < 0 {
+                return none
+            }
+
+            return found.load().number
+        }
+    }
+
+    // Version 1, the only one there is.
+    unsafe static fn bind(_ api: WaylandFunctions, _ registry: RawPtr<wl_proxy>, _ global: U32) -> RawPtr<wl_proxy> {
+        unsafe {
+            let arguments = RawPtr<wl_argument>.allocate(count: 4)
+            arguments.initialize(to: wl_argument(u: global), at: 0)
+            arguments.initialize(to: wl_argument(s: interface.load().name), at: 1)
+            arguments.initialize(to: wl_argument(u: 1), at: 2)
+            arguments.initialize(to: wl_argument(n: 0), at: 3)
+            defer {
+                arguments.deallocate()
+            }
+
+            return api.wl_proxy_marshal_array_constructor_versioned(registry, registryBind, arguments, interface, 1)
+        }
+    }
+
+    static fn makeInterface() -> RawPtr<wl_interface> {
+        unsafe {
+            // What each argument's object is, by argument: null is any, which
+            // libwayland reads for its log alone.
+            let types = RawPtr<RawPtr<wl_interface>>.allocate(count: 2)
+            types.initialize(to: .null, at: 0)
+            types.initialize(to: .null, at: 1)
+            let requests = [("destroy", ""), ("get_activation_token", "n"), ("activate", "so")]
+            let methods = RawPtr<wl_message>.allocate(count: requests.count)
+            for index in 0..<requests.count {
+                var message = wl_message()
+                message.name = lasting(requests[index].0)
+                message.signature = lasting(requests[index].1)
+                message.types = types
+                methods.initialize(to: message, at: index)
+            }
+
+            var described = wl_interface()
+            described.name = lasting(name)
+            described.version = 1
+            described.method_count = requests.count as CInt
+            described.methods = methods
+            let made = RawPtr<wl_interface>.allocate(count: 1)
+            made.initialize(to: described)
+            return made
+        }
+    }
+
+    // A C string that lives as long as the process.
+    static fn lasting(_ text: String) -> RawPtr<CChar> {
+        unsafe {
+            let bytes = text.utf8.toArray()
+            let made = RawPtr<U8>.allocate(count: bytes.count + 1)
+            for index in 0..<bytes.count {
+                made.initialize(to: bytes[index], at: index)
+            }
+
+            made.initialize(to: 0, at: bytes.count)
+            return made.cast(to: CChar.self)
+        }
+    }
+}
+
+// What the registry's events are looked through for.
+struct WaylandGlobal {
+    var number: U32? = none
+}
+
+// wl_registry's two events, as C calls them: its data and the registry first.
+
+fn platformWaylandGlobal(_ data: RawPtr<Opaque>, _ _registry: RawPtr<wl_proxy>, _ number: U32, _ interface: RawPtr<CChar>, _ _version: U32) {
+    if Sdl.string(interface) == WaylandActivation.name {
+        unsafe {
+            data.cast(to: WaylandGlobal.self).store(WaylandGlobal(number: number))
+        }
+    }
+}
+
+fn platformWaylandGlobalRemove(_ _data: RawPtr<Opaque>, _ _registry: RawPtr<wl_proxy>, _ _number: U32) { }
