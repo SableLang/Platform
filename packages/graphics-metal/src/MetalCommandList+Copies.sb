@@ -44,7 +44,7 @@ extension MetalCommandList {
     }
 
     fn within(_ buffer: MetalBuffer, _ offset: Int, _ size: Int) {
-        if offset < 0 || offset + size > buffer.description.size {
+        if offset < 0 || size > buffer.description.size - offset {
             fatalError("'\(name)' copied \(size) bytes at offset \(offset) of '\(buffer.description.name)', which is \(buffer.description.size) bytes.")
         }
     }
@@ -76,9 +76,19 @@ extension MetalCommandList {
         let to = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
         device.call { () in
             if from.description.format == to.description.format {
-                unsafe {
-                    blitEncoder().copyFromTexture(from.handle, sourceSlice: CUnsignedLong(source.arrayLayer), sourceLevel: CUnsignedLong(source.mipLevel), sourceOrigin: MetalCommandList.origin(source.origin), sourceSize: MetalCommandList.size(size),
-                        toTexture: to.handle, destinationSlice: CUnsignedLong(destination.arrayLayer), destinationLevel: CUnsignedLong(destination.mipLevel), destinationOrigin: MetalCommandList.origin(destination.origin))
+                haveLayers(from, source, size)
+                haveLayers(to, destination, size)
+                // Slices to slices are one copy; where either has layers, one
+                // each.
+                let isWhole = MetalCommandList.isVolume(from) && MetalCommandList.isVolume(to)
+                let piece = isWhole ? size : Int3(size.x, size.y, 1)
+                for index in 0..<(isWhole ? 1 : Int(size.z)) {
+                    let (sourceSlice, sourceOrigin) = MetalCommandList.piece(index, of: from, source)
+                    let (destinationSlice, destinationOrigin) = MetalCommandList.piece(index, of: to, destination)
+                    unsafe {
+                        blitEncoder().copyFromTexture(from.handle, sourceSlice: sourceSlice, sourceLevel: CUnsignedLong(source.mipLevel), sourceOrigin: sourceOrigin, sourceSize: MetalCommandList.size(piece),
+                            toTexture: to.handle, destinationSlice: destinationSlice, destinationLevel: CUnsignedLong(destination.mipLevel), destinationOrigin: destinationOrigin)
+                    }
                 }
 
                 return
@@ -111,32 +121,68 @@ extension MetalCommandList {
     }
 
     // A buffer's bytes, in the interface's one layout (`TextureCopyLayout`),
-    // into a texture. Of a depth and stencil format, its depth.
+    // into a texture. Of a depth and stencil format, its depth. Metal copies
+    // one layer at a time, and the slices of a 3D texture at once.
     fn copy(_ source: MTLBuffer, _ offset: Int, _ room: Int, to texture: MetalTexture, _ place: TextureRegion, _ size: Int3) {
         let layout = texture.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
-        fits(layout, offset, room, texture)
-        unsafe {
-            blitEncoder().copyFromBuffer(source, sourceOffset: CUnsignedLong(offset), sourceBytesPerRow: CUnsignedLong(layout.rowPitch), sourceBytesPerImage: CUnsignedLong(layout.imagePitch), sourceSize: MetalCommandList.size(size),
-                toTexture: texture.handle, destinationSlice: CUnsignedLong(place.arrayLayer), destinationLevel: CUnsignedLong(place.mipLevel), destinationOrigin: MetalCommandList.origin(place.origin), options: MetalCommandList.aspect(texture))
+        fits(layout, size, offset, room, texture)
+        haveLayers(texture, place, size)
+        let isWhole = MetalCommandList.isVolume(texture)
+        let piece = isWhole ? size : Int3(size.x, size.y, 1)
+        for index in 0..<(isWhole ? 1 : layout.imageCount) {
+            let (slice, origin) = MetalCommandList.piece(index, of: texture, place)
+            unsafe {
+                blitEncoder().copyFromBuffer(source, sourceOffset: CUnsignedLong(offset + index * layout.imagePitch), sourceBytesPerRow: CUnsignedLong(layout.rowPitch), sourceBytesPerImage: CUnsignedLong(layout.imagePitch), sourceSize: MetalCommandList.size(piece),
+                    toTexture: texture.handle, destinationSlice: slice, destinationLevel: CUnsignedLong(place.mipLevel), destinationOrigin: origin, options: MetalCommandList.aspect(texture))
+            }
         }
     }
 
     fn copy(_ texture: MetalTexture, _ place: TextureRegion, _ size: Int3, to target: MTLBuffer, _ offset: Int, _ room: Int) {
         let layout = texture.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
-        fits(layout, offset, room, texture)
-        unsafe {
-            blitEncoder().copyFromTexture(texture.handle, sourceSlice: CUnsignedLong(place.arrayLayer), sourceLevel: CUnsignedLong(place.mipLevel), sourceOrigin: MetalCommandList.origin(place.origin), sourceSize: MetalCommandList.size(size),
-                toBuffer: target, destinationOffset: CUnsignedLong(offset), destinationBytesPerRow: CUnsignedLong(layout.rowPitch), destinationBytesPerImage: CUnsignedLong(layout.imagePitch), options: MetalCommandList.aspect(texture))
+        fits(layout, size, offset, room, texture)
+        haveLayers(texture, place, size)
+        let isWhole = MetalCommandList.isVolume(texture)
+        let piece = isWhole ? size : Int3(size.x, size.y, 1)
+        for index in 0..<(isWhole ? 1 : layout.imageCount) {
+            let (slice, origin) = MetalCommandList.piece(index, of: texture, place)
+            unsafe {
+                blitEncoder().copyFromTexture(texture.handle, sourceSlice: slice, sourceLevel: CUnsignedLong(place.mipLevel), sourceOrigin: origin, sourceSize: MetalCommandList.size(piece),
+                    toBuffer: target, destinationOffset: CUnsignedLong(offset + index * layout.imagePitch), destinationBytesPerRow: CUnsignedLong(layout.rowPitch), destinationBytesPerImage: CUnsignedLong(layout.imagePitch), options: MetalCommandList.aspect(texture))
+            }
         }
     }
 
     // Traps on a copy past the buffer's end, whose last row may be as short
     // as its texels.
-    fn fits(_ layout: TextureCopyLayout, _ offset: Int, _ room: Int, _ texture: MetalTexture) {
-        let last = layout.rowLength > 0 ? layout.byteCount - layout.rowPitch : 0
-        if offset < 0 || (room != .max && offset + last >= room) {
-            fatalError("'\(name)' copied \(layout.byteCount) bytes of '\(texture.description.name)' at offset \(offset) of a buffer of \(room) bytes.")
+    fn fits(_ layout: TextureCopyLayout, _ size: Int3, _ offset: Int, _ room: Int, _ texture: MetalTexture) {
+        let extent = texture.description.format.blockExtent.width
+        let lastRow = (Int(size.x) + extent - 1) / extent * layout.blockSize
+        let needed = layout.byteCount - layout.rowPitch + lastRow
+        if offset < 0 || needed > room - offset {
+            fatalError("'\(name)' copied \(needed) bytes of '\(texture.description.name)' at offset \(offset) of a buffer of \(room) bytes.")
         }
+    }
+
+    // Traps on a copy of layers the texture has not: `size.z` counts them in
+    // any but a 3D one.
+    fn haveLayers(_ texture: MetalTexture, _ place: TextureRegion, _ size: Int3) {
+        let layers = texture.description.arrayLayers
+        if !MetalCommandList.isVolume(texture) && (place.arrayLayer < 0 || Int(size.z) > layers - place.arrayLayer) {
+            fatalError("'\(name)' copied \(size.z) layer(s) from layer \(place.arrayLayer) of '\(texture.description.name)', which has \(layers).")
+        }
+    }
+
+    static fn isVolume(_ texture: MetalTexture) -> Bool => texture.description.dimension == .Texture3D
+
+    // Where one image of a copy is: a slice of a 3D texture, or a layer of
+    // any other, so many after the first.
+    static fn piece(_ index: Int, of texture: MetalTexture, _ place: TextureRegion) -> (CUnsignedLong, MTLOrigin) {
+        if isVolume(texture) {
+            return (CUnsignedLong(place.arrayLayer), origin(Int3(place.origin.x, place.origin.y, place.origin.z + (index as I32))))
+        }
+
+        return (CUnsignedLong(place.arrayLayer + index), origin(place.origin))
     }
 
     // Which aspect a copy is of: the depth, of a format with a stencil too.
