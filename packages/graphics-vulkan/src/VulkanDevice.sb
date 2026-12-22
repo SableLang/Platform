@@ -58,6 +58,10 @@ public final class VulkanDevice: GraphicsDevice {
     // again once the submission that waited on it is done.
     static let semaphoresPerFrame: Int = 4
 
+    // How many frames a command pool no thread takes is kept for the next
+    // that wants one.
+    static let framesAPoolIsSpare: Int = 8
+
     let state: Mutex<DeviceState> = Mutex(DeviceState())
     let ownsInstance: Bool
     let queueList: VulkanQueue[]
@@ -191,6 +195,10 @@ public final class VulkanDevice: GraphicsDevice {
 
     /// The Vulkan objects under the device.
     public var nativeHandles: VulkanNativeHandles => VulkanNativeHandles(instance: instance.handle.raw.address, physicalDevice: vulkanAdapter.handle.raw.address, device: handle.raw.address, graphicsQueueFamily: graphics.family, graphicsQueueIndex: 0)
+
+    /// How many command pools the device holds: those its threads record
+    /// from, and the spare ones waiting for a thread.
+    public var commandPoolCount: Int => state.withLock { $0.commandPools.count + $0.sparePools.count }
 
     /// How many pools of ordinary descriptor sets the device holds.
     public var descriptorPoolCount: Int => state.withLock { $0.descriptorPools.count }
@@ -350,7 +358,8 @@ public final class VulkanDevice: GraphicsDevice {
 
     /// Begins a frame: waits until everything submitted up to the end of the
     /// frame `framesInFlight` ago is done, frees what was destroyed then,
-    /// and resets that frame's command pools.
+    /// and resets that frame's command pools, which any thread may be given
+    /// from then on. One no thread has needed for some frames is destroyed.
     public fn beginFrame() {
         let (slot, serial) = state.withLock { (s: inout DeviceState) in
             precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
@@ -362,23 +371,47 @@ public final class VulkanDevice: GraphicsDevice {
 
         waitUntilComplete(serial)
         var freed: RetiredObject[] = []
-        var pools: VkCommandPool[] = []
+        var pools: (CommandPoolKey, VkCommandPool)[] = []
+        var unused: VkCommandPool[] = []
         state.withLock { (s: inout DeviceState) in
             freed = s.retiring[slot]
             s.retiring[slot] = []
             for (key, pool) in s.commandPools where key.frame == slot {
-                pools.append(pool)
+                pools.append((key, pool))
             }
+
+            for (key, _) in pools {
+                s.commandPools.remove(key)
+            }
+
+            var kept: SpareCommandPool[] = []
+            for spare in s.sparePools {
+                if s.frame - spare.since > VulkanDevice.framesAPoolIsSpare {
+                    unused.append(spare.pool)
+                } else {
+                    kept.append(spare)
+                }
+            }
+
+            s.sparePools = kept
         }
 
         free(freed)
         unsafe {
-            for pool in pools {
+            for (_, pool) in pools {
                 require(api.vkResetCommandPool(handle, pool, []), "vkResetCommandPool")
+            }
+
+            for pool in unused {
+                api.vkDestroyCommandPool(handle, pool, RawPtr<VkAllocationCallbacks>.null)
             }
         }
 
         state.withLock { (s: inout DeviceState) in
+            for (key, pool) in pools {
+                s.sparePools.append(SpareCommandPool(pool: pool, family: key.family, since: s.frame))
+            }
+
             s.slot = slot
             s.recording = true
         }
@@ -434,6 +467,18 @@ public final class VulkanDevice: GraphicsDevice {
             let key = CommandPoolKey(thread: Thread.current.id, frame: s.slot, family: queue.family)
             if let found = s.commandPools[key] {
                 return (found, s.slot)
+            }
+
+            // The spare one given back last, so that those in excess stay
+            // spare until they are let go of.
+            var index = s.sparePools.count
+            while index > 0 {
+                index -= 1
+                if s.sparePools[index].family == queue.family {
+                    let spare = s.sparePools.remove(at: index).pool
+                    s.commandPools[key] = spare
+                    return (spare, s.slot)
+                }
             }
 
             let made = makeCommandPool(queue.family)
@@ -498,7 +543,12 @@ public final class VulkanDevice: GraphicsDevice {
                 pools.append(pool)
             }
 
+            for spare in s.sparePools {
+                pools.append(spare.pool)
+            }
+
             s.commandPools = [:]
+            s.sparePools = []
             descriptorPools = s.descriptorPools
             s.descriptorPools = []
             semaphores = s.semaphores
