@@ -242,3 +242,156 @@ fn aSecondFrameOnTheSameQueuesWaitsAsMuchAsTheFirst() throws {
     graph.disposePool()
     second.disposePool()
 }
+
+// ── From frame to frame ─────────────────────────────────────────────────
+
+// What a frame's passes were lent, and what its submissions waited for.
+struct AsyncFrame {
+    let texture: TextureHandle
+    let waits: String[]
+}
+
+// "draw" writes a texture on graphics, and "sim" reads it on compute.
+fn drawnThenRead(_ device: NullDevice, _ graph: RenderGraph, _ queues: (any RenderGraphQueues)?) throws(RenderGraphError) -> AsyncFrame {
+    device.recorder!.clear()
+    let drawn = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "a"))
+    let result = try graph.createBuffer(BufferDescription(size: 64, usage: .Storage, name: "result"))
+    try graph.addPass("draw") { pass in
+        try pass.colourAttachment(drawn)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("sim") { pass in
+        pass.kind = .Compute
+        try pass.reads(drawn)
+        try pass.writes(result)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    if let queues {
+        try graph.execute(on: queues)
+    } else {
+        let list = device.beginCommandList()
+        try graph.execute(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+    }
+
+    let texture = try graph.texture(of: drawn)
+    graph.reset()
+    var waits: String[] = []
+    for command in device.recorder!.all {
+        if command.kind == .WaitForPoint {
+            waits.append("wait \(command.a) \(command.b)")
+        } else if command.kind == .QueueWaitIdle {
+            waits.append("drain \(command.a)")
+        } else if command.kind == .Submit {
+            waits.append("submit \(command.a)")
+        }
+    }
+
+    return AsyncFrame(texture: texture, waits: waits)
+}
+
+// The second frame draws into the texture the first one's compute work
+// reads, on the other queue: the graphics queue waits for it.
+@test
+fn aFrameLentWhatTheLastOnesComputeUsedWaitsForIt() throws {
+    let device = timelineDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let queues = DeviceQueues(device)
+    let graphics = QueueKind.Graphics as Int
+    let compute = QueueKind.Compute as Int
+    let first = try drawnThenRead(device, graph, queues)
+    expect(first.waits == ["submit \(graphics)", "wait \(graphics) 1", "submit \(compute)"])
+    let second = try drawnThenRead(device, graph, queues)
+    expect(second.texture == first.texture)
+    expect(second.waits == ["wait \(compute) 1", "submit \(graphics)", "wait \(graphics) 2", "submit \(compute)"])
+    // The pool remembers, not the queues, which may be new each frame.
+    let third = try drawnThenRead(device, graph, DeviceQueues(device))
+    expect(third.waits == ["wait \(compute) 2", "submit \(graphics)", "wait \(graphics) 3", "submit \(compute)"])
+    graph.disposePool()
+}
+
+@test
+fn anotherGraphOnThePoolWaitsToo() throws {
+    let device = timelineDevice()
+    let pool = TransientResourcePool(device)
+    let one = RenderGraph(device, pool: pool)
+    let two = RenderGraph(device, pool: pool)
+    one.scheduling = .Async
+    two.scheduling = .Async
+    let first = try drawnThenRead(device, one, DeviceQueues(device))
+    let second = try drawnThenRead(device, two, DeviceQueues(device))
+    expect(second.texture == first.texture)
+    expect(second.waits[0] == "wait \(QueueKind.Compute as Int) 1")
+    pool.dispose()
+}
+
+@test
+fn withoutTimelinesTheOtherQueueIsDrained() throws {
+    let device = timelineDevice(false)
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let queues = DeviceQueues(device)
+    let graphics = QueueKind.Graphics as Int
+    let compute = QueueKind.Compute as Int
+    let first = try drawnThenRead(device, graph, queues)
+    expect(first.waits == ["submit \(graphics)", "drain \(graphics)", "submit \(compute)"])
+    let second = try drawnThenRead(device, graph, queues)
+    expect(second.waits == ["drain \(compute)", "submit \(graphics)", "drain \(graphics)", "submit \(compute)"])
+    graph.disposePool()
+}
+
+// A list the caller submits cannot carry a wait, so the graph drains the
+// queue; and once it has, the frames after it are on one queue.
+@test
+fn goingBackToOneQueueDrainsTheOtherOnce() throws {
+    let device = timelineDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let first = try drawnThenRead(device, graph, DeviceQueues(device))
+    graph.scheduling = .Single
+    // The texture is concurrent on two queues or not at all, and here only
+    // compute reads it, so it is lent again.
+    let second = try drawnThenRead(device, graph, none)
+    expect(second.texture == first.texture)
+    expect(second.waits == ["drain \(QueueKind.Compute as Int)", "submit \(QueueKind.Graphics as Int)"])
+    let third = try drawnThenRead(device, graph, none)
+    expect(third.waits == ["submit \(QueueKind.Graphics as Int)"])
+    graph.disposePool()
+}
+
+// Work that was submitted by the caller has no point to wait for: a frame
+// that uses its memory first on compute drains the graphics queue.
+@test
+fn workWithNoPointIsDrainedByTheTimelinePathToo() throws {
+    let device = timelineDevice()
+    let graph = RenderGraph(device)
+    for scheduling in [QueueScheduling.Single, .Async] {
+        graph.scheduling = scheduling
+        device.recorder!.clear()
+        let made = try graph.createBuffer(BufferDescription(size: 64, usage: .Storage))
+        try graph.addPass("fill") { pass in
+            pass.kind = .Compute
+            try pass.writes(made)
+            pass.sideEffect()
+            pass.execute { _ in }
+        }
+
+        if scheduling == .Single {
+            try graph.execute(device.beginCommandList())
+        } else {
+            try graph.execute(on: DeviceQueues(device))
+        }
+
+        graph.reset()
+    }
+
+    let drained = device.recorder!.ofKind(.QueueWaitIdle)
+    require(drained.count == 1)
+    expect(drained[0].a == QueueKind.Graphics as Int)
+    graph.disposePool()
+}

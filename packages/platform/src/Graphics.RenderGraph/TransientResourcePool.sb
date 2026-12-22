@@ -10,7 +10,13 @@ import Platform.Graphics
 /// frame scheduled on one queue the graph gives an entry back as soon as
 /// its last pass has run, so a later resource of the same shape reuses the
 /// memory: transient aliasing. Across frames, the same frame lends the same
-/// entries, and nothing is made after the first.
+/// entries, and nothing is made after the first. An entry no frame has been
+/// lent for a while (`patience`) is destroyed, so that a window being
+/// resized does not leave a set of targets behind for every size it had.
+///
+/// An entry remembers the last work submitted that used it, on each queue:
+/// a graph lent it on another queue makes its first segment that uses it
+/// wait for that (`RenderGraphSegment.waitsForPoints`).
 ///
 /// ```sable
 /// fn depthTarget(_ device: any GraphicsDevice) throws(GraphicsError) -> TextureViewHandle {
@@ -26,6 +32,11 @@ public final class TransientResourcePool {
     let device: any GraphicsDevice
     var entries: PoolEntry[] = []
     var disposed: Bool = false
+    var frame: Int = 0
+
+    /// How many frames an entry is kept without being lent, at least one: a
+    /// frame is a call of `endFrame`.
+    public var patience: Int = 16
 
     /// How many times an entry was lent again rather than made.
     public private(set) var reuses: Int = 0
@@ -36,7 +47,16 @@ public final class TransientResourcePool {
     }
 
     /// How many entries it holds.
-    public var count: Int => entries.count
+    public var count: Int {
+        get {
+            var held = 0
+            for entry in entries where entry.isHeld {
+                held += 1
+            }
+
+            return held
+        }
+    }
 
     /// How many are lent out.
     public var inUse: Int {
@@ -55,8 +75,9 @@ public final class TransientResourcePool {
     public fn acquireTexture(_ description: TextureDescription) throws(GraphicsError) -> Int {
         precondition(!disposed, "a transient resource pool was used after it was disposed")
         for index in 0..<entries.count {
-            if !entries[index].borrowed && entries[index].isTexture && TransientResourcePool.matches(entries[index].textureDescription, description) {
+            if entries[index].isFree && entries[index].isTexture && TransientResourcePool.matches(entries[index].textureDescription, description) {
                 entries[index].borrowed = true
+                entries[index].lent = frame
                 reuses += 1
                 return index
             }
@@ -64,8 +85,7 @@ public final class TransientResourcePool {
 
         let texture = try device.createTexture(description)
         let view = try device.createTextureView(texture)
-        entries.append(PoolEntry(isTexture: true, textureDescription: description, texture: texture, view: view))
-        return entries.count - 1
+        return keep(PoolEntry(isTexture: true, textureDescription: description, texture: texture, view: view, lent: frame))
     }
 
     /// The slot of a buffer matching a description: a free one, or one made
@@ -73,16 +93,16 @@ public final class TransientResourcePool {
     public fn acquireBuffer(_ description: BufferDescription) throws(GraphicsError) -> Int {
         precondition(!disposed, "a transient resource pool was used after it was disposed")
         for index in 0..<entries.count {
-            if !entries[index].borrowed && !entries[index].isTexture && TransientResourcePool.matches(entries[index].bufferDescription, description) {
+            if entries[index].isFree && !entries[index].isTexture && TransientResourcePool.matches(entries[index].bufferDescription, description) {
                 entries[index].borrowed = true
+                entries[index].lent = frame
                 reuses += 1
                 return index
             }
         }
 
         let buffer = try device.createBuffer(description)
-        entries.append(PoolEntry(isTexture: false, bufferDescription: description, buffer: buffer))
-        return entries.count - 1
+        return keep(PoolEntry(isTexture: false, bufferDescription: description, buffer: buffer, lent: frame))
     }
 
     /// Gives a slot back, to be lent again. A slot it does not have is
@@ -109,6 +129,26 @@ public final class TransientResourcePool {
         }
     }
 
+    /// Ends a frame: what was not lent in the last `patience` of them is
+    /// destroyed. A graph calls it at its `reset()`, after a build it ran;
+    /// where several graphs share the pool, each of theirs is a frame here.
+    /// A slot destroyed may be the slot of another entry later.
+    ///
+    /// ```sable
+    /// fn oneFrame(_ pool: TransientResourcePool) throws(GraphicsError) {
+    ///     pool.release(try pool.acquireBuffer(BufferDescription(size: 64, usage: .Storage)))
+    ///     pool.endFrame()
+    ///     assert(pool.count >= 1)
+    /// }
+    /// ```
+    public fn endFrame() {
+        frame += 1
+        for index in 0..<entries.count where entries[index].isFree && frame - entries[index].lent > patience.max(other: 1) {
+            destroy(entries[index])
+            entries[index] = PoolEntry(isTexture: false, isHeld: false, borrowed: false)
+        }
+    }
+
     /// Destroys every entry. Called once; a second call does nothing.
     public fn dispose() {
         if disposed {
@@ -116,16 +156,48 @@ public final class TransientResourcePool {
         }
 
         disposed = true
-        for entry in entries {
-            if entry.isTexture {
-                device.destroy(entry.view)
-                device.destroy(entry.texture)
-            } else {
-                device.destroy(entry.buffer)
-            }
+        for entry in entries where entry.isHeld {
+            destroy(entry)
         }
 
         entries = []
+    }
+
+    // Puts an entry in the first slot with none, or a new one.
+    fn keep(_ entry: PoolEntry) -> Int {
+        for index in 0..<entries.count where !entries[index].isHeld {
+            entries[index] = entry
+            return index
+        }
+
+        entries.append(entry)
+        return entries.count - 1
+    }
+
+    fn destroy(_ entry: PoolEntry) {
+        if entry.isTexture {
+            device.destroy(entry.view)
+            device.destroy(entry.texture)
+        } else {
+            device.destroy(entry.buffer)
+        }
+    }
+
+    // The last work submitted that used a slot, a point a queue at most.
+    fn uses(at slot: Int) -> TimelinePoint[] => entries[slot].uses
+
+    // Notes that work submitted used a slot. The first of a frame to do so
+    // waited for what was there before, so it takes its place.
+    fn used(_ slot: Int, at point: TimelinePoint, first: Bool) {
+        var kept: TimelinePoint[] = []
+        if !first {
+            for use in entries[slot].uses where use.queue != point.queue {
+                kept.append(use)
+            }
+        }
+
+        kept.append(point)
+        entries[slot].uses = kept
     }
 
     // Whether a texture held may stand in for one wanted: the same shape and
@@ -137,7 +209,9 @@ public final class TransientResourcePool {
     static fn matches(_ held: BufferDescription, _ wanted: BufferDescription) -> Bool => held.size == wanted.size && held.access == wanted.access && held.sharing == wanted.sharing && (held.usage & wanted.usage) == wanted.usage
 }
 
-// One texture or buffer the pool holds, and whether it is lent out.
+// One texture or buffer the pool holds, whether it is lent out, in which
+// frame it last was, and what used it last. One not held is a slot whose
+// entry was destroyed, waiting for another.
 struct PoolEntry: Sendable {
     var isTexture: Bool
     var textureDescription: TextureDescription = TextureDescription(format: .Undefined, width: 0, height: 0, usage: .None)
@@ -145,5 +219,10 @@ struct PoolEntry: Sendable {
     var texture: TextureHandle = .null
     var view: TextureViewHandle = .null
     var buffer: BufferHandle = .null
+    var isHeld: Bool = true
     var borrowed: Bool = true
+    var lent: Int = 0
+    var uses: TimelinePoint[] = []
+
+    var isFree: Bool => isHeld && !borrowed
 }

@@ -21,7 +21,8 @@ import Sable.Math.Geometry
 /// - **Memory.** Transient resources are lent from a `TransientResourcePool`
 ///   as their first pass runs and, on one queue, given back after their
 ///   last, so that a later resource of the same shape reuses the memory. On
-///   more than one queue they are given back at `reset()`.
+///   more than one queue they are given back at `reset()`, and a frame lent
+///   what an earlier one used on another queue waits for that use.
 ///
 /// Reading a resource no earlier pass wrote, a handle of another build or
 /// another graph, or declaring into a compiled graph is refused with
@@ -220,7 +221,10 @@ public final class RenderGraph {
 
     /// Records the frame into one command list. Refused for a graph
     /// scheduled onto more than one queue, which needs a list per segment
-    /// (`execute(on:)`).
+    /// (`execute(on:)`). The list is the caller's to submit, to the graphics
+    /// queue, before another graph that shares the pool runs. Where the frame
+    /// is lent what an earlier one used on another queue, that queue is
+    /// drained first.
     public fn execute(_ commandList: any CommandList) throws(RenderGraphError) {
         try compile()
         if schedule!.isMultiQueue {
@@ -229,8 +233,14 @@ public final class RenderGraph {
 
         barrierCount = 0
         try realise()
+        // Whoever submits the list knows nothing of these waits.
+        for point in segments[0].points {
+            device.submitter(point.queue).waitIdle()
+        }
+
         let context = RenderGraphContext(self, commandList)
         runSegment(segments[0], commandList, context)
+        noteUses(segments[0], .empty)
         build.executed = true
     }
 
@@ -249,7 +259,7 @@ public final class RenderGraph {
 
             context.list = list
             runSegment(segment, list, context)
-            queues.submit(segment, list)
+            noteUses(segment, queues.submit(segment, list))
         }
 
         context.list = none
@@ -269,6 +279,10 @@ public final class RenderGraph {
         schedule = none
         handovers = 0
         compiled = false
+        if build.executed {
+            pool.endFrame()
+        }
+
         build = GraphBuild()
     }
 
@@ -828,6 +842,10 @@ public final class RenderGraph {
     // overlap and a resource's lifetime is no longer a line.
     fn realise() throws(RenderGraphError) {
         let aliasing = !schedule!.isMultiQueue
+        for segment in segments {
+            segment.points = []
+        }
+
         var order: GraphResource[] = []
         for resource in resources {
             if resource.firstUse >= 0 {
@@ -845,6 +863,7 @@ public final class RenderGraph {
             }
 
             if resource.poolSlot >= 0 {
+                waitForLastUses(resource)
                 continue
             }
 
@@ -860,6 +879,37 @@ public final class RenderGraph {
             } catch {
                 throw .Graphics(error)
             }
+
+            waitForLastUses(resource)
+        }
+    }
+
+    // Makes the segment that is first to use a resource wait for what used
+    // its memory last on another queue; on its own, the order they are
+    // submitted in is enough. Every later use waits for the first, which
+    // writes it.
+    fn waitForLastUses(_ resource: GraphResource) {
+        resource.usedSlot = resource.poolSlot
+        let segment = segments[passes[resource.firstUse].segment]
+        for point in pool.uses(at: resource.poolSlot) where point.queue != segment.queue {
+            segment.wait(for: point)
+        }
+    }
+
+    // Tells the pool what a segment that was handed over used, and when that
+    // will be done; an empty point says only on which queue.
+    fn noteUses(_ segment: RenderGraphSegment, _ done: TimelinePoint) {
+        let point = done.isEmpty ? TimelinePoint(queue: segment.queue, value: 0) : done
+        var index = segment.firstPass
+        while index <= segment.lastPass {
+            if passes[index].survives {
+                for use in passes[index].uses where !resources[use.resource].isImported {
+                    let resource = resources[use.resource]
+                    pool.used(resource.usedSlot, at: point, first: passes[resource.firstUse].segment == segment.index)
+                }
+            }
+
+            index += 1
         }
     }
 
