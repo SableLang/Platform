@@ -48,7 +48,11 @@ since master can reach (`--list` says which and why); a pull request's CI
 runs the same, and master's CI runs every test.
 
 On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
-`export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first.
+`export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first. With Homebrew's
+layer 1.4.370 or later, also
+`export VK_LAYER_MESSAGE_ID_FILTER=WARNING-CreateDevice-extension-not-found`:
+it does not know `VK_KHR_portability_subset`, which MoltenVK requires, and the
+tests fail on any warning.
 
 ## Adding a backend
 
