@@ -14,6 +14,11 @@ module Platform.Graphics
 /// frame read as taking no time, which draws as a GPU doing nothing rather
 /// than as a device that cannot say.
 ///
+/// A device promises timestamps on its graphics queue alone, and nothing
+/// orders another queue's work after the reset the frame begins with, so a
+/// scope opened or closed on a list of another queue is not written: `open`
+/// gives none there.
+///
 /// It is used from the thread that records the frame. A call after `dispose`
 /// traps.
 ///
@@ -38,6 +43,10 @@ public final class GpuProfiler: GpuScopeSink {
     var readings: U64[] = []
     var slot: Int = 0
     var opened: Int = 0
+
+    // How many frames were begun: what a token carries beside its scope, so
+    // that one of an earlier frame is known for it.
+    var begun: Int = 0
     var disposed: Bool = false
 
     /// How many scopes a frame may have; those past it are dropped.
@@ -93,10 +102,13 @@ public final class GpuProfiler: GpuScopeSink {
 
     /// Begins a frame's scopes on the command list that records its start:
     /// the pool the frame will write is reset, and a frame still unresolved
-    /// in it is abandoned.
+    /// in it is abandoned. The list is a graphics one, submitted before those
+    /// the frame's scopes are written to; one of another queue traps.
     public fn beginFrame(_ commands: any CommandList, frameIndex: Int) {
         precondition(!disposed, "a GPU profiler was used after it was disposed")
+        precondition(commands.kind == .Graphics, "a GPU profiler's frame was begun on a \(commands.kind) command list, and a device promises timestamps on its graphics queue alone")
         slot = (slot + 1) % pools.count
+        begun += 1
         if !pending[slot].isEmpty {
             abandoned += 1
         }
@@ -109,9 +121,14 @@ public final class GpuProfiler: GpuScopeSink {
     }
 
     /// Opens a scope: a timestamp is written, and a token for `close` given
-    /// back, or none when the frame has no room left for it.
+    /// back, or none when the frame has no room left for it or the list is
+    /// not a graphics one.
     public fn open(_ commands: any CommandList, _ name: String) -> Int? {
         precondition(!disposed, "a GPU profiler was used after it was disposed")
+        if commands.kind != .Graphics {
+            return none
+        }
+
         if pending[slot].count >= scopeCapacity {
             dropped += 1
             return none
@@ -121,31 +138,37 @@ public final class GpuProfiler: GpuScopeSink {
         pending[slot].append(PendingScope(name: name, level: opened))
         opened += 1
         commands.writeTimestamp(pools[slot], index * 2)
-        return index
+        return begun * scopeCapacity + index
     }
 
     /// Closes the scope a token names: a timestamp is written. A token of
-    /// none does nothing.
+    /// none does nothing, nor does one of an earlier frame, one closed
+    /// already, or any on a list that is not a graphics one.
     public fn close(_ commands: any CommandList, _ token: Int?) {
         precondition(!disposed, "a GPU profiler was used after it was disposed")
-        guard let index = token else {
+        guard let token else {
             return
         }
 
-        opened = (opened - 1).max(other: 0)
-        // Guarded rather than indexed blindly: a scope closed after its frame
-        // was begun again names a slot of a list since emptied.
-        if index >= 0 && index < pending[slot].count {
-            pending[slot][index].closed = true
+        if commands.kind != .Graphics || token < 0 || token / scopeCapacity != begun {
+            return
         }
 
+        let index = token % scopeCapacity
+        if index >= pending[slot].count || pending[slot][index].closed {
+            return
+        }
+
+        opened -= 1
+        pending[slot][index].closed = true
         commands.writeTimestamp(pools[slot], index * 2 + 1)
     }
 
     /// Reads the oldest frame's timestamps, if the GPU has finished it, into
     /// `latest`. True when a frame was read; false when there was none to
     /// read or it is not finished. Each frame is read once, so that the
-    /// timeline waits rather than freezing while the next is in flight.
+    /// timeline waits rather than freezing while the next is in flight. A
+    /// scope left open is in it, with `measured` false.
     public fn resolve() throws(GraphicsError) -> Bool {
         precondition(!disposed, "a GPU profiler was used after it was disposed")
         let oldest = (slot + 1) % pools.count
@@ -154,14 +177,22 @@ public final class GpuProfiler: GpuScopeSink {
             return false
         }
 
-        let wanted = scopes.count * 2
-        if !(try device.resolveQueries(pools[oldest], first: 0, into: &readings[0..<wanted])) {
-            return false
+        // The closing query of a scope left open was never written, and a
+        // device gives nothing for a range that holds one, so what is asked
+        // for is the runs of queries between them.
+        var first = 0
+        for index in 0...scopes.count where index == scopes.count || !scopes[index].closed {
+            let end = index == scopes.count ? index * 2 : index * 2 + 1
+            if end > first && !(try device.resolveQueries(pools[oldest], first: first, into: &readings[first..<end])) {
+                return false
+            }
+
+            first = end + 1
         }
 
         var resolved: GpuScope[] = []
         for index in 0..<scopes.count {
-            resolved.append(GpuScope(name: scopes[index].name, level: scopes[index].level, beginTicks: readings[index * 2], endTicks: readings[index * 2 + 1], measured: scopes[index].closed))
+            resolved.append(GpuScope(name: scopes[index].name, level: scopes[index].level, beginTicks: readings[index * 2], endTicks: scopes[index].closed ? readings[index * 2 + 1] : 0, measured: scopes[index].closed))
         }
 
         latest = GpuFrame(frameIndex: frames[oldest], scopes: resolved, period: period)
