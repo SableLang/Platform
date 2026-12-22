@@ -66,6 +66,10 @@ messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSA
 # A window's own appearance (DesktopWindow.colorScheme).
 messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"
 
+# The application's, which its colours are read in (MacOSApplicationAppearance).
+messages="$messages,-[NSApplication effectiveAppearance],-[NSApplication setAppearance:]"
+messages="$messages,+[NSAppearance currentAppearance],+[NSAppearance setCurrentAppearance:]"
+
 # MacOSNotificationCenter's. The two messages that take a completion block are
 # not bound (Sable has no blocks): MacOSBlock makes the block, and they are sent
 # by hand.
