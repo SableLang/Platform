@@ -1,16 +1,19 @@
 module Platform.Graphics.WebGPU
 
 import Platform.Graphics
+import Sable.Collections
 import Sable.Math.Geometry
 
 /// `CommandList` on WebGPU: a recorded stream (`WebGpuCommand`), replayed
 /// through a command encoder when its queue is given it.
 ///
 /// Handles are resolved as a call is recorded, not as it is replayed. A
-/// recorded command names a WebGPU object, as a driver's does, so a resource
-/// destroyed between recording and submitting is still the one that was
-/// drawn with, and a stale handle is caught at the call that used it, not in
-/// the middle of a replay with no idea who put it there.
+/// recorded command names a WebGPU object, as a driver's does, and the list
+/// holds each one it names until it is submitted, disposed or dropped: so a
+/// resource destroyed between recording and submitting is still the one that
+/// was drawn with, however long that takes, and a stale handle is caught at
+/// the call that used it, not in the middle of a replay with no idea who put
+/// it there.
 ///
 /// A call out of order is a mistake in the caller's code, and traps, naming
 /// it: what `Platform.Graphics.Null` catches (a draw outside a pass, a copy
@@ -18,7 +21,10 @@ import Sable.Math.Geometry
 /// straddling a pass), each of which WebGPU would refuse too, in an
 /// implementation's own words and a frame later. So does what WebGPU does
 /// not have: more than one draw from an indirect call, a count buffer, a
-/// depth resolve, queries and acceleration-structure builds. A barrier is
+/// depth resolve, a clear or a resolve of part of a target
+/// (`beginRenderPass`), an upload to a 32-bit float depth, a buffer copy
+/// that is not whole words, queries and acceleration-structure builds. A
+/// barrier is
 /// checked for where it is and dropped, since WebGPU tracks resource state
 /// itself.
 ///
@@ -40,7 +46,14 @@ public final class WebGpuCommandList: CommandList {
     var groupDepth: Int = 0
     var passGroupDepth: Int = 0
     var disposed: Bool = false
+
+    // What the open pass may touch: its render area, or its whole target.
+    var passArea: ScissorRect = ScissorRect(x: 0, y: 0, width: 0, height: 0)
     var submitted: Bool = false
+
+    // The WebGPU objects its commands name, which the device keeps from being
+    // released meanwhile (`WebGpuDeviceState.hold`).
+    var held: Set<WebGpuObject> = Set()
 
     /// Which queue it is for.
     public let kind: QueueKind
@@ -88,6 +101,10 @@ public final class WebGpuCommandList: CommandList {
         self.name = name
     }
 
+    deinit {
+        dispose()
+    }
+
     /// How deep the debug groups are nested.
     public var debugGroupDepth: Int => groupDepth
 
@@ -102,24 +119,40 @@ public final class WebGpuCommandList: CommandList {
         isRecorded = true
     }
 
+    /// Begins a pass. WebGPU's loads, clears and stores are of the whole
+    /// target, so a pass whose `renderArea` is part of it keeps to it with
+    /// the scissor: what it does not care to load or store is loaded and
+    /// stored, for the texels outside, and one that clears or resolves an
+    /// attachment traps. Load it, and draw over the area instead.
     public fn beginRenderPass(_ description: RenderPassDescription) {
         checkRecording()
         precondition(!inRenderPass, "'\(description.name)' began while '\(name)' already had a pass open. Passes do not nest: no API allows it, and a tiled GPU could not express it at all.")
         precondition(kind.canDraw, "'\(description.name)' began on '\(name)', a \(kind) list, which cannot draw.")
         precondition(!description.colourAttachments.isEmpty || description.depthStencil != none, "Render pass '\(description.name)' has no attachments, so it renders to nothing.")
+        let whole = targetArea(description)
+        passArea = whole
+        if let area = description.renderArea {
+            passArea = WebGpuCommandList.clamped(area, to: whole)
+        }
+
+        let isPart = passArea != whole
         let first = colourAttachments.count
         for attachment in description.colourAttachments {
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(attachment.view, "a colour attachment") }
+            let view = trapping { () throws(GraphicsError) in try device.resolveView(attachment.view, "a colour attachment", for: self) }
+            if isPart {
+                checkPart(description.name, attachment.load, attachment.store, "a colour attachment")
+            }
+
             // WebGPU wants the resolve target on the attachment, and the
             // store to say what becomes of the samples: StoreAction.Resolve
             // is "discard them, and resolve here".
             var resolve = WebGpuObject.null
             if attachment.store == .Resolve && attachment.resolveView.isValid {
-                resolve = (trapping { () throws(GraphicsError) in try device.resolveView(attachment.resolveView, "a resolve target") }).handle
+                resolve = (trapping { () throws(GraphicsError) in try device.resolveView(attachment.resolveView, "a resolve target", for: self) }).attachment
             }
 
             let colour = attachment.clearColour
-            colourAttachments.append(WgpuColourAttachment(view: view.handle, resolveTarget: resolve, loadOp: WebGpuConversions.toWebGpu(attachment.load), storeOp: WebGpuConversions.toWebGpu(attachment.store),
+            colourAttachments.append(WgpuColourAttachment(view: view.attachment, resolveTarget: resolve, loadOp: WebGpuCommandList.load(attachment.load, isPart), storeOp: WebGpuCommandList.store(attachment.store, isPart),
                 clearR: F64(colour.x), clearG: F64(colour.y), clearB: F64(colour.z), clearA: F64(colour.w)))
         }
 
@@ -130,9 +163,17 @@ public final class WebGpuCommandList: CommandList {
             // target holding last frame's, which reads as a picture that is
             // almost right rather than as an error.
             precondition(!(depth.depthStore == .Resolve && depth.resolveView.isValid), "Render pass '\(description.name)' resolves its depth attachment, which WebGPU cannot do: the API has no resolve target for depth. Render depth single-sampled, or resolve it in a compute pass.")
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(depth.view, "a depth-stencil attachment") }
-            depthAttachments.append(WgpuDepthStencilAttachment(view: view.handle, depthLoadOp: WebGpuConversions.toWebGpu(depth.depthLoad), depthStoreOp: WebGpuConversions.toWebGpu(depth.depthStore),
-                depthClearValue: depth.clearDepth, depthReadOnly: depth.isReadOnly, stencilLoadOp: WebGpuConversions.toWebGpu(depth.stencilLoad), stencilStoreOp: WebGpuConversions.toWebGpu(depth.stencilStore),
+            let view = trapping { () throws(GraphicsError) in try device.resolveView(depth.view, "a depth-stencil attachment", for: self) }
+            precondition(view.attachment.isValid, "Render pass '\(description.name)' attaches a view of a \(view.format) texture that reads its depth alone. WebGPU attaches both planes: make the view in the texture's own format, of a texture whose usage has DepthStencilTarget.")
+            if isPart && !depth.isReadOnly {
+                checkPart(description.name, depth.depthLoad, depth.depthStore, "its depth")
+                if view.format.hasStencil {
+                    checkPart(description.name, depth.stencilLoad, depth.stencilStore, "its stencil")
+                }
+            }
+
+            depthAttachments.append(WgpuDepthStencilAttachment(view: view.attachment, depthLoadOp: WebGpuCommandList.load(depth.depthLoad, isPart), depthStoreOp: WebGpuCommandList.store(depth.depthStore, isPart),
+                depthClearValue: depth.clearDepth, depthReadOnly: depth.isReadOnly, stencilLoadOp: WebGpuCommandList.load(depth.stencilLoad, isPart), stencilStoreOp: WebGpuCommandList.store(depth.stencilStore, isPart),
                 stencilClearValue: U32(depth.clearStencil), stencilReadOnly: depth.isReadOnly))
             depthIndex = depthAttachments.count - 1
         }
@@ -140,6 +181,9 @@ public final class WebGpuCommandList: CommandList {
         inRenderPass = true
         passGroupDepth = groupDepth
         add(WebGpuCommand(kind: .BeginRenderPass, a: first, b: description.colourAttachments.count, c: depthIndex, d: label(description.name)))
+        if isPart {
+            scissor(passArea)
+        }
     }
 
     public fn endRenderPass() {
@@ -165,10 +209,12 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .SetViewport, a: index))
     }
 
+    /// Keeps the draws after it in the part of the rectangle that is on the
+    /// target and in the pass's `renderArea`; one wholly outside keeps out
+    /// every one. WebGPU itself refuses a rectangle that leaves the target.
     public fn setScissor(_ scissor: ScissorRect) {
         checkInPass("setScissor")
-        precondition(scissor.x >= 0 && scissor.y >= 0 && scissor.width >= 0 && scissor.height >= 0, "A scissor rectangle of \(scissor.width)×\(scissor.height) at (\(scissor.x), \(scissor.y)) has a negative component. WebGPU's scissor is unsigned, so a negative one would wrap to an enormous positive one and clip nothing.")
-        add(WebGpuCommand(kind: .SetScissor, a: scissor.x, b: scissor.y, c: scissor.width, d: scissor.height))
+        self.scissor(WebGpuCommandList.clamped(scissor, to: passArea))
     }
 
     public fn setBlendConstant(_ colour: Vector4) {
@@ -188,16 +234,16 @@ public final class WebGpuCommandList: CommandList {
 
     public fn bindPipeline(_ pipeline: PipelineHandle) {
         checkRecording()
-        let resolved = trapping { () throws(GraphicsError) in try device.resolvePipeline(pipeline) }
+        let resolved = trapping { () throws(GraphicsError) in try device.resolvePipeline(pipeline, for: self) }
         precondition(!(resolved.isCompute && inRenderPass), "Compute pipeline '\(resolved.name)' was bound inside a render pass. WebGPU binds a compute pipeline in a compute pass, and the two do not overlap.")
         precondition(resolved.isCompute || inRenderPass, "Graphics pipeline '\(resolved.name)' was bound outside a render pass, so there is no pass encoder to bind it to.")
-        add(WebGpuCommand(kind: .BindPipeline, a: resolved.isCompute ? 1 : 0, b: resolved.pushConstantGroup, object0: resolved.handle))
+        add(WebGpuCommand(kind: .BindPipeline, a: resolved.isCompute ? 1 : 0, b: resolved.pushConstantGroup, c: resolved.setCount, object0: resolved.handle))
     }
 
     public fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets offsets: U32[:]) {
         checkRecording()
-        let set = trapping { () throws(GraphicsError) in try device.resolveDescriptorSet(descriptors) }
-        precondition(set.handle.isValid, "Descriptor set '\(set.name)' was bound before every one of its \(set.entries.count) bindings had a resource. A WebGPU bind group is made whole or not at all, so an incomplete set has nothing to bind: write the rest of it with updateDescriptorSet.")
+        let set = trapping { () throws(GraphicsError) in try device.resolveDescriptorSet(descriptors, for: self) }
+        precondition(set.handle.isValid, "Descriptor set '\(set.name)' was bound before every one of its \(set.written.count) bindings had a resource. A WebGPU bind group is made whole or not at all, so an incomplete set has nothing to bind: write the rest of it with updateDescriptorSet, and again any whose resource was destroyed.")
         let start = dynamicOffsets.count
         dynamicOffsets.append(contentsOf: offsets)
         add(WebGpuCommand(kind: .BindDescriptorSet, a: slot as Int, b: start, c: offsets.count, object0: set.handle))
@@ -209,7 +255,7 @@ public final class WebGpuCommandList: CommandList {
     /// the shader reads, and push constants keep what was pushed before.
     public fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
         checkRecording()
-        precondition(offset >= 0 && offset + data.count <= pushConstantShadow.count, "Writing \(data.count) push-constant bytes at \(offset) runs past the \(pushConstantShadow.count)-byte block. WebGPU has no push constants at all; the backend emulates a block of exactly that size (PushConstantRing).")
+        precondition(offset >= 0 && data.count <= pushConstantShadow.count - offset, "Writing \(data.count) push-constant bytes at \(offset) runs past the \(pushConstantShadow.count)-byte block. WebGPU has no push constants at all; the backend emulates a block of exactly that size (PushConstantRing).")
         for index in 0..<data.count {
             pushConstantShadow[offset + index] = data[index]
         }
@@ -222,14 +268,14 @@ public final class WebGpuCommandList: CommandList {
     public fn bindVertexBuffer(_ slot: Int, _ buffer: BufferHandle, offset: Int) {
         checkInPass("bindVertexBuffer")
         precondition(slot >= 0, "A vertex buffer was bound at slot \(slot).")
-        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(buffer, "a vertex buffer") }
+        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(buffer, "a vertex buffer", for: self) }
         checkInside(resolved, offset, "a vertex buffer")
         add(WebGpuCommand(kind: .BindVertexBuffer, a: slot, e: offset, f: resolved.allocatedSize - offset, object0: resolved.handle))
     }
 
     public fn bindIndexBuffer(_ buffer: BufferHandle, format: IndexFormat, offset: Int) {
         checkInPass("bindIndexBuffer")
-        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(buffer, "an index buffer") }
+        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(buffer, "an index buffer", for: self) }
         checkInside(resolved, offset, "an index buffer")
         add(WebGpuCommand(kind: .BindIndexBuffer, a: Int(WebGpuConversions.toWebGpu(format) as U32), e: offset, f: resolved.allocatedSize - offset, object0: resolved.handle))
     }
@@ -250,7 +296,7 @@ public final class WebGpuCommandList: CommandList {
     public fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
         checkInPass("drawIndexedIndirect")
         precondition(drawCount == 1, "An indirect draw of \(drawCount) was asked for. WebGPU has no multi-draw indirect: one call is one draw, which is what features.hasMultiDrawIndirect reports. Issue the draws separately, or ask the capability and take the other path.")
-        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect draw arguments") }
+        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect draw arguments", for: self) }
         checkInside(resolved, offset, "indirect draw arguments")
         add(WebGpuCommand(kind: .DrawIndexedIndirect, e: offset, object0: resolved.handle))
     }
@@ -272,7 +318,7 @@ public final class WebGpuCommandList: CommandList {
     public fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
         checkRecording()
         precondition(!inRenderPass, "An indirect dispatch inside a render pass.")
-        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect dispatch arguments") }
+        let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect dispatch arguments", for: self) }
         checkInside(resolved, offset, "indirect dispatch arguments")
         add(WebGpuCommand(kind: .DispatchIndirect, e: offset, object0: resolved.handle))
     }
@@ -291,49 +337,63 @@ public final class WebGpuCommandList: CommandList {
         precondition(!inRenderPass, "A barrier inside a render pass. The transitions a pass needs are declared by its attachments' load and store actions; a barrier here would split the pass.")
     }
 
+    /// Copies bytes between buffers, whole words at multiples of four, which
+    /// is all WebGPU copies. A size that is not a multiple of four works
+    /// where it reaches the destination's end, widened into the padding both
+    /// buffers were allocated with (`WebGpuDevice.write`); any other traps,
+    /// since the bytes beside it would be overwritten.
     public fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
         checkCopying()
         precondition(source != destination, "A buffer was copied onto itself. Overlapping copies are undefined on every API, and WebGPU refuses the two being the same outright.")
-        let from = trapping { () throws(GraphicsError) in try device.resolveBuffer(source, "a copy source") }
-        let to = trapping { () throws(GraphicsError) in try device.resolveBuffer(destination, "a copy destination") }
-        precondition(sourceOffset >= 0 && sourceOffset + size <= from.allocatedSize, "Reading \(size) bytes at \(sourceOffset) runs off the end of '\(from.description.name)'.")
-        precondition(destinationOffset >= 0 && destinationOffset + size <= to.allocatedSize, "Writing \(size) bytes at \(destinationOffset) runs off the end of '\(to.description.name)'.")
-        add(WebGpuCommand(kind: .CopyBuffer, e: sourceOffset, f: destinationOffset, g: size, object0: from.handle, object1: to.handle))
+        let from = trapping { () throws(GraphicsError) in try device.resolveBuffer(source, "a copy source", for: self) }
+        let to = trapping { () throws(GraphicsError) in try device.resolveBuffer(destination, "a copy destination", for: self) }
+        precondition(size >= 0, "A copy of \(size) bytes was asked for, from '\(from.description.name)' to '\(to.description.name)'.")
+        precondition(sourceOffset >= 0 && size <= from.allocatedSize - sourceOffset, "Reading \(size) bytes at \(sourceOffset) runs off the end of '\(from.description.name)'.")
+        precondition(destinationOffset >= 0 && size <= to.allocatedSize - destinationOffset, "Writing \(size) bytes at \(destinationOffset) runs off the end of '\(to.description.name)'.")
+        let reachesTheEnd = destinationOffset + size >= to.description.size
+        precondition((sourceOffset & 3) == 0 && (destinationOffset & 3) == 0 && ((size & 3) == 0 || reachesTheEnd), "Copying \(size) bytes at \(sourceOffset) of '\(from.description.name)' to \(destinationOffset) of '\(to.description.name)' is not word-aligned. WebGPU copies whole four-byte words at multiples of four: the size may be anything else only where the copy reaches the end of the destination.")
+        add(WebGpuCommand(kind: .CopyBuffer, e: sourceOffset, f: destinationOffset, g: (size + 3) & ~3, object0: from.handle, object1: to.handle))
     }
 
     public fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
         checkCopying()
-        let from = trapping { () throws(GraphicsError) in try device.resolveBuffer(source, "a copy source") }
-        let to = trapping { () throws(GraphicsError) in try device.resolveTexture(destination.texture, "a copy destination") }
-        WebGpuCommandList.checkCopyable(to)
+        let from = trapping { () throws(GraphicsError) in try device.resolveBuffer(source, "a copy source", for: self) }
+        let to = trapping { () throws(GraphicsError) in try device.resolveTexture(destination.texture, "a copy destination", for: self) }
+        WebGpuCommandList.checkHasBytes(to)
+        precondition(WebGpuFormats.canCopyFromBuffer(to.description.format), "Texture '\(to.description.name)' is \(to.description.format), which WebGPU copies into a buffer and not out of one. Upload an R32Float texture, and write the depth from it in a pass.")
+        let blocks = WebGpuCommandList.wholeBlocks(size, to.description.format)
         let bufferIndex = bufferCopies.count
         bufferCopies.append(WebGpuCommandList.linearLayout(from.handle, sourceOffset, to.description.format, size))
         let textureIndex = textureCopies.count
         textureCopies.append(WebGpuCommandList.copyRegion(to, destination))
-        add(WebGpuCommand(kind: .CopyBufferToTexture, a: bufferIndex, b: textureIndex, e: Int(size.x), f: Int(size.y), g: Int(size.z)))
+        add(WebGpuCommand(kind: .CopyBufferToTexture, a: bufferIndex, b: textureIndex, e: blocks.width, f: blocks.height, g: Int(size.z)))
     }
 
     public fn copyTextureToBuffer(_ source: TextureRegion, size: Int3, to destination: BufferHandle, destinationOffset: Int) {
         checkCopying()
-        let from = trapping { () throws(GraphicsError) in try device.resolveTexture(source.texture, "a copy source") }
-        WebGpuCommandList.checkCopyable(from)
-        let to = trapping { () throws(GraphicsError) in try device.resolveBuffer(destination, "a copy destination") }
+        let from = trapping { () throws(GraphicsError) in try device.resolveTexture(source.texture, "a copy source", for: self) }
+        WebGpuCommandList.checkHasBytes(from)
+        let blocks = WebGpuCommandList.wholeBlocks(size, from.description.format)
+        let to = trapping { () throws(GraphicsError) in try device.resolveBuffer(destination, "a copy destination", for: self) }
         let textureIndex = textureCopies.count
         textureCopies.append(WebGpuCommandList.copyRegion(from, source))
         let bufferIndex = bufferCopies.count
         bufferCopies.append(WebGpuCommandList.linearLayout(to.handle, destinationOffset, from.description.format, size))
-        add(WebGpuCommand(kind: .CopyTextureToBuffer, a: textureIndex, b: bufferIndex, e: Int(size.x), f: Int(size.y), g: Int(size.z)))
+        add(WebGpuCommand(kind: .CopyTextureToBuffer, a: textureIndex, b: bufferIndex, e: blocks.width, f: blocks.height, g: Int(size.z)))
     }
 
     public fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
         checkCopying()
-        let from = trapping { () throws(GraphicsError) in try device.resolveTexture(source.texture, "a copy source") }
-        let to = trapping { () throws(GraphicsError) in try device.resolveTexture(destination.texture, "a copy destination") }
+        let from = trapping { () throws(GraphicsError) in try device.resolveTexture(source.texture, "a copy source", for: self) }
+        let to = trapping { () throws(GraphicsError) in try device.resolveTexture(destination.texture, "a copy destination", for: self) }
         let sourceIndex = textureCopies.count
-        textureCopies.append(WebGpuCommandList.copyRegion(from, source))
+        // Every plane: WebGPU copies all of a combined depth-stencil format
+        // from one texture to another, or nothing.
+        textureCopies.append(WebGpuCommandList.copyRegion(from, source, aspect: .All))
         let destinationIndex = textureCopies.count
-        textureCopies.append(WebGpuCommandList.copyRegion(to, destination))
-        add(WebGpuCommand(kind: .CopyTexture, a: sourceIndex, b: destinationIndex, e: Int(size.x), f: Int(size.y), g: Int(size.z)))
+        textureCopies.append(WebGpuCommandList.copyRegion(to, destination, aspect: .All))
+        let blocks = WebGpuCommandList.wholeBlocks(size, from.description.format)
+        add(WebGpuCommand(kind: .CopyTexture, a: sourceIndex, b: destinationIndex, e: blocks.width, f: blocks.height, g: Int(size.z)))
     }
 
     /// Traps: the backend has no query pools (`WebGpuDevice.createQueryPool`).
@@ -364,8 +424,13 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .InsertDebugMarker, a: label(name)))
     }
 
+    /// Lets go of the list, and of what it recorded, without submitting it.
+    /// Nothing is left to let go of once it was submitted.
     public fn dispose() {
         disposed = true
+        if !held.isEmpty {
+            device.letGo(&held)
+        }
     }
 
     fn add(_ command: WebGpuCommand) {
@@ -379,11 +444,65 @@ public final class WebGpuCommandList: CommandList {
 
     // Where a texture copy touches. A 2D array's layer and a 3D texture's
     // slice are both WebGPU's z origin, and only one of them is ever set;
-    // and a copy names one plane of a combined format, its depth.
-    static fn copyRegion(_ texture: WebGpuTexture, _ area: TextureRegion) -> WgpuTexelCopyTextureInfo {
-        let format = texture.description.format
+    // and a copy from or to a buffer names one plane of a combined format,
+    // its depth.
+    static fn copyRegion(_ texture: WebGpuTexture, _ area: TextureRegion, aspect: WgpuTextureAspect? = none) -> WgpuTexelCopyTextureInfo {
         return WgpuTexelCopyTextureInfo(texture: texture.handle, mipLevel: area.mipLevel, originX: Int(area.origin.x), originY: Int(area.origin.y),
-            originZ: texture.description.dimension == .Texture3D ? Int(area.origin.z) : area.arrayLayer, aspect: format.hasDepth && format.hasStencil ? .DepthOnly : .All)
+            originZ: texture.description.dimension == .Texture3D ? Int(area.origin.z) : area.arrayLayer, aspect: aspect ?? WebGpuFormats.sampledAspect(of: texture.description.format))
+    }
+
+    // A copy's size with its edges rounded up to whole blocks: WebGPU has a
+    // level smaller than a block, or whose edge is part of one, copied by the
+    // block, as it is stored.
+    static fn wholeBlocks(_ size: Int3, _ format: PixelFormat) -> (width: Int, height: Int) {
+        let (across, down) = format.blockExtent
+        return (width: (Int(size.x) + across - 1) / across * across, height: (Int(size.y) + down - 1) / down * down)
+    }
+
+    // The size a pass renders at, which is its first attachment's: WebGPU
+    // wants all of them to be one size.
+    fn targetArea(_ description: RenderPassDescription) -> ScissorRect {
+        let first = description.colourAttachments.isEmpty ? description.depthStencil!.view : description.colourAttachments[0].view
+        let view = trapping { () throws(GraphicsError) in try device.resolveView(first, "an attachment", for: self) }
+        return ScissorRect(x: 0, y: 0, width: view.width, height: view.height)
+    }
+
+    // The part of a rectangle inside another; where there is none, an empty
+    // one inside it.
+    static fn clamped(_ rectangle: ScissorRect, to bounds: ScissorRect) -> ScissorRect {
+        let (x, width) = clamped(rectangle.x, rectangle.width, bounds.x, bounds.width)
+        let (y, height) = clamped(rectangle.y, rectangle.height, bounds.y, bounds.height)
+        return width > 0 && height > 0 ? ScissorRect(x: x, y: y, width: width, height: height) : ScissorRect(x: bounds.x, y: bounds.y, width: 0, height: 0)
+    }
+
+    // The same along one axis, for any numbers at all: the bounds are a
+    // texture's, and the rest is compared before it is added.
+    static fn clamped(_ start: Int, _ length: Int, _ from: Int, _ count: Int) -> (start: Int, length: Int) {
+        let end = from + count
+        if length <= 0 || start >= end {
+            return (start: from, length: 0)
+        }
+
+        // A negative start is added to a length that is not, and any other
+        // only where the sum is inside the bounds.
+        let past = start < 0 || length < end - start ? start + length : end
+        let first = start.max(other: from)
+        return (start: first, length: past.min(other: end).max(other: first) - first)
+    }
+
+    fn scissor(_ rectangle: ScissorRect) {
+        add(WebGpuCommand(kind: .SetScissor, a: rectangle.x, b: rectangle.y, c: rectangle.width, d: rectangle.height))
+    }
+
+    // An attachment's load and store, in a pass over all of the target, or
+    // over part of it, where the texels outside have to come through.
+    static fn load(_ action: LoadAction, _ isPart: Bool) -> WgpuLoadOp => isPart ? .Load : WebGpuConversions.toWebGpu(action)
+
+    static fn store(_ action: StoreAction, _ isPart: Bool) -> WgpuStoreOp => isPart ? .Store : WebGpuConversions.toWebGpu(action)
+
+    fn checkPart(_ pass: String, _ load: LoadAction, _ store: StoreAction, _ what: String) {
+        precondition(load != .Clear, "Render pass '\(pass)' has a render area that is part of its target, and clears \(what). WebGPU clears the whole of a target or none of it: load it, and draw over the area.")
+        precondition(store != .Resolve, "Render pass '\(pass)' has a render area that is part of its target, and resolves \(what). WebGPU resolves the whole of a target or none of it: resolve in a pass over all of it.")
     }
 
     // How a texture's texels lie in a buffer: the interface's one layout
@@ -393,8 +512,8 @@ public final class WebGpuCommandList: CommandList {
         return WgpuTexelCopyBufferInfo(buffer: buffer, offset: offset, bytesPerRow: layout.rowPitch, rowsPerImage: layout.rowsPerImage)
     }
 
-    static fn checkCopyable(_ texture: WebGpuTexture) {
-        precondition(WebGpuFormats.canCopy(texture.description.format), "Texture '\(texture.description.name)' is \(texture.description.format), which WebGPU spells depth24plus-stencil8: a format whose bits the implementation lays out, so there is no byte pattern for a buffer copy to move. Use Depth32Float, which reversed-Z depth uses anyway.")
+    static fn checkHasBytes(_ texture: WebGpuTexture) {
+        precondition(WebGpuFormats.canCopyToBuffer(texture.description.format), "Texture '\(texture.description.name)' is \(texture.description.format), which WebGPU spells depth24plus-stencil8: a format whose bits the implementation lays out, so there is no byte pattern for a buffer copy to move. Use Depth32Float, which reversed-Z depth uses anyway.")
     }
 
     fn checkInside(_ buffer: WebGpuBuffer, _ offset: Int, _ what: String) {
