@@ -18,7 +18,7 @@ import Sable.Interop
 /// let backend = OpenALBackend()
 /// assert(backend.name == "OpenAL")
 /// if backend.isAvailable {
-///     assert(!backend.enumerateDevices().isEmpty)
+///     assert(backend.failure == none)
 /// } else {
 ///     assert(backend.failure!.contains("install"))
 /// }
@@ -42,13 +42,25 @@ public final class OpenALBackend: AudioBackend {
         }
     }
 
-    /// A backend whose OpenAL fails each of the named calls once, as a
-    /// driver that refuses it would: the call does nothing and the next
-    /// error query reports it, the rest being the real library. For testing
-    /// what a device undoes when it cannot start; nothing else should want
-    /// it. The calls that can fail are `alSourcePlay` (a device starting to
-    /// play) and `alcCaptureStart` (a microphone starting); another name
-    /// traps.
+    /// A backend whose OpenAL has the named faults, the rest being the real
+    /// library: for testing what a device does on a machine or a library
+    /// that is not here; nothing else should want it. Another name traps.
+    ///
+    /// - `alSourcePlay` (a device starting to play) and `alcCaptureStart` (a
+    ///   microphone starting) fail once, as a driver that refuses them would:
+    ///   the call does nothing and the next error query reports it.
+    /// - `ALC_EXT_thread_local_context`, `ALC_EXT_disconnect`,
+    ///   `ALC_ENUMERATE_ALL_EXT` and `ALC_ENUMERATION_EXT` are extensions it
+    ///   lacks. Without the first, destroying the current context, which
+    ///   OpenAL forbids, traps.
+    /// - `ALC_CONNECTED`: a device is unplugged as it begins to play. Its
+    ///   source stops at once at every play, and it says that it is gone.
+    /// - `ALC_ALL_DEVICES_SPECIFIER` and `ALC_CAPTURE_DEVICE_SPECIFIER`: the
+    ///   machine has no output, or no microphone, to list.
+    /// - `microphone`: two microphones that are not there, `Desk` and the
+    ///   default, `Webcam`, in place of the machine's. Nothing arrives from
+    ///   either until it is stopped, and then 1500 frames at once, whose
+    ///   samples count up from 0, each 1/32768 above the last.
     ///
     /// ```sable
     /// let backend = OpenALBackend(failing: ["alSourcePlay"])
@@ -77,28 +89,32 @@ public final class OpenALBackend: AudioBackend {
     public var isAvailable: Bool => openal != none
 
     /// Every output OpenAL names (through ALC_ENUMERATE_ALL_EXT, which every
-    /// OpenAL Soft has), with the one it would choose marked. Without the
-    /// extension, or with nothing named, the one default device: "no
-    /// devices" and "no way to list them" are different, and only one means
-    /// silence.
+    /// OpenAL Soft has, or the older ALC_ENUMERATION_EXT), with the one it
+    /// would choose marked: none where it names none. With neither extension
+    /// there is no way to list them, and it is the one default device: the
+    /// two are different, and only one means silence.
     public fn enumerateDevices() -> AudioDeviceInfo[] {
         guard let al = openal else {
             return []
         }
 
-        let fallback = AudioDeviceInfo(id: "", name: "Default", isDefault: true, preferredFormat: .stereo48k)
-        if !al.contextExtension("ALC_ENUMERATE_ALL_EXT") {
-            return [fallback]
+        if al.contextExtension("ALC_ENUMERATE_ALL_EXT") {
+            return OpenALBackend.listed(al, ALC_ALL_DEVICES_SPECIFIER, preferred: ALC_DEFAULT_ALL_DEVICES_SPECIFIER, format: .stereo48k)
         }
 
-        let preferred = al.string(ALC_DEFAULT_ALL_DEVICES_SPECIFIER)
+        if al.contextExtension("ALC_ENUMERATION_EXT") {
+            return OpenALBackend.listed(al, ALC_DEVICE_SPECIFIER, preferred: ALC_DEFAULT_DEVICE_SPECIFIER, format: .stereo48k)
+        }
+
+        return [AudioDeviceInfo(id: "", name: "Default", isDefault: true, preferredFormat: .stereo48k)]
+    }
+
+    // The devices a list of ALC's names, the one of another string marked.
+    static fn listed(_ al: OpenAL, _ list: Int, preferred: Int, format: AudioFormat) -> AudioDeviceInfo[] {
+        let chosen = al.string(preferred)
         var devices: AudioDeviceInfo[] = []
-        for name in al.list(ALC_ALL_DEVICES_SPECIFIER) {
-            devices.append(AudioDeviceInfo(id: name, name: name, isDefault: name == preferred, preferredFormat: .stereo48k))
-        }
-
-        if devices.isEmpty {
-            devices.append(fallback)
+        for name in al.list(list) {
+            devices.append(AudioDeviceInfo(id: name, name: name, isDefault: name == chosen, preferredFormat: format))
         }
 
         return devices
@@ -110,7 +126,8 @@ public final class OpenALBackend: AudioBackend {
     ///
     /// Mono or stereo, and nothing else: wider needs AL_EXT_MCFORMATS, which
     /// not every OpenAL has, and a request for six channels is granted two
-    /// and the device's `format` says so.
+    /// and the device's `format` says so. A rate or a buffer past what OpenAL
+    /// counts in, 32 bits, is refused.
     public fn openDevice(_ options: AudioDeviceOptions) throws(AudioError) -> any AudioDevice {
         return try openOpenALDevice(options)
     }
@@ -118,9 +135,10 @@ public final class OpenALBackend: AudioBackend {
     /// `openDevice`, as the OpenAL device it is.
     public fn openOpenALDevice(_ options: AudioDeviceOptions = AudioDeviceOptions()) throws(AudioError) -> OpenALDevice {
         let al = try loadedOpenAL()
-        let format = OpenALBackend.granted(options.format, fallback: .stereo48k)
+        let format = try OpenALBackend.granted(options.format, fallback: .stereo48k)
+        try OpenALBackend.check(options, format)
         let name = OpenAL.deviceName(options.deviceId)
-        let device = al.withName(name) { text in
+        let device = try al.withName(name) { text in
             unsafe {
                 return al.api.alcOpenDevice(text)
             }
@@ -153,7 +171,8 @@ public final class OpenALBackend: AudioBackend {
             throw .Unavailable("This OpenAL has no ALC_SOFT_loopback.")
         }
 
-        let format = OpenALBackend.granted(options.format, fallback: .stereo48k)
+        let format = try OpenALBackend.granted(options.format, fallback: .stereo48k)
+        try OpenALBackend.check(options, format)
         var device = RawPtr<ALCdevice>.null
         unsafe {
             device = al.api.alcLoopbackOpenDeviceSOFT(RawPtr<CChar>.null)
@@ -192,11 +211,18 @@ public final class OpenALBackend: AudioBackend {
     /// extension, and which a driver that plays well may lack.
     public var supportsCapture: Bool => openal?.contextExtension("ALC_EXT_CAPTURE") ?? false
 
-    /// One entry, standing for whatever the default microphone turns out to
-    /// be, where OpenAL can capture.
+    /// Every microphone OpenAL names, with the one it would choose marked:
+    /// none where it names none, or cannot capture. Without
+    /// ALC_ENUMERATION_EXT or ALC_ENUMERATE_ALL_EXT there is no way to list
+    /// them, and it is one entry, standing for whatever the default
+    /// microphone turns out to be.
     public fn enumerateCaptureDevices() -> AudioDeviceInfo[] {
-        if !supportsCapture {
+        guard let al = openal, supportsCapture else {
             return []
+        }
+
+        if al.contextExtension("ALC_ENUMERATION_EXT") || al.contextExtension("ALC_ENUMERATE_ALL_EXT") {
+            return OpenALBackend.listed(al, ALC_CAPTURE_DEVICE_SPECIFIER, preferred: ALC_CAPTURE_DEFAULT_DEVICE_SPECIFIER, format: .mono48k)
         }
 
         return [AudioDeviceInfo(id: "", name: "Default microphone", isDefault: true, preferredFormat: .mono48k)]
@@ -227,10 +253,33 @@ public final class OpenALBackend: AudioBackend {
         throw .Unavailable(failure ?? "OpenAL is not loaded.")
     }
 
+    // The most of anything OpenAL is told in one number: a C int.
+    static let most: Int = 2_147_483_647
+
     // The format a device is opened with: the one asked for, or the
-    // fallback where that is not a format, with mono or stereo.
-    static fn granted(_ requested: AudioFormat, fallback: AudioFormat) -> AudioFormat {
+    // fallback where that is not a format, with mono or stereo. Throws for a
+    // rate OpenAL has no number for.
+    static fn granted(_ requested: AudioFormat, fallback: AudioFormat) throws(AudioError) -> AudioFormat {
         let format = requested.isValid ? requested : fallback
+        if format.sampleRate > most {
+            throw .Unavailable("OpenAL has no rate as high as \(format.sampleRate) Hz.")
+        }
+
         return AudioFormat(sampleRate: format.sampleRate, channels: format.channels.clamped(to: 1...2))
+    }
+
+    // Throws for a buffer whose bytes, or a count of them, OpenAL has no
+    // number for.
+    static fn check(_ options: AudioDeviceOptions, _ format: AudioFormat) throws(AudioError) {
+        try check(frames: options.bufferFrames, format)
+        if options.bufferCount > most {
+            throw .Unavailable("OpenAL cannot queue \(options.bufferCount) buffers.")
+        }
+    }
+
+    static fn check(frames: Int, _ format: AudioFormat) throws(AudioError) {
+        if frames > most / (format.channels * 4) {
+            throw .Unavailable("OpenAL has no buffer of \(frames) frames.")
+        }
     }
 }
