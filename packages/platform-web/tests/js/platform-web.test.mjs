@@ -413,24 +413,84 @@ near(buffer[3 * RECORD + 7], 0, "…and no vertical scroll");
 
 // ── Mouse: role, not side; offset, not a layout read ─────────────────────────────────────────
 
-fire(canvasElement, "pointerdown", {
-    pointerType: "mouse", button: 2, offsetX: 5, offsetY: 6, detail: 2, timeStamp: 3, pointerId: 1
-});
+// What a browser sends for the mouse, by the Pointer Events specification: the pointer event, whose
+// `detail` is 0, and right after it the mouse event, whose `detail` is the click count.
+const mouse = (type, button, buttons, x, y, detail) => {
+    const event = { button, buttons, offsetX: x, offsetY: y, timeStamp: 3 };
+    fire(canvasElement, type, { ...event, pointerType: "mouse", pointerId: 1, detail: 0 });
+
+    if (button >= 0) {
+        // buttons 1, 2, 4 are the primary, the secondary and the middle one, whose `button` is 0, 2, 1.
+        const isDown = (buttons & [1, 4, 2][button]) !== 0;
+        fire(canvasElement, isDown ? "mousedown" : "mouseup", { ...event, detail });
+    }
+};
+
+mouse("pointerdown", 2, 2, 5, 6, 1);
 
 taken = platform.drainEvents(buffer);
 
 equal(taken, 1, "a mouse button");
 equal(buffer[0], Kind.mouseButtonDown, "…down");
 equal(buffer[9], 2, "PointerEvent.button 2 is MouseButton.Secondary");
-equal(buffer[10], 2, "the system's own click count, not one derived from timestamps");
+equal(buffer[10], 1, "…pressed once");
 equal(buffer[4], 5, "the position comes from offsetX");
 equal(buffer[5], 6, "…and offsetY");
 
-fire(canvasElement, "pointermove", { pointerType: "mouse", offsetX: 8, offsetY: 10, timeStamp: 4 });
-platform.drainEvents(buffer);
+mouse("pointermove", -1, 2, 8, 10);
+equal(platform.drainEvents(buffer), 1, "a move with a button held is a move alone");
 equal(buffer[0], Kind.mouseMoved, "a move");
 equal(buffer[6], 3, "…whose delta is the difference from the last position");
 equal(buffer[7], 4, "…on both axes");
+
+mouse("pointerup", 2, 0, 8, 10, 1);
+equal(platform.drainEvents(buffer), 1, "the button let go");
+equal(buffer[0], Kind.mouseButtonUp, "…is its release");
+equal(buffer[9], 2, "…of the same button");
+
+// The count is the system's own, not one derived from timestamps.
+for (const clicks of [1, 2, 3]) {
+    mouse("pointerdown", 0, 1, 5, 6, clicks);
+    mouse("pointerup", 0, 0, 5, 6, clicks);
+}
+
+equal(platform.drainEvents(buffer), 6, "three clicks are six events");
+
+for (const clicks of [1, 2, 3]) {
+    const at = (clicks - 1) * 2 * RECORD;
+    equal(buffer[at + 10], clicks, `press ${clicks} says it is the ${clicks}. click`);
+    equal(buffer[at + RECORD + 10], clicks, "…and so does its release");
+}
+
+// A drain that takes only what came before the press leaves the press to be counted.
+mouse("pointermove", -1, 0, 5, 6);
+fire(canvasElement, "pointerdown", { pointerType: "mouse", button: 0, buttons: 1, offsetX: 5, offsetY: 6, detail: 0, timeStamp: 3, pointerId: 1 });
+equal(platform.drainEvents(new Float64Array(RECORD)), 1, "the move is taken");
+fire(canvasElement, "mousedown", { button: 0, buttons: 1, detail: 2 });
+equal(platform.drainEvents(buffer), 1, "…then the press");
+equal(buffer[10], 2, "…with its count");
+mouse("pointerup", 0, 0, 5, 6, 2);
+platform.drainEvents(buffer);
+
+// ── Several buttons: pointerdown and pointerup are the first and the last alone ──────────────
+
+mouse("pointerdown", 0, 1, 5, 6, 1);
+mouse("pointermove", 2, 3, 5, 6, 1);
+mouse("pointermove", 0, 2, 5, 6, 1);
+mouse("pointerup", 2, 0, 5, 6, 1);
+
+taken = platform.drainEvents(buffer);
+const chord = [];
+
+for (let index = 0; index < taken; index++) {
+    if (buffer[index * RECORD] !== Kind.mouseMoved) {
+        chord.push(`${buffer[index * RECORD]}:${buffer[index * RECORD + 9]}`);
+    }
+}
+
+equal(chord.join(" "),
+    `${Kind.mouseButtonDown}:1 ${Kind.mouseButtonDown}:2 ${Kind.mouseButtonUp}:1 ${Kind.mouseButtonUp}:2`,
+    "each press and each release is reported once, a button pressed while another is held among them");
 
 fire(canvasElement, "pointerdown", {
     pointerType: "touch", button: 0, offsetX: 1, offsetY: 1, timeStamp: 4, pointerId: 2
@@ -455,6 +515,21 @@ equal(buffer[0], Kind.mouseButtonDown, "…as the mouse's");
 equal(buffer[9], 1, "…the primary button");
 equal(buffer[RECORD + 0], Kind.mouseMoved, "…then a move");
 equal(buffer[2 * RECORD + 0], Kind.mouseButtonUp, "…then the release");
+
+// The browser takes the pen over, for a scroll or a palm: a pointercancel and no pointerup.
+fire(canvasElement, "pointerdown", {
+    pointerType: "pen", button: 0, buttons: 1, offsetX: 7, offsetY: 8, detail: 0, timeStamp: 4, pointerId: 3
+});
+fire(canvasElement, "pointercancel", {
+    pointerType: "pen", button: 0, buttons: 0, offsetX: 0, offsetY: 0, detail: 0, timeStamp: 5, pointerId: 3
+});
+equal(platform.drainEvents(buffer), 2, "a press the browser cancels is let go");
+equal(buffer[RECORD + 0], Kind.mouseButtonUp, "…as a release");
+equal(buffer[RECORD + 9], 1, "…of the button that was held");
+equal(buffer[RECORD + 4], 7, "…where the pen last was, a cancel having no position");
+fire(canvasElement, "pointercancel", { pointerType: "pen", button: 0, buttons: 0, offsetX: 0, offsetY: 0, timeStamp: 5, pointerId: 3 });
+fire(canvasElement, "pointercancel", { pointerType: "touch", button: 0, buttons: 0, offsetX: 0, offsetY: 0, timeStamp: 5, pointerId: 4 });
+equal(platform.drainEvents(buffer), 0, "…once, and nothing where nothing was held");
 
 fire(canvasElement, "touchstart", {
     changedTouches: [{ identifier: 5, clientX: 1, clientY: 1, force: 0.5, touchType: "stylus" }], timeStamp: 4
@@ -623,6 +698,69 @@ const area = new Float64Array(4);
 check(!platform.onScreenKeyboardArea(area), "no on-screen keyboard is measured here");
 equal(area[2], 0, "…and the area written is empty");
 
+// Chromium's VirtualKeyboard measures nothing until the page sets overlaysContent.
+platform.activateTextInput(handle);
+globalThis.visualViewport = { height: 300, offsetTop: 0 };
+const virtualKeyboard = { overlaysContent: false, boundingRect: { x: 0, y: 0, width: 0, height: 0 } };
+navigator.virtualKeyboard = virtualKeyboard;
+check(platform.onScreenKeyboardArea(area), "a keyboard is seen by the visual viewport it shortens");
+equal(area.join(), "0,300,800,300", "…and covers the rest of the window");
+virtualKeyboard.overlaysContent = true;
+virtualKeyboard.boundingRect = { x: 0, y: 350, width: 800, height: 250 };
+check(platform.onScreenKeyboardArea(area), "…and by the browser's own measure, where the page asked for it");
+equal(area.join(), "0,350,800,250", "…which is what is written");
+delete navigator.virtualKeyboard;
+delete globalThis.visualViewport;
+platform.deactivateTextInput();
+platform.drainEvents(buffer);
+
+// ── A URL in a new tab ───────────────────────────────────────────────────────────────────────
+
+let blocked = false;
+const tabs = [];
+globalThis.open = (url, target, features = "") => {
+    if (blocked) {
+        return null;
+    }
+
+    const tab = { url, target, opener: globalThis };
+    tabs.push(tab);
+
+    // By the HTML Standard, for a tab that was opened all the same.
+    return /noopener|noreferrer/.test(features) ? null : tab;
+};
+check(platform.openUrl("https://example.org/"), "a URL opened says so");
+equal(tabs.length, 1, "…in one tab");
+equal(tabs[0].target, "_blank", "…a new one");
+equal(tabs[0].opener, null, "…which has no handle to this page");
+blocked = true;
+check(!platform.openUrl("https://example.org/"), "…and one the pop-up blocker refused says so");
+blocked = false;
+check(!platform.openUrl("javascript:alert(1)"), "a script is no page to open");
+check(!platform.openUrl("https://["), "…nor is what is no URL");
+equal(tabs.length, 1, "…and neither opens a tab");
+
+// ── Full screen, where only the prefixed functions are there ─────────────────────────────────
+//
+// WebKit's return nothing, where the standard's return a promise.
+
+const { requestFullscreen } = canvasElement;
+const { exitFullscreen } = document;
+delete canvasElement.requestFullscreen;
+delete document.exitFullscreen;
+canvasElement.webkitRequestFullscreen = function () { document.webkitFullscreenElement = this; };
+document.webkitExitFullscreen = () => { document.webkitFullscreenElement = null; };
+platform.requestFullscreen(handle);
+check(platform.isFullscreen(handle), "the prefixed function fills the screen");
+platform.exitFullscreen();
+check(!platform.isFullscreen(handle), "…and leaves it");
+delete canvasElement.webkitRequestFullscreen;
+delete document.webkitExitFullscreen;
+platform.requestFullscreen(handle);
+platform.exitFullscreen();
+Object.assign(canvasElement, { requestFullscreen });
+Object.assign(document, { exitFullscreen });
+
 // ── The pasted image ─────────────────────────────────────────────────────────────────────────
 //
 // ImageData.data is a Uint8ClampedArray, and the route is the paste listener rather than a poke at
@@ -671,8 +809,61 @@ equal(pixels[3], 40, "…its alpha, so the channel order survived");
 equal(pixels[15], 160, "…and the last byte of the last pixel");
 check(!platform.readClipboardImage(new Uint8Array(15)), "…and a view one byte short is refused rather than half-filled");
 
+const pasteText = text => fire(globalThis.document, "paste", {
+    clipboardData: { types: ["text/plain"], getData: () => text, items: [{ type: "text/plain" }] }
+});
+const pasteImage = () => fire(globalThis.document, "paste", {
+    clipboardData: { types: ["Files"], getData: () => "", items: [{ type: "image/png", getAsFile: () => ({}) }] }
+});
+
+pasteText("hello");
+equal(platform.clipboardImageWidth(), 0, "a paste of text forgets the image before it");
+equal(platform.clipboardText(), "hello", "…and brings its text");
+
+// Decodes that end when the test says.
+const decodes = [];
+globalThis.createImageBitmap = () => new Promise(resolve => decodes.push(width => resolve({ width, height: 2, close() { } })));
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+pasteImage();
+decodes.shift()(2);
+await turn();
+equal(platform.clipboardImageWidth(), 2, "an image is there once decoded");
+pasteImage();
+equal(platform.clipboardImageWidth(), 0, "a second one forgets the first at once");
+pasteImage();
+decodes[1](3);
+await turn();
+decodes[0](2);
+await turn();
+equal(platform.clipboardImageWidth(), 3, "a decode that ends after a later paste's puts nothing back");
+
+navigator.clipboard = { writeText: () => Promise.resolve() };
+check(platform.setClipboardText("copied"), "text is written");
+equal(platform.clipboardImageWidth(), 0, "…and forgets the image");
+equal(platform.clipboardData("text/plain"), "copied", "…and is the one format there");
+delete navigator.clipboard;
+
 platform.clearClipboard();
 equal(platform.clipboardText(), "", "clearing forgets the paste");
+
+// ── Leaving the page, for good or not ────────────────────────────────────────────────────────
+
+platform.drainEvents(buffer);
+fire(globalThis, "pagehide", { persisted: true });
+equal(platform.drainEvents(buffer), 1, "the page goes into the back/forward cache");
+equal(buffer[0], Kind.pageHidden, "…which is hidden, not over");
+fire(globalThis, "pageshow", { persisted: true });
+equal(platform.drainEvents(buffer), 1, "…and comes back");
+equal(buffer[0], Kind.pageVisible, "…visible");
+document.visibilityState = "hidden";
+fire(globalThis, "pageshow", { persisted: true });
+document.visibilityState = "visible";
+fire(globalThis, "pageshow", { persisted: false });
+equal(platform.drainEvents(buffer), 0, "nothing for one in a tab not looked at, nor for a page's first showing");
+fire(globalThis, "pagehide", { persisted: false });
+platform.drainEvents(buffer);
+equal(buffer[0], Kind.pageUnloading, "a page that cannot come back is over");
 
 // ── The modifiers held as the canvas gains the focus ─────────────────────────────────────────
 //

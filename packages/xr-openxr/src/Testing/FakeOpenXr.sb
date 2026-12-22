@@ -23,7 +23,10 @@ import Vulkan
 /// from `queue`, and from what a runtime does by itself: the first frame
 /// ended in a begun session moves it on through synchronised and visible
 /// to focused, an exit asked for is answered with stopping, and ending the
-/// session with idle (then exiting, after an exit).
+/// session with idle (then exiting, after an exit). The events of all its
+/// sessions are in one queue, each naming its own. A synced action is active
+/// on both hands where `actionsAreActive`, and a space is located at the
+/// origin, at any time but 0 or less, which a runtime refuses.
 ///
 /// ```sable
 /// let fake = FakeOpenXr()
@@ -39,13 +42,15 @@ public final class FakeOpenXr {
     var next: Int = 0x1000
     var handles: (address: Int, kind: String)[] = []
     var failures: (call: String, result: C.XrResult)[] = []
-    var events: C.XrSessionState[] = []
+    var events: (session: C.XrSession, state: C.XrSessionState)[] = []
+    var instanceLoss: Bool = false
     var paths: String[] = []
     var acquired: Int[] = []
     var instanceDestroyed: Bool = false
     var exitRequested: Bool = false
     var framed: Bool = false
     var session: C.XrSession = .null
+    var sessionsMade: C.XrSession[] = []
 
     /// Every function called, by name, in order.
     public private(set) var calls: String[] = []
@@ -69,6 +74,20 @@ public final class FakeOpenXr {
     /// The interaction profiles whose suggested bindings were taken.
     public private(set) var suggestedProfiles: String[] = []
 
+    /// The runtime's clock, in its own nanoseconds, which a test moves: what
+    /// its events are stamped with as they are polled.
+    public var time: I64 = 1_000_000_000
+
+    /// Whether the actions of the sets synced are active, on both hands.
+    public var actionsAreActive: Bool = false
+
+    /// The sets the last `xrSyncActions` was given, by their handles
+    /// (`XrActionSet.backendHandle`).
+    public private(set) var syncedSets: U64[] = []
+
+    /// The times spaces were located at.
+    public private(set) var locatedAt: I64[] = []
+
     /// A runtime with a stereo headset named "Fake", offering
     /// XR_KHR_vulkan_enable and XR_MND_headless.
     public init() { }
@@ -86,9 +105,22 @@ public final class FakeOpenXr {
         failures.append((call: call, result: result))
     }
 
-    /// Queues a session state change, for the next `xrPollEvent`s.
+    /// Queues a state change of the session made last, for the next
+    /// `xrPollEvent`s.
     public fn queue(_ state: C.XrSessionState) {
-        events.append(state)
+        events.append((session: session, state: state))
+    }
+
+    /// Queues a state change of the `index`th session made, counted from 0,
+    /// which may have been destroyed.
+    public fn queue(_ state: C.XrSessionState, session index: Int) {
+        events.append((session: sessionsMade[index], state: state))
+    }
+
+    /// Has the runtime say, once its queue is empty, that the instance is
+    /// being lost.
+    public fn queueInstanceLoss() {
+        instanceLoss = true
     }
 
     /// The table of functions for an instance, or with the null instance,
@@ -230,12 +262,21 @@ public final class FakeOpenXr {
             }
 
             if self.events.isEmpty {
-                return .XR_EVENT_UNAVAILABLE
+                if !self.instanceLoss {
+                    return .XR_EVENT_UNAVAILABLE
+                }
+
+                self.instanceLoss = false
+                unsafe {
+                    buffer.cast(to: C.XrEventDataInstanceLossPending.self).store(C.XrEventDataInstanceLossPending(lossTime: self.time))
+                }
+
+                return .XR_SUCCESS
             }
 
-            let state = self.events.remove(at: 0)
+            let event = self.events.remove(at: 0)
             unsafe {
-                buffer.cast(to: C.XrEventDataSessionStateChanged.self).store(C.XrEventDataSessionStateChanged(session: self.session, state: state, time: 0))
+                buffer.cast(to: C.XrEventDataSessionStateChanged.self).store(C.XrEventDataSessionStateChanged(session: event.session, state: event.state, time: self.time))
             }
 
             return .XR_SUCCESS
@@ -247,6 +288,7 @@ public final class FakeOpenXr {
             }
 
             self.session = C.XrSession(raw: self.make("session"))
+            self.sessionsMade.append(self.session)
             unsafe {
                 made.store(self.session)
             }
@@ -288,9 +330,9 @@ public final class FakeOpenXr {
             }
 
             self.sessionRunning = false
-            self.events.append(.XR_SESSION_STATE_IDLE)
+            self.queue(.XR_SESSION_STATE_IDLE)
             if self.exitRequested {
-                self.events.append(.XR_SESSION_STATE_EXITING)
+                self.queue(.XR_SESSION_STATE_EXITING)
             }
 
             return .XR_SUCCESS
@@ -306,7 +348,7 @@ public final class FakeOpenXr {
             }
 
             self.exitRequested = true
-            self.events.append(.XR_SESSION_STATE_STOPPING)
+            self.queue(.XR_SESSION_STATE_STOPPING)
             return .XR_SUCCESS
         }
 
@@ -361,9 +403,9 @@ public final class FakeOpenXr {
             // A runtime synchronises a session once it has seen a frame.
             if !self.framed {
                 self.framed = true
-                self.events.append(.XR_SESSION_STATE_SYNCHRONIZED)
-                self.events.append(.XR_SESSION_STATE_VISIBLE)
-                self.events.append(.XR_SESSION_STATE_FOCUSED)
+                self.queue(.XR_SESSION_STATE_SYNCHRONIZED)
+                self.queue(.XR_SESSION_STATE_VISIBLE)
+                self.queue(.XR_SESSION_STATE_FOCUSED)
             }
 
             return .XR_SUCCESS
@@ -523,6 +565,76 @@ public final class FakeOpenXr {
             unsafe {
                 let profile = Int(suggested.load().interactionProfile)
                 self.suggestedProfiles.append(profile >= 1 && profile <= self.paths.count ? self.paths[profile - 1] : "")
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrCreateActionSpace = { _, _, made in
+            if let failed = self.enter("xrCreateActionSpace") {
+                return failed
+            }
+
+            unsafe {
+                made.store(C.XrSpace(raw: self.make("space")))
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrSyncActions = { _, info in
+            if let failed = self.enter("xrSyncActions") {
+                return failed
+            }
+
+            var synced: U64[] = []
+            unsafe {
+                let given = info.load()
+                for index in 0..<Int(given.countActiveActionSets) {
+                    synced.append(U64(given.activeActionSets.load(at: index).actionSet.raw.address))
+                }
+            }
+
+            self.syncedSets = synced as U64[]
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrGetActionStateBoolean = { _, _, state in
+            if let failed = self.enter("xrGetActionStateBoolean") {
+                return failed
+            }
+
+            unsafe {
+                state.store(C.XrActionStateBoolean(isActive: self.actionsAreActive ? 1 : 0))
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrGetActionStatePose = { _, _, state in
+            if let failed = self.enter("xrGetActionStatePose") {
+                return failed
+            }
+
+            unsafe {
+                state.store(C.XrActionStatePose(isActive: self.actionsAreActive ? 1 : 0))
+            }
+
+            return .XR_SUCCESS
+        }
+
+        api.PFN_xrLocateSpace = { _, _, time, location in
+            if let failed = self.enter("xrLocateSpace") {
+                return failed
+            }
+
+            if time <= 0 {
+                return .XR_ERROR_TIME_INVALID
+            }
+
+            self.locatedAt.append(time)
+            unsafe {
+                location.store(C.XrSpaceLocation(locationFlags: [.XR_SPACE_LOCATION_POSITION_VALID_BIT, .XR_SPACE_LOCATION_ORIENTATION_VALID_BIT], pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1))))
             }
 
             return .XR_SUCCESS
