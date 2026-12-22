@@ -103,6 +103,9 @@ BOOL WINAPI GetNumberOfConsoleInputEvents(HANDLE input, LPDWORD count);
 BOOL WINAPI ReadConsoleInputW(HANDLE input, PINPUT_RECORD records, DWORD room, LPDWORD count);
 BOOL WINAPI WriteConsoleInputW(HANDLE input, const struct _INPUT_RECORD *records, DWORD count, LPDWORD written);
 
+/* What a program's standard streams are: the tests' alone. */
+BOOL WINAPI SetStdHandle(DWORD which, HANDLE handle);
+
 /* A wait of the thread pool's, for the console's input to have some. */
 BOOL WINAPI RegisterWaitForSingleObject(PHANDLE wait, HANDLE object, WAITORTIMERCALLBACK callback, PVOID context, ULONG milliseconds, ULONG flags);
 BOOL WINAPI UnregisterWaitEx(HANDLE wait, HANDLE done);
@@ -117,6 +120,7 @@ CONSTANT(GENERIC_WRITE, DWORD, 0x40000000u);
 CONSTANT(FILE_SHARE_READ, DWORD, 0x1u);
 CONSTANT(FILE_SHARE_WRITE, DWORD, 0x2u);
 CONSTANT(OPEN_EXISTING, DWORD, 3u);
+CONSTANT(STD_INPUT_HANDLE, DWORD, 0xFFFFFFF6u);
 CONSTANT(CP_UTF8, UINT, 65001u);
 CONSTANT(INFINITE, ULONG, 0xFFFFFFFFu);
 CONSTANT(WT_EXECUTEDEFAULT, ULONG, 0u);
