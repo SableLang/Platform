@@ -1,0 +1,216 @@
+module Platform.Terminal.Testing
+
+import Platform.Terminal
+import Sable.Concurrency
+import Sable.IO
+import Sable.Text
+
+/// A terminal with no system behind it, for tests: what a test types is what
+/// the program reads, what the program writes is kept, and its size is what
+/// the test says. Its farewell is written, and its events come, as a
+/// system's do.
+///
+/// ```sable
+/// let terminal = FakeTerminal(size: TerminalSize(columns: 80, rows: 24))
+/// terminal.farewell = "bye".utf8.toArray()
+/// try! await terminal.start()
+/// terminal.type("q")
+/// assert(try! await terminal.read() == [0x71])
+/// try! await terminal.write("hello ")
+/// await terminal.stop()
+/// assert(terminal.outputText == "hello bye")
+/// ```
+@immutable
+public final class FakeTerminal: Terminal {
+    let state: Mutex<FakeTerminalState>
+    let inbox: TerminalInbox
+
+    /// One of the size, or of none, as a terminal that does not say.
+    public init(size: TerminalSize? = TerminalSize(columns: 80, rows: 24)) {
+        state = Mutex(FakeTerminalState(size: size))
+        inbox = TerminalInbox()
+    }
+
+    // ---- The test's side -----------------------------------------------------
+
+    /// Types the bytes at it. While it is lent, or its program suspended,
+    /// another program has them, and this one never sees them.
+    public fn type(_ bytes: U8[:]) {
+        if state.withLock({ (state: inout FakeTerminalState) in !state.isLent && !state.isSuspended }) {
+            inbox.push(bytes)
+        }
+    }
+
+    /// Types the text at it, as UTF-8.
+    public fn type(_ text: String) {
+        type(text.utf8.toArray())
+    }
+
+    /// Resizes it, and tells the program.
+    public fn resize(to size: TerminalSize) {
+        state.withLock { (state: inout FakeTerminalState) in state.size = size }
+        inbox.resize(to: size)
+    }
+
+    /// Goes away, as a terminal whose window is closed: what was typed can
+    /// still be read, and then no more.
+    public fn hangUp() {
+        inbox.end()
+    }
+
+    /// Has the program go on after it suspended itself, as a shell's `fg`
+    /// does. Nothing, where it is not suspended.
+    public fn resume() {
+        let wasSuspended = state.withLock { (state: inout FakeTerminalState) in
+            let was = state.isSuspended
+            state.isSuspended = false
+            return was
+        }
+
+        if wasSuspended {
+            inbox.resume()
+        }
+    }
+
+    /// Every byte written to it, farewells among them.
+    public var output: U8[] => state.withLock { (state: inout FakeTerminalState) in state.output }
+
+    /// What was written to it, as text.
+    public var outputText: String => .fromUtf8Lossy(output)
+
+    /// Whether it is lent now.
+    public var isLent: Bool => state.withLock { (state: inout FakeTerminalState) in state.isLent }
+
+    /// Whether the program has suspended itself, and was not resumed.
+    public var isSuspended: Bool => state.withLock { (state: inout FakeTerminalState) in state.isSuspended }
+
+    // ---- The program's -------------------------------------------------------
+
+    /// Its size, as the test last said.
+    public var size: TerminalSize? => state.withLock { (state: inout FakeTerminalState) in state.size }
+
+    /// Whether the program has it.
+    public var isStarted: Bool => state.withLock { (state: inout FakeTerminalState) in state.isStarted }
+
+    /// What is written as it stops being the program's.
+    public var farewell: U8[] {
+        get {
+            return state.withLock { (state: inout FakeTerminalState) in state.farewell }
+        }
+        set {
+            state.withLock { (state: inout FakeTerminalState) in state.farewell = newValue }
+        }
+    }
+
+    /// Taken.
+    public fn start() async throws(IoError) {
+        let begun = state.withLock { (state: inout FakeTerminalState) in
+            let begun = !state.isStarted
+            state.isStarted = true
+            return begun
+        }
+
+        if begun {
+            inbox.reopen()
+        }
+    }
+
+    /// Given back, its farewell written unless that is done.
+    public fn stop() async {
+        let ended = state.withLock { (state: inout FakeTerminalState) in
+            if !state.isStarted {
+                return false
+            }
+
+            if !state.isLent && !state.isSuspended {
+                state.output.append(contentsOf: state.farewell)
+            }
+
+            state.isStarted = false
+            state.isLent = false
+            state.isSuspended = false
+            return true
+        }
+
+        if ended {
+            inbox.end()
+        }
+    }
+
+    /// What was typed.
+    public fn read() async throws(IoError) -> U8[] {
+        return try await inbox.bytes()
+    }
+
+    /// Kept, in `output`.
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        state.withLock { (state: inout FakeTerminalState) in state.output.append(contentsOf: bytes) }
+    }
+
+    /// Keeps the text, as UTF-8.
+    public fn write(_ text: String) async throws(IoError) {
+        try await write(text.utf8.toArray())
+    }
+
+    /// What the test told.
+    public fn nextEvent() async -> TerminalEvent? {
+        return await inbox.event()
+    }
+
+    /// Lent, its farewell written.
+    public fn lend() async throws(IoError) {
+        let lent = state.withLock { (state: inout FakeTerminalState) in
+            if !state.isStarted {
+                return false
+            }
+
+            if !state.isLent {
+                state.isLent = true
+                state.output.append(contentsOf: state.farewell)
+            }
+
+            return true
+        }
+
+        if !lent {
+            throw .Unsupported(what: "lending a terminal that is not started")
+        }
+    }
+
+    /// Taken back, if it was lent.
+    public fn takeBack() async throws(IoError) {
+        let wasLent = state.withLock { (state: inout FakeTerminalState) in
+            let was = state.isLent
+            state.isLent = false
+            return was
+        }
+
+        if wasLent {
+            inbox.resume()
+        }
+    }
+
+    /// Suspended until the test's `resume`, its farewell written.
+    public fn suspend() throws(IoError) {
+        state.withLock { (state: inout FakeTerminalState) in
+            if state.isStarted && !state.isSuspended {
+                state.isSuspended = true
+                state.output.append(contentsOf: state.farewell)
+            }
+        }
+    }
+}
+
+// What the lock guards.
+struct FakeTerminalState {
+    var size: TerminalSize?
+    var isStarted: Bool = false
+    var isLent: Bool = false
+    var isSuspended: Bool = false
+    var farewell: U8[] = []
+    var output: U8[] = []
+
+    init(size: TerminalSize?) {
+        self.size = size
+    }
+}

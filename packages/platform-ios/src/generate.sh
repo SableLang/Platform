@@ -1,0 +1,77 @@
+#!/bin/sh
+# Regenerates UIKitBinding.sb, beside it, the binding of the messages the
+# backend sends to UIKit, Foundation and QuartzCore, with `sable bindgen
+# --objc`, and CoreGraphicsBinding.sb, of the few C functions of Core Graphics
+# that make an image of pixels.
+#
+#     packages/platform-ios/src/generate.sh
+#
+# Runs on macOS with Xcode, over the SDK `xcrun --sdk iphonesimulator` names
+# (iOS 27.2's when last run); SABLE names the sable to run.
+#
+# --bind names the messages one by one, so that nothing else of the
+# frameworks' classes is bound; CFCGTypes.h is named for CGRect and CGPoint,
+# whose names come only from a header that is named. The three messages that
+# take a block, bindgen does not bind: they are UIKitBlocks.sb's. A message is
+# sent through Sable.Interop's ObjCRuntime, which opens libobjc as the program
+# runs, and UIKitFrameworks opens the frameworks: nothing links with either, and the
+# bindings compile on every system. --internal keeps the declarations the
+# module's own. `sable fix` takes out the types it writes and inference gives.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+sable=${SABLE:-sable}
+sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+frameworks=$sdk/System/Library/Frameworks
+target=--target=arm64-apple-ios17.0-simulator
+
+messages="+[NSString stringWithUTF8String:],-[NSString UTF8String]"
+
+# The device, the screen, power and the thermal state.
+messages="$messages,+[UIDevice currentDevice],-[UIDevice model],-[UIDevice systemName],-[UIDevice systemVersion]"
+messages="$messages,-[UIDevice setBatteryMonitoringEnabled:],-[UIDevice batteryLevel],-[UIDevice batteryState]"
+messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen nativeBounds],-[UIScreen maximumFramesPerSecond]"
+messages="$messages,+[NSProcessInfo processInfo],-[NSProcessInfo thermalState],-[NSProcessInfo isLowPowerModeEnabled]"
+
+# Files.
+messages="$messages,+[NSBundle mainBundle],-[NSBundle bundlePath],-[NSBundle objectForInfoDictionaryKey:]"
+messages="$messages,+[NSFileManager defaultManager],-[NSFileManager URLsForDirectory:inDomains:],-[NSFileManager temporaryDirectory],-[NSURL path]"
+
+# The clipboard and URLs.
+messages="$messages,+[UIPasteboard generalPasteboard],-[UIPasteboard hasStrings],-[UIPasteboard string],-[UIPasteboard setString:],-[UIPasteboard setItems:]"
+messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication canOpenURL:]"
+messages="$messages,+[NSDictionary dictionary],+[NSArray array],+[NSData dataWithBytes:length:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"
+
+# The scene, the window and the view.
+messages="$messages,-[UISceneConfiguration initWithName:sessionRole:],-[UISceneConfiguration setDelegateClass:],-[UISceneSession role]"
+messages="$messages,-[UIWindow initWithWindowScene:],-[UIWindow setWindowScene:],-[UIWindow setRootViewController:],-[UIWindow makeKeyAndVisible]"
+messages="$messages,-[UIViewController setView:]"
+messages="$messages,-[UIView initWithFrame:],-[UIView setMultipleTouchEnabled:],-[UIView setOpaque:],-[UIView setBackgroundColor:],-[UIView bounds],-[UIView layer]"
+messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection],-[UIView layoutIfNeeded]"
+messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle],-[UITraitCollection displayScale]"
+messages="$messages,+[UIColor blackColor],-[UIResponder becomeFirstResponder],-[UIResponder resignFirstResponder],-[UIResponder isFirstResponder]"
+messages="$messages,-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:],-[CALayer setFrame:],-[CALayer setContents:]"
+messages="$messages,-[CALayer setContentsGravity:],+[CATransaction begin],+[CATransaction setDisableActions:],+[CATransaction commit]"
+
+# The frame loop.
+messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:],-[CADisplayLink invalidate]"
+messages="$messages,+[NSRunLoop mainRunLoop]"
+
+# Touches, keys and the keyboard.
+messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce]"
+messages="$messages,-[UIPress key],-[UIKey keyCode],-[UIKey modifierFlags],-[UIKey characters]"
+messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
+
+# A message box.
+messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:]"
+
+"$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
+    "$frameworks/UIKit.framework/Headers/UIKit.h" \
+    "$frameworks/QuartzCore.framework/Headers/QuartzCore.h" \
+    --bind "$messages" --internal --module Platform.iOS -o "$here/UIKitBinding.sb" \
+    -- "$target" -isysroot "$sdk"
+"$sable" bindgen "$frameworks/CoreGraphics.framework/Headers/CGColorSpace.h" \
+    "$frameworks/CoreGraphics.framework/Headers/CGDataProvider.h" "$frameworks/CoreGraphics.framework/Headers/CGImage.h" \
+    --dynamic CoreGraphicsLibrary --internal --module Platform.iOS -o "$here/CoreGraphicsBinding.sb" \
+    -- "$target" -isysroot "$sdk"
+"$sable" fix "$here/UIKitBinding.sb" "$here/CoreGraphicsBinding.sb"
+exec "$sable" fmt "$here/UIKitBinding.sb" "$here/CoreGraphicsBinding.sb"

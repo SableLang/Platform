@@ -1,0 +1,309 @@
+module Platform.Terminal.System
+
+import Platform.Terminal
+import Sable.Concurrency
+import Sable.Core
+import Sable.IO
+import Sable.Interop
+
+// The program's console on Windows, by its own names (CONIN$, CONOUT$), so
+// that it is there whatever the standard streams are.
+//
+// Its input is events, not bytes, and a resize is one among them: both are
+// taken as they come, on a thread of the system's pool that waits for all
+// such things (RegisterWaitForSingleObject), and put in the inbox, whence the
+// program's tasks take them. The console writes the sequences of keys and of
+// the mouse itself (ENABLE_VIRTUAL_TERMINAL_INPUT). Written to, it reads
+// sequences and UTF-8, while it is the program's.
+@immutable
+final class WindowsTerminalDevice: TerminalDevice {
+    let win32: Win32
+    let input: RawPtr<Opaque>
+    let screen: RawPtr<Opaque>
+    let isStandardInput: Bool
+    let state: Mutex<WindowsTerminalState>
+    let decoder: Mutex<ConsoleInputDecoder>
+
+    // What was typed and not taken yet, and a token that says to look again.
+    let typed: Mutex<U8[]>
+    let came: Channel<Bool>
+
+    init() throws(IoError) {
+        guard let win32 = Win32.shared else {
+            throw .Unsupported(what: "a console, on this system")
+        }
+
+        self.win32 = win32
+        input = try win32.openConsole("CONIN$")
+        do {
+            screen = try win32.openConsole("CONOUT$")
+        } catch {
+            unsafe {
+                _ = win32.api.CloseHandle(input)
+            }
+
+            throw error
+        }
+
+        // A program has one console, so standard input is this one or none.
+        isStandardInput = Console.isInputTerminal
+        state = Mutex(WindowsTerminalState())
+        decoder = Mutex(ConsoleInputDecoder())
+        typed = Mutex([])
+        came = Channel(capacity: 1, fullMode: .DropWrite)
+    }
+
+    deinit {
+        unsafe {
+            _ = win32.api.CloseHandle(input)
+            _ = win32.api.CloseHandle(screen)
+        }
+    }
+
+    var size: TerminalSize? {
+        get {
+            var info = ConsoleScreen()
+            let found = Memory.withPointer(to: &info) { at in
+                unsafe {
+                    return win32.api.GetConsoleScreenBufferInfo(screen, PCONSOLE_SCREEN_BUFFER_INFO(raw: at.cast(to: Opaque.self))) != 0
+                }
+            }
+
+            // The window's, not the buffer's with what has scrolled away.
+            let columns = Int(info.right) - Int(info.left) + 1
+            let rows = Int(info.bottom) - Int(info.top) + 1
+            return found && columns > 0 && rows > 0 ? TerminalSize(columns: columns, rows: rows) : none
+        }
+    }
+
+    // The input mode a program that has the console wants, over what it is.
+    static fn raw(_ mode: DWORD, interruptsAsInput: Bool, mouse: Bool) -> DWORD {
+        var raw = mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)
+        raw = raw | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS
+        raw = interruptsAsInput ? raw & ~ENABLE_PROCESSED_INPUT : raw | ENABLE_PROCESSED_INPUT
+        return mouse ? (raw | ENABLE_MOUSE_INPUT) & ~ENABLE_QUICK_EDIT_MODE : raw
+    }
+
+    fn begin(interruptsAsInput: Bool, mouse: Bool, _ inbox: TerminalInbox) throws(IoError) {
+        guard let inputMode = win32.mode(of: input), let screenMode = win32.mode(of: screen) else {
+            throw win32.failure("the console's mode")
+        }
+
+        if !win32.setMode(of: input, WindowsTerminalDevice.raw(inputMode, interruptsAsInput: interruptsAsInput, mouse: mouse)) {
+            throw win32.failure("the console's mode")
+        }
+
+        // Windows 10 1511 and later. An older console refuses, and shows
+        // the sequences: there is no terminal in it to take.
+        if !win32.setMode(of: screen, screenMode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) {
+            win32.setMode(of: input, inputMode)
+            throw .Unsupported(what: "escape sequences, by this console")
+        }
+
+        unsafe {
+            let page = win32.api.GetConsoleOutputCP()
+            _ = win32.api.SetConsoleOutputCP(CP_UTF8)
+            let callback = CCallback(context: .First) { (context: RawPtr<Opaque>, timedOut: BOOLEAN) in self.drain(to: inbox) }
+            var wait = RawPtr<Opaque>.null
+            let registered = Memory.withPointer(to: &wait) { at in
+                unsafe {
+                    return win32.api.RegisterWaitForSingleObject(at, input, callback.function, callback.context, INFINITE, WT_EXECUTEDEFAULT) != 0
+                }
+            }
+
+            state.withLock { (state: inout WindowsTerminalState) in
+                state.inputMode = inputMode
+                state.screenMode = screenMode
+                state.page = page
+                state.wait = wait
+                state.callback = callback
+                state.isBegun = true
+            }
+
+            if !registered {
+                let error = win32.failure("a wait for the console")
+                end()
+                throw error
+            }
+        }
+    }
+
+    fn end() {
+        let was = state.withLock { (state: inout WindowsTerminalState) in
+            let was = state
+            state = WindowsTerminalState()
+            return was
+        }
+
+        if !was.isBegun {
+            return
+        }
+
+        unsafe {
+            // Waits for a callback that runs to have returned, so that
+            // nothing is taken from whoever has the console next.
+            if !was.wait.isNull {
+                _ = win32.api.UnregisterWaitEx(was.wait, Win32.invalid)
+            }
+
+            _ = win32.api.SetConsoleOutputCP(was.page)
+        }
+
+        win32.setMode(of: screen, was.screenMode)
+        win32.setMode(of: input, was.inputMode)
+    }
+
+    // Every event there is now, taken. On the pool's thread; the wait is
+    // begun again once this returns.
+    fn drain(to inbox: TerminalInbox) {
+        var bytes: U8[] = []
+        var resized = false
+        decoder.withLock { (decoder: inout ConsoleInputDecoder) in
+            while true {
+                var count: DWORD = 0
+                let counted = Memory.withPointer(to: &count) { at in
+                    unsafe {
+                        return win32.api.GetNumberOfConsoleInputEvents(input, at) != 0
+                    }
+                }
+
+                if !counted || count == 0 {
+                    return
+                }
+
+                var inputs = ConsoleInput[](repeating: ConsoleInput(), count: count > 512 ? 512 : Int(count))
+                let room = DWORD(inputs.count)
+                let taken = inputs.withMutablePointer { records in
+                    return Memory.withPointer(to: &count) { at in
+                        unsafe {
+                            return win32.api.ReadConsoleInputW(input, PINPUT_RECORD(raw: records.cast(to: Opaque.self)), room, at) != 0
+                        }
+                    }
+                }
+
+                if !taken {
+                    return
+                }
+
+                for index in 0..<Int(count) {
+                    if decoder.decode(inputs[index], into: &bytes) {
+                        resized = true
+                    }
+                }
+            }
+        }
+
+        if !bytes.isEmpty {
+            typed.withLock { (typed: inout U8[]) in typed.append(contentsOf: bytes) }
+            came.trySend(true)
+        }
+
+        if resized {
+            if let size = size {
+                inbox.resize(to: size)
+            }
+        }
+    }
+
+    // Puts what a person would type in the console's input, a unit at a time,
+    // and that its size changed: for the tests (SystemTerminal+Testing.sb).
+    fn type(_ units: U16[], resized: Bool) -> Bool {
+        var inputs: ConsoleInput[] = []
+        for unit in units {
+            var input = ConsoleInput()
+            input.kind = KEY_EVENT
+            input.isDown = 1
+            input.repeats = 1
+            input.unit = unit
+            inputs.append(input)
+        }
+
+        if resized {
+            var input = ConsoleInput()
+            input.kind = WINDOW_BUFFER_SIZE_EVENT
+            inputs.append(input)
+        }
+
+        let count = DWORD(inputs.count)
+        var written: DWORD = 0
+        return inputs.withPointer { records in
+            return Memory.withPointer(to: &written) { at in
+                unsafe {
+                    return win32.api.WriteConsoleInputW(input, records.cast(to: _INPUT_RECORD.self), count, at) != 0
+                }
+            }
+        } && written == count
+    }
+
+    fn take() throws(IoError) -> U8[]? {
+        return typed.withLock { (typed: inout U8[]) in
+            if typed.isEmpty {
+                return none
+            }
+
+            let taken = typed
+            typed = []
+            return taken
+        }
+    }
+
+    // A wake is kept in the channel until someone waits, so none is missed.
+    fn waitForInput(unless moved: () -> Bool) async throws(IoError) {
+        if await came.receive() == none {
+            throw .Cancelled
+        }
+    }
+
+    fn wake() {
+        came.trySend(true)
+    }
+
+    // On a thread that may wait: the console holds a write up while its user
+    // selects text.
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        let all = bytes.toArray()
+        try await Task.blocking { () throws(IoError) in try self.put(all) }
+    }
+
+    fn writeNow(_ bytes: U8[:]) {
+        _ = try? put(bytes)
+    }
+
+    fn put(_ bytes: U8[:]) throws(IoError) {
+        var from = 0
+        while from < bytes.count {
+            // A console takes only so much at once.
+            let part = bytes[from..<(from + 16384 < bytes.count ? from + 16384 : bytes.count)]
+            var written: DWORD = 0
+            let done = part.withPointer { at in
+                return Memory.withPointer(to: &written) { count in
+                    unsafe {
+                        return win32.api.WriteFile(screen, at.cast(to: Opaque.self), DWORD(part.count), count, .null) != 0
+                    }
+                }
+            }
+
+            if !done {
+                throw win32.failure("the console")
+            }
+
+            from += Int(written)
+        }
+    }
+}
+
+// What the lock guards: what the console was before, and the wait for it.
+struct WindowsTerminalState {
+    var isBegun: Bool = false
+    var inputMode: DWORD = 0
+    var screenMode: DWORD = 0
+    var page: UINT = 0
+    var wait: RawPtr<Opaque> = .null
+
+    // Held for as long as the system may call it, which is until end(): it
+    // holds the device in turn.
+    // sable:allow unused_internal
+    var callback: CCallback<(RawPtr<Opaque>, BOOLEAN) -> ()>? = none
+
+    init() { }
+}

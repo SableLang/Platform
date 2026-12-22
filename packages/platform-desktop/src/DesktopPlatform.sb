@@ -66,6 +66,11 @@ public final class DesktopPlatform: Platform {
     let desktopInput: DesktopInputSource
     let desktopTextInput: DesktopTextInput
     let desktopDialogs: DesktopDialogs
+    let desktopWaker: DesktopWaker
+    let center: (any NotificationCenter)?
+
+    // The window that last had focus: a pressed notification's.
+    var lastFocused: U32 = 0
     var windowList: DesktopWindow[] = []
     var disposed: Bool = false
 
@@ -84,6 +89,12 @@ public final class DesktopPlatform: Platform {
     /// Battery, thermal state and power mode: SDL's, wrapped by the
     /// supplement.
     public let power: any PowerInfo
+
+    /// The system's notification centre, from the supplement: none without
+    /// one. On macOS it takes notifications only from an application bundle,
+    /// and on Linux only where a service answers on the session's D-Bus;
+    /// `NotificationError.Unavailable` says so.
+    public let notifications: Notifications?
 
     /// What this platform can do here, decided as it was made from what SDL
     /// reports rather than from the system's name: Wayland will not let a
@@ -105,7 +116,7 @@ public final class DesktopPlatform: Platform {
         applicationName = application
 
         // Before SDL starts, which reads them once.
-        sdl.hint(SDL_HINT_APP_NAME, application)
+        sdl.hint(SDL_HINT_APP_NAME, Sdl.shown(application))
         if let driver = options.videoDriver {
             if !driver.trimmed().isEmpty {
                 // Over SDL_VIDEO_DRIVER too: the option is the application
@@ -123,6 +134,12 @@ public final class DesktopPlatform: Platform {
         var subsystems = SDL_INIT_VIDEO | SDL_INIT_EVENTS
         if options.enableGameControllers {
             subsystems = subsystems | SDL_INIT_GAMEPAD
+        }
+
+        // Before SDL starts, which finishes AppKit's launch: a notification
+        // whose press started the application is told of then.
+        if options.supplement == none && options.useNativeSupplement {
+            MacOSNotificationDelegate.install()
         }
 
         unsafe {
@@ -160,7 +177,8 @@ public final class DesktopPlatform: Platform {
         desktopLifecycle = DesktopLifecycle(events: events)
         desktopInput = DesktopInputSource(sdl: sdl)
         desktopTextInput = DesktopTextInput(sdl: sdl)
-        desktopDialogs = DesktopDialogs(sdl: sdl, ownerThread: owner)
+        desktopWaker = DesktopWaker(sdl: sdl)
+        desktopDialogs = DesktopDialogs(sdl: sdl, ownerThread: owner, waker: desktopWaker)
 
         // Everything SDL can do, offered to the system's supplement, which
         // replaces what it does better and hands the rest back.
@@ -168,7 +186,7 @@ public final class DesktopPlatform: Platform {
         if let given = options.supplement {
             supplement = given
         } else {
-            supplement = options.useNativeSupplement ? DesktopSupplements.forCurrentOperatingSystem() : none
+            supplement = options.useNativeSupplement ? DesktopSupplements.forCurrentOperatingSystem(application: application) : none
         }
 
         if let chosen = supplement {
@@ -179,6 +197,8 @@ public final class DesktopPlatform: Platform {
         dialogs = services.dialogs
         power = services.power
         capabilities = services.capabilities
+        center = services.notifications
+        notifications = center == none ? none : Notifications()
 
         // Read once here, so that the first frame has them; SDL reads the
         // scheme, the system's readers the rest.
@@ -353,7 +373,7 @@ public final class DesktopPlatform: Platform {
 
     // SDL's window, or null with SDL's error set.
     fn makeWindow(_ title: String, _ size: Int2, _ flags: U64) -> RawPtr<SDL_Window> {
-        return title.withCString { text in
+        return Sdl.shown(title).withCString { text in
             unsafe {
                 return sdl.api.SDL_CreateWindow(text.pointer, size.x, size.y, flags)
             }
@@ -374,7 +394,6 @@ public final class DesktopPlatform: Platform {
     public fn pumpEvents() -> PlatformEvent[] {
         checkUsable()
         windowList = windowList.filter { !$0.isClosed }
-
         refreshTitleBars()
         var event = SDL_Event()
         while Memory.withPointer(to: &event, { place in
@@ -384,6 +403,8 @@ public final class DesktopPlatform: Platform {
         }) {
             translate(event)
         }
+
+        desktopWaker.pumped()
 
         // Chosen in the menu itself: no key press stands for these.
         if let bar = menuBar {
@@ -399,6 +420,7 @@ public final class DesktopPlatform: Platform {
         }
 
         pumpInstance()
+        pumpNotifications()
 
         // Shown here, on the thread AppKit makes panels on: what other
         // threads asked for since the last pump.
@@ -419,8 +441,8 @@ public final class DesktopPlatform: Platform {
 
     /// The longest `waitForEvents` waits: what the desktop reads by
     /// polling, and not from SDL's queue (the appearance, the accessibility
-    /// settings, a second instance's files, a menu item chosen with the
-    /// pointer), is read this late at most.
+    /// settings, a second instance's files, the Dock's icon clicked, a
+    /// notification pressed), is read this late at most.
     public static let longestWait: Duration = .milliseconds(100)
 
     /// Waits in SDL's queue (`SDL_WaitEventTimeout`) for an event, taking
@@ -449,10 +471,24 @@ public final class DesktopPlatform: Platform {
         }
     }
 
-    /// Opens a URL with whatever the user has chosen for it.
+    /// Ends the wait with an event of the platform's own on SDL's queue,
+    /// which no pump gives the application.
+    public var waker: PlatformWaker {
+        get {
+            let ours = desktopWaker
+            return PlatformWaker { ours.wake() }
+        }
+    }
+
+    /// Opens a URL with whatever the user has chosen for it. False where the
+    /// system would not, and for one with a NUL in it, which is no URL.
     @discardable
     public fn openUrl(_ url: String) -> Bool {
         precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        if url.contains("\0") {
+            return false
+        }
+
         return url.withCString { text in
             unsafe {
                 return sdl.api.SDL_OpenURL(text.pointer)
@@ -512,7 +548,8 @@ public final class DesktopPlatform: Platform {
         }
 
         let sdl = self.sdl
-        guard let shown = menuBar ?? MacOSMenuBar.make(lastPress: { DesktopPlatform.lastPress(sdl) }) else {
+        let ours = desktopWaker
+        guard let shown = menuBar ?? MacOSMenuBar.make(lastPress: { DesktopPlatform.lastPress(sdl) }, chosen: { ours.wake() }) else {
             return false
         }
 
@@ -550,6 +587,15 @@ public final class DesktopPlatform: Platform {
             }
 
             return MacOSMenuBar.character(code as Int)
+        }
+    }
+
+    // What a press types on the keyboard's layout with what is held, with no
+    // input method asked.
+    fn typed(_ key: SDL_KeyboardEvent) -> String {
+        unsafe {
+            let code = sdl.api.SDL_GetKeyFromScancode(key.scancode, key.mod, false)
+            return SdlTranslation.character(keycode: code as Int, mod: key.mod as Int, optionTypes: Sable.Core.Platform.operatingSystem == .MacOS)
         }
     }
 
@@ -643,6 +689,8 @@ public final class DesktopPlatform: Platform {
         windowList = []
         events.clear()
         desktopDialogs.close()
+        notifications?.close()
+        center?.dispose()
         // Before SDL stops: the supplement's services were built over SDL's.
         if let chosen = supplement {
             chosen.dispose()
@@ -652,6 +700,7 @@ public final class DesktopPlatform: Platform {
         menuBar = none
         MacOSMenu.giveBack(takenShortcuts)
         instance?.release()
+        desktopWaker.close()
         unsafe {
             sdl.api.SDL_Quit()
         }
@@ -750,7 +799,7 @@ public final class DesktopPlatform: Platform {
                     }
                 }
 
-                events.post(.keyboard(type == .SDL_EVENT_KEY_DOWN ? .KeyDown : .KeyUp, window: key.windowID, at: instant(key.timestamp), key: SdlTranslation.key(scancode: key.scancode.rawValue as Int), modifiers: SdlTranslation.modifiers(key.mod as Int), isRepeat: key.repeat_))
+                events.post(.keyboard(type == .SDL_EVENT_KEY_DOWN ? .KeyDown : .KeyUp, window: key.windowID, at: instant(key.timestamp), key: SdlTranslation.key(scancode: key.scancode.rawValue as Int), modifiers: SdlTranslation.modifiers(key.mod as Int), isRepeat: key.repeat_, character: type == .SDL_EVENT_KEY_DOWN ? typed(key) : ""))
             }
             case _ where type == .SDL_EVENT_TEXT_EDITING => {
                 let edit = event.edit
@@ -863,6 +912,7 @@ public final class DesktopPlatform: Platform {
             case _ where type == .SDL_EVENT_WINDOW_MOUSE_LEAVE      => { events.post(.window(.WindowMouseLeft, window: id, at: at)) }
             case _ where type == .SDL_EVENT_WINDOW_FOCUS_GAINED => {
                 desktopLifecycle.setForeground(true)
+                lastFocused = id
                 if let window = find(id) {
                     window.applyCursor()
                 }
@@ -882,9 +932,23 @@ public final class DesktopPlatform: Platform {
         }
     }
 
-    // Title bars the application draws in, after what SDL did to the windows
-    // and before its events of that are read: with a window's new area goes
-    // an event of its size, though only the area is new.
+    // Hands over what was posted since the last pump, and brings the window
+    // forward for what was pressed.
+    fn pumpNotifications() {
+        guard let center = center, let requests = notifications else {
+            return
+        }
+
+        for id in requests.serve(center) {
+            // Hidden with ⌘H, none of its windows can come forward.
+            if isApplicationHidden {
+                showApplication()
+            }
+
+            events.post(.notificationPressed(id, window: Notifications.bringForward(windows, preferring: lastFocused), at: .now()))
+        }
+    }
+
     // What a later start of the application handed over, looked for in the
     // first pump and every tenth after.
     fn pumpInstance() {
@@ -908,6 +972,9 @@ public final class DesktopPlatform: Platform {
         }
     }
 
+    // Title bars the application draws in, after what SDL did to the windows
+    // and before its events of that are read: with a window's new area goes
+    // an event of its size, though only the area is new.
     fn refreshTitleBars() {
         if !(windowList.contains { $0.titleBar != none }) {
             return

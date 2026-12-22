@@ -69,12 +69,14 @@ const Kind = {
     dropText: 81,
     dropBegin: 82,
     dropComplete: 83,
+    notificationPressed: 91,
 
     // Internal.
     pageHidden: 200,
     pageVisible: 201,
     pageUnloading: 202,
-    memoryPressure: 203
+    memoryPressure: 203,
+    notificationsAnswered: 204
 };
 
 // Mirrors Platform.KeyModifiers.
@@ -94,6 +96,9 @@ const Mod = {
 const state = {
     queue: new Float64Array(RECORD * 256),
     count: 0,
+    // How many records the program has taken: with an index in the queue, a record's number for the
+    // whole session, which is how one queued a moment ago is found again (countClicks).
+    taken: 0,
     dropped: 0,
     strings: new Map(),
     nextString: 1,
@@ -107,14 +112,21 @@ const state = {
     frameCallback: null,
     frameIntervals: [],
     lastFrameTime: 0,
+    lastPress: null,
     pointerLockCanvas: 0,
     textInput: null,
     textInputCanvas: 0,
     composing: false,
     clipboardText: "",
     clipboardImage: null,
+    // Counted up whenever the image is forgotten, so that a decode still going puts none back.
+    clipboardImageTurn: 0,
     clipboardData: new Map(),
     battery: null,
+    // Those shown, by tag: held, since a browser may collect one nothing refers to, and its onclick
+    // with it.
+    notifications: new Map(),
+    waking: false,
     droppedFiles: []
 };
 
@@ -178,6 +190,7 @@ export function drainEvents(view) {
     }
 
     state.count = remaining;
+    state.taken += taken;
     return taken;
 }
 
@@ -329,7 +342,8 @@ export function createCanvas(selector) {
         listeners: [],
         observer: null,
         scaleWatch: null,
-        pointers: new Map(),
+        // The buttons each pointer holds, by its id: a map from MouseButton to the press's clicks.
+        held: new Map(),
         lastPointer: null,
         clientSize: [0, 0],
         pixelSize: [0, 0],
@@ -589,12 +603,13 @@ export function requestFullscreen(handle) {
     }
 
     const request = element.requestFullscreen || element.webkitRequestFullscreen;
-    request?.call(element).catch(() => { });
+    // The prefixed one returns no promise.
+    request?.call(element)?.catch(() => { });
 }
 
 export function exitFullscreen() {
     const exit = document.exitFullscreen || document.webkitExitFullscreen;
-    exit?.call(document).catch(() => { });
+    exit?.call(document)?.catch(() => { });
 }
 
 export function isFullscreen(handle) {
@@ -654,6 +669,75 @@ function pointInCanvas(event) {
 // finger whichever hand that is.
 const Buttons = [1, 3, 2, 4, 5];
 
+/** The buttons a pointer holds down, as MouseButtons, each with its press's clicks. */
+function heldBy(canvas, event) {
+    let held = canvas.held.get(event.pointerId);
+
+    if (!held) {
+        held = new Map();
+        canvas.held.set(event.pointerId, held);
+    }
+
+    return held;
+}
+
+/** Whether PointerEvent.buttons has a MouseButton in it: its bits are in MouseButton's order. */
+function isHeldNow(event, button) {
+    return ((event.buttons ?? 0) & (1 << (button - 1))) !== 0;
+}
+
+function press(canvas, event, x, y) {
+    const button = Buttons[event.button] ?? 0;
+
+    if (button === 0) {
+        return;
+    }
+
+    heldBy(canvas, event).set(button, 1);
+    const queued = state.count;
+    push(Kind.mouseButtonDown, canvas.handle, event.timeStamp, modifiersOf(event), x, y, 0, 0, 0, button, 1);
+
+    // Until its mousedown, a single click: countClicks puts the count in.
+    state.lastPress = state.count > queued
+        ? { canvas, pointer: event.pointerId, button, record: state.taken + queued }
+        : null;
+}
+
+function release(canvas, event, button, x, y, modifiers) {
+    const held = heldBy(canvas, event);
+    const clicks = held.get(button) ?? 1;
+    held.delete(button);
+    push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiers, x, y, 0, 0, 0, button, clicks);
+}
+
+/**
+ * A press's click count, from its mousedown. A pointer event's `detail` is 0 by its specification;
+ * the count, by the system's own double-click time, is on the mousedown that the browser sends
+ * right after it, in the same task, so the press's record is still in the ring. The release says its
+ * press's count.
+ */
+function countClicks(event) {
+    const pressed = state.lastPress;
+
+    if (!pressed || pressed.button !== Buttons[event.button]) {
+        return;
+    }
+
+    state.lastPress = null;
+    const clicks = Math.max(1, event.detail || 1);
+    const at = pressed.record - state.taken;
+
+    if (at >= 0) {
+        state.queue[at * RECORD + 10] = clicks;
+    }
+
+    const held = pressed.canvas.held.get(pressed.pointer);
+
+    if (held?.has(pressed.button)) {
+        held.set(pressed.button, clicks);
+    }
+}
+
 function attach(canvas) {
     const element = canvas.element;
 
@@ -681,8 +765,7 @@ function attach(canvas) {
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
 
-        push(Kind.mouseButtonDown, canvas.handle, event.timeStamp, modifiersOf(event),
-            x, y, 0, 0, 0, Buttons[event.button] ?? 0, Math.max(1, event.detail || 1));
+        press(canvas, event, x, y);
     });
 
     on(canvas, element, "pointerup", event => {
@@ -693,9 +776,35 @@ function attach(canvas) {
         element.releasePointerCapture?.(event.pointerId);
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
+        const last = Buttons[event.button] ?? 0;
 
-        push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiersOf(event),
-            x, y, 0, 0, 0, Buttons[event.button] ?? 0, Math.max(1, event.detail || 1));
+        // The last button is up, so any other still held is one whose release was not heard.
+        for (const button of [...heldBy(canvas, event).keys()].filter(button => button !== last)) {
+            release(canvas, event, button, x, y, modifiersOf(event));
+        }
+
+        if (last !== 0) {
+            release(canvas, event, last, x, y, modifiersOf(event));
+        }
+
+        canvas.held.delete(event.pointerId);
+    });
+
+    // The browser takes the pointer over (a pen's scroll, a palm) and sends no pointerup, so what it
+    // held is let go here, as a cancelled finger is below. The event's own position and modifiers
+    // may be zeros, so the last known are said.
+    on(canvas, element, "pointercancel", event => {
+        if (event.pointerType === "touch") {
+            return;
+        }
+
+        const [x, y] = canvas.lastPointer ?? pointInCanvas(event);
+
+        for (const button of [...heldBy(canvas, event).keys()]) {
+            release(canvas, event, button, x, y, state.modifiers);
+        }
+
+        canvas.held.delete(event.pointerId);
     });
 
     on(canvas, element, "pointermove", event => {
@@ -717,6 +826,21 @@ function attach(canvas) {
         canvas.lastPointer = [x, y];
 
         push(Kind.mouseMoved, canvas.handle, event.timeStamp, modifiersOf(event), x, y, dx, dy, 0, 0, 0);
+
+        // pointerdown and pointerup are the first press and the last release alone. What changes
+        // between them, a button pressed or let go while another is held, comes as a move whose
+        // `button` is not -1 ("Chorded button interactions" in the Pointer Events specification).
+        const changed = Buttons[event.button] ?? 0;
+
+        if (changed === 0) {
+            return;
+        }
+
+        if (isHeldNow(event, changed)) {
+            press(canvas, event, x, y);
+        } else {
+            release(canvas, event, changed, x, y, modifiersOf(event));
+        }
     });
 
     on(canvas, element, "pointerenter", event => {
@@ -742,6 +866,8 @@ function attach(canvas) {
     // would take the focus from the field, break the composition, and have the field reopened
     // the next frame: so the press is kept from moving it.
     on(canvas, element, "mousedown", event => {
+        countClicks(event);
+
         if (holdsTextInput(canvas)) {
             event.preventDefault();
         }
@@ -819,7 +945,7 @@ function attach(canvas) {
 
     on(canvas, element, "keydown", event => {
         push(Kind.keyDown, canvas.handle, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), event.repeat ? 1 : 0);
+            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
 
         // Tab moves focus out of the canvas and F-keys open browser UI. Suppressed while the
         // canvas has focus, except for the ones a user needs to keep: reload, devtools, and the
@@ -1013,6 +1139,25 @@ function keyOf(event) {
     return Keys[event.code] ?? 0;
 }
 
+/**
+ * The code point a key press types on the layout, or 0: for a key with a name (Escape, Dead), for
+ * a chord, and for a press an input method is taking. Option types on a Mac; elsewhere Alt makes a
+ * chord, and AltGr types, though Windows says it is Control and Alt together.
+ */
+function characterOf(event) {
+    const key = event.key ?? "";
+    const point = key.codePointAt(0) ?? 0;
+
+    if (point < 0x20 || point === 0x7f || key.length !== String.fromCodePoint(point).length || event.isComposing) {
+        return 0;
+    }
+
+    const types = event.getModifierState?.("AltGraph") ?? false;
+    const optionTypes = /mac|iphone|ipad/i.test(globalThis.navigator?.platform ?? "");
+    const chord = event.metaKey || (!types && (event.ctrlKey || (event.altKey && !optionTypes)));
+    return chord ? 0 : point;
+}
+
 // ── The frame loop ───────────────────────────────────────────────────────────────────────────
 
 /**
@@ -1055,6 +1200,22 @@ export function stopFrameLoop() {
     }
 }
 
+/**
+ * Calls back once the program has returned to the page, and once however often it was asked to before
+ * then. A microtask and not a frame or a timer: a hidden tab has none of the one and few of the other.
+ */
+export function wakeSoon(callback) {
+    if (state.waking) {
+        return;
+    }
+
+    state.waking = true;
+    queueMicrotask(() => {
+        state.waking = false;
+        callback();
+    });
+}
+
 /** The display's refresh rate, measured. Zero until enough frames have gone by to be sure. */
 export function refreshRate() {
     if (state.frameIntervals.length < 10) {
@@ -1086,9 +1247,18 @@ function attachDocumentListeners() {
 
     // pagehide, not beforeunload. beforeunload is unreliable on mobile — a tab discarded under
     // memory pressure never fires it — and it is the event browsers are progressively restricting.
-    // pagehide fires in the cases that actually happen, including bfcache.
-    globalThis.addEventListener("pagehide", () => {
-        push(Kind.pageUnloading, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    // pagehide fires in the cases that actually happen, including the back/forward cache. There
+    // `persisted` says the page may come back as it was, and it is hidden and not over; where it
+    // does come back, pageshow says so with `persisted` too.
+    globalThis.addEventListener("pagehide", event => {
+        push(event.persisted ? Kind.pageHidden : Kind.pageUnloading,
+            0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    });
+
+    globalThis.addEventListener("pageshow", event => {
+        if (event.persisted && document.visibilityState !== "hidden") {
+            push(Kind.pageVisible, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        }
     });
 
     // The modifiers, wherever in the page the focus is: Shift+Tab into a canvas, or a Ctrl-press of
@@ -1132,6 +1302,7 @@ function attachDocumentListeners() {
 
         state.clipboardText = data.getData("text/plain") ?? "";
         state.clipboardData.clear();
+        forgetClipboardImage();
 
         for (const type of data.types ?? []) {
             if (type !== "Files") {
@@ -1148,13 +1319,27 @@ function attachDocumentListeners() {
     });
 }
 
+function forgetClipboardImage() {
+    state.clipboardImage = null;
+    state.clipboardImageTurn++;
+}
+
 async function decodeClipboardImage(file) {
     if (!file || !globalThis.createImageBitmap) {
         return;
     }
 
+    const turn = state.clipboardImageTurn;
+
     try {
         const bitmap = await createImageBitmap(file);
+
+        // Pasted over, or cleared, meanwhile.
+        if (turn !== state.clipboardImageTurn) {
+            bitmap.close();
+            return;
+        }
+
         const surface = new OffscreenCanvas(bitmap.width, bitmap.height);
         const context = surface.getContext("2d");
         context.drawImage(bitmap, 0, 0);
@@ -1163,7 +1348,7 @@ async function decodeClipboardImage(file) {
         state.clipboardImage = { width: bitmap.width, height: bitmap.height, pixels: image.data };
         bitmap.close();
     } catch {
-        state.clipboardImage = null;
+        // An image this browser cannot decode: none, as it is since the paste.
     }
 }
 
@@ -1179,6 +1364,9 @@ export function setClipboardText(text) {
     // the strongest true statement available from a synchronous call.
     navigator.clipboard.writeText(text).catch(() => { });
     state.clipboardText = text;
+    state.clipboardData.clear();
+    state.clipboardData.set("text/plain", text);
+    forgetClipboardImage();
     return true;
 }
 
@@ -1205,7 +1393,7 @@ export function clipboardData(format) {
 
 export function clearClipboard() {
     state.clipboardText = "";
-    state.clipboardImage = null;
+    forgetClipboardImage();
     state.clipboardData.clear();
     navigator.clipboard?.writeText?.("").catch(() => { });
 }
@@ -1291,7 +1479,7 @@ function ensureTextInput() {
     // Enter sends it — and the canvas is not focused, so they are forwarded from here.
     input.addEventListener("keydown", event => {
         push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), event.repeat ? 1 : 0);
+            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
     });
 
     input.addEventListener("keyup", event => {
@@ -1390,9 +1578,11 @@ export function hasOnScreenKeyboard() {
  * Where the on-screen keyboard is, as four numbers written into the caller's buffer: x, y, width,
  * height in CSS pixels relative to the viewport, all zero when nothing is covered.
  *
- * VirtualKeyboard is Chromium-only and needs overlaysContent set; visualViewport is the portable
- * approximation and is what everything else gets. Both are real measurements — no guess is made
- * from window heights, which is the trick that misreports split-screen and hardware keyboards.
+ * VirtualKeyboard is Chromium-only and measures nothing until a page sets overlaysContent, which
+ * also has the keyboard no longer shorten the visual viewport: so it is asked where the page set it,
+ * which is the page's choice, and visualViewport everywhere else. Both are real measurements — no
+ * guess is made from window heights, which is the trick that misreports split-screen and hardware
+ * keyboards.
  */
 export function onScreenKeyboardArea(view) {
     if (view.length < 4) {
@@ -1404,7 +1594,7 @@ export function onScreenKeyboardArea(view) {
 
     const keyboard = navigator.virtualKeyboard;
 
-    if (keyboard?.boundingRect) {
+    if (keyboard?.overlaysContent && keyboard.boundingRect) {
         const rect = keyboard.boundingRect;
         write(rect.x, rect.y, rect.width, rect.height);
         return rect.width > 0 && rect.height > 0;
@@ -1562,9 +1752,72 @@ export function batteryDischargingTime() {
 }
 
 export function openUrl(url) {
-    // noopener, always: without it the opened page gets a handle to this one through
-    // window.opener and can navigate it somewhere else.
-    return !!globalThis.open(url, "_blank", "noopener,noreferrer");
+    // Not with "noopener": window.open then returns null for a tab it opened as for one the pop-up
+    // blocker refused, by the HTML Standard. The opened page still gets no handle to this one, with
+    // which it could navigate it somewhere else: its opener is taken away before this script ends,
+    // and so before the page is loaded. A javascript: URL is no page and would run as this one.
+    if (!URL.canParse(url, document.baseURI) || new URL(url, document.baseURI).protocol === "javascript:") {
+        return false;
+    }
+
+    const opened = globalThis.open(url, "_blank");
+
+    if (!opened) {
+        return false;
+    }
+
+    opened.opener = null;
+    return true;
+}
+
+// ── Notifications ────────────────────────────────────────────────────────────────────────────
+
+/** 1 where the page may post, 0 where it may ask, -1 where the user refused, -2 with no Notification. */
+export function notificationPermission() {
+    if (typeof globalThis.Notification !== "function") {
+        return -2;
+    }
+
+    const permission = globalThis.Notification.permission;
+    return permission === "granted" ? 1 : permission === "denied" ? -1 : 0;
+}
+
+/**
+ * Asks the user, and says when they have answered: the answer itself is notificationPermission's. A
+ * browser that will not ask (outside a click or a key) answers at once, with nothing changed.
+ */
+export function requestNotificationPermission() {
+    const answered = () => push(Kind.notificationsAnswered, 0, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+    globalThis.Notification.requestPermission().then(answered, answered);
+}
+
+export function showNotification(tag, title, body) {
+    let shown;
+
+    try {
+        shown = new globalThis.Notification(title, { tag, body });
+    } catch {
+        // Chrome on Android has the constructor and throws from it: there, only a service worker may.
+        return false;
+    }
+
+    state.notifications.set(tag, shown);
+    const forget = () => {
+        if (state.notifications.get(tag) === shown) {
+            state.notifications.delete(tag);
+        }
+    };
+
+    shown.onclose = forget;
+    shown.onclick = () => {
+        // The tab, which only this handler may bring forward; the canvas is focused by the program.
+        globalThis.focus();
+        shown.close();
+        forget();
+        push(Kind.notificationPressed, 0, performance.now(), 0, 0, 0, 0, 0, holdString(tag), 0, 0);
+    };
+
+    return true;
 }
 
 // ── Dropped files ────────────────────────────────────────────────────────────────────────────

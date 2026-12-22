@@ -1,0 +1,198 @@
+module Platform
+
+import Sable.Concurrency
+
+/// Posts to the system's notification centre: macOS's Notification Center,
+/// Windows' notifications, the desktop's on Linux, the browser's on the web.
+/// `Platform.notifications` is none where a system has none.
+///
+/// **Asynchronous**, because the user may have to be asked first: macOS and
+/// browsers show a question of their own the first time. `post` asks by
+/// itself; `requestPermission` is for asking at a better moment, and a
+/// browser listens to it only just after a click or a key. Refused, either
+/// throws `NotificationError.Refused`, that time and every time after.
+///
+/// **Sendable**, as `NativeDialogs` is: called from any thread, it does its
+/// work in the platform's next pump, so a task that waits for it must not be
+/// what stops the loop from pumping.
+///
+/// **A press is an event**, `NotificationPressed` with the notification's
+/// `id`, and by then the platform has brought the application's window
+/// forward.
+///
+/// ```sable
+/// fn tell(_ text: String, on platform: any Platform) {
+///     guard let notifications = platform.notifications else {
+///         return
+///     }
+///
+///     Task.spawn {
+///         do {
+///             try await notifications.post(Notification(id: 1, title: text))
+///         } catch {
+///             print(error.description())
+///         }
+///     }
+/// }
+///
+/// fn isPressed(_ event: PlatformEvent) -> Bool => event.kind == .NotificationPressed && event.notification == 1
+/// ```
+@immutable
+public final class Notifications: Sendable {
+    let requests: Mutex<NotificationRequests> = Mutex(NotificationRequests())
+
+    let waker: PlatformWaker
+
+    /// With nothing asked yet: a platform makes one, and serves it. The waker
+    /// is rung on the asking thread each time something is asked, for a
+    /// platform whose next pump may be long in coming.
+    public init(waker: PlatformWaker = .nothing) {
+        self.waker = waker
+    }
+
+    /// Posts it, in place of the one of its id if that is still there.
+    /// Returns once the system has taken it, which is not to say that it is
+    /// on screen: with Do Not Disturb on, or another focus, a system keeps it
+    /// for later.
+    public fn post(_ notification: Notification) async throws(NotificationError) {
+        if let error = await answer(to: notification) {
+            throw error
+        }
+    }
+
+    /// Asks the user to let the application post, where the system asks and
+    /// has not yet; returns where it may.
+    public fn requestPermission() async throws(NotificationError) {
+        if let error = await answer(to: none) {
+            throw error
+        }
+    }
+
+    // Queues a request and waits for its answer.
+    async fn answer(to notification: Notification?) -> NotificationError? {
+        let answer = Promise<NotificationError?, Never>()
+        let accepted = requests.withLock { (kept: inout NotificationRequests) in
+            if kept.isOpen {
+                kept.waiting.append(NotificationRequest(notification: notification, answer: answer))
+            }
+
+            return kept.isOpen
+        }
+
+        if !accepted {
+            return Notifications.closed
+        }
+
+        waker.wake()
+        return await answer.value()
+    }
+
+    static let closed: NotificationError = .Unavailable(reason: "the platform has been disposed")
+
+    /// How many requests wait for the platform's next pump.
+    public var waitingCount: Int => requests.withLock { $0.waiting.count }
+
+    /// Hands what was asked for since the last time to the centre, in order,
+    /// and gives the ids of the notifications pressed. For the platform, in
+    /// each pump, on its thread.
+    ///
+    /// ```sable
+    /// fn pump(_ notifications: Notifications, _ center: any NotificationCenter, into events: PlatformEventBuffer) {
+    ///     for id in notifications.serve(center) {
+    ///         events.post(.notificationPressed(id, window: 0, at: .origin))
+    ///     }
+    /// }
+    /// ```
+    public fn serve(_ center: any NotificationCenter) -> Int[] {
+        handOver(to: center)
+        return center.takePressed()
+    }
+
+    /// The first half of `serve`, for a platform that hands over what is
+    /// asked for between its pumps too: what was pressed waits for the pump.
+    ///
+    /// ```sable
+    /// fn woken(_ notifications: Notifications, _ center: any NotificationCenter) {
+    ///     notifications.handOver(to: center)
+    /// }
+    /// ```
+    public fn handOver(to center: any NotificationCenter) {
+        let due = requests.withLock { (kept: inout NotificationRequests) in
+            let taken = kept.waiting
+            kept.waiting = []
+            kept.asked = kept.asked.filter { !$0.isCompleted }
+            kept.asked.append(contentsOf: taken.map { $0.answer })
+            return taken
+        }
+
+        for request in due {
+            let answer = request.answer
+            if let notification = request.notification {
+                center.post(notification) { error in _ = answer.succeed(error) }
+            } else {
+                center.requestPermission { error in _ = answer.succeed(error) }
+            }
+        }
+    }
+
+    /// Brings forward the window a press is for, and gives its id: the one
+    /// `preferred` names, which a platform takes for the last to have had
+    /// focus, else the first that is shown, else the first. Shown if it was
+    /// hidden, restored if it was minimised, and focused. 0 for no window.
+    ///
+    /// ```sable
+    /// import Sable.Time
+    ///
+    /// fn pressed(_ id: Int, on platform: any Platform, at now: Instant) -> PlatformEvent {
+    ///     return .notificationPressed(id, window: Notifications.bringForward(platform.windows, preferring: 0), at: now)
+    /// }
+    /// ```
+    public static fn bringForward(_ windows: (any Window)[], preferring preferred: U32) -> U32 {
+        let open = windows.filter { !$0.isClosed }
+        guard let window = open.first(where: { $0.id == preferred }) ?? open.first(where: { $0.isVisible }) ?? open.first else {
+            return 0
+        }
+
+        if !window.isVisible {
+            window.show()
+        }
+
+        if window.isMinimised {
+            window.restore()
+        }
+
+        window.focus()
+        return window.id
+    }
+
+    /// Answers `Unavailable` to everything still without an answer, and to
+    /// all that is asked from now on. For the platform, as it is disposed.
+    public fn close() {
+        let abandoned = requests.withLock { (kept: inout NotificationRequests) in
+            var left = kept.asked
+            left.append(contentsOf: kept.waiting.map { $0.answer })
+            kept.asked = []
+            kept.waiting = []
+            kept.isOpen = false
+            return left
+        }
+
+        for answer in abandoned {
+            answer.succeed(Notifications.closed)
+        }
+    }
+}
+
+// A notification to post, or none for permission alone, and who waits.
+struct NotificationRequest {
+    let notification: Notification?
+    let answer: Promise<NotificationError?, Never>
+}
+
+// What waits for the next pump, what the centre was handed and may not have
+// answered, and whether more is taken.
+struct NotificationRequests {
+    var waiting: NotificationRequest[] = []
+    var asked: Promise<NotificationError?, Never>[] = []
+    var isOpen: Bool = true
+}

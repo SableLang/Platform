@@ -1,0 +1,246 @@
+module Platform.Android
+
+import Sable.Collections
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// The application of an `android.app.NativeActivity`: the one call an
+/// application's library makes.
+///
+/// An Android application is not a program with a `main` but a shared library
+/// the activity loads (`.library(path:, native: .dynamicLibrary)`, built with
+/// `sable build --target aarch64-linux-android`), and calls
+/// `ANativeActivity_onCreate` of, on its own thread, which must return.
+/// The application exports it, and starts itself there. The manifest names
+/// the activity and the library; `examples/mobile-window` has one, with the
+/// script that makes the APK. Its `configChanges` should have
+/// `orientation|screenSize|screenLayout|density|uiMode|keyboard|keyboardHidden`:
+/// what is not there, the system makes the activity anew for.
+///
+/// ```sable
+/// import Platform
+/// import Sable.Interop
+///
+/// // In an application, a public function of a module marked
+/// // @export("ANativeActivity_onCreate").
+/// unsafe fn onCreate(_ activity: RawPtr<Opaque>, _ state: RawPtr<Opaque>, _ size: CSize) {
+///     unsafe {
+///         AndroidActivity.start(activity) { platform in
+///             _ = platform.createWindow(WindowOptions(title: "Game"))
+///             return { _ = platform.pumpEvents() }
+///         }
+///     }
+/// }
+/// ```
+public enum AndroidActivity {
+    /// Runs an application on the activity Android gave
+    /// `ANativeActivity_onCreate`: `start` is called once there is a window,
+    /// and what it returns each frame (`AndroidApplication`). Traps anywhere
+    /// but on Android.
+    public static unsafe fn start(_ activity: RawPtr<Opaque>, _ start: @escaping (AndroidPlatform) -> (() -> Void)) {
+        let found = AndroidLibraries.shared
+        precondition(found != none, "there is no libandroid here: an AndroidActivity runs on Android alone")
+        unsafe {
+            let native = activity.cast(to: ANativeActivity.self)
+            let host = NativeActivityHost(activity: native, libraries: found!)
+            let running = RunningActivity(host: host, application: AndroidApplication(host, start: start))
+            runningActivities[native.address] = running
+            running.listen(native)
+        }
+    }
+}
+
+// The activities alive in this process, by the address of their
+// ANativeActivity, which every callback is given: usually one, and two while
+// one is made anew. Used from the activities' thread alone, the process's
+// main one.
+var runningActivities: [Int: RunningActivity] = [:]
+
+// An activity with its application and its input queue.
+final class RunningActivity {
+    let host: NativeActivityHost
+    let application: AndroidApplication
+    var queue: RawPtr<AInputQueue> = .null
+
+    init(host: NativeActivityHost, application: AndroidApplication) {
+        self.host = host
+        self.application = application
+    }
+
+    unsafe fn listen(_ activity: RawPtr<ANativeActivity>) {
+        unsafe {
+            let table = activity.load().callbacks
+            var callbacks = table.load()
+            callbacks.onResume = cFunction(activityResumed)
+            callbacks.onPause = cFunction(activityPaused)
+            callbacks.onStop = cFunction(activityStopped)
+            callbacks.onDestroy = cFunction(activityDestroyed)
+            callbacks.onLowMemory = cFunction(activityLowMemory)
+            callbacks.onWindowFocusChanged = cFunction(activityFocusChanged)
+            callbacks.onNativeWindowCreated = cFunction(activityWindowCreated)
+            callbacks.onNativeWindowResized = cFunction(activityWindowResized)
+            callbacks.onNativeWindowDestroyed = cFunction(activityWindowDestroyed)
+            callbacks.onInputQueueCreated = cFunction(activityQueueCreated)
+            callbacks.onInputQueueDestroyed = cFunction(activityQueueDestroyed)
+            callbacks.onContentRectChanged = cFunction(activityContentChanged)
+            callbacks.onConfigurationChanged = cFunction(activityConfigurationChanged)
+            table.store(callbacks)
+        }
+    }
+
+    fn size(of window: RawPtr<ANativeWindow>) -> Int2 {
+        unsafe {
+            return Int2(host.libraries.android.ANativeWindow_getWidth(window), host.libraries.android.ANativeWindow_getHeight(window))
+        }
+    }
+
+    fn arranged() {
+        host.refresh()
+        application.arrangementChanged()
+    }
+
+    fn attach(_ queue: RawPtr<AInputQueue>, _ activity: RawPtr<Opaque>) {
+        self.queue = queue
+        unsafe {
+            let android = host.libraries.android
+            android.AInputQueue_attachLooper(queue, android.ALooper_forThread(), ALOOPER_POLL_CALLBACK, cFunction(activityInput), activity)
+        }
+    }
+
+    fn detach() {
+        if queue.isNull {
+            return
+        }
+
+        unsafe {
+            host.libraries.android.AInputQueue_detachLooper(queue)
+        }
+
+        queue = .null
+    }
+
+    // Everything the queue has. The input method has each event first, and
+    // gives back by the queue what it does not take.
+    fn drain() {
+        unsafe {
+            let android = host.libraries.android
+            var event = RawPtr<AInputEvent>.null
+            while !queue.isNull && Memory.withPointer(to: &event, { place in
+                unsafe {
+                    return android.AInputQueue_getEvent(queue, place)
+                }
+            }) >= 0 {
+                if android.AInputQueue_preDispatchEvent(queue, event) != 0 {
+                    continue
+                }
+
+                let handled = dispatch(event)
+                android.AInputQueue_finishEvent(queue, event, handled ? 1 : 0)
+            }
+        }
+    }
+
+    unsafe fn dispatch(_ event: RawPtr<AInputEvent>) -> Bool {
+        unsafe {
+            let android = host.libraries.android
+            let type = android.AInputEvent_getType(event)
+            if type == AINPUT_EVENT_TYPE_KEY {
+                let action = android.AKeyEvent_getAction(event)
+                if action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_UP {
+                    return false
+                }
+
+                return application.key(AndroidKeyEvent(isDown: action == AKEY_EVENT_ACTION_DOWN, keyCode: Int(android.AKeyEvent_getKeyCode(event)), metaState: Int(android.AKeyEvent_getMetaState(event)), repeatCount: Int(android.AKeyEvent_getRepeatCount(event)), deviceId: Int(android.AInputEvent_getDeviceId(event))))
+            }
+
+            if type != AINPUT_EVENT_TYPE_MOTION {
+                return false
+            }
+
+            let action = Int(android.AMotionEvent_getAction(event))
+            var pointers: AndroidPointer[] = []
+            for index in 0..<Int(android.AMotionEvent_getPointerCount(event)) {
+                let at = index as CSize
+                let position = Vector2(F32(android.AMotionEvent_getX(event, at)), F32(android.AMotionEvent_getY(event, at)))
+                pointers.append(AndroidPointer(id: Int(android.AMotionEvent_getPointerId(event, at)), position: position, pressure: F32(android.AMotionEvent_getPressure(event, at))))
+            }
+
+            return application.motion(AndroidMotionEvent(action: .of(action & 0xFF), index: (action >> 8) & 0xFF, pointers: pointers as AndroidPointer[]))
+        }
+    }
+}
+
+// The activity's callbacks, each on its thread.
+
+fn activityResumed(_ activity: RawPtr<ANativeActivity>) {
+    runningActivities[activity.address]?.application.resumed()
+}
+
+fn activityPaused(_ activity: RawPtr<ANativeActivity>) {
+    runningActivities[activity.address]?.application.paused()
+}
+
+fn activityStopped(_ activity: RawPtr<ANativeActivity>) {
+    runningActivities[activity.address]?.application.stopped()
+}
+
+fn activityDestroyed(_ activity: RawPtr<ANativeActivity>) {
+    if let running = runningActivities[activity.address] {
+        running.application.destroyed()
+        runningActivities[activity.address] = none
+    }
+}
+
+fn activityLowMemory(_ activity: RawPtr<ANativeActivity>) {
+    runningActivities[activity.address]?.application.lowMemory()
+}
+
+fn activityFocusChanged(_ activity: RawPtr<ANativeActivity>, _ focused: CInt) {
+    runningActivities[activity.address]?.application.focusChanged(focused != 0)
+}
+
+fn activityWindowCreated(_ activity: RawPtr<ANativeActivity>, _ window: RawPtr<ANativeWindow>) {
+    if let running = runningActivities[activity.address] {
+        running.arranged()
+        running.application.surfaceCreated(window.address, size: running.size(of: window))
+    }
+}
+
+fn activityWindowResized(_ activity: RawPtr<ANativeActivity>, _ window: RawPtr<ANativeWindow>) {
+    if let running = runningActivities[activity.address] {
+        running.host.refresh()
+        running.application.surfaceResized(running.size(of: window))
+    }
+}
+
+fn activityWindowDestroyed(_ activity: RawPtr<ANativeActivity>, _ _window: RawPtr<ANativeWindow>) {
+    runningActivities[activity.address]?.application.surfaceDestroyed()
+}
+
+fn activityQueueCreated(_ activity: RawPtr<ANativeActivity>, _ queue: RawPtr<AInputQueue>) {
+    runningActivities[activity.address]?.attach(queue, RawPtr(address: activity.address))
+}
+
+fn activityQueueDestroyed(_ activity: RawPtr<ANativeActivity>, _ _queue: RawPtr<AInputQueue>) {
+    runningActivities[activity.address]?.detach()
+}
+
+fn activityContentChanged(_ activity: RawPtr<ANativeActivity>, _ _content: RawPtr<ARect>) {
+    runningActivities[activity.address]?.arranged()
+}
+
+fn activityConfigurationChanged(_ activity: RawPtr<ANativeActivity>) {
+    runningActivities[activity.address]?.arranged()
+}
+
+// The looper's, for the input queue: 1 to be called again.
+fn activityInput(_ _file: CInt, _ _events: CInt, _ activity: RawPtr<Opaque>) -> CInt {
+    runningActivities[activity.address]?.drain()
+    return 1
+}
+
+// The Choreographer's, by the address of the activity: none where it is gone
+// since the frame was asked for.
+fn choreographerFrame(_ _nanoseconds: CLong, _ activity: RawPtr<Opaque>) {
+    runningActivities[activity.address]?.host.tick()
+}

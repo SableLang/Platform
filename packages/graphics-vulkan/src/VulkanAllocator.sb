@@ -30,7 +30,10 @@ public final class VulkanAllocator {
     let memory: VkPhysicalDeviceMemoryProperties
     let state: Mutex<AllocatorState> = Mutex(AllocatorState())
 
-    init(api: VkDeviceDispatch, device: VkDevice, memory: VkPhysicalDeviceMemoryProperties) {
+    /// An allocator of a device's memory, through its functions. A device
+    /// makes its own (`VulkanDevice.allocator`); one over functions of a
+    /// test's stands for a device with memory this machine's does not have.
+    public init(api: VkDeviceDispatch, device: VkDevice, memory: VkPhysicalDeviceMemoryProperties) {
         self.api = api
         self.device = device
         self.memory = memory
@@ -52,60 +55,72 @@ public final class VulkanAllocator {
 
     /// Memory for a resource with these requirements; or
     /// `GraphicsError.Refused` where no memory type will do or the driver
-    /// has none left.
+    /// has none left in any that would (`MemoryTypeSelection.candidates`).
     public fn allocate(_ requirements: VkMemoryRequirements, access: MemoryAccess, linear: Bool, deviceAddress: Bool = false) throws(GraphicsError) -> VulkanAllocation {
         let (needed, preferred) = MemoryTypeSelection.properties(for: access)
-        guard let type = MemoryTypeSelection.select(memory, typeBits: requirements.memoryTypeBits, needing: needed, preferring: preferred) else {
+        let types = MemoryTypeSelection.candidates(memory, typeBits: requirements.memoryTypeBits, needing: needed, preferring: preferred)
+        if types.isEmpty {
             throw .Refused("No memory type on this device is \(access) for a resource that takes types \(requirements.memoryTypeBits) (a mask).")
         }
 
         let size = Int(requirements.size)
         let alignment = Int(requirements.alignment)
         return try state.withLock { (s: inout AllocatorState) throws(GraphicsError) in
-            if size > VulkanAllocator.blockSize {
-                let (own, mapped) = try makeBlock(type, size, deviceAddress, s.liveBlocks)
-                return VulkanAllocation(memory: own, offset: 0, size: size, typeIndex: type, blockIndex: -1, mapped: mapped)
-            }
-
-            for index in 0..<s.blocks.count {
-                guard var block = s.blocks[index] else {
-                    continue
+            var failed = VkResult.VK_SUCCESS
+            for type in types {
+                if size <= VulkanAllocator.blockSize {
+                    if let placed = place(&s, type, size, alignment, linear, deviceAddress) {
+                        return placed
+                    }
                 }
 
-                if block.type != type || block.linear != linear || block.deviceAddress != deviceAddress {
-                    continue
+                let made = makeBlock(type, size.max(other: VulkanAllocator.blockSize), deviceAddress)
+                if made.result == .VK_SUCCESS {
+                    if size > VulkanAllocator.blockSize {
+                        return VulkanAllocation(memory: made.memory, offset: 0, size: size, typeIndex: type, blockIndex: -1, mapped: made.mapped)
+                    }
+
+                    s.add(MemoryBlock(memory: made.memory, space: Suballocator(size: VulkanAllocator.blockSize), mapped: made.mapped, type: type, linear: linear, deviceAddress: deviceAddress))
+                    guard let placed = place(&s, type, size, alignment, linear, deviceAddress) else {
+                        fatalError("A \(size)-byte allocation did not fit in a new \(VulkanAllocator.blockSize)-byte block, aligned to \(alignment).")
+                    }
+
+                    return placed
                 }
 
-                if let offset = block.space.allocate(size: size, alignment: alignment) {
-                    s.blocks[index] = block
-                    s.handed(size)
-                    return VulkanAllocation(memory: block.memory, offset: offset, size: size, typeIndex: type, blockIndex: index, mapped: block.mapped.isNull ? block.mapped : block.mapped.advanced(by: offset))
+                // Of the best type, whose failure is the one worth reading.
+                if failed == .VK_SUCCESS {
+                    failed = made.result
+                }
+
+                if made.result != .VK_ERROR_OUT_OF_DEVICE_MEMORY && made.result != .VK_ERROR_OUT_OF_HOST_MEMORY {
+                    break
                 }
             }
 
-            let (made, mapped) = try makeBlock(type, VulkanAllocator.blockSize, deviceAddress, s.liveBlocks)
-            var block = MemoryBlock(memory: made, space: Suballocator(size: VulkanAllocator.blockSize), mapped: mapped, type: type, linear: linear, deviceAddress: deviceAddress)
-            guard let offset = block.space.allocate(size: size, alignment: alignment) else {
-                fatalError("A \(size)-byte allocation did not fit in a new \(VulkanAllocator.blockSize)-byte block, aligned to \(alignment).")
-            }
-
-            var slot = -1
-            for index in 0..<s.blocks.count where s.blocks[index] == none {
-                slot = index
-                break
-            }
-
-            if slot < 0 {
-                slot = s.blocks.count
-                s.blocks.append(block)
-            } else {
-                s.blocks[slot] = block
-            }
-
-            s.liveBlocks += 1
-            s.handed(size)
-            return VulkanAllocation(memory: made, offset: offset, size: size, typeIndex: type, blockIndex: slot, mapped: mapped.isNull ? mapped : mapped.advanced(by: offset))
+            throw .Refused("vkAllocateMemory failed with \(failed.name) for \(size) bytes of memory type \(types[0])\(types.count > 1 ? " and of the others that would do" : ""), with \(s.liveBlocks) blocks already alive.")
         }
+    }
+
+    // A place in a block already there; none where they are full.
+    fn place(_ s: inout AllocatorState, _ type: Int, _ size: Int, _ alignment: Int, _ linear: Bool, _ deviceAddress: Bool) -> VulkanAllocation? {
+        for index in 0..<s.blocks.count {
+            guard var block = s.blocks[index] else {
+                continue
+            }
+
+            if block.type != type || block.linear != linear || block.deviceAddress != deviceAddress {
+                continue
+            }
+
+            if let offset = block.space.allocate(size: size, alignment: alignment) {
+                s.blocks[index] = block
+                s.handed(size)
+                return VulkanAllocation(memory: block.memory, offset: offset, size: size, typeIndex: type, blockIndex: index, mapped: block.mapped.isNull ? block.mapped : block.mapped.advanced(by: offset))
+            }
+        }
+
+        return none
     }
 
     /// Gives memory back; a block left empty is freed.
@@ -174,8 +189,9 @@ public final class VulkanAllocator {
         }
     }
 
-    // A memory object of the type, mapped where the host can see it.
-    fn makeBlock(_ type: Int, _ size: Int, _ deviceAddress: Bool, _ live: Int) throws(GraphicsError) -> (VkDeviceMemory, RawPtr<U8>) {
+    // A memory object of the type, mapped where the host can see it; or
+    // what the driver refused it with.
+    fn makeBlock(_ type: Int, _ size: Int, _ deviceAddress: Bool) -> (result: VkResult, memory: VkDeviceMemory, mapped: RawPtr<U8>) {
         let arena = CArena()
         var info = VkMemoryAllocateInfo(allocationSize: U64(size), memoryTypeIndex: U32(type))
         if deviceAddress {
@@ -189,7 +205,7 @@ public final class VulkanAllocator {
         }
 
         if result != .VK_SUCCESS {
-            throw .Refused("vkAllocateMemory failed with \(result.name) for \(size) bytes of memory type \(type), with \(live) blocks already alive.")
+            return (result: result, memory: .null, mapped: .null)
         }
 
         var handle = VkDeviceMemory.null
@@ -204,7 +220,7 @@ public final class VulkanAllocator {
             }
         }
 
-        return (handle, mapped)
+        return (result: .VK_SUCCESS, memory: handle, mapped: mapped)
     }
 
     fn destroy(_ block: MemoryBlock) {
@@ -236,6 +252,17 @@ struct AllocatorState {
     var used: Int = 0
     var peak: Int = 0
     var disposed: Bool = false
+
+    // Puts a block in the first free slot.
+    mutating fn add(_ block: MemoryBlock) {
+        liveBlocks += 1
+        for index in 0..<blocks.count where blocks[index] == none {
+            blocks[index] = block
+            return
+        }
+
+        blocks.append(block)
+    }
 
     mutating fn handed(_ size: Int) {
         used += size

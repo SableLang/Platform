@@ -92,7 +92,7 @@ const memory = new WebAssembly.Memory({ initial: 1 });
 const ticks = [];
 const program = {
     memory,
-    exports: { platformWebFrame: time => ticks.push(time) },
+    exports: { platformWebFrame: time => ticks.push(time), platformWebWoken: () => ticks.push("woken") },
     bytes: (address, count) => new Uint8Array(memory.buffer, address >>> 0, count),
     string: (address, count) => new TextDecoder().decode(new Uint8Array(memory.buffer, address >>> 0, count))
 };
@@ -144,6 +144,16 @@ equal(document.title, "", "an empty string crosses as no bytes");
 equal(host.openUrl(128, put("https://example.org/", 128)), true, "openUrl answers what the browser did");
 equal(opened.at(-1), "https://example.org/", "…with the URL the program gave");
 
+// Three strings in one call.
+const notified = [];
+globalThis.Notification = class {
+    static permission = "granted";
+    constructor(title, options) { notified.push([options.tag, title, options.body]); }
+};
+equal(host.notificationPermission(), 1, "the permission crosses as a number");
+equal(host.showNotification(64, put("-7", 64), 128, put("Gebäut", 128), 256, put("", 256)), true, "a notification crosses as three strings");
+equal(notified.at(-1).join("|"), "-7|Gebäut|", "…the tag, the title and the body, in that order");
+
 // A string from the page: held, its byte count returned, and copied where the program made room.
 equal(host.clipboardText(), 0, "no paste yet: an empty string, of no bytes");
 equal(host.clipboardData(256, put("text/html", 256)), -1, "a format the paste did not bring is none: -1");
@@ -177,6 +187,10 @@ equal(frames.length, 1, "starting the loop asks for an animation frame");
 frames.shift()(16.5);
 equal(ticks.join(), "16.5", "the frame calls the module's platformWebFrame with the time");
 host.stopFrameLoop();
+host.wakeSoon();
+await Promise.resolve();
+equal(ticks.at(-1), "woken", "a ring of the program's waker calls the module's platformWebWoken");
+check(source.includes('@export("js", "platformWebWoken")'), "…which the module exports");
 
 // The import names in the doc comment's page are the script's.
 check(source.includes('import { imports } from "./browser-web-host.js"'), "BrowserWebHost's doc comment loads this script by its name");

@@ -20,7 +20,10 @@ import Vulkan
 /// `pollEvents` drives the states: on `Ready` it begins the session, on
 /// `Stopping` it ends it, after which the runtime gives `Idle` (and may give
 /// `Ready` again, as when a headset is taken off and put back on), and a
-/// loss of the instance or the session is `Lost`.
+/// loss of the instance or the session is `Lost`. The runtime has one queue
+/// of events for every session of the backend, so whichever polls first takes
+/// them all: another session's are kept for it, and are its own at its next
+/// `pollEvents`.
 public final class OpenXrSession: XrSession {
     weak var backend: OpenXrBackend? = none
     let runtime: OpenXrRuntime
@@ -33,6 +36,14 @@ public final class OpenXrSession: XrSession {
     var frameOpen: Bool = false
     var disposed: Bool = false
     var lastDisplayTime: I64 = 0
+
+    // The backend's clock, and how far the runtime's is ahead of it, in
+    // nanoseconds, once an event has said a time (`tell`).
+    let clock: () -> Instant
+    var runtimeAhead: I64? = none
+
+    // This session's state changes that another session's poll took, in order.
+    var kept: C.XrSessionState[] = []
     var swapchains: OpenXrSwapchain[] = []
     var attached: XrActionSet[] = []
     var nativeSets: C.XrActionSet[] = []
@@ -56,6 +67,7 @@ public final class OpenXrSession: XrSession {
         self.backend = backend
         self.runtime = runtime
         self.importer = importer
+        clock = backend.clock
         system = runtime.system
         located = XrView[](repeating: XrView(pose: .identity, fov: .symmetric(horizontal: 0, vertical: 0)), count: runtime.system.viewCount.max(other: 1))
         let arena = CArena()
@@ -106,6 +118,14 @@ public final class OpenXrSession: XrSession {
     @discardable
     public fn pollEvents() throws(XrError) -> Bool {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
+        while !kept.isEmpty {
+            try changed(to: kept.remove(at: 0))
+        }
+
+        if state == .Lost {
+            return false
+        }
+
         let arena = CArena()
         let buffer = arena.put(C.XrEventDataBuffer())
         while true {
@@ -126,9 +146,24 @@ public final class OpenXrSession: XrSession {
                 try result.check("xrPollEvent")
                 let kind = buffer.load().type
                 if kind == .XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {
-                    try changed(to: buffer.cast(to: C.XrEventDataSessionStateChanged.self).load().state)
+                    let event = buffer.cast(to: C.XrEventDataSessionStateChanged.self).load()
+                    if event.session.raw.address == handle.raw.address {
+                        tell(event.time)
+                        try changed(to: event.state)
+                    } else if let other = backend?.session(of: event.session) {
+                        other.tell(event.time)
+                        other.kept.append(event.state)
+                    }
+
+                    // Else it is left over from a session that is gone.
                 } else if kind == .XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING {
                     backend?.say("The OpenXR runtime reports the device is being lost. Everything must be made again.")
+
+                    // The instance's every session, though one alone is told.
+                    for other in backend?.sessions ?? [] where other !== self {
+                        other.kept.append(.XR_SESSION_STATE_LOSS_PENDING)
+                    }
+
                     state = .Lost
                     sessionRunning = false
                     return false
@@ -249,27 +284,49 @@ public final class OpenXrSession: XrSession {
     /// through the log, and not fatal: a game suggesting bindings for five
     /// controllers on a runtime that knows three keeps the three. A
     /// malformed suggestion throws.
+    ///
+    /// Throwing, it leaves nothing behind: what it had made is destroyed, and
+    /// sets may be attached again, these or others.
     public fn attachActionSets(_ sets: XrActionSet[:]) throws(XrError) {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         precondition(attached.isEmpty, "Action sets have already been attached to this session.")
-        for group in sets {
-            try group.validate()
-            try create(group)
-        }
+        do {
+            for group in sets {
+                try group.validate()
+                try create(group)
+            }
 
-        try suggest(sets)
-        let arena = CArena()
-        let info = arena.put(C.XrSessionActionSetsAttachInfo(countActionSets: U32(nativeSets.count), actionSets: arena.array(nativeSets)))
-        unsafe {
-            try runtime.api.xrAttachSessionActionSets(handle, info).check("xrAttachSessionActionSets")
+            try suggest(sets)
+            try createActionSpaces(sets)
+
+            // Last, as it is what cannot be undone: a session takes sets once.
+            let arena = CArena()
+            let info = arena.put(C.XrSessionActionSetsAttachInfo(countActionSets: U32(nativeSets.count), actionSets: arena.array(nativeSets)))
+            unsafe {
+                try runtime.api.xrAttachSessionActionSets(handle, info).check("xrAttachSessionActionSets")
+            }
+        } catch {
+            destroyActions()
+            for group in sets {
+                group.backendHandle = 0
+                for action in group.actions {
+                    action.backendHandle = 0
+                }
+            }
+
+            throw error
         }
 
         for group in sets {
             group.markAttached()
             attached.append(group)
         }
+    }
 
-        for group in attached {
+    // A space for each hand of each pose action.
+    fn createActionSpaces(_ sets: XrActionSet[:]) throws(XrError) {
+        let arena = CArena()
+        for group in sets {
             for action in group.actions where action.type == .Pose {
                 for hand in [XrHand.Left, XrHand.Right] {
                     let made = arena.put(C.XrSpace.null)
@@ -283,9 +340,31 @@ public final class OpenXrSession: XrSession {
         }
     }
 
+    // Destroys the action spaces and the action sets, which destroys the
+    // actions in them, and forgets them.
+    fn destroyActions() {
+        unsafe {
+            for entry in actionSpaces {
+                _ = runtime.api.xrDestroySpace(entry.space)
+            }
+
+            for native in nativeSets {
+                _ = runtime.api.xrDestroyActionSet(native)
+            }
+        }
+
+        actionSpaces.removeAll()
+        nativeSets.removeAll()
+    }
+
     /// Syncs the active sets and publishes each action's state for each
     /// hand. An unfocused session calls nothing: the runtime would report
     /// every action inactive, and not calling makes the rule seen.
+    ///
+    /// A pose is located at the frame's display time. Before the first frame,
+    /// and in a headless session, which has none, it is located now, by the
+    /// time the runtime gave with the session's state and the clock since; and
+    /// is active with no pose where the runtime gave none.
     public fn syncActions() throws(XrError) {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         if !state.hasFocus {
@@ -371,15 +450,8 @@ public final class OpenXrSession: XrSession {
         }
 
         swapchains.removeAll()
+        destroyActions()
         unsafe {
-            for entry in actionSpaces {
-                _ = runtime.api.xrDestroySpace(entry.space)
-            }
-
-            for native in nativeSets {
-                _ = runtime.api.xrDestroyActionSet(native)
-            }
-
             if !space.raw.isNull {
                 _ = runtime.api.xrDestroySpace(space)
             }
@@ -389,10 +461,37 @@ public final class OpenXrSession: XrSession {
             }
         }
 
-        actionSpaces.removeAll()
-        nativeSets.removeAll()
         space = .null
         handle = .null
+    }
+
+    // The runtime's time, by an event: at least that much now. The runtime's
+    // clock and this one both count nanoseconds, so the one is ahead of the
+    // other by the same at any time; an event waited to be polled for, so the
+    // most any has said is the nearest.
+    fn tell(_ time: I64) {
+        if time > 0 {
+            let ahead = time - monotonic()
+            runtimeAhead = runtimeAhead.map { $0.max(other: ahead) } ?? ahead
+        }
+    }
+
+    fn monotonic() -> I64 => I64((clock() - Instant.origin).totalNanoseconds)
+
+    // When a pose is wanted: at the frame's display time, or now where there
+    // was no frame; none where the runtime has said no time, and 0 or less is
+    // one it refuses.
+    fn poseTime() -> I64? {
+        if lastDisplayTime > 0 {
+            return lastDisplayTime
+        }
+
+        guard let ahead = runtimeAhead else {
+            return none
+        }
+
+        let now = monotonic() + ahead
+        return now > 0 ? now : none
     }
 
     // The runtime's state, as Platform.Xr's: beginning the session when it
@@ -600,7 +699,7 @@ public final class OpenXrSession: XrSession {
                 case .Pose => {
                     // A pose action's value is not in its state, which says
                     // only whether it is active: where it is is located in
-                    // its action space, at the frame's display time.
+                    // its action space, at a time (`poseTime`).
                     let state = arena.put(C.XrActionStatePose())
                     try runtime.api.xrGetActionStatePose(handle, info, state).check("xrGetActionStatePose")
                     if state.load().isActive == 0 {
@@ -608,8 +707,10 @@ public final class OpenXrSession: XrSession {
                     }
 
                     for entry in actionSpaces where entry.action === action && entry.hand == hand {
-                        if let pose = try locate(entry.space, at: lastDisplayTime) {
-                            return XrActionState(isActive: true, pose: pose, isTracked: true)
+                        if let time = poseTime() {
+                            if let pose = try locate(entry.space, at: time) {
+                                return XrActionState(isActive: true, pose: pose, isTracked: true)
+                            }
                         }
 
                         return XrActionState(isActive: true)

@@ -12,17 +12,17 @@ import Anbu.Draw
 /// `UiApplicationOptions.graphics` gives it a device.
 ///
 /// A drawing is turned into quads: a box, round its corners or not, the ring
-/// between two and a shadow of one are covered by the shader; a glyph and any
-/// other small path are drawn once in software into an atlas, and read from
-/// it. Each is coloured by a colour or a gradient (linear, radial or conic),
+/// between two and a shadow of one are covered by the shader, level or turned
+/// by a transform; a glyph and any other path are drawn once in software into
+/// an atlas, a path larger than 512 pixels in tiles, those that show and that
+/// its edges cross, and read from it. Each is coloured by a colour or a gradient (linear, radial or conic),
 /// which the shader works out from a ramp of its stops; an image is read
 /// nearest, bilinearly or bicubically. What is new in the atlas is copied up,
 /// each layer is drawn to a texture of its own, the window's picture last,
 /// and that is put on the window's next image, acquired only then, so that
 /// the window's image is held for no longer than it takes to put the picture
-/// on it. One pipeline draws every quad. A layer that is only its opacity,
-/// over quads no two of which share a pixel, is no texture: its opacity is
-/// multiplied into theirs.
+/// on it. A layer that is only its opacity, over quads no two of which share a
+/// pixel, is no texture: its opacity is multiplied into theirs.
 ///
 /// **Windows drawn together share a frame.** Between `beginFrame` and
 /// `endFrame` every window drawn is in one frame of the device, which waits
@@ -32,26 +32,30 @@ import Anbu.Draw
 /// A filter (`PushFilter`, CSS's `filter`) is a layer, and a pass for each
 /// step of its functions, as a backdrop's are, a drop shadow its alpha moved,
 /// blurred and put under it in its colour. A clip to a path that is not a box
-/// is a layer put down through the path's mask in the atlas.
+/// is a layer put down through the path's masks in the atlas.
 ///
-/// What the shader has no way to — a pattern, a mask, a path larger than 512
-/// pixels or a clip to one, a box, an image or a shadow turned — is drawn in
-/// software, those commands alone, and kept as a picture while it does not
-/// change but to move by whole pixels, as it does in a scroller. It is not
-/// cut to the clip it is in, which the shader cuts, unless it is larger than
-/// 1024 pixels across or down; one no longer drawn is let go of at once.
+/// A mask (`PushMask`, CSS's `background-clip: text`) is a layer, and what it
+/// masks another, put down through the first's alpha or luminance.
+///
+/// What the shader has no way to — a pattern, a shadow whose corners are not
+/// round, a path larger than 512 pixels whose edges cross more tiles than half
+/// the atlas has, or a clip to one — is drawn in software, those commands
+/// alone, and kept as a picture while it does not change but to move by whole
+/// pixels, as it does in a scroller. It is not cut to the clip it is in, which
+/// the shader cuts, unless it is larger than 1024 pixels across or down; one
+/// its window no longer draws is let go of at once.
 ///
 /// A backdrop (`DrawBackdrop`, CSS's `backdrop-filter`) is the GPU's too:
 /// what is drawn before it in its image, in the bounds of its shape, is read
 /// by a pass for each step of its filter — a blur two, across and down, the
 /// software back end's Gaussian; a colour function (saturate, brightness,
 /// contrast, grayscale, opacity, sepia, invert, a hue's turn) one — and
-/// drawn back inside the shape before what comes after it. A drawing that
-/// reads what is under it in a way the GPU does not is drawn whole in
-/// software (`softwareFrames`): a blend mode other than source-over
-/// (SableLang/Platform#140); a backdrop whose shape is neither a box nor a
-/// path small enough for the atlas, or that is inside what software draws
-/// (a mask, a clip to a large path).
+/// drawn back inside the shape before what comes after it. So is a layer with
+/// a blend mode (CSS's `mix-blend-mode`): what is under it is copied by a pass
+/// of its own, and the two composited by the shader, as the software back end
+/// composites them. Only one of these inside what software draws, or a
+/// backdrop whose shape is a path as crowded as that, has its frame drawn
+/// whole in software (`softwareFrames`).
 ///
 /// **A window is drawn where it changed.** Its picture keeps the list it
 /// was last drawn from (`GpuPicture`): a frame that changes part of it
@@ -85,15 +89,33 @@ public final class GpuBackEnd {
     var encoder: GpuEncoder
     var shaders: ShaderHandle[] = []
     var setLayout: DescriptorSetLayoutHandle = .null
+
+    // The set of a second image, apart so that any two images may be read
+    // at once.
+    var secondLayout: DescriptorSetLayoutHandle = .null
     var layout: PipelineLayoutHandle = .null
     var sampler: SamplerHandle = .null
     var drawing: PipelineHandle = .null
+
+    // As `drawing`: for turned quads, and for quads whose colour takes the
+    // place of what is there.
+    var turning: PipelineHandle = .null
+    var replacing: PipelineHandle = .null
     var showing: (format: PixelFormat, pipeline: PipelineHandle)? = none
     var atlas: GpuTexture? = none
 
     // What a quad that reads no image is drawn with.
     var blank: GpuTexture? = none
     var pictures: [Int: GpuTexture] = [:]
+
+    // The windows drawn, each by the number the encoder knows it by.
+    var windows: Window[] = []
+    var numbered: Int = 0
+
+    struct Window {
+        let number: Int
+        weak var picture: GpuPicture?
+    }
 
     // The layers' textures, kept from frame to frame.
     var layers: GpuTexture[] = []
@@ -157,41 +179,85 @@ public final class GpuBackEnd {
 
         shaders.append(try device.createShader(.Vertex, UiShaders.vertex(dialects), name: "ui vertex"))
         shaders.append(try device.createShader(.Fragment, UiShaders.fragment(dialects), name: "ui fragment"))
+        shaders.append(try device.createShader(.Vertex, UiShaders.turned(dialects), name: "ui turned vertex"))
         setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
             DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment),
             DescriptorBinding(binding: 1, kind: .SampledTexture, stages: .Fragment),
             DescriptorBinding(binding: 2, kind: .Sampler, stages: .Fragment),
         ], name: "ui images"))
-        layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "ui"))
+        secondLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerView, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "ui second image"))
+        layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout, secondLayout], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 16)], name: "ui"))
         sampler = try device.createSampler(.linearClamp)
         drawing = try pipeline(.Rgba8UNorm, .premultipliedAlpha)
+        turning = try pipeline(.Rgba8UNorm, .premultipliedAlpha, turned: true)
+        replacing = try pipeline(.Rgba8UNorm, .opaque)
         atlas = try GpuTexture(device, .R8UNorm, encoder.atlas.size, encoder.atlas.size, [.Sampled, .CopyDestination], name: "ui atlas")
-        var made = try GpuTexture(device, .Rgba8UNorm, 1, 1, [.Sampled, .CopyDestination], name: "ui blank")
-        try bind(&made)
-        blank = made
+        blank = try sampled(1, 1, [.Sampled, .CopyDestination], name: "ui blank", second: true)
     }
 
-    fn pipeline(_ format: PixelFormat, _ blend: BlendState) throws(GraphicsError) -> PipelineHandle {
+    fn pipeline(_ format: PixelFormat, _ blend: BlendState, turned: Bool = false) throws(GraphicsError) -> PipelineHandle {
         return try device.createGraphicsPipeline(GraphicsPipelineDescription(
-            vertex: shaders[0],
+            vertex: shaders[turned ? 2 : 0],
             fragment: shaders[1],
             layout: layout,
             colourTargets: [ColourTargetState(format: format, blend: blend)],
-            vertexBuffers: [GpuQuad.layout],
+            vertexBuffers: [GpuQuad.layout(turned: turned)],
             rasterizer: .twoSided,
             depthStencil: .disabled,
             name: "ui"
         ))
     }
 
-    // Gives a texture what it is sampled through, beside the atlas.
+    // Gives a texture what it is sampled through, beside the atlas; nothing,
+    // where the device refuses it.
     fn bind(_ texture: inout GpuTexture) throws(GraphicsError) {
-        texture.set = try device.createDescriptorSet(setLayout, name: "ui image")
-        try device.updateDescriptorSet(texture.set, [.texture(0, atlas!.view), .texture(1, texture.view), .samplerAt(2, sampler)])
+        let set = try device.createDescriptorSet(setLayout, name: "ui image")
+        do {
+            try device.updateDescriptorSet(set, [.texture(0, atlas!.view), .texture(1, texture.view), .samplerAt(2, sampler)])
+        } catch {
+            device.destroy(set)
+            throw error
+        }
+
+        texture.set = set
+    }
+
+    // Gives a texture what it is read through as a second image; nothing,
+    // where the device refuses it.
+    fn bindSecond(_ texture: inout GpuTexture) throws(GraphicsError) {
+        let set = try device.createDescriptorSet(secondLayout, name: "ui second image")
+        do {
+            try device.updateDescriptorSet(set, [.texture(0, texture.view)])
+        } catch {
+            device.destroy(set)
+            throw error
+        }
+
+        texture.second = set
+    }
+
+    // A texture the shader samples, with what it is sampled through, and
+    // where it may be a `second` image, as that; none of it is left where
+    // the device refuses a part.
+    fn sampled(_ width: Int, _ height: Int, _ usage: TextureUsage, name: String, second: Bool = false) throws(GraphicsError) -> GpuTexture {
+        var made = try GpuTexture(device, .Rgba8UNorm, width, height, usage, name: name)
+        do {
+            try bind(&made)
+            if second {
+                try bindSecond(&made)
+            }
+        } catch {
+            made.destroy(device)
+            throw error
+        }
+
+        return made
     }
 
     /// What the drawings' handles name: the faces, the one for handle 1
-    /// first, as `SoftwareBackEnd.fonts` is, and the images.
+    /// first, as `SoftwareBackEnd.fonts` is, and the images. What was kept by
+    /// the handles of another table of images is let go of; the same table,
+    /// an object, keeps it.
     public fn use(_ fonts: Font[], _ images: (any ImageResolver)?) {
         encoder.use(fonts, images)
         faces += 1
@@ -266,6 +332,7 @@ public final class GpuBackEnd {
             }
         }
 
+        encoder.pictures.window = number(of: target)
         var passes: GpuPass[] = []
         var kept = false
         if let encoded = encoder.encode(list, Int(size.x), Int(size.y), scale: scale, ground: ground, within: parts) {
@@ -279,7 +346,7 @@ public final class GpuBackEnd {
 
         quadsDrawn = 0
         for pass in passes {
-            quadsDrawn += pass.floats.count / GpuQuad.floats
+            quadsDrawn += pass.count
         }
 
         // Forgotten until it is drawn: a frame that throws leaves the
@@ -325,6 +392,37 @@ public final class GpuBackEnd {
         return true
     }
 
+    // The number a window's picture goes by, given to it as it is first
+    // drawn. The windows gone or disposed of since are forgotten, and what
+    // software drew for them with them.
+    fn number(of target: GpuPicture) -> Int {
+        var found: Int? = none
+        var open: Window[] = []
+        for window in windows {
+            if let picture = window.picture {
+                if picture.picture != none {
+                    open.append(window)
+                    if picture === target {
+                        found = window.number
+                    }
+
+                    continue
+                }
+            }
+
+            encoder.pictures.leave(window.number)
+        }
+
+        if found == none {
+            numbered += 1
+            found = numbered
+            open.append(Window(number: numbered, picture: target))
+        }
+
+        windows = open
+        return found!
+    }
+
     // Records a window's drawing, and where it has an image now, the
     // picture put on it; gives that image. A drawing `kept` draws over the
     // picture as it is, rather than over the ground.
@@ -355,9 +453,10 @@ public final class GpuBackEnd {
 
         let under = ground.rgba8.premultiplied()
         // The layer each pass draws in, -1 for the window's picture; and
-        // what a pass after it reads that through.
+        // what a pass after it reads that through, and as a second image.
         var drawn: Int[] = []
         var sets: DescriptorSetHandle[] = []
+        var seconds: DescriptorSetHandle[] = []
         for index in 0..<passes.count {
             let pass = passes[index]
             var clear: Vector4? = Vector4(repeating: 0)
@@ -373,13 +472,14 @@ public final class GpuBackEnd {
 
             drawn.append(into)
             sets.append(into < 0 ? picture.set : layers[into].set)
+            seconds.append(into < 0 ? .null : layers[into].second)
             if into < 0 {
                 picture.ready(.ColourTarget, on: commands)
-                run(pass, picture.view, clear, sets, show.firsts[index], slot, commands)
+                run(pass, picture.view, clear, sets, seconds, show.places[index], slot, commands)
                 picture.ready(.ShaderRead, on: commands)
             } else {
                 layers[into].ready(.ColourTarget, on: commands)
-                run(pass, layers[into].view, clear, sets, show.firsts[index], slot, commands)
+                run(pass, layers[into].view, clear, sets, seconds, show.places[index], slot, commands)
                 layers[into].ready(.ShaderRead, on: commands)
             }
         }
@@ -423,9 +523,7 @@ public final class GpuBackEnd {
                 // Its pixels are the texture's from now on.
                 let pixels = encoder.pictures.kept[id]!.pixels!
                 encoder.pictures.kept[id]!.pixels = none
-                var made = try GpuTexture(device, .Rgba8UNorm, pixels.width, pixels.height, [.Sampled, .CopyDestination], name: "ui image")
-                try bind(&made)
-                pictures[id] = made
+                pictures[id] = try sampled(pixels.width, pixels.height, [.Sampled, .CopyDestination], name: "ui image")
                 fresh.append((id: id, offset: texels.count))
                 GpuBackEnd.lay(pixels, &texels)
             }
@@ -474,15 +572,23 @@ public final class GpuBackEnd {
         }
     }
 
+    // Where in the frame's buffer a pass's level quads are, and its turned
+    // ones, in bytes.
+    struct Place {
+        var level: Int
+        var turned: Int
+    }
+
     // Writes every pass's quads, and the one that shows the picture; gives
     // where each begins.
     // Each pass's floats go to the buffer as they are, one copy.
-    fn quads(_ slot: Int, _ passes: GpuPass[], _ target: GpuPicture, sRGB: Bool) throws(GraphicsError) -> (firsts: Int[], window: Int) {
-        var firsts: Int[] = []
+    fn quads(_ slot: Int, _ passes: GpuPass[], _ target: GpuPicture, sRGB: Bool) throws(GraphicsError) -> (places: Place[], window: Int) {
+        var places: Place[] = []
         var window = 0
         for pass in passes {
-            firsts.append(window)
-            window += pass.floats.count / GpuQuad.floats
+            let turned = window + pass.floats.count * 4
+            places.append(Place(level: window, turned: turned))
+            window = turned + pass.turned.count * 4
         }
 
         let all = Vector4(0, 0, F32(target.size.x), F32(target.size.y))
@@ -490,15 +596,20 @@ public final class GpuBackEnd {
         show.first = sRGB ? 1 : 0
         var last: F32[] = []
         show.write(all, clip: all, round: .all, into: &last)
-        let stride = GpuQuad.floats * 4
-        try frames[slot].fitQuads((window + 1) * stride, device)
+        try frames[slot].fitQuads(window + last.count * 4, device)
         let buffer = frames[slot].quads
-        for index in 0..<passes.count where !passes[index].floats.isEmpty {
-            try device.write(buffer, offset: firsts[index] * stride, GpuQuad.bytes(passes[index].floats))
+        for index in 0..<passes.count {
+            if !passes[index].floats.isEmpty {
+                try device.write(buffer, offset: places[index].level, GpuQuad.bytes(passes[index].floats))
+            }
+
+            if !passes[index].turned.isEmpty {
+                try device.write(buffer, offset: places[index].turned, GpuQuad.bytes(passes[index].turned))
+            }
         }
 
-        try device.write(buffer, offset: window * stride, GpuQuad.bytes(last))
-        return (firsts: firsts, window: window)
+        try device.write(buffer, offset: window, GpuQuad.bytes(last))
+        return (places: places, window: window)
     }
 
     // ---- Drawing ---------------------------------------------------------------------
@@ -513,8 +624,7 @@ public final class GpuBackEnd {
             return index
         }
 
-        var made = try GpuTexture(device, .Rgba8UNorm, wide, tall, [.ColourTarget, .Sampled], name: "ui layer")
-        try bind(&made)
+        var made = try sampled(wide, tall, [.ColourTarget, .Sampled], name: "ui layer", second: true)
         made.used = frame
         layers.append(made)
         return layers.count - 1
@@ -522,38 +632,58 @@ public final class GpuBackEnd {
 
     // Draws a pass's quads in its image, cleared first unless there is no
     // colour to clear it to; `sets` are what each pass before it is read
-    // through.
-    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[], _ first: Int, _ slot: Int, _ commands: any CommandList) {
+    // through, and `seconds` what it is as a second image.
+    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[], _ seconds: DescriptorSetHandle[], _ place: Place, _ slot: Int, _ commands: any CommandList) {
         let attachment = ColourAttachment(view: view, load: clear == none ? .Load : .Clear, store: .Store, clearColour: clear ?? Vector4(repeating: 0))
         commands.beginRenderPass(RenderPassDescription(colourAttachments: [attachment], name: "ui"))
         if !pass.batches.isEmpty {
-            begin(drawing, pass.x, pass.y, pass.width, pass.height, slot, commands)
+            begin(drawing, pass.x, pass.y, pass.width, pass.height, commands)
+            var bound = drawing
+            // Whose quads the buffer is bound at: none yet.
+            var turned: Bool? = none
             for batch in pass.batches {
+                let wanted = batch.turned ? turning : (batch.source.isBlended ? replacing : drawing)
+                if wanted != bound {
+                    commands.bindPipeline(wanted)
+                    bound = wanted
+                }
+
+                if turned != batch.turned {
+                    commands.bindVertexBuffer(0, frames[slot].quads, offset: batch.turned ? place.turned : place.level)
+                    turned = batch.turned
+                }
+
                 var set = blank!.set
+                var second = blank!.second
                 match batch.source {
                     case .Nothing         => { }
                     case .Kept(let id)    => set = pictures[id]!.set
                     case .Layer(let from) => set = sets[from]
+                    case .Masked(let from, let other), .Blended(let from, let other) => {
+                        set = sets[from]
+                        second = seconds[other]
+                    }
                 }
 
                 commands.bindDescriptorSet(.PerFrame, set)
-                commands.draw(6, instanceCount: batch.count, firstVertex: 0, firstInstance: first + batch.first)
+                commands.bindDescriptorSet(.PerView, second)
+                commands.draw(6, instanceCount: batch.count, firstVertex: 0, firstInstance: batch.first)
             }
         }
 
         commands.endRenderPass()
     }
 
-    fn begin(_ pipeline: PipelineHandle, _ x: Int, _ y: Int, _ width: Int, _ height: Int, _ slot: Int, _ commands: any CommandList) {
+    fn begin(_ pipeline: PipelineHandle, _ x: Int, _ y: Int, _ width: Int, _ height: Int, _ commands: any CommandList) {
         commands.setViewport(Viewport(x: 0, y: 0, width: F32(width), height: F32(height)))
         commands.setScissor(ScissorRect(x: 0, y: 0, width: width, height: height))
         commands.bindPipeline(pipeline)
         let place = [F32(x), F32(y), F32(width), F32(height)]
         commands.pushConstants(.Vertex, offset: 0, GpuQuad.bytes(place))
-        commands.bindVertexBuffer(0, frames[slot].quads)
     }
 
-    // Puts the picture on the window's image.
+    // Puts the picture on the window's image, with the quad this far into
+    // the frame's buffer.
     fn present(_ picture: GpuTexture, _ chain: any SwapChain, _ view: TextureViewHandle, _ quad: Int, _ slot: Int, _ commands: any CommandList) throws(GraphicsError) {
         if showing?.format != chain.format {
             let made = try pipeline(chain.format, .opaque)
@@ -566,9 +696,11 @@ public final class GpuBackEnd {
 
         commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: chain.currentTexture, before: .Undefined, after: .ColourTarget)]))
         commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "ui window"))
-        begin(showing!.pipeline, 0, 0, Int(chain.size.x), Int(chain.size.y), slot, commands)
+        begin(showing!.pipeline, 0, 0, Int(chain.size.x), Int(chain.size.y), commands)
+        commands.bindVertexBuffer(0, frames[slot].quads, offset: quad)
         commands.bindDescriptorSet(.PerFrame, picture.set)
-        commands.draw(6, instanceCount: 1, firstVertex: 0, firstInstance: quad)
+        commands.bindDescriptorSet(.PerView, blank!.second)
+        commands.draw(6, instanceCount: 1, firstVertex: 0, firstInstance: 0)
         commands.endRenderPass()
         commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: chain.currentTexture, before: .ColourTarget, after: .Present)]))
     }
@@ -613,10 +745,14 @@ public final class GpuBackEnd {
             device.destroy(old.pipeline)
         }
 
-        if drawing.isValid { device.destroy(drawing) }
+        for pipeline in [drawing, turning, replacing] where pipeline.isValid {
+            device.destroy(pipeline)
+        }
+
         if sampler.isValid { device.destroy(sampler) }
         if layout.isValid { device.destroy(layout) }
         if setLayout.isValid { device.destroy(setLayout) }
+        if secondLayout.isValid { device.destroy(secondLayout) }
         for shader in shaders {
             device.destroy(shader)
         }

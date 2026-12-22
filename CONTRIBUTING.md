@@ -13,6 +13,7 @@
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/skips.sh` | fails a CI job on a test skipped for a reason it does not allow |
 | `tools/pins.sh` | fails if a git dependency is pinned to two commits across `packages/` and `examples/` |
+| `tools/swap.sh` | 16 GB more swap for a Linux runner of CI's: compiling platform-ui's tests takes about all its memory |
 | `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
 
 A module's directory is the part of its name after the package's root
@@ -48,7 +49,11 @@ since master can reach (`--list` says which and why); a pull request's CI
 runs the same, and master's CI runs every test.
 
 On macOS, graphics-vulkan's tests load Homebrew's validation layer only with
-`export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first.
+`export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` first. With Homebrew's
+layer 1.4.370 or later, also
+`export VK_LAYER_MESSAGE_ID_FILTER=WARNING-CreateDevice-extension-not-found`:
+it does not know `VK_KHR_portability_subset`, which MoltenVK requires, and the
+tests fail on any warning.
 
 ## Adding a backend
 

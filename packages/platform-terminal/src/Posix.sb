@@ -1,0 +1,268 @@
+module Platform.Terminal.System
+
+import Platform.Terminal
+import Sable.Core
+import Sable.IO
+import Sable.Interop
+
+#if !os(windows)
+// The C library's calls this package makes, as Sable has them: an
+// interrupted one made again, a failure thrown, and no pointer given out.
+// The declarations are MacOSBinding.sb's and LinuxBinding.sb's.
+struct Posix {
+    // Why the last call on this thread failed.
+    static var error: CInt {
+        get {
+            unsafe {
+                #if os(macos)
+                return __error().load()
+                #else
+                return __errno_location().load()
+                #endif
+            }
+        }
+    }
+
+    // The last failure, as what a caller is thrown.
+    static fn failure(_ path: String) -> IoError {
+        let code = Posix.error
+        if code == errorNotFound {
+            return .NotFound(path: path)
+        }
+
+        return code == errorPermission ? .PermissionDenied(path: path) : .Os(path: path, code: Int(code))
+    }
+
+    // The call's answer, made again for as long as a signal interrupts it.
+    static fn retrying(_ call: () -> Int) -> Int {
+        while true {
+            let answer = call()
+            if answer >= 0 || Posix.error != errorInterrupted {
+                return answer
+            }
+        }
+    }
+
+    // The device opened to read and write, with a file description of its
+    // own: that it does not block is this program's affair, not that of
+    // whoever else has the terminal, as it would be on a copy of standard
+    // input.
+    static fn openDevice(_ path: String) throws(IoError) -> CInt {
+        let opened = path.withCString { name in
+            Posix.retrying {
+                unsafe {
+                    return Int(open_(name.pointer, openReadWrite | openNoTerminal | openNonblocking | openCloseOnExec))
+                }
+            }
+        }
+
+        if opened < 0 {
+            throw Posix.failure(path)
+        }
+
+        return CInt(opened)
+    }
+
+    // By another name than the close() of what holds a descriptor.
+    static fn closeNow(_ descriptor: CInt) {
+        _ = close(descriptor)
+    }
+
+    // The name a call writes into the room it is given; none where it fails.
+    static fn name(_ fill: (RawPtr<CChar>, CSize) -> Bool) -> String? {
+        var room = CChar[](repeating: 0, count: 1024)
+        return room.withMutablePointer { at in
+            unsafe {
+                return fill(at, 1024) ? CStr.viewing(at).string : none
+            }
+        }
+    }
+
+    // The device a descriptor's terminal is; none where it is no terminal,
+    // or one with no name here (a container's, from outside).
+    static fn deviceName(of descriptor: CInt) -> String? {
+        return Posix.name { at, count in
+            unsafe {
+                return ttyname_r(descriptor, at, count) == 0
+            }
+        }
+    }
+
+    // The device of the program's controlling terminal. On Linux its other
+    // name will do; macOS has poll() refuse that (POLLNVAL), so there it is
+    // looked up by its number.
+    static fn controllingDevice() -> String? {
+        #if os(macos)
+        var info = U8[](repeating: 0, count: Int(processInfoSize))
+        let number = info.withMutablePointer { at -> CInt? in
+            unsafe {
+                if proc_pidinfo(getpid(), processInfoFlavor, 0, at.cast(to: Opaque.self), processInfoSize) != processInfoSize {
+                    return none
+                }
+
+                return RawPtr<CInt>(address: at.address + Int(processInfoTerminal)).load()
+            }
+        }
+
+        guard let device = number else {
+            return none
+        }
+
+        // NODEV, or the 0 of no terminal.
+        if device == -1 || device == 0 {
+            return none
+        }
+
+        return Posix.name { at, count in
+            unsafe {
+                return !devname_r(device, characterDevice, at, CInt(count)).isNull
+            }
+        }.map { "/dev/\($0)" }
+        #else
+        return "/dev/tty"
+        #endif
+    }
+
+    // Up to 64 KiB that are there now: none where there are none yet, and
+    // empty at the end. A terminal that is gone gives an error (EIO), which
+    // is its end.
+    static fn take(_ descriptor: CInt, _ path: String) throws(IoError) -> U8[]? {
+        var room = U8[](repeating: 0, count: 65536)
+        let got = room.withMutablePointer { at in
+            Posix.retrying {
+                unsafe {
+                    return Int(read(descriptor, at.cast(to: Opaque.self), 65536))
+                }
+            }
+        }
+
+        if got >= 0 {
+            return room[0..<got].toArray()
+        }
+
+        let code = Posix.error
+        if code == errorTryAgain {
+            return none
+        }
+
+        if code == errorInputOutput {
+            return []
+        }
+
+        throw Posix.failure(path)
+    }
+
+    // As many of the bytes as it takes now; none where it takes none.
+    static fn put(_ bytes: U8[:], _ descriptor: CInt, _ path: String) throws(IoError) -> Int {
+        let put = bytes.withPointer { at in
+            Posix.retrying {
+                unsafe {
+                    return Int(write(descriptor, at.cast(to: Opaque.self), CSize(bytes.count)))
+                }
+            }
+        }
+
+        if put < 0 {
+            if Posix.error == errorTryAgain {
+                return 0
+            }
+
+            throw Posix.failure(path)
+        }
+
+        return put
+    }
+
+    // Whether the descriptor can be read, or written, within so many
+    // milliseconds, holding the thread.
+    static fn isReady(_ descriptor: CInt, _ wanted: CShort, milliseconds: CInt) -> Bool {
+        var entry = PollEntry()
+        entry.descriptor = descriptor
+        entry.wanted = wanted
+        return Memory.withPointer(to: &entry) { at in
+            unsafe {
+                return poll(at.cast(to: pollfd.self), 1, milliseconds) > 0
+            }
+        }
+    }
+
+    static fn size(of descriptor: CInt) -> TerminalSize? {
+        var size = WindowSize()
+        let found = Memory.withPointer(to: &size) { at in
+            unsafe {
+                return ioctl(descriptor, getWindowSize, at) == 0
+            }
+        }
+
+        return found && size.columns > 0 && size.rows > 0 ? TerminalSize(columns: Int(size.columns), rows: Int(size.rows)) : none
+    }
+
+    static fn resize(_ descriptor: CInt, to wanted: TerminalSize, _ path: String) throws(IoError) {
+        let most = Int(CUnsignedShort.max)
+        if wanted.columns > most || wanted.rows > most {
+            throw .InvalidInput(path: path)
+        }
+
+        var size = WindowSize()
+        size.columns = CUnsignedShort(wanted.columns)
+        size.rows = CUnsignedShort(wanted.rows)
+        let done = Memory.withPointer(to: &size) { at in
+            unsafe {
+                return ioctl(descriptor, setWindowSize, at) == 0
+            }
+        }
+
+        if !done {
+            throw Posix.failure(path)
+        }
+    }
+
+    static fn mode(of descriptor: CInt, _ path: String) throws(IoError) -> TerminalMode {
+        var mode = TerminalMode()
+        let found = Memory.withPointer(to: &mode) { at in
+            unsafe {
+                return tcgetattr(descriptor, at.cast(to: termios.self)) == 0
+            }
+        }
+
+        if !found {
+            throw Posix.failure(path)
+        }
+
+        return mode
+    }
+
+    // Set at once, not once what was written has been read (TCSADRAIN),
+    // which waits for whoever reads it.
+    static fn setMode(of descriptor: CInt, _ wanted: TerminalMode, _ path: String) throws(IoError) {
+        var mode = wanted
+        let done = Memory.withPointer(to: &mode) { at in
+            Posix.retrying {
+                unsafe {
+                    return Int(tcsetattr(descriptor, setModeNow, at.cast(to: termios.self)))
+                }
+            }
+        }
+
+        if done < 0 {
+            throw Posix.failure(path)
+        }
+    }
+
+    // The mode made raw as Sable's Console makes standard input's: keys as
+    // they are typed and shown nowhere, output as it was, a line feed still
+    // starting the next line.
+    static fn raw(_ mode: TerminalMode, interruptsAsInput: Bool) -> TerminalMode {
+        var raw = mode
+        raw.input = raw.input & ~inputCooking
+        raw.local = raw.local & ~(localLines | localEcho | localExtended)
+        if interruptsAsInput {
+            raw.local = raw.local & ~localSignals
+        }
+
+        raw.controls[Int(controlLeast)] = 1
+        raw.controls[Int(controlTime)] = 0
+        return raw
+    }
+}
+#endif

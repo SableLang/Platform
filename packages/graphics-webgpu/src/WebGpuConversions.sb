@@ -115,12 +115,19 @@ public struct WebGpuConversions {
     }
 
     /// How a view of a texture is read, given how many layers it covers.
+    ///
+    /// A cube is whole faces, six to each: a view of any other number of a
+    /// cube's layers is a 2D one, or a 2D array, which is how one face is
+    /// drawn into.
     public static fn viewDimension(_ dimension: TextureDimension, arrayLayers: Int) -> WgpuTextureViewDimension {
+        if dimension == .TextureCube && arrayLayers >= 6 && arrayLayers % 6 == 0 {
+            return arrayLayers == 6 ? .Cube : .CubeArray
+        }
+
         return match dimension {
-            case .Texture1D   => .Dimension1D
-            case .Texture3D   => .Dimension3D
-            case .TextureCube => arrayLayers > 6 ? .CubeArray : .Cube
-            case .Texture2D   => arrayLayers > 1 ? .Dimension2DArray : .Dimension2D
+            case .Texture1D               => .Dimension1D
+            case .Texture3D               => .Dimension3D
+            case .Texture2D, .TextureCube => arrayLayers > 1 ? .Dimension2DArray : .Dimension2D
         }
     }
 
@@ -297,8 +304,9 @@ public struct WebGpuConversions {
     ///
     /// `Resolve` becomes `Discard`, which is not a mistake: the resolve is
     /// the attachment's resolve target, and the store operation then says
-    /// what becomes of the multisampled data, which nobody reads.
-    public static fn toWebGpu(_ store: StoreAction) -> WgpuStoreOp => store == .Store ? .Store : .Discard
+    /// what becomes of the multisampled data, which nobody reads. Where a
+    /// later pass does, it is `StoreAndResolve`, and stored.
+    public static fn toWebGpu(_ store: StoreAction) -> WgpuStoreOp => store == .Store || store == .StoreAndResolve ? .Store : .Discard
 
     /// The WebGPU present mode of one of the interface's.
     ///
@@ -378,15 +386,47 @@ public struct WebGpuConversions {
     public static fn toWebGpu(_ binding: DescriptorBinding) throws(GraphicsError) -> WgpuBindGroupLayoutEntry {
         let visibility = toWebGpu(binding.stages)
         return match binding.kind {
-            case .UniformBuffer         => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Uniform)
-            case .DynamicUniformBuffer  => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Uniform, hasDynamicOffset: true)
-            case .StorageBuffer         => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Storage)
-            case .DynamicStorageBuffer  => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Storage, hasDynamicOffset: true)
-            case .SampledTexture        => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, textureSampleType: toWebGpu(binding.sampleType), textureViewDimension: .Dimension2D)
-            case .StorageTexture        => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, textureViewDimension: .Dimension2D, storageAccess: .WriteOnly, storageFormat: .Rgba8Unorm)
+            case .UniformBuffer        => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Uniform)
+            case .DynamicUniformBuffer => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Uniform, hasDynamicOffset: true)
+            case .StorageBuffer        => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Storage)
+            case .DynamicStorageBuffer => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, bufferType: .Storage, hasDynamicOffset: true)
+            case .SampledTexture       => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, textureSampleType: toWebGpu(binding.sampleType), textureViewDimension: toWebGpu(binding.viewDimension))
+            case .StorageTexture => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, textureViewDimension: try storageDimension(binding), storageAccess: toWebGpu(binding.storageAccess),
+                storageFormat: try WebGpuFormats.require(binding.storageFormat, for: "storage texture at binding \(binding.binding)"))
             case .Sampler               => WgpuBindGroupLayoutEntry(binding: binding.binding, visibility: visibility, samplerType: samplerBinding(binding.sampleType))
             case .AccelerationStructure => throw .Unsupported("Binding \(binding.binding) declares an acceleration structure, and ray tracing is not in WebGPU. Ask GraphicsDeviceFeatures.hasRayTracing and take the path without it.")
         }
+    }
+
+    /// The WebGPU view dimension of the interface's.
+    public static fn toWebGpu(_ dimension: TextureViewDimension) -> WgpuTextureViewDimension {
+        return match dimension {
+            case .Texture1D        => .Dimension1D
+            case .Texture2D        => .Dimension2D
+            case .Texture2DArray   => .Dimension2DArray
+            case .TextureCube      => .Cube
+            case .TextureCubeArray => .CubeArray
+            case .Texture3D        => .Dimension3D
+        }
+    }
+
+    /// The WebGPU storage access of the interface's.
+    public static fn toWebGpu(_ access: StorageTextureAccess) -> WgpuStorageTextureAccess {
+        return match access {
+            case .WriteOnly => .WriteOnly
+            case .ReadOnly  => .ReadOnly
+            case .ReadWrite => .ReadWrite
+        }
+    }
+
+    // How a storage texture is read: as anything but a cube, whose faces are
+    // stored to as the layers of an array.
+    static fn storageDimension(_ binding: DescriptorBinding) throws(GraphicsError) -> WgpuTextureViewDimension {
+        if binding.viewDimension == .TextureCube || binding.viewDimension == .TextureCubeArray {
+            throw .Unsupported("Binding \(binding.binding) declares a storage texture read as a \(binding.viewDimension), which WebGPU does not have. Bind the faces as a Texture2DArray.")
+        }
+
+        return toWebGpu(binding.viewDimension)
     }
 
     /// What to make a WebGPU buffer as.
@@ -403,11 +443,13 @@ public struct WebGpuConversions {
     ///
     /// One field holds two ideas, which is WebGPU's shape: a 3D texture's
     /// depth and a 2D array's layer count share a slot, and no texture has
-    /// both.
+    /// both. A format with an sRGB or linear twin may be viewed as that.
     public static fn toWebGpu(_ description: TextureDescription) throws(GraphicsError) -> WgpuTextureDescriptor {
+        let twin = description.format.isSrgb ? description.format.toLinear : description.format.toSrgb
         return WgpuTextureDescriptor(format: try WebGpuFormats.require(description.format, for: description.name), width: description.width, height: description.height,
             depthOrArrayLayers: description.dimension == .Texture3D ? description.depth : description.arrayLayers, mipLevelCount: description.effectiveMipLevels, sampleCount: description.sampleCount,
-            dimension: toWebGpu(description.dimension), usage: toWebGpu(description.usage), label: description.name)
+            dimension: toWebGpu(description.dimension), usage: toWebGpu(description.usage),
+            viewFormats: twin == description.format ? [] : [try WebGpuFormats.require(twin, for: description.name)], label: description.name)
     }
 
     /// What to make a WebGPU sampler as, on a device that does or does not
@@ -420,7 +462,8 @@ public struct WebGpuConversions {
     public static fn toWebGpu(_ description: SamplerDescription, anisotropySupported: Bool) -> WgpuSamplerDescriptor {
         var anisotropy: U16 = 1
         if anisotropySupported && description.minFilter == .Linear && description.magFilter == .Linear && description.mipFilter == .Linear {
-            anisotropy = U16(Int(description.anisotropy).max(other: 1).min(other: 16))
+            // Cut to the range before it is converted: any F32 fits then.
+            anisotropy = U16(description.anisotropy.max(other: 1).min(other: 16))
         }
 
         var compare = WgpuCompareFunction.Undefined
@@ -438,8 +481,19 @@ public struct WebGpuConversions {
     public static fn toWebGpu(_ target: ColourTargetState) throws(GraphicsError) -> WgpuColourTargetState {
         let blend = target.blend
         return WgpuColourTargetState(format: try WebGpuFormats.require(target.format, for: "colour target"), blendEnabled: blend.enabled,
-            colour: WgpuBlendComponent(operation: toWebGpu(blend.colourOperation), sourceFactor: toWebGpu(blend.sourceColour), destinationFactor: toWebGpu(blend.destinationColour)),
-            alpha: WgpuBlendComponent(operation: toWebGpu(blend.alphaOperation), sourceFactor: toWebGpu(blend.sourceAlpha), destinationFactor: toWebGpu(blend.destinationAlpha)), writeMask: toWebGpu(blend.writeMask))
+            colour: blendComponent(blend.colourOperation, blend.sourceColour, blend.destinationColour), alpha: blendComponent(blend.alphaOperation, blend.sourceAlpha, blend.destinationAlpha),
+            writeMask: toWebGpu(blend.writeMask))
+    }
+
+    // One blend equation. `Min` and `Max` use no factors, on any API, and
+    // WebGPU refuses either with a factor that is not `One`, so that is what
+    // they are given, whatever the state says.
+    static fn blendComponent(_ operation: BlendOperation, _ source: BlendFactor, _ destination: BlendFactor) -> WgpuBlendComponent {
+        if operation == .Min || operation == .Max {
+            return WgpuBlendComponent(operation: toWebGpu(operation), sourceFactor: .One, destinationFactor: .One)
+        }
+
+        return WgpuBlendComponent(operation: toWebGpu(operation), sourceFactor: toWebGpu(source), destinationFactor: toWebGpu(destination))
     }
 
     /// The depth-stencil state of a pipeline; or `GraphicsError.Unsupported`
@@ -451,7 +505,13 @@ public struct WebGpuConversions {
     /// a field that quietly never arrives. A pipeline that does not test
     /// depth still has to name a comparison, and WebGPU's "no test" is
     /// `Always`.
+    /// The bias is a whole number of the smallest steps here, and one that is
+    /// not finite or not an `I32` is refused.
     public static fn toWebGpu(_ state: DepthStencilState, format: PixelFormat, rasterizer: RasterizerState) throws(GraphicsError) -> WgpuDepthStencilState {
+        if !rasterizer.depthBias.isFinite || !rasterizer.depthBiasSlope.isFinite || rasterizer.depthBias.abs() >= 2147483648 {
+            throw .Invalid("A depth bias of \(rasterizer.depthBias) with a slope of \(rasterizer.depthBiasSlope) is out of range: WebGPU's bias is a 32-bit integer, and its slope a finite number.")
+        }
+
         return WgpuDepthStencilState(format: try WebGpuFormats.require(format, for: "depth attachment"), depthWriteEnabled: state.depthWrite, depthCompare: state.depthTest ? toWebGpu(state.depthCompare) : .Always,
             front: state.stencilTest ? toWebGpu(state.front) : passThroughStencil, back: state.stencilTest ? toWebGpu(state.back) : passThroughStencil, stencilReadMask: U32(state.stencilReadMask),
             stencilWriteMask: U32(state.stencilWriteMask), depthBias: I32(rasterizer.depthBias), depthBiasSlopeScale: rasterizer.depthBiasSlope, depthBiasClamp: 0)

@@ -1,5 +1,6 @@
 module Platform.Web.Testing
 
+import Sable.Concurrency
 import Sable.Drawing
 import Sable.Math.Geometry
 import Sable.Time
@@ -33,6 +34,8 @@ public final class FakeWebHost: WebHost {
     var pads: F64[]?[] = F64[]?[](repeating: none, count: 4)
     var padNames: [Int: String] = [:]
     var frameCallback: ((F64) -> Void)? = none
+    let rings: Atomic<Int> = Atomic(0)
+    var wokenCallback: (() -> Void)? = none
     var held: String[] = []
 
     /// A page with nothing in it yet.
@@ -92,6 +95,13 @@ public final class FakeWebHost: WebHost {
     /// Whether the browser can write the clipboard.
     public var writesClipboard: Bool = true
 
+    /// What the page may do with notifications, as the browser has it: 1
+    /// post, 0 ask, -1 neither, -2 where it has none.
+    public var notificationPermission: Int = -2
+
+    /// Whether a notification can be shown from the page.
+    public var showsNotifications: Bool = true
+
     /// The events refused for a full ring.
     public var droppedEvents: Int = 0
 
@@ -102,6 +112,12 @@ public final class FakeWebHost: WebHost {
 
     /// The document's title.
     public private(set) var title: String = ""
+
+    /// How many times the user was asked to allow notifications.
+    public private(set) var notificationQuestions: Int = 0
+
+    /// The notifications shown and not pressed, by tag.
+    public private(set) var notifications: [String: (title: String, body: String)] = [:]
 
     /// The URLs asked to open.
     public private(set) var opened: String[] = []
@@ -376,10 +392,24 @@ public final class FakeWebHost: WebHost {
     /// Whether a frame is kept.
     public var isFrameLoopRunning: Bool => frameCallback != none
 
+    /// Counts the rings, from any thread: `wake()` is the page's answer.
+    public var waker: PlatformWaker {
+        get {
+            let rings = self.rings
+            return PlatformWaker { () in rings.add(1) }
+        }
+    }
+
+    /// Keeps it for `wake()`.
+    public fn whenWoken(_ woken: @escaping () -> Void) {
+        wokenCallback = woken
+    }
+
     /// `measuredRate` while a loop runs, else 0.
     public var refreshRate: F64 => frameCallback != none ? measuredRate : 0
 
-    /// Keeps the text as though written, where `writesClipboard`.
+    /// Keeps the text as though written, where `writesClipboard`, and
+    /// forgets the paste before it.
     @discardable
     public fn setClipboardText(_ text: String) -> Bool {
         if !writesClipboard {
@@ -387,6 +417,9 @@ public final class FakeWebHost: WebHost {
         }
 
         clipboardText = text
+        clipboardImageSize = .zero
+        clipboardPixels = []
+        clipboardFormats = ["text/plain": text]
         return true
     }
 
@@ -513,6 +546,39 @@ public final class FakeWebHost: WebHost {
         return opensUrls
     }
 
+    /// Counts it: `answerNotifications` is the user's answer.
+    public fn requestNotificationPermission() {
+        notificationQuestions += 1
+    }
+
+    /// Keeps it under its tag, and says `showsNotifications`.
+    public fn showNotification(_ tag: String, title: String, body: String) -> Bool {
+        if showsNotifications {
+            notifications[tag] = (title: title, body: body)
+        }
+
+        return showsNotifications
+    }
+
+    /// The user answers the browser's question: 1 allows, -1 blocks, 0 closes
+    /// it with no answer.
+    ///
+    /// ```sable
+    /// let host = FakeWebHost()
+    /// host.answerNotifications(1)
+    /// assert(host.notificationPermission == 1)
+    /// ```
+    public fn answerNotifications(_ permission: Int) {
+        notificationPermission = permission
+        queue(WebEventKind.NotificationsAnswered as U8 as Int, canvas: 0)
+    }
+
+    /// The user presses the notification of a tag.
+    public fn pressNotification(_ tag: String) {
+        notifications.remove(tag)
+        queue(PlatformEventKind.NotificationPressed as U8 as Int, canvas: 0, value: F64(hold(tag)))
+    }
+
     /// A held file's name.
     public fn droppedFileName(_ index: Int) -> String {
         return index >= 0 && index < held.count ? held[index] : ""
@@ -563,9 +629,9 @@ public final class FakeWebHost: WebHost {
         return handle
     }
 
-    /// A key going down or up, by its HID usage.
-    public fn key(_ kind: PlatformEventKind, canvas: Int, key: Key, modifiers: KeyModifiers = .None, isRepeat: Bool = false, at time: F64? = none) {
-        queue(Int(kind as U8), canvas: canvas, at: time, modifiers: modifiers, code: Int(key as U16), device: isRepeat ? 1 : 0)
+    /// A key going down or up, by its HID usage, and the character it types.
+    public fn key(_ kind: PlatformEventKind, canvas: Int, key: Key, modifiers: KeyModifiers = .None, isRepeat: Bool = false, types character: Char? = none, at time: F64? = none) {
+        queue(Int(kind as U8), canvas: canvas, at: time, modifiers: modifiers, value: F64(character.map { $0.codePoint } ?? 0), code: Int(key as U16), device: isRepeat ? 1 : 0)
     }
 
     /// A mouse button going down or up.
@@ -652,6 +718,19 @@ public final class FakeWebHost: WebHost {
     public fn unplug(port: Int) {
         pads[port] = none
         padNames[port] = none
+    }
+
+    /// The page's answer to the waker, with no frame, as in a hidden tab: it
+    /// calls the program if the waker was rung since the last time, and says
+    /// whether it was.
+    @discardable
+    public fn wake() -> Bool {
+        if rings.exchange(0) == 0 {
+            return false
+        }
+
+        wokenCallback?()
+        return true
     }
 
     /// A frame, at a time: moves the clock there and calls the frame kept.

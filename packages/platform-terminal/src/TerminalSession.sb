@@ -1,0 +1,422 @@
+module Platform.Terminal.System
+
+import Platform.Terminal
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Time
+
+// Whose the terminal is, and what changes that: SystemTerminal's, but for its
+// going away.
+//
+// While it is the program's, a task of the session's own holds Console's raw
+// mode, which wraps a body, for as long as that body waits; the body listens
+// for the signals meanwhile, and ends when one takes the terminal away or
+// the task is cancelled. Waiting for a signal keeps no program going, so one
+// that forgets to stop its terminal ends all the same.
+@immutable
+package final class TerminalSession: Sendable {
+    let device: any TerminalDevice
+    let options: SystemTerminalOptions
+    let inbox: TerminalInbox
+    let state: Mutex<TerminalSessionState>
+
+    // Held by whoever changes whose the terminal is.
+    let changing: AsyncMutex
+
+    package init(_ device: any TerminalDevice, _ options: SystemTerminalOptions) {
+        self.device = device
+        self.options = options
+        inbox = TerminalInbox()
+        state = Mutex(TerminalSessionState())
+        changing = AsyncMutex()
+    }
+
+    var isStarted: Bool => state.withLock { (state: inout TerminalSessionState) in state.phase != .Stopped }
+
+    var isHeld: Bool => state.withLock { (state: inout TerminalSessionState) in state.phase == .Held }
+
+    var farewell: U8[] {
+        get {
+            return state.withLock { (state: inout TerminalSessionState) in state.farewell }
+        }
+        set {
+            state.withLock { (state: inout TerminalSessionState) in state.farewell = newValue }
+        }
+    }
+
+    // ---- Whose it is ---------------------------------------------------------
+
+    package fn start() async throws(IoError) {
+        try await changing.withLock { () async throws(IoError) in
+            if !isStarted {
+                inbox.reopen()
+                try await hold()
+            }
+        }
+    }
+
+    package fn stop() async {
+        await changing.withLock { () async in
+            leave(for: .Stopped)
+            await letGo()
+            inbox.end()
+            device.wake()
+        }
+    }
+
+    // As stop(), for one no one holds any more: it cannot wait.
+    fn abandon() {
+        leave(for: .Stopped)
+        state.withLock { (state: inout TerminalSessionState) in _ = state.holding?.cancel() }
+    }
+
+    package fn lend() async throws(IoError) {
+        try await changing.withLock { () async throws(IoError) in
+            if !isStarted {
+                throw .Unsupported(what: "lending a terminal that is not started")
+            }
+
+            leave(for: .Away)
+            await letGo()
+            // Typed at whom it is lent to, they come to this program as well.
+            let ignored = try? Signals.on([.Interrupt, .Quit])
+            state.withLock { (state: inout TerminalSessionState) in
+                state.isLent = true
+                state.ignored = ignored
+            }
+        }
+    }
+
+    package fn takeBack() async throws(IoError) {
+        try await changing.withLock { () async throws(IoError) in
+            let wasLent = state.withLock { (state: inout TerminalSessionState) in
+                state.isLent && state.phase == .Away
+            }
+
+            // Lent still where this fails, so that it can be tried again:
+            // `arrive` ends the loan.
+            if wasLent {
+                try await hold()
+            }
+        }
+    }
+
+    fn suspend() throws(IoError) {
+        #if os(windows)
+        throw .Unsupported(what: "suspending a program on Windows")
+        #else
+        // To its whole group, this program with it, which hears it as it
+        // does Ctrl+Z (listen).
+        if isStarted && kill(0, signalTerminalStop) != 0 {
+            throw Posix.failure("the program's group")
+        }
+        #endif
+    }
+
+    // It stops being the program's, its farewell written if it was until now.
+    // Under the lock, so that nothing is read of it from here on, and so that
+    // it is written once, whoever comes first.
+    @discardable
+    fn leave(for phase: TerminalPhase) -> Bool {
+        return state.withLock { (state: inout TerminalSessionState) in
+            let held = state.phase == .Held
+            if held {
+                device.writeNow(state.farewell)
+            }
+
+            if held && phase == .Away {
+                state.back = Channel()
+            }
+
+            if phase == .Stopped {
+                state.openBack()
+                state.isLent = false
+                state.ignored = none
+            }
+
+            if held || phase == .Stopped {
+                state.phase = phase
+            }
+
+            return held
+        }
+    }
+
+    // It is the program's again, or for the first time: whether it still may
+    // be, not having been stopped meanwhile.
+    fn arrive(again: Bool) -> Bool {
+        let size = device.size
+        let (isStill, resized) = state.withLock { (state: inout TerminalSessionState) in
+            if again && state.phase == .Stopped {
+                return (false, false)
+            }
+
+            let resized = size != state.size
+            state.size = size
+            state.phase = .Held
+            state.isLent = false
+            state.ignored = none
+            state.openBack()
+            return (true, resized)
+        }
+
+        if isStill && again {
+            inbox.resume()
+            if let size = size {
+                if resized {
+                    inbox.resize(to: size)
+                }
+            }
+        }
+
+        return isStill
+    }
+
+    // The task begun that holds the terminal, and waited for until it does.
+    fn hold() async throws(IoError) {
+        let again = isStarted
+        let begun = Promise<Bool, IoError>()
+        let task = Task.detached { await self.run(begun, again: again) }
+        state.withLock { (state: inout TerminalSessionState) in state.holding = task }
+        _ = try await begun.value()
+    }
+
+    // The task ended, and the terminal's mode as it was.
+    fn letGo() async {
+        let task = state.withLock { (state: inout TerminalSessionState) in
+            let task = state.holding
+            state.holding = none
+            return task
+        }
+
+        if let task = task {
+            task.cancel()
+            await task.value
+        }
+    }
+
+    // ---- The task that holds it ------------------------------------------------
+
+    fn run(_ begun: Promise<Bool, IoError>, again: Bool) async {
+        var returns = again
+        while true {
+            match await turn(begun, again: returns) {
+                case .LetGo => {
+                    return
+                }
+                case .Ended(let signal) => {
+                    // No one of this session's listens any more, so it does
+                    // what it does to a program that never did.
+                    Signals.raise(signal)
+                    return
+                }
+                case .Suspended => {
+                    await sleepUntilContinued()
+                    if Task.isCancelled {
+                        return
+                    }
+
+                    returns = true
+                }
+            }
+        }
+    }
+
+    // The terminal held until it is let go, or a signal takes it away.
+    fn turn(_ begun: Promise<Bool, IoError>, again: Bool) async -> TerminalTurn {
+        guard let signals = try? Signals.on(listened()) else {
+            begun.fail(.Unsupported(what: "ending on a signal that cannot be caught"))
+            return .LetGo
+        }
+
+        if !device.isStandardInput {
+            return await held(begun, signals, again: again)
+        }
+
+        return await Console.withRawMode(interruptsAsKeys: options.interruptsAsInput) {
+            await self.held(begun, signals, again: again)
+        }
+    }
+
+    fn held(_ begun: Promise<Bool, IoError>, _ signals: SignalSequence, again: Bool) async -> TerminalTurn {
+        if device.isStandardInput && !Console.isRawMode {
+            begun.fail(.Unsupported(what: "raw mode, by this terminal"))
+            return .LetGo
+        }
+
+        do {
+            try device.begin(interruptsAsInput: options.interruptsAsInput, mouse: options.mouse, inbox)
+        } catch {
+            begun.fail(error)
+            return .LetGo
+        }
+
+        if !arrive(again: again) {
+            device.end()
+            return .LetGo
+        }
+
+        begun.succeed(true)
+        let turn = await listen(signals)
+        device.end()
+        return turn
+    }
+
+    // The signals heard until one takes the terminal away, its farewell then
+    // written, or the task is cancelled.
+    fn listen(_ signals: SignalSequence) async -> TerminalTurn {
+        for await signal in signals {
+            if signal == .WindowChange {
+                if let size = device.size {
+                    state.withLock { (state: inout TerminalSessionState) in state.size = size }
+                    inbox.resize(to: size)
+                }
+            } else if signal == .Continue {
+                // Stopped by one no program hears (SIGSTOP), and going on.
+                inbox.resume()
+            } else if options.endsOn.contains(signal) {
+                leave(for: .Stopped)
+                inbox.end()
+                device.wake()
+                return .Ended(signal)
+            } else if signal == TerminalSession.stopSignal {
+                leave(for: .Away)
+                return .Suspended
+            }
+        }
+
+        return .LetGo
+    }
+
+    #if os(windows)
+    static let stopSignal: Signal? = none
+    #else
+    static let stopSignal: Signal? = .of(number: Int(signalTerminalStop))
+    #endif
+
+    fn listened() -> Signal[] {
+        #if os(windows)
+        // One at least, to wait for: the console's window closed ends the
+        // program whether it is listened for or not.
+        var signals = options.endsOn
+        if !signals.contains(.Hangup) {
+            signals.append(.Hangup)
+        }
+
+        return signals
+        #else
+        var signals = options.endsOn
+        signals.append(contentsOf: [.WindowChange, .Continue, TerminalSession.stopSignal!])
+        return signals
+        #endif
+    }
+
+    // The program stopped, as Ctrl+Z stops one that does not listen for it,
+    // and waited for until it goes on. The system may not stop it: one in a
+    // group no shell of its session is over would never be continued. So it
+    // waits a tenth of a second to have been, which passes while it is
+    // stopped too.
+    fn sleepUntilContinued() async {
+        let continued = try? Signals.on(.Continue)
+        if let signal = TerminalSession.stopSignal {
+            Signals.raise(signal)
+        }
+
+        if let continued = continued {
+            _ = try? await withTimeout(.milliseconds(100)) { () async in
+                var signals = continued.makeAsyncIterator()
+                return await signals.next()
+            }
+        }
+    }
+
+    // ---- What it sends -----------------------------------------------------------
+
+    package fn read() async throws(IoError) -> U8[] {
+        while true {
+            // Looked at and taken under one lock, so that a byte is taken
+            // only while the terminal is the program's.
+            let step = try state.withLock { (state: inout TerminalSessionState) throws(IoError) in
+                if state.phase == .Stopped {
+                    return TerminalStep.Take([])
+                }
+
+                if state.phase == .Away {
+                    return .WaitForIt(state.back)
+                }
+
+                if let bytes = try device.take() {
+                    return .Take(bytes)
+                }
+
+                return .WaitForMore
+            }
+
+            match step {
+                case .Take(let bytes) => {
+                    if bytes.isEmpty {
+                        inbox.end()
+                    }
+
+                    return bytes
+                }
+                case .WaitForMore => try await device.waitForInput(unless: { !self.isHeld })
+                case .WaitForIt(let back) => {
+                    // None as it is closed, once the terminal is back.
+                    _ = await back.receive()
+                    if Task.isCancelled {
+                        throw .Cancelled
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whose the terminal is: no one's of this program, the program's, or lent or
+// left to the shell for now.
+enum TerminalPhase {
+    Stopped
+    Held
+    Away
+}
+
+// Why the task no longer holds it.
+union TerminalTurn: Sendable {
+    LetGo
+    Ended(Signal)
+    Suspended
+}
+
+// What a read does next.
+union TerminalStep {
+    Take(U8[])
+    WaitForMore
+    WaitForIt(Channel<Bool>)
+}
+
+// What the lock guards.
+struct TerminalSessionState {
+    var phase: TerminalPhase = .Stopped
+    var farewell: U8[] = []
+    var size: TerminalSize? = none
+    var isLent: Bool = false
+
+    // Read by nothing: held while the terminal is lent, so that the two are
+    // heard, and do nothing.
+    // sable:allow unused_internal
+    var ignored: SignalSequence? = none
+    var holding: Task<Void>? = none
+
+    // Closed while the terminal is not away: what a read waits for.
+    var back: Channel<Bool> = Channel()
+
+    init() {
+        back.close()
+    }
+
+    fn openBack() {
+        back.close()
+    }
+}

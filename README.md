@@ -23,7 +23,8 @@ through Silk.NET. Tracked upstream as Sable
 
 The `Platform` module and the headless backend, the graphics interface
 (`Platform.Graphics`), its render graph, its Null backend, its Vulkan,
-OpenGL and WebGPU backends, the desktop backend (on SDL 3), the browser backend above its seam to JavaScript, and the XR seam
+OpenGL and WebGPU backends, the desktop backend (on SDL 3), the browser backend above its seam to JavaScript, the Android and iOS
+backends, and the XR seam
 (`Platform.Xr`) with its Null and OpenXR backends are ported, with their
 tests. The
 rest of the interface package is seeded, and the other backends are empty
@@ -42,11 +43,15 @@ what is waiting on Sable.
 | | `Platform.Audio` | an audio backend, its outputs and microphones, their formats and which channel is which speaker, and the source an output pulls from | the seam under `Vixen.Audio` (its `Devices/`, `AudioFormat`, `AudioRingBuffer`, `SpeakerLayout`) | ported |
 | | `Platform.Xr` | an XR system and session, its state, views, poses and swapchains, and tracked-controller actions | the engine-free part of `Vixen.Xr` (1.2k) | ported |
 | | `Platform.Native` | finding and opening the system libraries the backends call, or saying what to install | `Vixen.Platform.Native` (0.4k) | ported |
+| | `Platform.Terminal`, `.Testing` | a terminal a program takes over and gives back: its bytes, its size, being resized, suspended and lent; and a fake one for tests | none: Vixen has no terminal | new |
 | `platform-headless` | `Platform.Headless` | no operating system: what tests run on | `Vixen.Platform.Headless` (1.1k) | ported |
 | `graphics-null` | `Platform.Graphics.Null`, `.Testing` | no GPU: every command recorded, and assertions over the record | `Vixen.Graphics.Null` (2.1k), `Vixen.Testing`'s `RecordingBackend` | ported |
-| `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows through SDL 3, each system's accent, palette, accessibility settings and power, and its trash, file manager and recent items | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | ported (its live windows required in CI on Linux under Xvfb and weston, on macOS and on Windows) |
-| `platform-web` | `Platform.Web`, `.Testing` | the browser: a canvas as the window, the DOM's keyboard, mouse, touch and gamepads as the platform's events, the page's visibility as the lifecycle, and `requestAnimationFrame` as the frame loop; everything above its seam to JavaScript (`WebHost`) tested on a fake, the JavaScript (`www/platform-web.js`) under Node, and `BrowserWebHost`, the seam over it in a `wasm32-browser` build, in headless Chromium | `Vixen.Platform.Web` (4.8k) | ported (`examples/web-canvas` run in headless Chromium in CI; `BrowserWebHost`'s tests run from JavaScript, since Sable's runner builds no package for the browser yet, [#44](https://github.com/SableLang/Platform/issues/44)) |
-| `platform-android`, `platform-ios` | `Platform.Android`, `Platform.iOS` | phones | `Vixen.Platform.Android`, `.iOS` (3.1k) | planned |
+| `platform-desktop` | `Platform.Desktop` | windows and input on macOS, Linux and Windows through SDL 3, each system's accent, palette, accessibility settings and power, and its trash, file manager, recent items and notifications | `Vixen.Platform.Desktop`, `.Windows`, `.Linux`, `.MacOS` (8.4k) | ported (its live windows required in CI on Linux under Xvfb and weston, on macOS and on Windows) |
+| `platform-terminal` | `Platform.Terminal.System` | the terminal a program runs in, on termios and signals (macOS, Linux) and the console's API (Windows), and pseudoterminals | none | new (macOS run, and Linux in CI; undoing what was written after a crash waits on [Rikarin/Sable#958](https://github.com/Rikarin/Sable/issues/958), and running a program with a pseudoterminal as its controlling terminal, or in one on Windows at all, on [Rikarin/Sable#959](https://github.com/Rikarin/Sable/issues/959)) |
+| `platform-clipboard` | `Platform.SystemClipboard` | the system's clipboard, text alone, for a program with no window and without SDL: called directly on macOS and Windows, and through `wl-clipboard`, `xclip` or `xsel` on Linux and PowerShell on WSL | none: Vixen's is SDL's | new (macOS run; Windows and X11 in CI; Wayland and WSL not run) |
+| `platform-web` | `Platform.Web`, `.Testing` | the browser: a canvas as the window, the DOM's keyboard, mouse, touch and gamepads as the platform's events, the page's visibility as the lifecycle, `requestAnimationFrame` as the frame loop, and its notifications; everything above its seam to JavaScript (`WebHost`) tested on a fake, the JavaScript (`www/platform-web.js`) under Node, and `BrowserWebHost`, the seam over it in a `wasm32-browser` build, in headless Chromium | `Vixen.Platform.Web` (4.8k) | ported (`examples/web-canvas` run in headless Chromium in CI; `BrowserWebHost`'s tests run from JavaScript, since Sable's runner builds no package for the browser yet, [#44](https://github.com/SableLang/Platform/issues/44)) |
+| `platform-android` | `Platform.Android`, `.Testing` | an Android phone: a `NativeActivity`'s window as the surface, its touches, keys and on-screen keyboard as the platform's events, and the activity's lifecycle, through the NDK and JNI; everything above its seam to the system (`AndroidHost`) tested on a fake | `Vixen.Platform.Android` (1.5k) | ported (`examples/mobile-window` run on an arm64 emulator of Android 16; no phone run; no composed text, pickers or message boxes, each of which needs a Java class, and no notifications) |
+| `platform-ios` | `Platform.iOS`, `.Testing` | an iPhone or iPad: a UIKit window with a Metal layer as the surface, its touches, keys and typed text as the platform's events, the scene's lifecycle, and message boxes; everything above its seam to the system (`IosHost`) tested on a fake | `Vixen.Platform.iOS` (1.5k) | ported (`examples/mobile-window` run on a simulator of iOS 26; no phone run; no file pickers or notifications) |
 | `graphics-vulkan` | `Platform.Graphics.Vulkan`, `.Testing` | Vulkan, and MoltenVK on Apple; its tests required on lavapipe in CI, on Linux and Windows | `Vixen.Graphics.Vulkan` (10.3k) | ported (Linux and Windows on lavapipe and macOS on MoltenVK run) |
 | `vulkan` | `Vulkan` | Vulkan's C API, generated by `sable bindgen` from Vulkan-Headers v1.4.363 | Rikarin/Sable's `examples/vulkan` | generated |
 | `graphics-opengl` | `Platform.Graphics.OpenGL`, `.Testing` | OpenGL 4.5 core and OpenGL ES 3.0 and 3.2, on a window's context or one EGL makes offscreen; its tests required on llvmpipe in CI | `Vixen.Graphics.OpenGL` (9.4k) | ported (Linux on llvmpipe run; on macOS, whose OpenGL stops at 4.1 and which has no EGL, only the tests against a recorder; Windows, Android and WebGL2 not run) |
@@ -72,7 +77,8 @@ spatial audio and ECS systems of `Vixen.Audio`, and the components of
 signal processing (`Dsp/`) and decoders and streaming (`Streaming/`, but for
 its ring buffer), which go with the mixer that uses them; and `Vixen.Input`,
 the engine's input management (action maps, bindings, rebinding), which is
-the engine's own.
+the engine's own. Of `Core/Vixen.App.Hosting` only the `FrameLimiter` is
+here, in `platform`, and `platform-ui` paces its loop with it.
 
 Nothing here depends on Anbu except `platform-ui`, its window host, which
 translates the platform's events into `Anbu.Input`'s, and
@@ -146,6 +152,12 @@ it do). Most run on its loopback device, which needs no sound card; those of
 the default device and the microphone skip where there is none, and play
 silence where there is.
 
+`platform-terminal`'s tests run themselves again in a pseudoterminal, and skip
+with the reason where there is none. `platform-clipboard`'s use a pasteboard of
+their own on macOS; the test of the real clipboard, the only one there is on
+Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
+with a clipboard set it, and puts back the text that was there.
+
 `platform-web`'s Sable tests run on a fake of the page everywhere. Its JavaScript
 half has tests of its own, run under Node (`node --test
 packages/platform-web/tests/js/*.test.mjs`), which also check that the script and the
@@ -189,6 +201,15 @@ window through Metal (`cd examples/metal-window && sable test`, or `sable run
 -- --vulkan`). CI's Metal job runs it.
 
 The other examples are for checking by hand what a test cannot:
+`examples/mobile-window` is one application on both phones: a window that fills
+with a colour at each touch and says each event it is given.
+`examples/mobile-window/android/run.sh` builds its APK and runs it on the
+emulator or phone `adb` lists (it needs the Android SDK with an NDK, and a
+JDK), and `examples/mobile-window/ios/run.sh` its `.app` on the booted
+simulator (it needs Xcode). With `--check` each also touches it, types at it,
+puts it away and brings it back, and fails unless it said it was told, which
+is what CI's android and ios jobs run.
+
 `examples/desktop-window` prints every event the desktop reports, and
 `examples/ui-window` shows an Anbu document in a desktop window (`cd
 examples/ui-window && sable run`). The examples are not members, so the root's
@@ -201,7 +222,7 @@ frames.
 ## What is waiting on Sable
 
 Some of the port cannot be finished until the toolchain catches up
-(Objective-C and JNI calls, the phone targets, a Windows release). Each is an
+(Objective-C's blocks, a Java class for Android to call back). Each is an
 issue here, noting the workaround and where it is used, so it can be taken
 out when the gap closes. See the `blocked: sable` label.
 

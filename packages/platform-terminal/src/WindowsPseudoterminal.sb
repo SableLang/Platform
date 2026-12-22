@@ -1,0 +1,119 @@
+module Platform.Terminal.System
+
+import Platform.Terminal
+import Sable.Concurrency
+import Sable.Core
+import Sable.IO
+
+// A pseudoconsole (ConPTY) on Windows, between two pipes of Sable's own: this
+// program's ends are watched by its reactor, and the pseudoconsole's are the
+// blocking ones it wants. It has a copy of those, so they are closed once it
+// is made.
+@immutable
+final class WindowsPseudoterminal: PseudoterminalSystem {
+    let win32: Win32
+    let output: OsPipeReader
+    let typed: OsPipeWriter
+    let state: Mutex<PseudoconsoleState>
+
+    init(_ size: TerminalSize) throws(IoError) {
+        guard let win32 = Win32.shared else {
+            throw .Unsupported(what: "a pseudoconsole, on this system")
+        }
+
+        if !win32.hasPseudoconsoles {
+            throw .Unsupported(what: "a pseudoconsole, before Windows 10 1809")
+        }
+
+        let extent = try WindowsPseudoterminal.extent(size)
+        let (input, typed) = try OsPipe.toChild()
+        let (output, screen) = try OsPipe.fromChild()
+        var console = RawPtr<Opaque>.null
+        let result = Memory.withPointer(to: &console) { at in
+            unsafe {
+                return win32.api.CreatePseudoConsole(extent, RawPtr(address: input.handle), RawPtr(address: screen.handle), 0, at)
+            }
+        }
+
+        input.close()
+        screen.close()
+        if result < 0 {
+            throw .Os(path: "a pseudoconsole", code: Int(result))
+        }
+
+        self.win32 = win32
+        self.output = output
+        self.typed = typed
+        state = Mutex(PseudoconsoleState(console: console, size: size))
+    }
+
+    static fn extent(_ size: TerminalSize) throws(IoError) -> COORD {
+        let most = Int(SHORT.max)
+        if size.columns > most || size.rows > most {
+            throw .InvalidInput(path: "a pseudoconsole")
+        }
+
+        var extent = COORD()
+        extent.X = SHORT(size.columns)
+        extent.Y = SHORT(size.rows)
+        return extent
+    }
+
+    var device: String? => none
+
+    var size: TerminalSize? => state.withLock { (state: inout PseudoconsoleState) in state.console.isNull ? none : state.size }
+
+    var modes: TerminalModes? => none
+
+    fn resize(to size: TerminalSize) throws(IoError) {
+        let extent = try WindowsPseudoterminal.extent(size)
+        try state.withLock { (state: inout PseudoconsoleState) throws(IoError) in
+            if state.console.isNull {
+                throw .InvalidInput(path: "a pseudoconsole")
+            }
+
+            let console = state.console
+            let result = unsafe { win32.api.ResizePseudoConsole(console, extent) }
+            if result < 0 {
+                throw .Os(path: "a pseudoconsole", code: Int(result))
+            }
+
+            state.size = size
+        }
+    }
+
+    fn read() async throws(IoError) -> U8[] {
+        return try await output.read(upTo: 65536)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await typed.write(bytes)
+    }
+
+    // It ends the programs in it, and writes what is left of its screen,
+    // waiting until that is read or its pipe closed: so the pipe is closed
+    // first.
+    fn close() {
+        let console = state.withLock { (state: inout PseudoconsoleState) in
+            let console = state.console
+            state.console = .null
+            return console
+        }
+
+        if console.isNull {
+            return
+        }
+
+        typed.close()
+        output.close()
+        unsafe {
+            win32.api.ClosePseudoConsole(console)
+        }
+    }
+}
+
+// What the lock guards: null once closed.
+struct PseudoconsoleState {
+    var console: RawPtr<Opaque>
+    var size: TerminalSize
+}

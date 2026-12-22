@@ -1,5 +1,6 @@
 module Platform.Graphics.OpenGL
 
+import OpenGL
 import Platform.Graphics
 
 // Programs, one per set of shaders and layout, shared by every pipeline
@@ -14,6 +15,11 @@ import Platform.Graphics
 // A shader object is deleted as soon as the link succeeds: GL keeps it
 // alive while a program holds it, and a backend that kept it would hold
 // every shader's source and IR in the driver for the life of the process.
+//
+// A program stays while a pipeline uses it, and after that while its key can
+// still be asked for: the handles of a shader or a layout destroyed are never
+// given out again, so a program made of one is unreachable once no pipeline
+// has it, and goes.
 final class GlProgramCache {
     let gl: any GlApi
     let state: GlStateCache
@@ -76,6 +82,50 @@ final class GlProgramCache {
         return linked
     }
 
+    // A pipeline made of a key's program, and one destroyed.
+    fn retain(_ key: GlProgramKey) {
+        programs.modify(key) { (linked) in
+            linked.users += 1
+        }
+    }
+
+    fn release(_ key: GlProgramKey) {
+        programs.modify(key) { (linked) in
+            linked.users -= 1
+        }
+
+        dropUnreachable([key])
+    }
+
+    // The programs whose key has something destroyed in it, which no key asked
+    // for from now on can be.
+    fn orphan(_ isOf: (GlProgramKey) -> Bool) {
+        var orphans: GlProgramKey[] = []
+        for (key, _) in programs {
+            if isOf(key) {
+                orphans.append(key)
+            }
+        }
+
+        for key in orphans {
+            programs[key]!.isOrphan = true
+        }
+
+        dropUnreachable(orphans)
+    }
+
+    fn dropUnreachable(_ keys: GlProgramKey[]) {
+        for key in keys {
+            if let linked = programs[key] {
+                if linked.isOrphan && linked.users == 0 {
+                    programs.remove(key)
+                    state.forget(program: linked.program)
+                    gl.deleteProgram(linked.program)
+                }
+            }
+        }
+    }
+
     fn dispose() {
         for (_, linked) in programs {
             state.forget(program: linked.program)
@@ -107,32 +157,51 @@ final class GlProgramCache {
         }
 
         for binding in bindings {
-            match binding.kind {
-                case .UniformBuffer, .DynamicUniformBuffer => {
-                    let index = gl.uniformBlockIndex(program, binding.name)
-                    if index != 0xFFFFFFFF {
-                        gl.uniformBlockBinding(program, index, binding.index)
+            for element in 0..<binding.count {
+                let index = binding.index + element as U32
+                match binding.kind {
+                    case .UniformBuffer, .DynamicUniformBuffer => {
+                        let block = GlProgramCache.block(binding, element) { gl.uniformBlockIndex(program, $0) }
+                        if block != GL_INVALID_INDEX {
+                            gl.uniformBlockBinding(program, block, index)
+                        }
                     }
-                }
-                case .StorageBuffer, .DynamicStorageBuffer => {
-                    let index = gl.storageBlockIndex(program, binding.name)
-                    if index != 0xFFFFFFFF {
-                        gl.storageBlockBinding(program, index, binding.index)
+                    case .StorageBuffer, .DynamicStorageBuffer => {
+                        let block = GlProgramCache.block(binding, element) { gl.storageBlockIndex(program, $0) }
+                        if block != GL_INVALID_INDEX {
+                            gl.storageBlockBinding(program, block, index)
+                        }
                     }
-                }
-                case .SampledTexture, .StorageTexture => {
-                    let location = gl.uniformLocation(program, binding.name)
-                    if location >= 0 {
-                        gl.uniform(location, binding.index as Int)
+                    case .SampledTexture, .StorageTexture => {
+                        // An array's own name is its first element's.
+                        let location = gl.uniformLocation(program, element == 0 ? binding.name : "\(binding.name)[\(element)]")
+                        if location >= 0 {
+                            gl.uniform(location, index as Int)
+                        }
                     }
+                    // A standalone sampler has no declaration of its own in GLSL;
+                    // GlDescriptorSet's default sampler is where it goes. And an
+                    // acceleration structure never gets here: GlBindingPlan refuses
+                    // a layout with one.
+                    case .Sampler, .AccelerationStructure => { }
                 }
-                // A standalone sampler has no declaration of its own in GLSL;
-                // GlDescriptorSet's default sampler is where it goes. And an
-                // acceleration structure never gets here: GlBindingPlan refuses
-                // a layout with one.
-                case .Sampler, .AccelerationStructure => { }
             }
         }
+    }
+
+    // The block of one element of a binding, as `find` knows it. A block
+    // declared as an array has no block of its own name, only `Light[0]` and
+    // the rest; and whether it was is the shader's to say, not the layout's,
+    // so the first element is looked for under both names.
+    static fn block(_ binding: GlNamedBinding, _ element: Int, _ find: (String) -> U32) -> U32 {
+        let numbered = "\(binding.name)[\(element)]"
+        if element > 0 {
+            return find(numbered)
+        }
+
+        let isArray = binding.count > 1
+        let found = find(isArray ? numbered : binding.name)
+        return found != GL_INVALID_INDEX ? found : find(isArray ? binding.name : numbered)
     }
 
     // The source with each line numbered, as a driver's log counts them.

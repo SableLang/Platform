@@ -46,6 +46,15 @@ let positioned = """
     void main() { gl_Position = vec4(position, 1.0); }
     """
 
+// The whole of clip space, wound clockwise as it is seen.
+let everywhereClockwise = """
+    #version 450 core
+    void main() {
+        vec2 positions[3] = vec2[](vec2(-1.0, -1.0), vec2(-1.0, 3.0), vec2(3.0, -1.0));
+        gl_Position = vec4(positions[gl_VertexID], 0.0, 1.0);
+    }
+    """
+
 let pushedColour = """
     #version 450 core
     layout(location = 0) out vec4 colour;
@@ -64,6 +73,24 @@ let sampledColour = """
     layout(set = 2, binding = 0) uniform sampler2D albedo;
     layout(location = 0) out vec4 colour;
     void main() { colour = texture(albedo, vec2(0.5)); }
+    """
+
+// Each texel of a texture as big as the target, at its own place. A
+// fragment's y is counted from the row it is written to, on every profile.
+let texelColour = """
+    #version 450 core
+    layout(set = 2, binding = 0) uniform sampler2D albedo;
+    layout(location = 0) out vec4 colour;
+    void main() { colour = texelFetch(albedo, ivec2(gl_FragCoord.xy), 0); }
+    """
+
+// The last sampler of four, tinted by the last block of two.
+let lastOfEach = """
+    #version 450 core
+    layout(set = 2, binding = 0) uniform sampler2D atlas[4];
+    layout(std140, set = 2, binding = 1) uniform Light { vec4 c; } lights[2];
+    layout(location = 0) out vec4 colour;
+    void main() { colour = texture(atlas[3], vec2(0.5)) * lights[1].c; }
     """
 
 // Opaque red to two colour targets.
@@ -137,11 +164,24 @@ fn noErrors(_ gl: OpenGlTestContext) {
 }
 
 // A pipeline of two shaders over a layout, with no vertex buffers, culling
-// nothing, writing RGBA8.
-fn pipeline(_ device: GlDevice, _ vertex: String, _ fragment: String, _ layout: PipelineLayoutHandle) throws -> PipelineHandle {
+// nothing unless told, writing RGBA8.
+fn pipeline(_ device: GlDevice, _ vertex: String, _ fragment: String, _ layout: PipelineLayoutHandle, rasterizer: RasterizerState = .twoSided) throws -> PipelineHandle {
     let vertexShader = try device.createShader(.Vertex, bytes(vertex), name: "vertex")
     let fragmentShader = try device.createShader(.Fragment, bytes(fragment), name: "fragment")
-    return try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertexShader, fragment: fragmentShader, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "triangle"))
+    return try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertexShader, fragment: fragmentShader, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: rasterizer, depthStencil: .disabled, name: "triangle"))
+}
+
+// A layout of one colour, pushed to the fragment stage.
+fn pushedLayout(_ device: GlDevice) throws -> PipelineLayoutHandle {
+    return try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Fragment, offset: 0, size: 16)], name: "pushed"))
+}
+
+// Submits what is recorded into one list.
+fn submit(_ device: GlDevice, _ record: (any CommandList) -> Void) {
+    let commands = device.beginCommandList(.Graphics, name: "test")
+    record(commands)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
 }
 
 @test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
@@ -186,6 +226,70 @@ fn drawsTheUpperHalfOfClipSpaceIntoTheFirstRows(_ profile: GlProfile) throws {
         let data = try pixels(device, made.texture, made.readback, 16)
         expect(pixel(data, 16, x: 8, y: 1) == [0, 255, 0, 255], "row 1: \(pixel(data, 16, x: 8, y: 1))")
         expect(pixel(data, 16, x: 8, y: 14) == [0, 0, 0, 255], "row 14: \(pixel(data, 16, x: 8, y: 14))")
+        noErrors(gl)
+    }
+}
+
+// A render area, a viewport and a scissor of four rows each: the rows asked
+// for, counted from the top, and no others.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn clearsAndDrawsInTheRowsAskedFor(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let made = try target(device, 16)
+        let triangle = try pipeline(device, everywhere, pushedColour, try pushedLayout(device))
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view, clearColour: Vector4(0, 0, 1, 1))]))
+            commands.endRenderPass()
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view, clearColour: Vector4(1, 0, 0, 1))], renderArea: ScissorRect(x: 0, y: 0, width: 16, height: 4)))
+            commands.endRenderPass()
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view, load: .Load)]))
+            commands.bindPipeline(triangle)
+            commands.setViewport(Viewport(x: 0, y: 4, width: 16, height: 4))
+            commands.pushConstants(.Fragment, offset: 0, floats([0, 1, 0, 1]))
+            commands.draw(3)
+            commands.setViewport(Viewport(x: 0, y: 0, width: 16, height: 16))
+            commands.setScissor(ScissorRect(x: 0, y: 8, width: 16, height: 4))
+            commands.pushConstants(.Fragment, offset: 0, floats([1, 1, 1, 1]))
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+
+        let data = try pixels(device, made.texture, made.readback, 16)
+        let bands: U8[][] = [[255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255], [0, 0, 255, 255]]
+        for y in 0..<16 {
+            expect(pixel(data, 16, x: 5, y: y) == bands[y / 4], "row \(y): \(pixel(data, 16, x: 5, y: y))")
+        }
+
+        noErrors(gl)
+    }
+}
+
+// The standard culling: a triangle wound counter-clockwise, as it is seen, is
+// drawn in the upper half, and one wound clockwise is not in the lower.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn cullsTheBackFacesAndKeepsTheFront(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let made = try target(device, 16)
+        let layout = try pushedLayout(device)
+        let front = try pipeline(device, everywhere, pushedColour, layout, rasterizer: .standard)
+        let back = try pipeline(device, everywhereClockwise, pushedColour, layout, rasterizer: .standard)
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view, clearColour: Vector4(0, 0, 0, 1))]))
+            commands.pushConstants(.Fragment, offset: 0, floats([0, 1, 0, 1]))
+            commands.bindPipeline(front)
+            commands.setScissor(ScissorRect(x: 0, y: 0, width: 16, height: 8))
+            commands.draw(3)
+            commands.bindPipeline(back)
+            commands.setScissor(ScissorRect(x: 0, y: 8, width: 16, height: 8))
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+
+        let data = try pixels(device, made.texture, made.readback, 16)
+        expect(pixel(data, 16, x: 8, y: 2) == [0, 255, 0, 255], "the front face: \(pixel(data, 16, x: 8, y: 2))")
+        expect(pixel(data, 16, x: 8, y: 13) == [0, 0, 0, 255], "the back face: \(pixel(data, 16, x: 8, y: 13))")
         noErrors(gl)
     }
 }
@@ -323,6 +427,263 @@ fn anImageGoesUpAndComesBackInTheInterfacesLayout(_ profile: GlProfile) throws {
     }
 }
 
+// A colour for every texel of some 8×8 images, in the interface's layout, one
+// image after another.
+fn images(_ colours: U8[][]) -> U8[] {
+    let laid = PixelFormat.Rgba8UNorm.copyLayout(width: 8, height: 8, depth: colours.count)
+    var all = U8[](repeating: 0, count: laid.byteCount)
+    for i in 0..<colours.count {
+        for y in 0..<8 {
+            for x in 0..<8 {
+                for c in 0..<4 {
+                    all[i * laid.imagePitch + y * laid.rowPitch + x * 4 + c] = colours[i][c]
+                }
+            }
+        }
+    }
+
+    return all
+}
+
+// The first and the last texel of each of some layers of an 8×8 texture, read
+// back in one copy.
+fn layersOf(_ device: GlDevice, _ texture: TextureHandle, from layer: Int, _ count: Int) throws -> U8[][] {
+    let laid = PixelFormat.Rgba8UNorm.copyLayout(width: 8, height: 8, depth: count)
+    let readback = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopyDestination, access: .HostReadback, name: "layers"))
+    submit(device) { commands in
+        commands.copyTextureToBuffer(TextureRegion(texture: texture, arrayLayer: layer), size: Int3(8, 8, count as I32), to: readback, destinationOffset: 0)
+    }
+
+    device.waitIdle()
+    var into = U8[](repeating: 0, count: laid.byteCount)
+    try device.read(readback, offset: 0, into: &into)
+    var found: U8[][] = []
+    for i in 0..<count {
+        for at in [i * laid.imagePitch, i * laid.imagePitch + 7 * laid.rowPitch + 28] {
+            found.append([into[at], into[at + 1], into[at + 2], into[at + 3]])
+        }
+    }
+
+    return found
+}
+
+// Two faces uploaded, a third drawn to, and the three read back, with the one
+// after them left as it was cleared.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn uploadsDrawsToAndReadsBackTheFacesOfACube(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let cube = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.ColourTarget, .CopySource, .CopyDestination], arrayLayers: 6, dimension: .TextureCube, name: "cube"))
+        let red: U8[] = [255, 0, 0, 255]
+        let green: U8[] = [0, 255, 0, 255]
+        let blue: U8[] = [0, 0, 255, 255]
+        let white: U8[] = [255, 255, 255, 255]
+        let sent = images([red, green])
+        let staging = try device.createBuffer(BufferDescription(size: sent.count, usage: .CopySource, access: .HostUpload, name: "faces"))
+        try device.write(staging, offset: 0, sent)
+        let drawn = try device.createTextureView(cube, format: .Undefined, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 4, arrayLayerCount: 1)
+        let cleared = try device.createTextureView(cube, format: .Undefined, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 5, arrayLayerCount: 1)
+        let triangle = try pipeline(device, everywhere, pushedColour, try pushedLayout(device))
+        submit(device) { commands in
+            commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: cube, arrayLayer: 2), size: Int3(8, 8, 2))
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: cleared, clearColour: Vector4(1, 1, 1, 1))]))
+            commands.endRenderPass()
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: drawn, clearColour: Vector4(0, 0, 0, 1))]))
+            commands.bindPipeline(triangle)
+            commands.pushConstants(.Fragment, offset: 0, floats([0, 0, 1, 1]))
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+
+        let found = try layersOf(device, cube, from: 2, 4)
+        expect(found == [red, red, green, green, blue, blue, white, white], "\(found)")
+        noErrors(gl)
+    }
+}
+
+// A set bound once and drawn with on both sides of an upload to another
+// texture: the second draw samples the set's texture, not the one uploaded.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn samplesTheSetsTextureAfterAnUploadToAnother(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let made = try target(device, 8)
+        let red: U8[] = [255, 0, 0, 255]
+        let sent = images([red, [0, 255, 0, 255]])
+        let staging = try device.createBuffer(BufferDescription(size: sent.count, usage: .CopySource, access: .HostUpload, name: "staging"))
+        try device.write(staging, offset: 0, sent)
+        var textures: TextureHandle[] = []
+        for _ in 0..<2 {
+            textures.append(try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Sampled, .CopyDestination], name: "albedo")))
+        }
+
+        let material = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "material"))
+        let triangle = try pipeline(device, everywhere, sampledColour, try device.createPipelineLayout(PipelineLayoutDescription(sets: [material], name: "sampled")))
+        let descriptors = try device.createDescriptorSet(material, name: "material")
+        var write = DescriptorWrite.texture(0, try device.createTextureView(textures[0]))
+        write.sampler = try device.createSampler(.pointClamp)
+        try device.updateDescriptorSet(descriptors, [write])
+        let imagePitch = PixelFormat.Rgba8UNorm.copyLayout(width: 8, height: 8).imagePitch
+        submit(device) { commands in
+            commands.bindPipeline(triangle)
+            commands.bindDescriptorSet(.PerMaterial, descriptors)
+            for i in 0..<2 {
+                commands.copyBufferToTexture(staging, sourceOffset: i * imagePitch, to: TextureRegion(texture: textures[i]), size: Int3(8, 8, 1))
+                commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view)]))
+                commands.draw(3)
+                commands.endRenderPass()
+            }
+        }
+
+        let data = try pixels(device, made.texture, made.readback, 8)
+        expect(pixel(data, 8, x: 3, y: 5) == red, "\(pixel(data, 8, x: 3, y: 5))")
+        noErrors(gl)
+    }
+}
+
+// Depth cleared in a multisampled target and resolved into a texture that a
+// second pass samples, in the upper half alone, which is the render area.
+// GLES 3.0 has no multisampled texture.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32])
+fn resolvesMultisampledDepth(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let made = try target(device, 8)
+        let many = try device.createTextureView(try device.createTexture(TextureDescription(format: .Depth32Float, width: 8, height: 8, usage: .DepthStencilTarget, sampleCount: 4, name: "many")))
+        let one = try device.createTextureView(try device.createTexture(TextureDescription(format: .Depth32Float, width: 8, height: 8, usage: [.DepthStencilTarget, .Sampled], name: "one")))
+        let material = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "material"))
+        let triangle = try pipeline(device, everywhere, texelColour, try device.createPipelineLayout(PipelineLayoutDescription(sets: [material], name: "sampled")))
+        let descriptors = try device.createDescriptorSet(material, name: "material")
+        var write = DescriptorWrite.texture(0, one)
+        write.sampler = try device.createSampler(.pointClamp)
+        try device.updateDescriptorSet(descriptors, [write])
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [], depthStencil: DepthStencilAttachment(view: one, clearDepth: 0)))
+            commands.endRenderPass()
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [], depthStencil: DepthStencilAttachment(view: many, depthStore: .Resolve, clearDepth: 1, resolveView: one), renderArea: ScissorRect(x: 0, y: 0, width: 8, height: 4)))
+            commands.endRenderPass()
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view)]))
+            commands.bindPipeline(triangle)
+            commands.bindDescriptorSet(.PerMaterial, descriptors)
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+
+        let data = try pixels(device, made.texture, made.readback, 8)
+        expect(pixel(data, 8, x: 3, y: 1)[0] == 255, "row 1: \(pixel(data, 8, x: 3, y: 1))")
+        expect(pixel(data, 8, x: 3, y: 6)[0] == 0, "row 6: \(pixel(data, 8, x: 3, y: 6))")
+        noErrors(gl)
+    }
+}
+
+// A shader of each sampler and image type GLES has compiles on the driver.
+@test(arguments: [GlProfile.Es32, GlProfile.Es30])
+fn compilesAShaderOfEveryOpaqueType(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        for type in OpaqueType.all(profile) {
+            let shape = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: type.kind, stages: .All)], name: "one"))
+            let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [shape], name: "one"))
+            do {
+                if type.stage == .Compute {
+                    let shader = try device.createShader(.Compute, bytes(type.source), name: type.name)
+                    _ = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: type.name))
+                } else {
+                    _ = try pipeline(device, everywhere, type.source, layout)
+                }
+            } catch {
+                expect(false, "\(type.name): \(error)")
+            }
+        }
+
+        noErrors(gl)
+    }
+}
+
+// The last element of an array of samplers and of one of blocks, which GLES 3.0
+// binds each by name.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn samplesTheLastElementOfAnArray(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let made = try target(device, 8)
+        let material = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 4), DescriptorBinding(binding: 1, kind: .UniformBuffer, stages: .Fragment, count: 2)], name: "arrays"))
+        let triangle = try pipeline(device, everywhere, lastOfEach, try device.createPipelineLayout(PipelineLayoutDescription(sets: [material], name: "arrays")))
+        let descriptors = try device.createDescriptorSet(material, name: "arrays")
+        let sampler = try device.createSampler(.pointClamp)
+        // The first three black, and the last white; the first tint black, and
+        // the second green.
+        let sent = images([[0, 0, 0, 255], [255, 255, 255, 255]])
+        let staging = try device.createBuffer(BufferDescription(size: sent.count, usage: .CopySource, access: .HostUpload, name: "staging"))
+        try device.write(staging, offset: 0, sent)
+        let imagePitch = PixelFormat.Rgba8UNorm.copyLayout(width: 8, height: 8).imagePitch
+        var writes: DescriptorWrite[] = []
+        submit(device) { commands in
+            for i in 0..<4 {
+                let texture = try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Sampled, .CopyDestination], name: "element"))
+                commands.copyBufferToTexture(staging, sourceOffset: i == 3 ? imagePitch : 0, to: TextureRegion(texture: texture), size: Int3(8, 8, 1))
+                var write = DescriptorWrite.texture(0, try! device.createTextureView(texture), arrayIndex: i)
+                write.sampler = sampler
+                writes.append(write)
+            }
+        }
+
+        let tints: F32[][] = [[0, 0, 0, 1], [0, 1, 0, 1]]
+        for i in 0..<2 {
+            let buffer = try device.createBuffer(BufferDescription(size: 16, usage: .Uniform, access: .HostUpload, name: "tint"))
+            try device.write(buffer, offset: 0, floats(tints[i]))
+            var write = DescriptorWrite.uniform(1, buffer)
+            write.arrayIndex = i
+            writes.append(write)
+        }
+
+        try device.updateDescriptorSet(descriptors, writes)
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: made.view)]))
+            commands.bindPipeline(triangle)
+            commands.bindDescriptorSet(.PerMaterial, descriptors)
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+
+        let data = try pixels(device, made.texture, made.readback, 8)
+        expect(pixel(data, 8, x: 3, y: 5) == [0, 255, 0, 255], "\(pixel(data, 8, x: 3, y: 5))")
+        noErrors(gl)
+    }
+}
+
+// Two layers of an array, from the second up, in one copy each way.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn copiesTwoLayersOfAnArrayEachWay(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let array = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], arrayLayers: 4, name: "array"))
+        let first: U8[] = [11, 12, 13, 14]
+        let second: U8[] = [22, 23, 24, 25]
+        let sent = images([first, second])
+        let staging = try device.createBuffer(BufferDescription(size: sent.count, usage: .CopySource, access: .HostUpload, name: "layers"))
+        try device.write(staging, offset: 0, sent)
+        submit(device) { commands in
+            commands.copyBufferToTexture(staging, sourceOffset: 0, to: TextureRegion(texture: array, arrayLayer: 1), size: Int3(8, 8, 2))
+        }
+
+        let found = try layersOf(device, array, from: 1, 2)
+        expect(found == [first, first, second, second], "\(found)")
+        // From one texture to another too, where the profile has the copy.
+        if profile.hasCompute {
+            let other = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], arrayLayers: 3, name: "other"))
+            submit(device) { commands in
+                commands.copyTexture(TextureRegion(texture: array, arrayLayer: 1), to: TextureRegion(texture: other), size: Int3(8, 8, 2))
+            }
+
+            let copied = try layersOf(device, other, from: 0, 2)
+            expect(copied == [first, first, second, second], "\(copied)")
+        }
+
+        noErrors(gl)
+    }
+}
+
 @test(arguments: [GlProfile.Core45, GlProfile.Es32])
 fn aComputeShaderWritesAStorageBuffer(_ profile: GlProfile) throws {
     try OpenGlTestContext.run(profile) { (gl) throws in
@@ -446,6 +807,51 @@ fn presentsAFrameThroughTheSwapchain(_ profile: GlProfile) throws {
         commands.finish()
         device.graphicsQueue.submit([commands])
         expect(chain.present() == .Ready)
+        noErrors(gl)
+    }
+}
+
+// The picture as the window has it, read back as it is presented: GL reads a
+// window's rows from the bottom up, so the picture's lower half, blue, comes
+// first and its upper half, red, last.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn presentsThePictureTheRightWayUp(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile, size: Int2(16, 16)) { (gl) throws in
+        let api = gl.api
+        var window = U8[](repeating: 0, count: 16 * 16 * 4)
+        let device = GlDevice(GlDeviceOptions(api: api, present: { () in
+            let buffer = api.genBuffer()
+            api.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, buffer)
+            api.bufferData(GL_PIXEL_PACK_BUFFER as U32, size: window.count, usage: GL_STREAM_READ as U32)
+            api.bindFramebuffer(GL_READ_FRAMEBUFFER as U32, 0)
+            api.pixelStore(GL_PACK_ALIGNMENT as U32, 1)
+            api.pixelStore(GL_PACK_ROW_LENGTH as U32, 0)
+            api.readPixels(x: 0, y: 0, width: 16, height: 16, format: GL_RGBA as U32, type: GL_UNSIGNED_BYTE as U32, bufferOffset: 0)
+            api.getBufferSubData(GL_PIXEL_PACK_BUFFER as U32, offset: 0, into: &window)
+            api.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, 0)
+            api.deleteBuffer(buffer)
+        }))
+
+        defer {
+            device.dispose()
+        }
+
+        let chain = try device.createSwapChain(SwapChainDescription(surface: .windowless, size: Int2(16, 16), format: .Bgra8UNorm))
+        defer {
+            chain.dispose()
+        }
+
+        let acquired = chain.acquireNextImage()
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: acquired.view, clearColour: Vector4(0, 0, 1, 1))]))
+            commands.endRenderPass()
+            commands.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: acquired.view, clearColour: Vector4(1, 0, 0, 1))], renderArea: ScissorRect(x: 0, y: 0, width: 16, height: 8)))
+            commands.endRenderPass()
+        }
+
+        expect(chain.present() == .Ready)
+        expect(pixel(window, 16, x: 8, y: 1) == [0, 0, 255, 255], "the window's bottom: \(pixel(window, 16, x: 8, y: 1))")
+        expect(pixel(window, 16, x: 8, y: 14) == [255, 0, 0, 255], "the window's top: \(pixel(window, 16, x: 8, y: 14))")
         noErrors(gl)
     }
 }
