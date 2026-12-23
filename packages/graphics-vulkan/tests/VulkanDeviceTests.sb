@@ -441,6 +441,15 @@ fn aDeviceRefusedPartWayLetsGoOfAllItMade(_ call: String) throws {
     expect(!refused.contains("validation layer"), refused)
 }
 
+@test
+fn aDeviceRefusedAQueuesTimelineThrowsAndLetsGoOfTheDevice() throws {
+    let has = try VulkanTestDevice.run { device in device.features.hasTimelineSemaphores }
+    try skip(if: !has, "this device has no timeline semaphores")
+    let refused = try refusalOfADeviceRefusing("vkCreateSemaphore for a queue")
+    expect(refused.hasPrefix("vkCreateSemaphore failed with VK_ERROR_INITIALIZATION_FAILED."), refused)
+    expect(!refused.contains("validation layer"), refused)
+}
+
 @test(arguments: [false, true])
 fn aBufferOrTextureWhoseMemoryCannotBeBoundIsLetGo(_ texture: Bool) throws {
     var options = VulkanDeviceOptions()
@@ -758,6 +767,38 @@ fn aDeniedAdapterIsRefusedByDeviceCreation() throws {
     expect(refusal {
         _ = try VulkanDevice.create(denied)
     }.contains("refused by this test on purpose"))
+    // Asking for it by name changes nothing.
+    denied.preferredAdapter = name
+    expect(refusal {
+        _ = try VulkanDevice.create(denied)
+    }.contains("refused by this test on purpose"))
+}
+
+// A list's command buffer is used again once its frame's pool is reset,
+// however long the program runs.
+@test
+fn commandBuffersAreUsedAgain() throws {
+    try VulkanTestDevice.run { device in
+        for _ in 0..<60 {
+            device.beginFrame()
+            for index in 0..<3 {
+                let list = device.beginCommandList(.Graphics, name: "list \(index)")
+                list.finish()
+                if index == 0 {
+                    // One let go of unsubmitted is no different.
+                    list.dispose()
+                } else {
+                    device.graphicsQueue.submit([list])
+                }
+            }
+
+            device.endFrame()
+        }
+
+        expect(device.commandBufferCount <= 3 * device.commandPoolCount, "\(device.commandBufferCount) command buffers after 60 frames of three")
+        expect(device.commandPoolCount <= device.framesInFlight + 1)
+        device.waitIdle()
+    }
 }
 
 @test
@@ -804,6 +845,10 @@ fn malformedBytecodeIsRefused() throws {
         expect(refusal {
             _ = try device.createShader(.Vertex, [], name: "empty")
         }.contains("0 bytes"))
+        // A whole number of words that are no module: "#version".
+        expect(refusal {
+            _ = try device.createShader(.Vertex, [0x23, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E], name: "source")
+        }.contains("'source' is not SPIR-V"))
     }
 }
 
@@ -813,6 +858,179 @@ fn aPushConstantRangePastTheDevicesBlockIsRefused() throws {
         expect(refusal {
             _ = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: device.features.maxPushConstantSize + 4)], name: "too big"))
         }.contains("bytes of push constants"))
+    }
+}
+
+@test(arguments: [(0, 0), (0, 6), (2, 4), (6, 8)])
+fn aPushConstantRangeIsWholeWords(_ offset: Int, _ size: Int) throws {
+    try VulkanTestDevice.run { device in
+        expectInvalid("\(size) bytes at \(offset)") {
+            _ = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: offset, size: size)], name: "push"))
+        }
+    }
+}
+
+// The layer refuses a bias past the device's limit.
+@test(arguments: [F32.infinity, -F32.infinity, 100, -100, 0.5])
+fn aSamplersBiasIsHeldToTheDevicesLimit(_ bias: F32) throws {
+    try VulkanTestDevice.run { device in
+        device.destroy(try device.createSampler(SamplerDescription(lodBias: bias, name: "biased")))
+    }
+}
+
+@test(arguments: [(5 as F32, 1 as F32, 0 as F32), (F32.nan, 1, 0), (0, F32.nan, 0), (0, 1, F32.nan)])
+fn aSamplerOfNoRangeOfLevelsIsRefused(_ first: F32, _ last: F32, _ bias: F32) throws {
+    try VulkanTestDevice.run { device in
+        expectInvalid("levels \(first) to \(last), biased by \(bias)") {
+            _ = try device.createSampler(SamplerDescription(minLod: first, maxLod: last, lodBias: bias, name: "levels"))
+        }
+    }
+}
+
+fn setLayout(_ device: VulkanDevice, _ bindings: DescriptorBinding[], capacity: Int = 0) throws(GraphicsError) -> DescriptorSetLayoutHandle {
+    return try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: bindings, name: "layout", bindlessCapacity: capacity))
+}
+
+@test
+fn aTableOfSamplersIsAsLongAsTheDeviceAllows() throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.hasBindless, "'\(device.adapter.name)' has no bindless tables")
+        let table = DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment, count: 0)
+        let layout = try setLayout(device, [table])
+        let pipelineLayout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout], name: "samplers"))
+        let limit = Int(device.vulkanAdapter.properties.limits.maxSamplerAllocationCount) * 1024
+        expectInvalid("a table of \(limit) samplers") {
+            _ = try setLayout(device, [table], capacity: limit)
+        }
+
+        device.destroy(pipelineLayout)
+        device.destroy(layout)
+    }
+}
+
+@test(arguments: [DescriptorKind.DynamicUniformBuffer, .DynamicStorageBuffer])
+fn aDynamicBufferBesideATableIsRefused(_ kind: DescriptorKind) throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.hasBindless, "'\(device.adapter.name)' has no bindless tables")
+        expectInvalid("a \(kind) beside a table") {
+            _ = try setLayout(device, [DescriptorBinding(binding: 0, kind: kind, stages: .Fragment), DescriptorBinding(binding: 1, kind: .SampledTexture, stages: .Fragment, count: 0)], capacity: 16)
+        }
+    }
+}
+
+@test
+fn moreSetsThanTheDeviceBindsAreRefused() throws {
+    try VulkanTestDevice.run { device in
+        let layout = try setLayout(device, [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)])
+        var sets: DescriptorSetLayoutHandle[] = []
+        for _ in 0...device.features.maxDescriptorSets {
+            sets.append(layout)
+        }
+
+        expectInvalid("\(sets.count) sets") {
+            _ = try device.createPipelineLayout(PipelineLayoutDescription(sets: sets, name: "many"))
+        }
+
+        device.destroy(layout)
+    }
+}
+
+// Made, or refused by name: the layer reports a set past maxPerSetDescriptors
+// that the driver does not support.
+@test
+fn aSetOfMoreDescriptorsThanTheDeviceMakesIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        var made: DescriptorSetLayoutHandle? = none
+        let refused = refusal {
+            made = try setLayout(device, [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, count: 3000)])
+        }
+
+        if let layout = made {
+            device.destroy(layout)
+        } else {
+            expect(refused.contains("3000 descriptors"), refused)
+        }
+    }
+}
+
+// A shared pool has 512 samplers.
+@test
+fn aSetLargerThanAPoolHasOneOfItsOwn() throws {
+    try VulkanTestDevice.run { device in
+        var made: DescriptorSetLayoutHandle? = none
+        let refused = refusal {
+            made = try setLayout(device, [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment, count: 600)])
+        }
+
+        try skip(if: made == none, "this device makes no set of 600 samplers: \(refused)")
+        let small = try setLayout(device, [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment, count: 4)])
+        let sampler = try device.createSampler(.linearRepeat)
+        for index in 0..<10 {
+            let large = try device.createDescriptorSet(made!, name: "large \(index)")
+            var last = DescriptorWrite.samplerAt(0, sampler)
+            last.arrayIndex = 599
+            try device.updateDescriptorSet(large, [last])
+            expect(device.descriptorPoolCount == 0, "\(device.descriptorPoolCount) shared pools for sets that fit none")
+            if index % 2 == 0 {
+                device.destroy(large)
+            }
+        }
+
+        let ordinary = try device.createDescriptorSet(small, name: "ordinary")
+        expect(device.descriptorPoolCount == 1)
+        device.destroy(ordinary)
+        device.destroy(sampler)
+        device.destroy(small)
+        device.destroy(made!)
+    }
+}
+
+// Bound at an offset, which the layer refuses for a write of the whole buffer.
+@test(arguments: [DescriptorKind.DynamicUniformBuffer, .DynamicStorageBuffer])
+fn aDynamicBuffersWriteStatesItsSize(_ kind: DescriptorKind) throws {
+    try VulkanTestDevice.run { device in
+        let layout = try setLayout(device, [DescriptorBinding(binding: 0, kind: kind, stages: .Compute)])
+        let descriptors = try device.createDescriptorSet(layout, name: "dynamic")
+        let buffer = try device.createBuffer(BufferDescription(size: 512, usage: [.Uniform, .Storage], name: "ring"))
+        expect(refusal {
+            try device.updateDescriptorSet(descriptors, [DescriptorWrite(binding: 0, kind: kind, buffer: buffer)])
+        }.contains("State the size"))
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite(binding: 0, kind: kind, buffer: buffer, size: 256)])
+        let pipelineLayout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout], name: "dynamic"))
+        device.destroy(pipelineLayout)
+        device.destroy(buffer)
+        device.destroy(descriptors)
+        device.destroy(layout)
+    }
+}
+
+@test
+fn aPipelinePastTheDevicesLimitsIsRefused() throws {
+    try VulkanTestDevice.run { device in
+        let vertex = try device.createShader(.Vertex, TestShaders.vertex, name: "vertex")
+        let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "fragment")
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "none"))
+        var buffers: VertexBufferLayout[] = []
+        for _ in 0...device.features.maxVertexBuffers {
+            buffers.append(VertexBufferLayout(stride: 4, attributes: []))
+        }
+
+        expectInvalid("\(buffers.count) vertex buffers") {
+            _ = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], vertexBuffers: buffers, depthStencil: .disabled, name: "buffers"))
+        }
+
+        var targets: ColourTargetState[] = []
+        for _ in 0...device.features.maxColourAttachments {
+            targets.append(ColourTargetState(format: .R8UNorm))
+        }
+
+        expectInvalid("\(targets.count) colour targets") {
+            _ = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: targets, depthStencil: .disabled, name: "targets"))
+        }
+
+        device.destroy(layout)
+        device.destroy(fragment)
+        device.destroy(vertex)
     }
 }
 

@@ -351,6 +351,206 @@ fn dispatchingInsideARenderPassTraps() throws {
     }
 }
 
+@test(arguments: ["copied a buffer inside", "copied a buffer to a texture inside", "copied a texture to a buffer inside", "copied a texture inside"])
+fn aCopyInsideARenderPassTraps(_ what: String) throws {
+    try VulkanTestDevice.run { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 4096, usage: [.CopySource, .CopyDestination], name: "copied"))
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], name: "copied"))
+        let whole = TextureRegion(texture: texture)
+        _ = try render(device) { list in
+            _ = expectPanic(what) {
+                match what {
+                    case "copied a buffer inside"              => list.copyBuffer(buffer, sourceOffset: 0, to: buffer, destinationOffset: 2048, size: 4)
+                    case "copied a buffer to a texture inside" => list.copyBufferToTexture(buffer, sourceOffset: 0, to: whole, size: Int3(8, 8, 1))
+                    case "copied a texture to a buffer inside" => list.copyTextureToBuffer(whole, size: Int3(8, 8, 1), to: buffer, destinationOffset: 0)
+                    case _                                     => list.copyTexture(whole, to: whole, size: Int3(1, 1, 1))
+                }
+            }
+        }
+
+        device.destroy(texture)
+        device.destroy(buffer)
+    }
+}
+
+@test(arguments: [0, 1, 2])
+fn aDebugLabelAfterFinishTraps(_ call: Int) throws {
+    try VulkanTestDevice.run { device in
+        let list = device.beginCommandList(.Graphics, name: "finished")
+        list.finish()
+        expectPanic("after finish()") {
+            match call {
+                case 0 => list.pushDebugGroup("late")
+                case 1 => list.popDebugGroup()
+                case _ => list.insertDebugMarker("late")
+            }
+        }
+    }
+}
+
+// A target cleared to green, then to red in a pass over a part of it. How
+// many pixels are red, and where the first is.
+@test(arguments: [false, true], [
+    (ScissorRect(x: 8, y: 4, width: 16, height: 32), 16 * 32, 8, 4),
+    (ScissorRect(x: -8, y: -4, width: 16, height: 16), 8 * 12, 0, 0),
+    (ScissorRect(x: 48, y: 60, width: 100, height: 100), 16 * 4, 48, 60),
+    (ScissorRect(x: 64, y: 0, width: 4, height: 4), 0, 0, 0),
+    (ScissorRect(x: 1000, y: 1000, width: 4, height: 4), 0, 0, 0),
+    (ScissorRect(x: -10, y: 0, width: 10, height: 64), 0, 0, 0),
+    (ScissorRect(x: 4, y: 4, width: 0, height: 0), 0, 0, 0),
+    (ScissorRect(x: Int.max, y: Int.min, width: Int.max, height: Int.max), 0, 0, 0),
+])
+fn aPassTouchesItsRenderAreaAlone(_ renderPassObjects: Bool, _ area: (ScissorRect, Int, Int, Int)) throws {
+    try VulkanTestDevice.run(options(renderPassObjects: renderPassObjects)) { device in
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "target"))
+        let view = try device.createTextureView(target)
+        let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "area")
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(0, 1, 0, 1))], name: "whole"))
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(1, 0, 0, 1))], name: "part", renderArea: area.0))
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var pixels = zeros(bytes)
+        try device.read(readback, offset: 0, into: &pixels)
+        var red = 0
+        for row in 0..<side {
+            for column in 0..<side {
+                let at = (row * side + column) * 4
+                if pixels[at] == 255 {
+                    if red == 0 {
+                        expect(column == area.2 && row == area.3, "the first pixel cleared is \(column), \(row)")
+                    }
+
+                    red += 1
+                } else {
+                    expect(pixels[at + 1] == 255, "\(column), \(row) is neither colour")
+                }
+            }
+        }
+
+        expect(red == area.1, "\(red) pixels were cleared")
+        device.destroy(readback)
+        device.destroy(view)
+        device.destroy(target)
+    }
+}
+
+// White times the blend constant, where the stencil is the reference: with
+// neither set, black where the stencil is 0, after a list that set both.
+@test
+fn aListBeginsWithTheBlendConstantAndTheStencilReferenceAtZero() throws {
+    try VulkanTestDevice.run { device in
+        let format = PixelFormat.Depth32FloatStencil8
+        let depth = try depthStencilTexture(device, format, .DepthStencilTarget, side)
+        let depthView = try device.createTextureView(depth)
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: side, height: side, usage: [.ColourTarget, .CopySource], name: "target"))
+        let view = try device.createTextureView(target)
+        let readback = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        let vertex = try device.createShader(.Vertex, TestShaders.fullscreen, name: "fullscreen")
+        let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "white")
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "white"))
+        let equal = StencilFaceState(compare: .Equal)
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout,
+            colourTargets: [ColourTargetState(format: .Rgba8UNorm, blend: BlendState(enabled: true, sourceColour: .Constant, sourceAlpha: .Constant))],
+            rasterizer: .twoSided, depthStencil: DepthStencilState(depthTest: false, depthWrite: false, depthCompare: .Always, stencilTest: true, front: equal, back: equal), depthFormat: format, name: "constant"))
+        var seen: U8[] = []
+        for sets in [true, false] {
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: sets ? "sets both" : "sets neither")
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget), TextureBarrier(texture: depth, before: .Undefined, after: .DepthStencilWrite)]))
+            list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(0, 1, 0, 1))],
+                depthStencil: DepthStencilAttachment(view: depthView, stencilLoad: .Clear, clearStencil: sets ? 3 : 0), name: "constant"))
+            if sets {
+                list.setBlendConstant(Vector4(1, 0, 0, 1))
+                list.setStencilReference(3)
+            }
+
+            list.bindPipeline(pipeline)
+            list.draw(3)
+            list.endRenderPass()
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+            list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(I32(side), I32(side), 1), to: readback, destinationOffset: 0)
+            list.finish()
+            device.graphicsQueue.submit([list])
+            device.endFrame()
+            device.waitIdle()
+            var pixels = zeros(bytes)
+            try device.read(readback, offset: 0, into: &pixels)
+            seen.append(pixels[0])
+            seen.append(pixels[1])
+        }
+
+        // Green is what was cleared: nothing passed the stencil test.
+        expect(seen[0] > 8 && seen[1] == 0, "the list that set both drew \(seen[0]), \(seen[1])")
+        expect(seen[2] == 0 && seen[3] == 0, "the list that set neither drew \(seen[2]), \(seen[3])")
+        device.destroy(pipeline)
+        device.destroy(layout)
+        device.destroy(fragment)
+        device.destroy(vertex)
+        device.destroy(readback)
+        device.destroy(view)
+        device.destroy(target)
+        device.destroy(depthView)
+        device.destroy(depth)
+    }
+}
+
+// The barriers the render graph records around a depth resolve, the target in
+// DepthStencilWrite, with the layer looking for what they leave unordered.
+@test
+fn aDepthResolveIsWaitedForByWhatReadsIt() throws {
+    var synchronized = options()
+    synchronized.validateSynchronization = true
+    try VulkanTestDevice.run(synchronized) { device in
+        try skip(if: !device.usesDynamicRendering, "'\(device.adapter.name)' has no dynamic rendering, and the other path cannot resolve")
+        let format = PixelFormat.Depth32Float
+        var made: TextureHandle? = none
+        let refused = refusal {
+            made = try device.createTexture(TextureDescription(format: format, width: 4, height: 4, usage: .DepthStencilTarget, sampleCount: 4, name: "samples"))
+        }
+
+        try skip(if: made == none, "this device cannot make \(format) of four samples: \(refused)")
+        let samples = made!
+        let single = try device.createTexture(TextureDescription(format: format, width: 4, height: 4, usage: [.DepthStencilTarget, .CopySource], name: "resolved"))
+        let from = try device.createTextureView(samples)
+        let onto = try device.createTextureView(single)
+        let laid = format.copyLayout(width: 4, height: 4)
+        let readback = try device.createBuffer(BufferDescription(size: laid.byteCount, usage: .CopyDestination, access: .HostReadback, name: "resolved readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "resolve")
+        for (before, clear) in [(ResourceState.Undefined, 0.25 as F32), (ResourceState.CopySource, 0.5 as F32)] {
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: samples, before: before == .Undefined ? .Undefined : .DepthStencilWrite, after: .DepthStencilWrite), TextureBarrier(texture: single, before: before, after: .DepthStencilWrite)]))
+            list.beginRenderPass(RenderPassDescription(depthStencil: DepthStencilAttachment(view: from, depthStore: .Resolve, clearDepth: clear, resolveView: onto, resolveMode: .SampleZero), name: "resolve"))
+            list.endRenderPass()
+            list.barrier(BarrierGroup(textures: [TextureBarrier(texture: single, before: .DepthStencilWrite, after: .CopySource)]))
+            list.copyTextureToBuffer(TextureRegion(texture: single), size: Int3(4, 4, 1), to: readback, destinationOffset: 0)
+            list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: readback, before: .CopyDestination, after: .CopyDestination)]))
+        }
+
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var back = zeros(laid.byteCount)
+        try device.read(readback, offset: 0, into: &back)
+        expect(back.readF32(at: 0, endian: .Little) == 0.5)
+        device.destroy(readback)
+        device.destroy(onto)
+        device.destroy(from)
+        device.destroy(single)
+        device.destroy(samples)
+    }
+}
+
 @test
 fn aBarrierInsideARenderPassTraps() throws {
     try VulkanTestDevice.run { device in
