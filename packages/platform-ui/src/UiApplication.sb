@@ -23,8 +23,9 @@ import Sable.Time
 /// to the window (`PixelPresenter`). So an interface needs no GPU backend.
 ///
 /// **It is given its platform.** This package builds no backend: a
-/// consumer names the one it runs on (`examples/ui-window` makes the
-/// desktop's), so a UI on the web does not link SDL.
+/// consumer names the one it runs on (`DesktopUiApplication.run`, of
+/// `platform-ui-desktop`, makes the desktop's), so a UI on the web does not
+/// link SDL.
 ///
 /// ```sable
 /// fn main(on make: (UiApplicationOptions) -> (any Platform)?) -> Int {
@@ -144,10 +145,17 @@ public final class UiApplication {
 
     // What draws on the GPU, and the main window's picture there; none
     // where software draws.
-    var gpu: GpuBackEnd? = none
+    package var gpu: GpuBackEnd? = none
     var picture: GpuPicture? = none
     var fittedSize: Int2 = .zero
-    var drawnFonts: Int = -1
+
+    // The fonts the back ends were given, none where they are to be given
+    // them again, and how often one of them was another in its place.
+    var drawnFonts: Font[]? = none
+    var faces: Int = 0
+
+    // Why the capture asked for was not written, once the run is over.
+    package var captureProblem: String? = none
 
     // Whether the GPU presented to a window this frame, and the interval
     // between the refreshes of the display the window is on, none where it
@@ -165,6 +173,12 @@ public final class UiApplication {
     var turn: Duration = .zero
     var moved: Duration = .zero
     var wanted: Bool = false
+
+    // Where the caller is in `begin`, `turnFrame` and `end`, and the time of
+    // the last frame begun.
+    var hasBegun: Bool = false
+    var hasEnded: Bool = false
+    var previous: Duration = .zero
 
     /// The platform the application runs on.
     public let platform: any Platform
@@ -194,14 +208,14 @@ public final class UiApplication {
     public private(set) var menuBar: PlatformMenuBar? = none
 
     /// The document's title bar (`showTitleBar`); none until then.
-    public private(set) var titleBar: PlatformTitleBar? = none
+    public var titleBar: PlatformTitleBar? => host.mainWindow.titleBar
 
     /// How many frames have run.
     public private(set) var frameCount: Int = 0
 
     /// The last picture drawn, in the window's pixels; none before the
     /// first. Where the GPU draws, asking for it waits for the GPU and reads
-    /// it back, and there is none once `run` has ended.
+    /// it back, and there is none once the application has ended.
     public var lastFrame: Image<Rgba8>? {
         get {
             if let drawn = picture {
@@ -223,7 +237,8 @@ public final class UiApplication {
     public static let windowStyle: String = "root { flex-direction: column; align-items: stretch; }"
 
     /// Builds an application over a platform and a window somebody else
-    /// made, and puts the options' content in its document. `run` runs it.
+    /// made, and puts the options' content in its document. `run` runs it, or
+    /// `begin`, `turnFrame` and `end` a frame at a time.
     public init(_ options: UiApplicationOptions, platform: any Platform, window: any Platform.Window) {
         self.options = options
         self.platform = platform
@@ -350,7 +365,7 @@ public final class UiApplication {
             Console.writeErrorLine("the GPU stopped drawing the interface, and software goes on: \(error.message)")
             endGraphics()
             // Every window is to be drawn again.
-            drawnFonts = -1
+            drawnFonts = none
             presentedSize = .zero
             return false
         }
@@ -381,12 +396,13 @@ public final class UiApplication {
 
         var windowOptions = WindowOptions()
         windowOptions.title = options.title
-        windowOptions.size = options.size
         windowOptions.isResizable = options.isResizable
         windowOptions.titleBar = options.titleBar
         windowOptions.isVisible = !options.isOffscreen
         windowOptions.acceptsDrops = true
-        let window = platform.createWindow(windowOptions)
+        // The size is the document's.
+        let size = Vector2(options.size)
+        let window = PlatformUiWindow.make(windowOptions, width: size.x, height: size.y, units: platform.displays.primary?.contentScale ?? 1, on: platform)
         let application = UiApplication(options, platform: platform, window: window)
         return application.run()
     }
@@ -415,11 +431,10 @@ public final class UiApplication {
 
     /// Makes an element the window's title bar, where the window was made for
     /// one (`UiApplicationOptions.titleBar`) and the platform has it: see
-    /// `PlatformTitleBar`. With none, the window has no such element.
+    /// `PlatformTitleBar`. With none, the window has no such element. A window
+    /// the document opened has its own (`PlatformUiWindow.showTitleBar`).
     public fn showTitleBar(_ element: Element?) {
-        titleBar?.dispose()
-        titleBar = element.map { PlatformTitleBar($0, of: window) }
-        titleBar?.update()
+        host.mainWindow.showTitleBar(element)
     }
 
     /// Stops the loop at the end of this frame, asking nothing: for a
@@ -465,52 +480,121 @@ public final class UiApplication {
         return true
     }
 
-    /// Runs the loop until it is stopped — by `stop`, a quit or a close of
-    /// the window nothing refused (`quit(_:)`), or
-    /// `UiApplicationOptions.frames` — and gives the exit code.
+    /// Whether there is another frame to turn: not once the application was
+    /// stopped — by `stop`, a quit or a close of the window nothing refused
+    /// (`quit(_:)`) — or has turned the options' `frames`, or `end` was
+    /// called.
+    public var isRunning: Bool => running && !hasEnded && (options.frames == 0 || frameCount < options.frames)
+
+    /// Runs the loop until it is stopped (`isRunning`), and gives the exit
+    /// code: `begin`, `turnFrame` while there is one with the loop's rest
+    /// after each, and `end`.
     public fn run() -> Int {
+        begin()
+        while turnFrame() {
+            wait()
+        }
+
+        return end()
+    }
+
+    /// Does what `run` does before its first frame, the options' `started`
+    /// last: for a caller that turns the frames itself (`turnFrame`). Once
+    /// for an application.
+    public fn begin() {
+        precondition(!hasBegun, "An application is begun once.")
+        hasBegun = true
+
         // Before the first frame: the platform posts no event for the
         // settings it already had at start.
         PlatformInput.applyColorScheme(platform.colorScheme, to: document)
         PlatformInput.applyAccessibility(platform.accessibility, to: document)
-        let clock = options.clock
-        let origin = Instant.origin
         // What is begun before the first frame begins now, not at zero.
-        document.advance(to: clock() - origin)
+        document.advance(to: options.clock() - Instant.origin)
         if let started = options.started {
             started(self)
         }
 
-        var previous = Duration.zero
         // The first frame begins now.
         limiter.wait(interval)
-        while running && (options.frames == 0 || frameCount < options.frames) {
-            let now = clock() - origin
-            let delta = frameCount == 0 ? .zero : now - previous
-            previous = now
-            pump()
-            if !running {
-                break
-            }
+    }
 
-            if let frame = options.frame {
-                frame(self, UiFrame(now: now, delta: delta))
-            }
-
-            step(at: now)
-            frameCount += 1
-            if !running || (options.frames != 0 && frameCount >= options.frames) {
-                break
-            }
-
-            wait(from: origin)
+    /// Turns the loop by one frame, one of `run`'s: the platform's events,
+    /// the options' `frame`, the passes, and every window drawn. Says whether
+    /// there is another to turn (`isRunning`); where there was none already,
+    /// it does nothing.
+    ///
+    /// It comes back at once, or with `keepingPace` when the display is due
+    /// the next frame, as `run` keeps it while the document wants frames. It
+    /// never waits for an event, as `run` does at rest: the caller may be the
+    /// one to make it.
+    ///
+    /// So a test drives a whole application from top to bottom:
+    ///
+    /// ```sable
+    /// import Anbu
+    ///
+    /// // Turns frames until the element is there, a hundred at most.
+    /// fn shown(_ name: String, in application: UiApplication, watched: Bool) -> Bool {
+    ///     for _ in 0..<100 {
+    ///         if application.document.root.children.contains(where: { $0.tag == name }) {
+    ///             return true
+    ///         }
+    ///
+    ///         if !application.turnFrame(keepingPace: watched) {
+    ///             return false
+    ///         }
+    ///     }
+    ///
+    ///     return false
+    /// }
+    /// ```
+    @discardable
+    public fn turnFrame(keepingPace: Bool = false) -> Bool {
+        precondition(hasBegun, "A frame is turned after `begin`.")
+        if !isRunning {
+            return false
         }
+
+        let now = options.clock() - Instant.origin
+        let delta = frameCount == 0 ? .zero : now - previous
+        previous = now
+        pump()
+        if !running {
+            return false
+        }
+
+        if let frame = options.frame {
+            frame(self, UiFrame(now: now, delta: delta))
+        }
+
+        step(at: now)
+        frameCount += 1
+        if !isRunning {
+            return false
+        }
+
+        if keepingPace {
+            pace()
+        }
+
+        return true
+    }
+
+    /// Does what `run` does after its last frame, stopped or not, and gives
+    /// the exit code: 1 where a capture asked for wrote nothing, otherwise 0.
+    /// The options' `stopping` is called, and the windows the document opened
+    /// are closed. Once, after `begin`; the platform and the main window stay
+    /// the caller's.
+    public fn end() -> Int {
+        precondition(hasBegun && !hasEnded, "An application is ended once, after `begin`.")
+        hasEnded = true
 
         // Text input is the process's, not the window's: left on, a second
         // application in the same process would find the keyboard already
         // handed to an input method.
         textInput.deactivate()
-        let captured = capture()
+        captureProblem = capture()
         if let stopping = options.stopping {
             stopping(self)
         }
@@ -518,15 +602,12 @@ public final class UiApplication {
         // The windows the document opened close with the loop, after the
         // hook that may want them, and the document lets go of its host.
         menuBar?.dispose()
-        titleBar?.dispose()
         host.dispose()
         endGraphics()
 
-        if let folder = options.capturePath {
-            if !captured {
-                Console.writeErrorLine("--ui-capture was given and nothing was written to \(folder): the run stopped after \(frameCount) frame(s) with no picture")
-                return 1
-            }
+        if let problem = captureProblem {
+            Console.writeErrorLine(problem)
+            return 1
         }
 
         return 0
@@ -567,12 +648,11 @@ public final class UiApplication {
     // Waits for the next frame: for the platform's next event first where
     // the document wants no frames or changes nothing in those it has, no
     // longer than until a window is to be offered its picture again, then
-    // for the limiter. A present that waited for the display has paced the
-    // frame already, and is held only where it runs ahead. A platform that
-    // cannot wait comes back at once, and the limiter keeps its loop from
-    // turning as fast as the processor allows.
-    fn wait(from origin: Instant) {
-        let now = options.clock() - origin
+    // for the display (`pace`). A platform that cannot wait comes back at
+    // once, and the pace keeps its loop from turning as fast as the
+    // processor allows.
+    fn wait() {
+        let now = options.clock() - Instant.origin
         let owed = owedWait(at: now)
         if !document.wantsFrames {
             platform.waitForEvents(timeout: owed)
@@ -580,6 +660,13 @@ public final class UiApplication {
             platform.waitForEvents(timeout: owed.map { $0 < doze ? $0 : doze } ?? doze)
         }
 
+        pace()
+    }
+
+    // Waits until the display is due the next frame. A present that waited
+    // for the display has paced the frame already, and is held only where it
+    // runs ahead.
+    fn pace() {
         if !presented || options.frameInterval != none {
             limiter.wait(interval)
         } else if refresh != none {
@@ -719,7 +806,7 @@ public final class UiApplication {
         // picture drawn at the new size from the old layout is a frame with a
         // strip of ground down one side.
         menuBar?.update()
-        titleBar?.update()
+        host.updateTitleBars()
         presented = false
         turn = now
         // Every window drawn this frame on the GPU in one frame of the device.
@@ -780,7 +867,7 @@ public final class UiApplication {
         }
 
         collectFonts()
-        let changed = painter.paint(document.drawing, size, scale: host.scale, ground: options.ground, with: &back, into: &softwareFrame)
+        let changed = painter.paint(document.drawing, size, scale: host.scale, ground: options.ground, faces: faces, with: &back, into: &softwareFrame)
         presentedSize = size
         if options.isOffscreen || !changed {
             return
@@ -825,7 +912,7 @@ public final class UiApplication {
 
         collectFonts()
         // Not presented again where its own drawing did not change.
-        let changed = opened.painter.paint(opened.surface.drawing, size, scale: opened.scale, ground: options.ground, with: &back, into: &opened.softwareFrame)
+        let changed = opened.painter.paint(opened.surface.drawing, size, scale: opened.scale, ground: options.ground, faces: faces, with: &back, into: &opened.softwareFrame)
         if options.isOffscreen || !changed {
             return
         }
@@ -845,18 +932,37 @@ public final class UiApplication {
             fonts.append(font)
         }
 
-        if fonts.count != drawnFonts {
-            back.fonts = fonts
-            gpu?.use(fonts, document.images)
-            drawnFonts = fonts.count
+        if let before = drawnFonts {
+            var same = 0
+            while same < before.count && same < fonts.count && GpuEncoder.same(before[same], fonts[same]) {
+                same += 1
+            }
+
+            if same == before.count && same == fonts.count {
+                return
+            }
+
+            // Another has taken a handle: what is drawn with it is drawn
+            // again, though the drawing says the same.
+            if same < before.count {
+                faces += 1
+            }
         }
+
+        back.fonts = fonts
+        gpu?.use(fonts, document.images)
+        drawnFonts = fonts
     }
 
-    /// Writes the last picture to the capture folder, if one was asked for;
-    /// says whether it did.
-    fn capture() -> Bool {
-        guard let folder = options.capturePath, let image = lastFrame else {
-            return false
+    // Writes the last picture to the capture folder, if one was asked for;
+    // says what kept it from being, or nothing.
+    fn capture() -> String? {
+        guard let folder = options.capturePath else {
+            return none
+        }
+
+        guard let image = lastFrame else {
+            return "--ui-capture was given and nothing was written to \(folder): the run stopped after \(frameCount) frame(s) with no picture"
         }
 
         do {
@@ -864,10 +970,9 @@ public final class UiApplication {
             let path = FilePath(folder).appending("frame.png")
             try File.writeBytes(path, Png.encode(image))
             print("captured the last frame to \(path)")
-            return true
+            return none
         } catch {
-            Console.writeErrorLine("--ui-capture could not write to \(folder): \(error)")
-            return false
+            return "--ui-capture could not write to \(folder): \(error)"
         }
     }
 }
