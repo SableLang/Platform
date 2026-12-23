@@ -29,8 +29,8 @@ import Vulkan
 /// be recorded on many threads at once.
 ///
 /// Every call on a VkQueue holds that queue's lock, as Vulkan requires. A
-/// lost device, where the device waits or submits, traps naming the
-/// result; a swapchain's acquire and present say `.DeviceLost`.
+/// lost device ends no frame (`lossReason`): a swapchain's acquire and
+/// present say `.DeviceLost`.
 ///
 /// The device's swapchains are disposed with it, first, where they were
 /// not already: a swapchain may be disposed before its device or by it,
@@ -64,7 +64,7 @@ public final class VulkanDevice: GraphicsDevice {
 
     let state: Mutex<DeviceState> = Mutex(DeviceState())
     let ownsInstance: Bool
-    let queueList: VulkanQueue[]
+    let queueList: HardwareQueue[]
     let sharedFamilies: U32[]
     let refusedCall: String?
     let logger: Logger?
@@ -106,9 +106,12 @@ public final class VulkanDevice: GraphicsDevice {
     // address is a multiple of.
     let descriptorLimits: VulkanDescriptorLimits
     let scratchAlignment: Int
-    let graphics: VulkanQueue
-    let compute: VulkanQueue
-    let transfer: VulkanQueue
+    let graphics: HardwareQueue
+    let compute: HardwareQueue
+    let transfer: HardwareQueue
+
+    // The interface's three, in the order of `QueueKind`.
+    let submitters: VulkanQueue[]
     var pipelineCache: VkPipelineCache = .null
     var pipelineCachePath: String? = none
 
@@ -116,7 +119,7 @@ public final class VulkanDevice: GraphicsDevice {
     /// zero where there was none, or it was of another device or driver.
     public private(set) var pipelineCacheSeedBytes: Int = 0
 
-    init(instance: VulkanInstance, adapter: VulkanAdapter, handle: VkDevice, surface: VkSurfaceKHR, options: VulkanDeviceOptions, ownsInstance: Bool, queues: VulkanQueue[], plan: QueueFamilyPlan) {
+    init(instance: VulkanInstance, adapter: VulkanAdapter, handle: VkDevice, surface: VkSurfaceKHR, options: VulkanDeviceOptions, ownsInstance: Bool, queues: HardwareQueue[], plan: QueueFamilyPlan) {
         self.instance = instance
         self.vulkanAdapter = adapter
         self.handle = handle
@@ -137,27 +140,18 @@ public final class VulkanDevice: GraphicsDevice {
         renderPasses = RenderPassCache(api: api, device: handle)
         queueList = queues
         var families: U32[] = []
-        var byFamily: VulkanQueue[] = []
         for queue in queues {
             families.append(queue.family)
-            byFamily.append(queue)
         }
 
         sharedFamilies = families
         graphics = VulkanDevice.queue(of: plan.graphics, in: queues)
         compute = VulkanDevice.queue(of: plan.compute, in: queues)
         transfer = VulkanDevice.queue(of: plan.transfer, in: queues)
-        graphics.kind = .Graphics
-        if compute !== graphics {
-            compute.kind = .Compute
-        }
-
-        if transfer !== graphics {
-            transfer.kind = .Transfer
-        }
+        submitters = [VulkanQueue(.Graphics, graphics), VulkanQueue(.Compute, compute), VulkanQueue(.Transfer, transfer)]
     }
 
-    static fn queue(of family: U32, in queues: VulkanQueue[:]) -> VulkanQueue {
+    static fn queue(of family: U32, in queues: HardwareQueue[:]) -> HardwareQueue {
         for queue in queues where queue.family == family {
             return queue
         }
@@ -175,13 +169,24 @@ public final class VulkanDevice: GraphicsDevice {
     public var features: GraphicsDeviceFeatures => vulkanAdapter.features
 
     /// The queue that draws, dispatches and copies.
-    public var graphicsQueue: any CommandSubmitter => graphics
+    public var graphicsQueue: any CommandSubmitter => submitters[0]
 
-    /// The compute queue: the graphics one where there is no other.
-    public var computeQueue: any CommandSubmitter => compute
+    /// The compute queue, which gives its lists to the graphics one where
+    /// the GPU has no other.
+    public var computeQueue: any CommandSubmitter => submitters[1]
 
-    /// The transfer queue: the graphics one where there is no other.
-    public var transferQueue: any CommandSubmitter => transfer
+    /// The transfer queue, which gives its lists to the graphics one where
+    /// the GPU has no other.
+    public var transferQueue: any CommandSubmitter => submitters[2]
+
+    /// What said that the device was lost, and how; none while it is well.
+    ///
+    /// A lost device ends nothing: a frame is begun and ended, lists are
+    /// recorded, and what is submitted is dropped. A swapchain's next acquire
+    /// or present says `.DeviceLost`, with a window or without; and `read`
+    /// and `resolveQueries`, which would give what the GPU never wrote,
+    /// throw. Dispose of the device and make another.
+    public var lossReason: String? => state.withLock { $0.loss }
 
     /// How many frames have begun.
     public var frameCount: Int => state.withLock { $0.frame }
@@ -282,7 +287,7 @@ public final class VulkanDevice: GraphicsDevice {
             let queues = try VulkanDevice.makeQueues(instance, adapter, made, options.refusedCall)
             let device = VulkanDevice(instance: instance, adapter: adapter, handle: made, surface: surface, options: options, ownsInstance: true, queues: queues, plan: adapter.queues)
             built = device
-            for queue in queues {
+            for queue in device.submitters {
                 queue.owner = device
             }
 
@@ -334,8 +339,8 @@ public final class VulkanDevice: GraphicsDevice {
     // One queue in each family the plan uses, each with a timeline where the
     // device has them. A refusal lets go of the queues made before it and of
     // the device, which nothing else has yet.
-    static fn makeQueues(_ instance: VulkanInstance, _ adapter: VulkanAdapter, _ device: VkDevice, _ refused: String?) throws(GraphicsError) -> VulkanQueue[] {
-        var queues: VulkanQueue[] = []
+    static fn makeQueues(_ instance: VulkanInstance, _ adapter: VulkanAdapter, _ device: VkDevice, _ refused: String?) throws(GraphicsError) -> HardwareQueue[] {
+        var queues: HardwareQueue[] = []
         let arena = CArena()
         let queueOut = arena.put(VkQueue.null)
         unsafe {
@@ -350,7 +355,7 @@ public final class VulkanDevice: GraphicsDevice {
                             throw VulkanDevice.refusal("vkCreateSemaphore")
                         }
 
-                        timeline = try VulkanQueue.makeTimeline(api, device)
+                        timeline = try HardwareQueue.makeTimeline(api, device)
                     } catch {
                         for queue in queues {
                             queue.destroy()
@@ -361,7 +366,7 @@ public final class VulkanDevice: GraphicsDevice {
                     }
                 }
 
-                queues.append(VulkanQueue(api: api, device: device, handle: queueOut.load(), family: family, timeline: timeline))
+                queues.append(HardwareQueue(api: api, device: device, handle: queueOut.load(), family: family, timeline: timeline))
             }
         }
 
@@ -475,14 +480,65 @@ public final class VulkanDevice: GraphicsDevice {
     /// Waits until the GPU has finished everything submitted so far, and
     /// frees what was destroyed before the wait in every frame but the one
     /// being recorded. What another thread destroys during it waits for the
-    /// next. A lost device traps, naming the result.
+    /// next. A lost device has finished everything. Any other failure traps,
+    /// naming the result.
     public fn waitIdle() {
-        require(settle(), "vkDeviceWaitIdle")
+        requireUnlessLost(settle(), "vkDeviceWaitIdle")
     }
 
-    // What `waitIdle` does, and how the wait ended. After one that failed the
-    // device is lost, and will do nothing more: what was in flight is taken
-    // as done, so that a swapchain or the device can still be disposed of.
+    // Keeps that the device was lost, as a call said, the first to say so.
+    // It will do nothing more: what was in flight is taken as done, so that
+    // frames go on and everything can be disposed of, and nothing is left
+    // waiting for a present. The wait is short on a lost device; for one lost
+    // while another queue still runs, it is what makes that so.
+    fn lose(_ s: inout DeviceState, _ call: String) {
+        if s.loss != none {
+            return
+        }
+
+        s.loss = "\(call) failed with \(VkResult.VK_ERROR_DEVICE_LOST.name)"
+        _ = withEveryQueue(0) {
+            unsafe {
+                return api.vkDeviceWaitIdle(handle)
+            }
+        }
+
+        s.inFlight = []
+        s.completed = s.issued
+        s.pendingWaits = []
+        s.lastSignalled = .null
+        s.presentExpected = false
+    }
+
+    // `lose`, of a call made without the device's lock.
+    fn lost(_ call: String) {
+        state.withLock { (s: inout DeviceState) in
+            if !s.disposed {
+                lose(&s, call)
+            }
+        }
+    }
+
+    // Why the device was lost, having looked at what has finished since it
+    // last did: none while it is well.
+    fn findLoss() -> String? {
+        return state.withLock { (s: inout DeviceState) in
+            if !s.disposed && s.loss == none {
+                reap(&s)
+            }
+
+            return s.loss
+        }
+    }
+
+    // Throws where the device was lost, having looked whether it was.
+    fn refuseLost(_ what: String) throws(GraphicsError) {
+        if let reason = findLoss() {
+            throw .Refused("\(what) would be of work the GPU did not do: the Vulkan device was lost: \(reason).")
+        }
+    }
+
+    // What `waitIdle` does, and how the wait ended.
     fn settle() -> VkResult {
         var freed: RetiredObject[] = []
         let disposed = state.withLock { (s: inout DeviceState) in
@@ -516,6 +572,8 @@ public final class VulkanDevice: GraphicsDevice {
         state.withLock { (s: inout DeviceState) in
             if result == .VK_SUCCESS {
                 reap(&s)
+            } else if result == .VK_ERROR_DEVICE_LOST {
+                lose(&s, "vkDeviceWaitIdle")
             } else {
                 s.inFlight = []
                 s.completed = s.issued
@@ -816,8 +874,9 @@ public final class VulkanDevice: GraphicsDevice {
     // expected, a semaphore the present (or the next submission) waits for,
     // and where asked, the queue's timeline. Only the graphics queue takes
     // the present chain: it is the queue that presents, and the acquire's
-    // stage is one only it has.
-    fn submit(to queue: VulkanQueue, _ lists: VulkanCommandList[:], waitingFor waits: TimelinePoint[:], produce: Bool) -> TimelinePoint {
+    // stage is one only it has. A lost device is given nothing.
+    fn submit(to submitter: VulkanQueue, _ lists: VulkanCommandList[:], waitingFor waits: TimelinePoint[:], produce: Bool) -> TimelinePoint {
+        let queue = submitter.queue
         let arena = CArena()
         var buffers: VkCommandBuffer[] = []
         for list in lists {
@@ -827,6 +886,10 @@ public final class VulkanDevice: GraphicsDevice {
         return state.withLock { (s: inout DeviceState) in
             precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
             reap(&s)
+            if s.loss != none {
+                return .empty
+            }
+
             var waitSemaphores: VkSemaphore[] = []
             var waitStages: VkPipelineStageFlags[] = []
             var waitValues: U64[] = []
@@ -886,7 +949,12 @@ public final class VulkanDevice: GraphicsDevice {
                     signalSemaphoreValueCount: U32(signalValues.count), pSignalSemaphoreValues: arena.array(signalValues))))
             }
 
-            require(issue(&s, queue, info, consumed, arena), "vkQueueSubmit")
+            let result = issue(&s, queue, info, consumed, arena)
+            requireUnlessLost(result, "vkQueueSubmit")
+            if result != .VK_SUCCESS {
+                return .empty
+            }
+
             let serial = s.issued
             for list in lists {
                 s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
@@ -901,7 +969,7 @@ public final class VulkanDevice: GraphicsDevice {
             }
 
             queue.issued = reached
-            return TimelinePoint(queue: queue.kind, value: reached)
+            return TimelinePoint(queue: submitter.kind, value: reached)
         }
     }
 
@@ -949,6 +1017,10 @@ public final class VulkanDevice: GraphicsDevice {
         return state.withLock { (s: inout DeviceState) in
             precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
             reap(&s)
+            if s.loss != none {
+                return .VK_ERROR_DEVICE_LOST
+            }
+
             var waitSemaphores: VkSemaphore[] = []
             var waitStages: VkPipelineStageFlags[] = []
             var consumed: VkSemaphore[] = []
@@ -963,7 +1035,7 @@ public final class VulkanDevice: GraphicsDevice {
             s.presentExpected = false
             let info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
                 signalSemaphoreCount: 1, pSignalSemaphores: arena.put(presentable))
-            return refuses("vkQueueSubmit for a present") ? .VK_ERROR_DEVICE_LOST : issue(&s, graphics, info, consumed, arena)
+            return issue(&s, graphics, info, consumed, arena, refusal: "vkQueueSubmit for a present")
         }
     }
 
@@ -1000,14 +1072,18 @@ public final class VulkanDevice: GraphicsDevice {
     // Submits a batch with the next serial's fence, holding the queue's
     // lock (the caller holds the device's), and gives the result; the serial
     // is then the last issued. `consumed` are the device's semaphores it waits
-    // on, spare again once it is done.
-    fn issue(_ s: inout DeviceState, _ queue: VulkanQueue, _ info: VkSubmitInfo, _ consumed: VkSemaphore[], _ arena: CArena) -> VkResult {
+    // on, spare again once it is done; `refusal` is what the options call it.
+    fn issue(_ s: inout DeviceState, _ queue: HardwareQueue, _ info: VkSubmitInfo, _ consumed: VkSemaphore[], _ arena: CArena, refusal: String = "vkQueueSubmit") -> VkResult {
         let fence = takeFence(&s)
         let submitted = arena.put(info)
-        let result = queue.locked {
+        let result = refuses(refusal) ? .VK_ERROR_DEVICE_LOST : queue.locked {
             unsafe {
                 return api.vkQueueSubmit(queue.handle, 1, submitted, fence)
             }
+        }
+
+        if result == .VK_ERROR_DEVICE_LOST {
+            lose(&s, "vkQueueSubmit")
         }
 
         if result != .VK_SUCCESS {
@@ -1053,7 +1129,12 @@ public final class VulkanDevice: GraphicsDevice {
             let submission = s.inFlight[done]
             var status = VkResult.VK_SUCCESS
             unsafe {
-                status = api.vkGetFenceStatus(handle, submission.fence)
+                status = refuses("vkGetFenceStatus") ? .VK_ERROR_DEVICE_LOST : api.vkGetFenceStatus(handle, submission.fence)
+            }
+
+            if status == .VK_ERROR_DEVICE_LOST {
+                lose(&s, "vkGetFenceStatus")
+                return
             }
 
             if status == .VK_NOT_READY {
@@ -1085,7 +1166,11 @@ public final class VulkanDevice: GraphicsDevice {
     fn waitUntilComplete(_ serial: U64) {
         var fences: VkFence[] = []
         state.withLock { (s: inout DeviceState) in
-            reap(&s)
+            // Refused, the wait is made, whether or not the GPU is done.
+            if !refuses("vkWaitForFences") {
+                reap(&s)
+            }
+
             for submission in s.inFlight where submission.serial <= serial {
                 fences.append(submission.fence)
             }
@@ -1098,15 +1183,26 @@ public final class VulkanDevice: GraphicsDevice {
         }
 
         let arena = CArena()
+        var result = VkResult.VK_SUCCESS
         unsafe {
-            require(api.vkWaitForFences(handle, U32(fences.count), arena.array(fences), 1, .max), "vkWaitForFences")
+            result = api.vkWaitForFences(handle, U32(fences.count), arena.array(fences), 1, .max)
         }
+
+        if refuses("vkWaitForFences") {
+            result = .VK_ERROR_DEVICE_LOST
+        }
+
+        requireUnlessLost(result, "vkWaitForFences")
 
         state.withLock { (s: inout DeviceState) in
             for fence in fences {
                 if let at = s.waitedFences.firstIndex(of: fence) {
                     s.waitedFences.remove(at: at)
                 }
+            }
+
+            if result == .VK_ERROR_DEVICE_LOST {
+                lose(&s, "vkWaitForFences")
             }
 
             reap(&s)
@@ -1175,7 +1271,7 @@ public final class VulkanDevice: GraphicsDevice {
     }
 
     // The queue of a kind.
-    fn queue(for kind: QueueKind) -> VulkanQueue {
+    fn queue(for kind: QueueKind) -> HardwareQueue {
         return match kind {
             case .Compute  => compute
             case .Transfer => transfer
