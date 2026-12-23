@@ -1,75 +1,55 @@
 module Platform.Graphics.Vulkan
 
 import Platform.Graphics
-import Platform.Native
-import Sable.Concurrency
 import Vulkan
 
-/// One of a device's queues: what its command lists are submitted to, and,
-/// where the device has timeline semaphores, the timeline its submissions
-/// signal.
+/// One of a device's queues: what the command lists of its kind are
+/// submitted to, and, where the device has timeline semaphores, the timeline
+/// its submissions signal.
 ///
-/// The compute and transfer queues are the graphics queue where the device
-/// has no family of its own for them, and say so: their `kind` is then
-/// `Graphics`.
+/// Where the device has no family of its own for compute or for transfers,
+/// that queue gives its lists to the GPU's graphics queue: `handle` and
+/// `family` are then that one's, and `kind` is its own still.
 ///
-/// Vulkan has a queue externally synchronised: every submit, present and
-/// wait on it holds its lock (`locked`), so lists may be submitted from one
-/// thread while another presents.
+/// A list of another backend or another kind, or one not finished, submitted
+/// before or let go of, is a mistake in the caller's code, and traps. A lost
+/// device is not: what is submitted to one is dropped, and there is nothing
+/// to wait for (`VulkanDevice.lossReason`).
+///
+/// Lists may be submitted from one thread while another presents.
 ///
 /// ```sable
 /// if let device = try? VulkanDevice.create() {
-///     assert(device.graphicsQueue.kind == .Graphics)
+///     assert(device.graphicsQueue.kind == .Graphics && device.computeQueue.kind == .Compute)
 ///     device.graphicsQueue.submit([])
 ///     device.dispose()
 /// }
 /// ```
 public final class VulkanQueue: CommandSubmitter {
     weak var owner: VulkanDevice? = none
-    let api: VkDeviceDispatch
-    let device: VkDevice
-    let timeline: VkSemaphore
-    let access: Mutex<Int> = Mutex(0)
+    let queue: HardwareQueue
 
     /// Which kind of work it takes.
-    public var kind: QueueKind
+    public let kind: QueueKind
+
+    init(_ kind: QueueKind, _ queue: HardwareQueue) {
+        self.kind = kind
+        self.queue = queue
+    }
 
     /// The Vulkan queue.
-    public let handle: VkQueue
+    public var handle: VkQueue => queue.handle
 
     /// Its family.
-    public let family: U32
-
-    // The value the timeline was last asked to reach.
-    var issued: U64 = 0
-
-    init(api: VkDeviceDispatch, device: VkDevice, handle: VkQueue, family: U32, timeline: VkSemaphore) {
-        self.api = api
-        self.device = device
-        self.handle = handle
-        self.family = family
-        self.timeline = timeline
-        kind = .Graphics
-    }
-
-    // The semaphore a queue's submissions count on.
-    static fn makeTimeline(_ api: VkDeviceDispatch, _ device: VkDevice) throws(GraphicsError) -> VkSemaphore {
-        let arena = CArena()
-        let written = arena.put(VkSemaphore.null)
-        var info = VkSemaphoreCreateInfo()
-        info.chain(arena.put(VkSemaphoreTypeCreateInfo(semaphoreType: .VK_SEMAPHORE_TYPE_TIMELINE, initialValue: 0)))
-        unsafe {
-            try check(api.vkCreateSemaphore(device, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateSemaphore")
-            return written.load()
-        }
-    }
+    public var family: U32 => queue.family
 
     /// Whether `submit(_:waitingFor:)` works here: the device has timeline
     /// semaphores.
-    public var hasTimeline: Bool => !timeline.raw.isNull
+    public var hasTimeline: Bool => queue.hasTimeline
 
     /// Submits lists after the points they wait for, and gives the point
-    /// they reach. Traps without `hasTimeline`.
+    /// they reach: an empty one where the device was lost. Traps without
+    /// `hasTimeline`.
     public fn submit(_ lists: (any CommandList)[:], waitingFor waits: TimelinePoint[:]) -> TimelinePoint {
         guard let device = owner else {
             fatalError("A command list was submitted to a queue whose device is gone.")
@@ -83,7 +63,7 @@ public final class VulkanQueue: CommandSubmitter {
             return .empty
         }
 
-        return device.submit(to: self, VulkanQueue.collect(lists), waitingFor: waits, produce: true)
+        return device.submit(to: self, collect(lists), waitingFor: waits, produce: true)
     }
 
     /// Submits lists, in order.
@@ -96,31 +76,30 @@ public final class VulkanQueue: CommandSubmitter {
             fatalError("A command list was submitted to a queue whose device is gone.")
         }
 
-        _ = device.submit(to: self, VulkanQueue.collect(lists), waitingFor: [], produce: false)
+        _ = device.submit(to: self, collect(lists), waitingFor: [], produce: false)
     }
 
-    /// Waits until the queue has finished everything submitted to it. A
-    /// lost device traps, naming the result.
+    /// Waits until the queue has finished everything submitted to it, which
+    /// a lost device has. Any other failure traps, naming the result.
     public fn waitIdle() {
-        let result = locked {
-            unsafe {
-                return api.vkQueueWaitIdle(handle)
+        var result = queue.settle()
+        if let device = owner {
+            if device.refuses("vkQueueWaitIdle") {
+                result = .VK_ERROR_DEVICE_LOST
+            }
+
+            if result == .VK_ERROR_DEVICE_LOST {
+                device.lost("vkQueueWaitIdle")
             }
         }
 
-        require(result, "vkQueueWaitIdle")
-    }
-
-    // Runs the body holding the queue's lock: what every call on the
-    // VkQueue does, as Vulkan requires.
-    fn locked<R>(_ body: () -> R) -> R {
-        return access.withLock { (_: inout Int) in body() }
+        requireUnlessLost(result, "vkQueueWaitIdle")
     }
 
     // The lists, as Vulkan's, submitted from here on; a list of another
-    // backend, or one not finished, submitted before or let go of, is a
-    // mistake in the caller's code.
-    static fn collect(_ lists: (any CommandList)[:]) -> VulkanCommandList[] {
+    // backend or another queue, or one not finished, submitted before or let
+    // go of, is a mistake in the caller's code.
+    fn collect(_ lists: (any CommandList)[:]) -> VulkanCommandList[] {
         var buffers: VulkanCommandList[] = []
         for list in lists {
             guard let vulkan = list as? VulkanCommandList else {
@@ -129,6 +108,10 @@ public final class VulkanQueue: CommandSubmitter {
 
             if !vulkan.isRecorded {
                 fatalError("Command list '\(vulkan.name)' was submitted before finish(), so the driver would read a buffer still being written.")
+            }
+
+            if vulkan.kind != kind {
+                fatalError("Command list '\(vulkan.name)' is a \(vulkan.kind) list and was submitted to the \(kind) queue. A list is submitted to the queue it was begun for.")
             }
 
             if vulkan.submitted || vulkan.disposed || buffers.contains(where: { $0 === vulkan }) {
@@ -143,13 +126,5 @@ public final class VulkanQueue: CommandSubmitter {
         }
 
         return buffers
-    }
-
-    fn destroy() {
-        unsafe {
-            if hasTimeline {
-                api.vkDestroySemaphore(device, timeline, RawPtr<VkAllocationCallbacks>.null)
-            }
-        }
     }
 }
