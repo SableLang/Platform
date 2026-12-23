@@ -1,5 +1,6 @@
 module Platform.Graphics.OpenGL
 
+import OpenGL
 import OpenGL.EGL
 import Platform
 import Sable.Math.Geometry
@@ -51,8 +52,11 @@ public final class EglContext: GlContext {
     var surface: Int = EGL_NO_SURFACE.address
     var disposed: Bool = false
     var interval: Int = 0
+    var version: (major: Int, minor: Int) = (major: 0, minor: 0)
 
-    /// Which profile the driver gave: the one to make a device of.
+    /// Which profile the driver was asked for and gave, a floor: the version
+    /// may be a later one (`majorVersion`), and `GlDevice.create(context:)`
+    /// goes by that.
     public private(set) var profile: GlProfile = .Es30
 
     /// The EGL version the driver implements.
@@ -110,9 +114,10 @@ public final class EglContext: GlContext {
             // is defined to fail, and a driver that ignores it presents at its
             // own rate. Neither is a reason to refuse a working context.
             if windowed {
-                egl.swapInterval(display, options.swapInterval)
-                interval = options.swapInterval
+                setInterval(options.swapInterval)
             }
+
+            self.version = versionGiven()
         } catch {
             release()
             throw error
@@ -131,15 +136,12 @@ public final class EglContext: GlContext {
     /// Whether the context is OpenGL ES.
     public var isEmbedded: Bool => profile.isEmbedded
 
-    /// The major version made: 4 for `Core45`, else 3.
-    public var majorVersion: Int => profile == .Core45 ? 4 : 3
+    /// The major version the driver gave.
+    public var majorVersion: Int => version.major
 
-    /// The minor version made.
-    public var minorVersion: Int => match profile {
-        case .Core45 => 5
-        case .Es32   => 2
-        case _       => 0
-    }
+    /// The minor version the driver gave, which may be past the one asked for:
+    /// Mesa gives 3.2 to a request for 3.0.
+    public var minorVersion: Int => version.minor
 
     /// Whether this context is current on this thread.
     public var isCurrent: Bool => context != EGL_NO_CONTEXT.address && egl.currentContext() == context
@@ -156,16 +158,16 @@ public final class EglContext: GlContext {
         }
     }
 
-    /// The swap interval asked for last; setting it is best effort.
+    /// The swap interval in force: the last one the driver took, held to the
+    /// config's range as EGL holds it. Setting it is best effort, and changes
+    /// nothing where the driver refuses.
     public var swapInterval: Int {
         get {
             return interval
         }
         set {
             checkAlive()
-            if egl.swapInterval(display, newValue) {
-                interval = newValue
-            }
+            setInterval(newValue)
         }
     }
 
@@ -183,13 +185,19 @@ public final class EglContext: GlContext {
         _ = egl.makeCurrent(display, draw: EGL_NO_SURFACE.address, read: EGL_NO_SURFACE.address, context: EGL_NO_CONTEXT.address)
     }
 
-    /// Presents the surface: what `GlDeviceOptions.present` calls, once
-    /// `GlSwapChain` has blitted the frame into the default framebuffer.
-    public fn swapBuffers() {
+    /// Presents the surface: what `GlDeviceOptions.present` calls, once the
+    /// swapchain has put the frame on the default framebuffer. The context is
+    /// lost where EGL says so (`EGL_CONTEXT_LOST`), and any other failure is
+    /// the surface's: on Android a window's goes when the program leaves the
+    /// screen.
+    @discardable
+    public fn swapBuffers() -> GlSwapStatus {
         checkAlive()
-        if !egl.swapBuffers(display, surface) {
-            preconditionFailure("eglSwapBuffers failed: the frame could not be presented. EGL says \(EglError.describe(egl.getError())).")
+        if egl.swapBuffers(display, surface) {
+            return .Presented
         }
+
+        return egl.getError() == EGL_CONTEXT_LOST ? .ContextLost : .SurfaceLost
     }
 
     /// A GL function's address: the client library's first, then
@@ -248,7 +256,44 @@ public final class EglContext: GlContext {
         return found[0]
     }
 
+    // Asks for a swap interval, and keeps the one the driver then has: EGL cuts
+    // it to the config's range without a word, and one it refuses changes
+    // nothing. The error is read, or a later failure would be given it.
+    fn setInterval(_ value: Int) {
+        if !egl.swapInterval(display, value) {
+            _ = egl.getError()
+            return
+        }
+
+        let least = egl.configAttribute(display, config, EGL_MIN_SWAP_INTERVAL) ?? value
+        let most = egl.configAttribute(display, config, EGL_MAX_SWAP_INTERVAL) ?? value
+        interval = value.min(other: most).max(other: least)
+    }
+
+    // The version of the context now current, from GL itself; the profile's
+    // where it does not say.
+    fn versionGiven() -> (major: Int, minor: Int) {
+        let asked = match profile {
+            case .Core45 => (major: 4, minor: 5)
+            case .Es32   => (major: 3, minor: 2)
+            case _       => (major: 3, minor: 0)
+        }
+
+        let address = procAddress("glGetIntegerv")
+        if address == 0 {
+            return asked
+        }
+
+        let gl = NativeGlApi(profile: profile) { name in
+            return name == "glGetIntegerv" ? address : 0
+        }
+
+        let major = gl.integer(GL_MAJOR_VERSION as U32)
+        return major == 0 ? asked : (major: major, minor: gl.integer(GL_MINOR_VERSION as U32))
+    }
+
     fn makeContext(_ ladder: GlProfile[:], _ options: EglContextOptions, eglMinor: Int) throws(GlContextUnavailable) {
+        var error = EGL_SUCCESS
         for rung in ladder {
             let made = egl.createContext(display, config, share: options.shareContext, EglAttributes.context(rung, debug: options.debug, eglMinor: eglMinor))
             if made != EGL_NO_CONTEXT.address {
@@ -259,13 +304,13 @@ public final class EglContext: GlContext {
 
             // Drained between attempts: EGL keeps one error per thread until it
             // is read, and 3.2's refusal would otherwise be the reason given
-            // for a later failure.
-            _ = egl.getError()
+            // for a later failure. The last one's is the reason for this.
+            error = egl.getError()
         }
 
         let last = ladder[ladder.count - 1]
         let what = ladder.count > 1 ? "no OpenGL ES 3 context could be made: 3.2 and then 3.0 were both refused" : "an \(last == .Core45 ? "OpenGL 4.5 core" : last == .Es32 ? "OpenGL ES 3.2" : "OpenGL ES 3.0") context was asked for by name and refused"
-        throw failed("eglCreateContext", what)
+        throw EglContext.failed("eglCreateContext", what, error)
     }
 
     fn makeSurface(_ options: EglContextOptions, windowed: Bool) throws(GlContextUnavailable) {
@@ -309,7 +354,12 @@ public final class EglContext: GlContext {
         precondition(!disposed, "The EGL context was used after it was disposed.")
     }
 
+    // The failure of a call just made, whose error is still to be read.
     fn failed(_ entryPoint: String, _ what: String) -> GlContextUnavailable {
-        return GlContextUnavailable(reason: "\(entryPoint) failed: \(what). EGL says \(EglError.describe(egl.getError())).")
+        return EglContext.failed(entryPoint, what, egl.getError())
+    }
+
+    static fn failed(_ entryPoint: String, _ what: String, _ error: Int) -> GlContextUnavailable {
+        return GlContextUnavailable(reason: "\(entryPoint) failed: \(what). EGL says \(EglError.describe(error)).")
     }
 }
