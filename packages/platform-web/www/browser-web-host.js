@@ -73,6 +73,7 @@ export function imports(program) {
             takeString: handle => hold(platform.takeString(handle)),
             createCanvas: (address, count) => platform.createCanvas(text(address, count)),
             destroyCanvas: handle => platform.destroyCanvas(handle),
+            setAcceptsDrops: (handle, accepts) => platform.setAcceptsDrops(handle, accepts !== 0),
             clientWidth: handle => platform.clientWidth(handle),
             clientHeight: handle => platform.clientHeight(handle),
             pixelWidth: handle => platform.pixelWidth(handle),

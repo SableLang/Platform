@@ -395,6 +395,7 @@ export function createCanvas(selector) {
         dpiScale: 0,
         cursor: "default",
         opacity: 1,
+        acceptsDrops: false,
         hidden: false
     };
 
@@ -608,6 +609,15 @@ export function setVisible(handle, visible) {
 export function isVisible(handle) {
     const canvas = state.canvases.get(handle);
     return !!canvas && !canvas.hidden && document.visibilityState !== "hidden";
+}
+
+/** Whether files and text dropped on the canvas are queued: not until this says so. */
+export function setAcceptsDrops(handle, accepts) {
+    const canvas = state.canvases.get(handle);
+
+    if (canvas) {
+        canvas.acceptsDrops = accepts;
+    }
 }
 
 /**
@@ -1094,10 +1104,25 @@ function attach(canvas) {
     // events were queued, for the program to read the bytes out of — which is the only form in which a
     // browser will ever hand them over.
 
-    on(canvas, element, "dragover", event => event.preventDefault());
+    //
+    // A canvas that takes no drops says so while something is dragged over it, and the browser then
+    // shows that and fires no drop. Left to its default it would open the file in place of the page.
+
+    on(canvas, element, "dragover", event => {
+        event.preventDefault();
+
+        if (!canvas.acceptsDrops && event.dataTransfer) {
+            event.dataTransfer.dropEffect = "none";
+        }
+    });
 
     on(canvas, element, "drop", event => {
         event.preventDefault();
+
+        if (!canvas.acceptsDrops) {
+            return;
+        }
+
         const [x, y] = pointInCanvas(event);
 
         // The browser has the whole list in one event and this used to flatten it into one event
@@ -1544,7 +1569,12 @@ export function setClipboardText(text) {
     navigator.clipboard.writeText(text).catch(() => { });
     state.clipboardText = text;
     state.clipboardData.clear();
-    state.clipboardData.set("text/plain", text);
+
+    // Empty text is a clipboard with nothing on it, not with a text of nothing.
+    if (text) {
+        state.clipboardData.set("text/plain", text);
+    }
+
     forgetClipboardImage();
     return true;
 }

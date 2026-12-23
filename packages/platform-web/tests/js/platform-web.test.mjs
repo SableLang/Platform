@@ -278,6 +278,7 @@ const calls = {
     clientSize: ["clientWidth", "clientHeight"],
     pixelSize: ["pixelWidth", "pixelHeight"],
     dpiScale: ["dpiScale"],
+    setAcceptsDrops: ["setAcceptsDrops"],
     setClientSize: ["setClientSize"],
     setVisible: ["setVisible"],
     isVisible: ["isVisible"],
@@ -658,6 +659,19 @@ check(!prevented, "…and a press focuses the canvas again as it should");
 
 // ── Strings travel by handle ─────────────────────────────────────────────────────────────────
 
+// A canvas takes no drops until it is told to: the browser hears that over it, and a drop that
+// comes all the same is held nowhere.
+const over = { dataTransfer: { dropEffect: "copy" } };
+fire(canvasElement, "dragover", over);
+equal(over.dataTransfer.dropEffect, "none", "a canvas that takes no drops refuses what is dragged over it");
+fire(canvasElement, "drop", { dataTransfer: { files: [{ name: "no.txt" }], getData: () => "no" }, offsetX: 1, offsetY: 2, timeStamp: 5 });
+equal(platform.drainEvents(buffer), 0, "…and queues none");
+equal(platform.droppedFileCount(), 0, "…nor holds the file");
+platform.setAcceptsDrops(handle, true);
+over.dataTransfer.dropEffect = "copy";
+fire(canvasElement, "dragover", over);
+equal(over.dataTransfer.dropEffect, "copy", "one that takes them leaves the effect be");
+
 fire(canvasElement, "drop", {
     dataTransfer: { files: [{ name: "level.vxb", size: 12 }], getData: () => "hello" },
     offsetX: 1, offsetY: 2, timeStamp: 5
@@ -898,6 +912,9 @@ navigator.clipboard = { writeText: () => Promise.resolve() };
 check(platform.setClipboardText("copied"), "text is written");
 equal(platform.clipboardImageWidth(), 0, "…and forgets the image");
 equal(platform.clipboardData("text/plain"), "copied", "…and is the one format there");
+check(platform.setClipboardText(""), "empty text is written");
+equal(platform.clipboardData("text/plain"), null, "…and leaves no text there, as clearing does");
+check(platform.setClipboardText("copied"), "…and text after it");
 delete navigator.clipboard;
 
 platform.clearClipboard();
@@ -1389,6 +1406,7 @@ const strings = [];
 const dropOne = name => fire(canvasElement, "drop", {
     dataTransfer: { files: [{ name }], getData: () => "" }, offsetX: 1, offsetY: 2, timeStamp: 1
 });
+platform.setAcceptsDrops(view, true);
 dropOne("before");
 strings.push(queued().find(record => record.kind === "dropFile").value);
 platform.clearDroppedFiles(1);
