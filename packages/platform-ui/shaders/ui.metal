@@ -212,10 +212,11 @@ static float inset(float y, float4 r, float top, float bottom) {
 }
 
 // A rounded rectangle's coverage blurred: across each line exactly, down
-// the lines by sampling. Each line of a shape that leans is further across
-// the further down it is.
-static float blurred(float2 p, float4 r, float4 radii, float sigma, float4 turn, float2 lean) {
-    if (sigma <= 0.0) {
+// the lines by sampling. Its sigma is given across and down, in the shape's
+// own space: one that leans is blurred before it leans, as the software back
+// end blurs it.
+static float blurred(float2 p, float4 r, float4 radii, float2 sigma, float4 turn, float2 lean) {
+    if (min(sigma.x, sigma.y) <= 0.0) {
         return covered(p, r, radii, turn, lean);
     }
 
@@ -223,29 +224,29 @@ static float blurred(float2 p, float4 r, float4 radii, float sigma, float4 turn,
         return 0.0;
     }
 
-    float unit = 0.70710678 / sigma;
-    if (all(radii == float4(0.0)) && lean.x == 0.0) {
-        float2 across = below((float2(r.z, r.x) - p.x) * unit);
-        float2 down = below((float2(r.w, r.y) - p.y) * unit);
+    float2 unit = 0.70710678 / sigma;
+    if (all(radii == float4(0.0))) {
+        float2 across = below((float2(r.z, r.x) - p.x) * unit.x);
+        float2 down = below((float2(r.w, r.y) - p.y) * unit.y);
         return (across.x - across.y) * (down.x - down.y);
     }
 
     const int steps = 16;
-    float low = max(p.y - 3.0 * sigma, r.y);
-    float high = min(p.y + 3.0 * sigma, r.w);
+    float low = max(p.y - 3.0 * sigma.y, r.y);
+    float high = min(p.y + 3.0 * sigma.y, r.w);
     if (high <= low) {
         return 0.0;
     }
 
     float tall = (high - low) / float(steps);
     float sum = 0.0;
-    float before = below(float2((low - p.y) * unit, 0.0)).x;
+    float before = below(float2((low - p.y) * unit.y, 0.0)).x;
     for (int i = 0; i < steps; i++) {
         float y = low + (float(i) + 0.5) * tall;
-        float after = below(float2((low + float(i + 1) * tall - p.y) * unit, 0.0)).x;
+        float after = below(float2((low + float(i + 1) * tall - p.y) * unit.y, 0.0)).x;
         float left = r.x + inset(y, r, radii.x, radii.w);
         float right = r.z - inset(y, r, radii.y, radii.z);
-        float2 across = below((float2(right, left) + lean.x * (y - p.y) - p.x) * unit);
+        float2 across = below((float2(right, left) - p.x) * unit.x);
         sum += max(across.x - across.y, 0.0) * (after - before);
         before = after;
     }
@@ -560,8 +561,8 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //      of the second image, at the pixel plus inner_radii.xy, and 2 with its
 //      luminance
 //   4  a shadow: outer is the shape it is cast by, params.y the blur's
-//      sigma, inner the box; params.z is 1 for an inset one and params.w 1
-//      for one left out of the box
+//      sigma across and params.w down, inner the box; params.z is 1 for an
+//      inset one and 2 for one left out of the box
 //   5  a step of a Gaussian blur, across for params.z 0 and down for 1:
 //      params.y is its sigma, params.w how far its kernel reaches and
 //      inner.z what its weights add up to; the image is read at the pixel
@@ -647,11 +648,11 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
             ? texel(images.atlas, floor(pixel + in.outer.xy)).r
             : covered(p, in.outer, in.outer_radii, in.turn, in.lean);
     } else {
-        float shade = blurred(p, in.outer, in.outer_radii, in.params.y, in.turn, in.lean);
+        float shade = blurred(p, in.outer, in.outer_radii, in.params.yw, in.turn, in.lean);
         float box = covered(p, in.inner, in.inner_radii, in.turn, in.lean);
-        if (in.params.z > 0.5) {
+        if (in.params.z > 0.5 && in.params.z < 1.5) {
             shade = (1.0 - shade) * box;
-        } else if (in.params.w > 0.5) {
+        } else if (in.params.z > 1.5) {
             shade *= 1.0 - box;
         }
 
