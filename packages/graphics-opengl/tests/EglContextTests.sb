@@ -4,12 +4,14 @@ module EglContextTests
 // EglContextTests, against a recorder of the EGL calls: the order a context
 // comes up in, the version ladder, the native window's visual, and taking
 // it down backwards, after a failure too. What Vixen threw on a context in
-// use (a failed present, a disposed context) traps here. Then the same
+// use (a disposed context) traps here, but for a present, whose failure is
+// reported. Then the same
 // against libEGL, where there is one: skipped with the reason elsewhere,
 // required on the CI job with Mesa.
 
 import Sable.Testing
 import Sable.Math.Geometry
+import OpenGL
 import OpenGL.EGL
 import Platform
 import Platform.Graphics.OpenGL
@@ -50,7 +52,7 @@ fn failure(_ make: () throws(GlContextUnavailable) -> EglContext) -> String {
 fn bringsAContextUpInOrder() throws {
     let egl = RecordingEglApi()
     let context = try EglContext(egl, windowed(egl))
-    expect(egl.names == ["GetDisplay", "Initialise", "BindApi", "ChooseConfig", "GetConfigAttrib", "CreateContext", "CreateWindowSurface", "MakeCurrent", "SwapInterval"])
+    expect(egl.names == ["GetDisplay", "Initialise", "BindApi", "ChooseConfig", "GetConfigAttrib", "CreateContext", "CreateWindowSurface", "MakeCurrent", "SwapInterval", "GetConfigAttrib", "GetConfigAttrib", "GetClientProcAddress", "GetProcAddress"])
     expect(context.handle == egl.context && context.displayHandle == egl.displayHandle && context.surfaceHandle == egl.surface)
     expect(context.eglVersion == (major: 1, minor: 5))
     expect(context.swapInterval == 1)
@@ -243,9 +245,11 @@ fn asksTheClientLibraryFirst() throws {
     let egl = RecordingEglApi()
     egl.clientSymbols["glDrawArrays"] = 0x1234
     let context = try EglContext(egl, windowed(egl))
+    // The context asked for one of its own as it was made, for its version.
+    let before = egl.count("GetProcAddress")
     expect(context.procAddress("glDrawArrays") == 0x1234)
-    expect(egl.count("GetClientProcAddress") == 1 && egl.count("GetProcAddress") == 0)
-    expect(egl.single("GetClientProcAddress").bool(1))
+    let asked = egl.named("GetClientProcAddress").filter { $0.arguments[0] == "glDrawArrays" }
+    expect(asked.count == 1 && asked[0].bool(1) && egl.count("GetProcAddress") == before)
 }
 
 @test
@@ -271,16 +275,54 @@ fn asksForTheSizeEachTime() throws {
 fn presents() throws {
     let egl = RecordingEglApi()
     let context = try EglContext(egl, windowed(egl))
-    context.swapBuffers()
+    expect(context.swapBuffers() == .Presented)
     expect(egl.single("SwapBuffers").arguments == ["\(egl.displayHandle)", "\(egl.surface)"])
 }
 
-@test(traps: "eglSwapBuffers failed")
-fn aFailedPresentTraps() {
+// A surface that went away and a context the driver lost are each what the
+// swapchain says of the frame, and no end of the program (#401).
+@test(arguments: [(EGL_CONTEXT_LOST, GlSwapStatus.ContextLost), (EGL_BAD_SURFACE, GlSwapStatus.SurfaceLost), (EGL_BAD_NATIVE_WINDOW, GlSwapStatus.SurfaceLost)])
+fn aFailedPresentIsReported(_ error: Int, _ status: GlSwapStatus) throws {
     let egl = RecordingEglApi()
-    let context = try! EglContext(egl, windowed(egl))
+    let context = try EglContext(egl, windowed(egl))
     egl.swaps = false
-    context.swapBuffers()
+    egl.fail(error)
+    expect(context.swapBuffers() == status)
+}
+
+// What the driver has is what is said of it: an interval outside the config's
+// range is cut to it, as EGL does without a word, and one refused leaves the
+// last (#403).
+@test
+fn theSwapIntervalIsTheOneInForce() throws {
+    let egl = RecordingEglApi()
+    egl.configAttributes[EGL_MIN_SWAP_INTERVAL] = 1
+    egl.configAttributes[EGL_MAX_SWAP_INTERVAL] = 4
+    let context = try EglContext(egl, windowed(egl))
+    context.swapInterval = 0
+    expect(context.swapInterval == 1)
+    context.swapInterval = 9
+    expect(context.swapInterval == 4)
+    egl.takesSwapInterval = false
+    egl.fail(EGL_BAD_SURFACE)
+    context.swapInterval = 2
+    expect(context.swapInterval == 4)
+    // The refusal's error was read, and is not the next failure's.
+    egl.swaps = false
+    egl.fail(EGL_CONTEXT_LOST)
+    expect(context.swapBuffers() == .ContextLost)
+}
+
+// The reason a context could not be made is the last attempt's own error
+// (#402).
+@test
+fn aRefusedContextSaysWhy() {
+    let egl = RecordingEglApi()
+    egl.refusedMinorVersions = [2, 0]
+    egl.fail(EGL_BAD_CONFIG)
+    egl.fail(EGL_BAD_MATCH)
+    let reason = failure { () throws(GlContextUnavailable) in try EglContext(egl, windowed(egl)) }
+    expect(reason.contains("eglCreateContext") && reason.contains("EGL_BAD_MATCH"), reason)
 }
 
 @test(traps: "used after it was disposed")
@@ -325,7 +367,7 @@ fn readsTheNativeVisualBeforeMakingAWindowSurface() throws {
     let context = try EglContext(egl, windowed(egl))
     expect(context.nativeVisualId == 4)
     expect(egl.precedes("ChooseConfig", "GetConfigAttrib") && egl.precedes("GetConfigAttrib", "CreateWindowSurface"))
-    let read = egl.single("GetConfigAttrib")
+    let read = egl.named("GetConfigAttrib")[0]
     expect(read.int(1) == egl.config && read.int(2) == EGL_NATIVE_VISUAL_ID)
 }
 
@@ -382,6 +424,11 @@ fn aDriverMakesAContextOfEachProfileOffscreen(_ profile: GlProfile) throws {
         // A name the driver has not may still have an address: eglGetProcAddress
         // may give a stub for any name (Mesa does), which EGL allows.
         expect(gl.context.procAddress("") == 0)
+        // The version is the driver's own, of which the profile is a floor
+        // (#413): Mesa gives 3.2 to a request for 3.0.
+        let version = (gl.context.majorVersion, gl.context.minorVersion)
+        expect(version.0 == gl.api.integer(GL_MAJOR_VERSION as U32) && version.1 == gl.api.integer(GL_MINOR_VERSION as U32))
+        expect(GlProfile.of(embedded: profile.isEmbedded, major: version.0, minor: version.1)!.atLeast(profile), "\(version)")
         expect(gl.context.eglVersion.major == 1 && gl.context.eglVersion.minor >= 4)
     }
 }

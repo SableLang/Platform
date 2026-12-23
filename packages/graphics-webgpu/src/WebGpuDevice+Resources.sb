@@ -5,8 +5,9 @@ import Sable.Math.Geometry
 
 extension WebGpuDevice {
     /// Makes a buffer, no larger than the device's `maxBufferSize`. WebGPU
-    /// is asked for the size rounded up to four, which it requires; the
-    /// device's own bounds checks use the size asked for.
+    /// is asked for the size rounded up to four, which it requires. Host
+    /// writes and reads are held to the size asked for; copies, bindings and
+    /// descriptor writes, which are of whole words, to the rounded one.
     public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
         try description.validate()
         if description.size > limits.maxBufferSize {
@@ -50,6 +51,12 @@ extension WebGpuDevice {
     /// depth and the stencil; sampled, it is the depth. One of the depth's
     /// own format (`Depth32Float`) is only sampled, and traps where it is
     /// attached.
+    ///
+    /// A view of a cube's faces, six or a multiple of it, is bound as a
+    /// `TextureCube` or a `TextureCubeArray`, and as well as a
+    /// `Texture2DArray`, which is how a compute shader writes a cube. An sRGB
+    /// view of a texture with `Storage` in its usage is sampled and attached
+    /// and not stored to, since WebGPU stores to no sRGB format.
     public fn createTextureView(_ texture: TextureHandle, format: PixelFormat, baseMipLevel: Int, mipLevelCount: Int, baseArrayLayer: Int, arrayLayerCount: Int) throws(GraphicsError) -> TextureViewHandle {
         let target = try resolveTexture(texture, "a view's texture")
         let description = target.description
@@ -76,6 +83,10 @@ extension WebGpuDevice {
         var descriptor = WgpuTextureViewDescriptor(format: try WebGpuFormats.require(viewFormat, for: description.name), dimension: dimension,
             baseMipLevel: baseMipLevel, mipLevelCount: mipLevelCount > 0 ? mipLevelCount : levels - baseMipLevel, baseArrayLayer: baseArrayLayer, arrayLayerCount: layers,
             aspect: .All, label: description.name)
+        if viewFormat.isSrgb && description.usage.contains(.Storage) {
+            descriptor.usage = WebGpuConversions.toWebGpu(description.usage & ~TextureUsage.Storage)
+        }
+
         var handle = WebGpuObject.null
         var attachment = WebGpuObject.null
         if WebGpuFormats.sampledAspect(of: description.format) == .All {
@@ -100,17 +111,40 @@ extension WebGpuDevice {
             }
         }
 
-        let record = WebGpuTextureView(handle: handle, attachment: attachment, format: viewFormat, dimension: dimension, width: (description.width >> baseMipLevel).max(other: 1),
+        // The faces of a cube once more, for a binding that reads them as an
+        // array. Now rather than when one is written, when the texture may be
+        // gone and its view still bound.
+        var faces = WebGpuObject.null
+        if (dimension == .Cube || dimension == .CubeArray) && (description.usage.contains(.Sampled) || description.usage.contains(.Storage)) {
+            descriptor.dimension = .Dimension2DArray
+            do {
+                faces = try binding.createTextureView(target.handle, descriptor)
+            } catch {
+                binding.release(.TextureView, handle)
+                if attachment != handle {
+                    binding.release(.TextureView, attachment)
+                }
+
+                throw error
+            }
+        }
+
+        let record = WebGpuTextureView(handle: handle, attachment: attachment, format: viewFormat, dimension: dimension, faces: faces, width: (description.width >> baseMipLevel).max(other: 1),
             height: (description.height >> baseMipLevel).max(other: 1))
         return state.withLock { TextureViewHandle($0.views.insert(record)) }
     }
 
     /// Makes a sampler. Anisotropy is kept only where the device filters
     /// anisotropically and all three filters are linear, which WebGPU
-    /// requires, and no more than 16 of it.
+    /// requires, and no more than 16 of it. A level-of-detail bias is refused
+    /// with `GraphicsError.Unsupported`: a WebGPU sampler has none.
     public fn createSampler(_ description: SamplerDescription) throws(GraphicsError) -> SamplerHandle {
         if !description.anisotropy.isFinite {
             throw .Invalid("Sampler '\(description.name)' asked for an anisotropy of \(description.anisotropy), which is no number of samples.")
+        }
+
+        if description.lodBias != 0 {
+            throw .Unsupported("Sampler '\(description.name)' has a level-of-detail bias of \(description.lodBias), which WebGPU's samplers do not have. Give it in the shader, as textureSampleBias().")
         }
 
         let handle = try binding.createSampler(WebGpuConversions.toWebGpu(description, anisotropySupported: features.hasAnisotropicFiltering))
@@ -162,12 +196,7 @@ extension WebGpuDevice {
     public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
         let sets = description.sets
         let wantsPushConstants = !description.pushConstants.isEmpty
-        for range in description.pushConstants {
-            if range.offset < 0 || range.size < 0 || range.size > Int.max - range.offset {
-                throw .Invalid("Pipeline layout '\(description.name)' declares a push-constant range of \(range.size) bytes at \(range.offset), which is no range.")
-            }
-        }
-
+        try description.validate()
         let declared = description.pushConstantBytes
         if declared > WebGpuCapabilities.pushConstantSize {
             throw .Unsupported("Pipeline layout '\(description.name)' declares \(declared) bytes of push constants. WebGPU has none at all; the backend emulates \(WebGpuCapabilities.pushConstantSize) bytes through a uniform buffer, which is what features.maxPushConstantSize reports.")
@@ -304,7 +333,8 @@ extension WebGpuDevice {
     /// beside the caller's, and this backend has no copy of them to widen
     /// from: the GPU may have written them since. A write that ends at the
     /// end of a buffer whose size is not a multiple of four is widened into
-    /// the padding the buffer was allocated with, which nothing reads.
+    /// the padding the buffer was allocated with, which holds nothing of the
+    /// caller's.
     public fn write(_ buffer: BufferHandle, offset: Int, _ data: U8[:]) throws(GraphicsError) {
         let target = try resolveBuffer(buffer, "a host write")
         let description = target.description
@@ -340,9 +370,11 @@ extension WebGpuDevice {
         binding.writeBuffer(target.handle, offset: offset, widened)
     }
 
-    /// Reads bytes out of a `HostReadback` buffer, waiting for the map; or
-    /// `GraphicsError.Unsupported` where the binding cannot wait, as a
-    /// browser cannot.
+    /// Reads bytes out of a `HostReadback` buffer, waiting for the map.
+    /// Throws what the binding says went wrong, with `destination` untouched:
+    /// `GraphicsError.Refused` where the map failed, as on a lost device, and
+    /// `GraphicsError.Unsupported` where the binding cannot wait for one, as
+    /// a browser cannot.
     public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
         let target = try resolveBuffer(buffer, "a host read")
         let description = target.description
@@ -354,8 +386,17 @@ extension WebGpuDevice {
             throw .Invalid("Reading \(destination.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
         }
 
-        if !binding.readBuffer(target.handle, offset: offset, into: &destination) {
-            throw .Unsupported("'\(description.name)' could not be read back. WebGPU's buffer map is asynchronous everywhere, and in a browser no thread may block until it is done, so readback works on the native binding and not in a tab. A frame that needs a value back on the web asks for it a frame early and picks it up later.")
+        do {
+            try binding.readBuffer(target.handle, offset: offset, into: &destination)
+        } catch {
+            // The binding knows a buffer by its object, and the caller by its
+            // name.
+            let said = "'\(description.name)' could not be read back: \(error.message)"
+            match error {
+                case .Unsupported(_) => throw .Unsupported(said)
+                case .Invalid(_)     => throw .Invalid(said)
+                case _               => throw .Refused(said)
+            }
         }
     }
 
@@ -526,7 +567,7 @@ extension WebGpuDevice {
 
         return state.withLock { (s: inout WebGpuDeviceState) -> (texture: TextureHandle, view: TextureViewHandle) in
             let textureHandle = TextureHandle(s.textures.insert(WebGpuTexture(handle: texture, description: description, owned: false)))
-            let viewHandle = TextureViewHandle(s.views.insert(WebGpuTextureView(handle: view, attachment: view, format: format, dimension: .Dimension2D, width: description.width, height: description.height)))
+            let viewHandle = TextureViewHandle(s.views.insert(WebGpuTextureView(handle: view, attachment: view, format: format, dimension: .Dimension2D, faces: .null, width: description.width, height: description.height)))
             return (texture: textureHandle, view: viewHandle)
         }
     }
@@ -551,9 +592,9 @@ extension WebGpuDevice {
                     throw .Invalid("The buffer written to binding \(write.binding) of '\(setName)' does not exist, or has been destroyed.")
                 }
 
-                // By the allocated size, whose padding nothing reads: a storage
-                // binding is whole words, so one of all of an odd buffer
-                // reaches into it.
+                // By the allocated size: a storage binding is whole words, so
+                // one of all of an odd buffer reaches into the padding, which
+                // holds nothing of the caller's.
                 let buffer = s.buffers[slot]
                 if write.offset < 0 || write.size < 0 || write.offset >= buffer.allocatedSize || write.size > buffer.allocatedSize - write.offset {
                     throw .Invalid("\(write.size) bytes at \(write.offset) of '\(buffer.description.name)' were written to binding \(write.binding) of '\(setName)', and the buffer is \(buffer.description.size) bytes.")
@@ -577,15 +618,15 @@ extension WebGpuDevice {
                 // And so too for how the shader reads it, and a storage
                 // texture's format.
                 let wanted = WebGpuConversions.toWebGpu(declared.viewDimension)
-                if view.dimension != wanted {
-                    throw .Invalid("A view that is a \(view.dimension) was written to binding \(write.binding) of '\(setName)', which the layout declares as a \(wanted). A view is an array or a cube by the layers it covers (createTextureView), and a binding by DescriptorBinding.viewDimension; WebGPU wants the two to agree.")
+                guard let object = view.object(for: wanted) else {
+                    throw .Invalid("A view that is a \(view.dimension) was written to binding \(write.binding) of '\(setName)', which the layout declares as a \(wanted). A view is an array or a cube by the layers it covers (createTextureView), and a binding by DescriptorBinding.viewDimension; WebGPU wants the two to agree, but for a cube, whose faces are bound as an array too.")
                 }
 
                 if declared.kind == .StorageTexture && declared.storageFormat != view.format {
                     throw .Invalid("A \(view.format) view was written to binding \(write.binding) of '\(setName)', which the layout declares as a \(declared.storageFormat) storage texture (DescriptorBinding.storageFormat). WebGPU wants the two to be one format.")
                 }
 
-                return WgpuBindGroupEntry(binding: write.binding, textureView: view.handle)
+                return WgpuBindGroupEntry(binding: write.binding, textureView: object)
             }
             case .Sampler => {
                 let slot = write.sampler.slot(of: WebGpuSampler.self)
@@ -602,7 +643,7 @@ extension WebGpuDevice {
                 // unfilterable-float texture, and the habit that breaks it is
                 // SamplerDescription's default being trilinear.
                 if declared.kind == .Sampler && !declared.filters && !declared.isComparisonSampler && sampler.filters {
-                    throw .Invalid("Filtering sampler '\(sampler.name)' was written to binding \(write.binding) of '\(setName)', which declares \(declared.sampleType) and so may not filter. Write SamplerDescription.pointClamp, or one of its own with nearest filtering and no anisotropy.")
+                    throw .Invalid("Filtering sampler '\(sampler.name)' was written to binding \(write.binding) of '\(setName)', which declares \(declared.sampleType) and so may not filter. Write SamplerDescription.pointClamp, or one of its own whose three filters are nearest.")
                 }
 
                 return WgpuBindGroupEntry(binding: write.binding, sampler: sampler.handle)

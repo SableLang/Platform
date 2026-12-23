@@ -676,6 +676,16 @@ fn aHandleFromBeforeAResetIsRefused() throws {
     }
 
     expect((thrown?.message ?? "").contains("reset()"))
+    expect((thrown?.message ?? "").contains("Pass 'late'"))
+}
+
+@test
+fn aStaleBufferIsRefusedByThePassesName() throws {
+    let f = Frame()
+    let stale = try f.graph.createBuffer(BufferDescription(size: 4, usage: .Storage, name: "stale"))
+    f.graph.reset()
+    let thrown = expectThrows(RenderGraphError.self) { try f.graph.addPass("late") { pass in try pass.writes(stale) } }
+    expect((thrown?.message ?? "").contains("Pass 'late': A buffer handle does not belong to this graph"))
 }
 
 @test
@@ -689,19 +699,31 @@ fn declaringIntoACompiledGraphIsRefused() throws {
     }
 
     try f.graph.compile()
-    expectThrows(RenderGraphError.self) { _ = try f.graph.createTexture(target("too late")) }
+    // What was declared is what is named: a pass by its own name.
+    var said: String[] = []
+    said.append((expectThrows(RenderGraphError.self) { _ = try f.graph.createTexture(target("too late")) })?.message ?? "")
+    said.append((expectThrows(RenderGraphError.self) { _ = try f.graph.createBuffer(BufferDescription(size: 4, usage: .Storage, name: "too late")) })?.message ?? "")
+    said.append((expectThrows(RenderGraphError.self) { _ = try f.graph.importTexture(.null, view: .null, target("too late")) })?.message ?? "")
+    said.append((expectThrows(RenderGraphError.self) { _ = try f.graph.importBuffer(.null, BufferDescription(size: 4, usage: .Storage, name: "too late")) })?.message ?? "")
+    said.append((expectThrows(RenderGraphError.self) { try f.graph.addPass("too late") { _ in } })?.message ?? "")
+    let kinds = ["texture", "buffer", "texture", "buffer", "pass"]
+    for index in 0..<kinds.count {
+        expect(said[index].contains("\(kinds[index]) 'too late' was declared into it"), said[index])
+    }
 }
 
 @test
 fn aHandleOfTheWrongKindIsRefused() throws {
     let f = Frame()
-    let texture = try f.graph.createTexture(target("texture"))
-    expectThrows(RenderGraphError.self) {
+    let texture = try f.graph.createTexture(target("albedo"))
+    let thrown = expectThrows(RenderGraphError.self) {
         try f.graph.addPass("confused") { pass in
             try pass.reads(GraphBuffer(index: texture.index, generation: texture.generation))
             pass.execute { _ in }
         }
     }
+
+    expect((thrown?.message ?? "").contains("Pass 'confused': The texture 'albedo' was used where"))
 }
 
 // ── Diagnostics ─────────────────────────────────────────────────────────
@@ -762,16 +784,25 @@ fn theBarrierCountIsReported() throws {
 fn theGraphDrivesTheNullBackend() throws {
     let f = Frame()
     let backbuffer = try f.imported(target("backbuffer"), exit: .Present)
+    let vertex = try f.device.createShader(.Vertex, [1])
+    let layout = try f.device.createPipelineLayout(PipelineLayoutDescription(sets: []))
+    let pipeline = try f.device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: .null, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], depthStencil: .disabled, name: "Any"))
     let shadow = try f.graph.createTexture(depth("shadow"))
     try f.graph.addPass("shadow") { pass in
         try pass.depthAttachment(shadow)
-        pass.execute { context in context.commandList.draw(3) }
+        pass.execute { context in
+            context.commandList.bindPipeline(pipeline)
+            context.commandList.draw(3)
+        }
     }
 
     try f.graph.addPass("main") { pass in
         try pass.reads(shadow, state: .DepthStencilRead)
         try pass.colourAttachment(backbuffer, load: .Clear, clear: Vector4(0.1, 0.2, 0.3, 1))
-        pass.execute { context in context.commandList.draw(6) }
+        pass.execute { context in
+            context.commandList.bindPipeline(pipeline)
+            context.commandList.draw(6)
+        }
     }
 
     f.device.beginFrame()
@@ -868,6 +899,31 @@ fn aConsumedWriteMayBeCleared() throws {
         try pass.colourAttachment(shared)
         pass.sideEffect()
         pass.execute { _ in }
+    }
+
+    try f.graph.compile()
+    expect(f.graph.warnings.isEmpty)
+}
+
+// They are the last compile's: a clean frame has none, and frames whose names
+// change do not pile up.
+@test
+fn theWarningsAreTheLastCompiles() throws {
+    let f = Frame()
+    for index in 0..<20 {
+        let shared = try f.graph.createTexture(target("shared \(index)"))
+        for name in ["producer", "overwriter"] {
+            try f.graph.addPass(name) { pass in
+                try pass.colourAttachment(shared)
+                pass.sideEffect()
+                pass.execute { _ in }
+            }
+        }
+
+        try f.graph.compile()
+        require(f.graph.warnings.count == 1)
+        expect(f.graph.warnings[0].contains("shared \(index)"))
+        f.graph.reset()
     }
 
     try f.graph.compile()
@@ -1398,4 +1454,220 @@ fn theGraphvizDumpEscapesABackslash() throws {
     let dot = try f.graph.graphviz()
     expect(dot.contains("label=\"C:\\\\shaders\\\\\"];"))
     expect(dot.contains("label=\"a \\\\\\\"quoted\\\\\\\" name\"];"))
+}
+
+// ── Executed once ───────────────────────────────────────────────────────
+
+// Its barriers are from the states the imports came in, which the first run
+// changed.
+@test
+fn aBuildIsExecutedOnce() throws {
+    let f = Frame()
+    let backbuffer = try f.imported(target("backbuffer"), exit: .Present)
+    var ran = 0
+    try f.graph.addPass("main") { pass in
+        try pass.colourAttachment(backbuffer)
+        pass.execute { _ in ran += 1 }
+    }
+
+    try f.graph.execute(TrackingCommandList())
+    let list = TrackingCommandList()
+    let again = expectThrows(RenderGraphError.self) { try f.graph.execute(list) }
+    expect((again?.message ?? "").contains("executed already"))
+    expect((again?.message ?? "").contains("'main'"))
+    expectThrows(RenderGraphError.self) { try f.graph.execute(on: SerialisedQueues(f.device)) }
+    expect(ran == 1 && list.order.isEmpty)
+    f.graph.reset()
+    try f.graph.execute(TrackingCommandList())
+}
+
+// One the device refused recorded nothing, and may be tried again.
+@test
+fn aBuildRefusedAResourceMayBeTriedAgain() throws {
+    let f = Frame()
+    let wanted = try f.graph.createTexture(target("wanted"))
+    var ran = 0
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(wanted)
+        pass.sideEffect()
+        pass.execute { _ in ran += 1 }
+    }
+
+    f.device.refuseAfter = 0
+    let list = TrackingCommandList()
+    expectThrows(RenderGraphError.self) { try f.graph.execute(list) }
+    expect(ran == 0 && list.order.isEmpty)
+    try f.graph.execute(list)
+    expect(ran == 1)
+}
+
+// A window grows on a device with no memory left: what the pool kept for the
+// old size is the memory the new one needs.
+@test
+fn framesThatAreRefusedLetTheOldFramesMemoryGo() throws {
+    let f = Frame()
+    let draw = { (size: Int) throws(RenderGraphError) in
+        let texture = try f.graph.createTexture(target("colour", size))
+        try f.graph.addPass("draw") { pass in
+            try pass.colourAttachment(texture)
+            pass.sideEffect()
+            pass.execute { _ in }
+        }
+
+        try f.graph.execute(TrackingCommandList())
+    }
+
+    try draw(64)
+    f.graph.reset()
+    expect(f.pool.count == 1)
+    for _ in 0..<40 {
+        f.device.refuseAfter = 0
+        expectThrows(RenderGraphError.self) { try draw(128) }
+        f.graph.reset()
+    }
+
+    expect(f.pool.count == 0 && f.device.liveResourceCount == 0)
+    f.device.refuseAfter = none
+    try draw(128)
+    expect(f.pool.count == 1)
+}
+
+// ── Attachments of a texture with levels and layers ─────────────────────
+
+@test
+fn aTextureWithLevelsAndLayersIsDrawnIntoByItsFirst() throws {
+    let f = Frame()
+    var chain = target("chain", 64)
+    chain.mipLevels = 0
+    chain.arrayLayers = 3
+    var samples = target("samples", 64)
+    samples.sampleCount = 4
+    samples.usage = .ColourTarget
+    var shadows = depth("shadows", 64)
+    shadows.arrayLayers = 4
+    let colour = try f.graph.createTexture(chain)
+    let source = try f.graph.createTexture(samples)
+    let resolved = try f.graph.createTexture(chain)
+    let cascades = try f.graph.createTexture(shadows)
+    var whole = TextureViewHandle.null
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(colour)
+        try pass.depthAttachment(cascades)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try f.graph.addPass("resolve") { pass in
+        try pass.colourAttachment(source, resolve: resolved)
+        pass.sideEffect()
+        pass.execute { context in whole = context.view(colour) }
+    }
+
+    try f.graph.compile()
+    // The device refuses a pass over a view of more.
+    let list = f.device.beginCommandList()
+    try f.graph.execute(list)
+    list.finish()
+    f.device.graphicsQueue.submit([list])
+    expect(f.device.recorder!.countOf(.BeginRenderPass) == 2)
+    // What a pass samples is still all of it.
+    expect(whole == (try f.graph.view(of: colour)))
+    f.graph.reset()
+    f.pool.dispose()
+    expect(f.device.liveResourceCount == 0)
+}
+
+@test
+fn anImportIsDrawnIntoByTheAttachmentItWasGiven() throws {
+    let f = Frame()
+    var description = target("cube face", 64)
+    description.arrayLayers = 2
+    let texture = try f.device.createTexture(description)
+    let view = try f.device.createTextureView(texture)
+    let face = try f.device.createTextureView(texture, format: .Undefined, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 1, arrayLayerCount: 1)
+    let imported = try f.graph.importTexture(texture, view: view, description, attachment: face)
+    try f.graph.addPass("draw") { pass in
+        try pass.colourAttachment(imported)
+        pass.execute { _ in }
+    }
+
+    let list = TrackingCommandList()
+    try f.graph.execute(list)
+    expect(list.passes[0].colour[0].view == face)
+    expect(try f.graph.view(of: imported) == view)
+}
+
+// ── What a frame costs ──────────────────────────────────────────────────
+
+@derive(Equatable, Debug)
+enum Shape: Sendable {
+    // Each pass reads the one before; the last is wanted.
+    Chain,
+
+    // The same with no two textures of a size.
+    Sizes,
+
+    // The same with nothing wanted.
+    Culled,
+
+    // Every other pass moved to the compute queue.
+    Async,
+
+    // One texture that every pass reads.
+    Fan,
+
+    // Each pass writes an import of its own.
+    Imports
+}
+
+fn steps(_ shape: Shape, _ count: Int) throws -> Int {
+    let device = NullDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = shape == .Async ? .Async : .Single
+    let usage: TextureUsage = [.Storage, .Sampled]
+    let shared = try graph.createTexture(TextureDescription(format: .Rgba16Float, width: 32, height: 32, usage: usage, name: "shared"))
+    try graph.addPass("first") { pass in
+        try pass.writes(shared)
+        pass.execute { _ in }
+    }
+
+    var last = shared
+    for index in 0..<count {
+        let description = TextureDescription(format: .Rgba16Float, width: shape == .Sizes ? 64 + index : 64, height: 64, usage: usage, name: "t\(index)")
+        let texture: GraphTexture
+        if shape == .Imports {
+            let made = try device.createTexture(description)
+            texture = try graph.importTexture(made, view: try device.createTextureView(made), description, exit: .ShaderRead)
+        } else {
+            texture = try graph.createTexture(description)
+        }
+
+        let before = shape == .Fan ? shared : last
+        try graph.addPass("p\(index)") { pass in
+            pass.kind = index % 2 == 0 ? .Graphics : .Compute
+            try pass.reads(before)
+            try pass.writes(texture)
+            if shape == .Fan || (shape != .Culled && index == count - 1) {
+                pass.sideEffect()
+            }
+
+            pass.execute { _ in }
+        }
+
+        last = texture
+    }
+
+    try graph.execute(on: SerialisedQueues(device))
+    expect(graph.survivingPassCount == (shape == .Culled ? 0 : count + 1))
+    return graph.stepCount
+}
+
+// Steps and not time, which a busy machine would decide.
+@test(arguments: [Shape.Chain, .Sizes, .Culled, .Async, .Fan, .Imports])
+fn twiceThePassesAreAboutTwiceTheSteps(_ shape: Shape) throws {
+    let one = try steps(shape, 200)
+    let two = try steps(shape, 400)
+    let four = try steps(shape, 800)
+    expect(one > 200, "\(one)")
+    expect(two < one * 9 / 4 && four < two * 9 / 4, "\(one), \(two), \(four)")
 }

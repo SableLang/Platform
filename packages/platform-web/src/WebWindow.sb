@@ -1,6 +1,7 @@
 module Platform.Web
 
 import Sable.Math.Geometry
+import Sable.Time
 import Platform
 
 /// A canvas, as a window.
@@ -12,8 +13,10 @@ import Platform
 /// approximation an editor would save and restore as somewhere meaningless.
 ///
 /// What is real is size, scale, focus, full screen, the cursor and opacity
-/// (the canvas's CSS `opacity`, over the page behind it), and all six are
-/// read back from the page rather than remembered. `minimise` and
+/// (the canvas's CSS `opacity`, over the page behind it). The first four, and
+/// whether the pointer is locked, are read back from the page, which may
+/// decide otherwise than it was asked; the cursor's shape and the opacity are
+/// what was last set, which a page always grants. `minimise` and
 /// `restore` are nothing, and `isMinimised` stays false: a page cannot
 /// minimise the browser, and a tab put away is the lifecycle's to say. Setting
 /// `clientSize` writes a CSS size, which the page's layout may overrule (a
@@ -34,6 +37,8 @@ public final class WebWindow: Window {
     let events: PlatformEventBuffer
     let clock: WebClock
     let webSurface: WebSurface
+    let touches: TouchTracker
+    let input: WebInputSource
     var storedTitle: String
     var requested: WindowMode
     var storedCursorMode: CursorMode = .Normal
@@ -43,10 +48,12 @@ public final class WebWindow: Window {
     /// The canvas's handle, which events carry as their window.
     public let id: U32
 
-    init(host: any WebHost, canvas: Int, events: PlatformEventBuffer, clock: WebClock, options: WindowOptions) {
+    init(host: any WebHost, canvas: Int, events: PlatformEventBuffer, clock: WebClock, touches: TouchTracker, input: WebInputSource, options: WindowOptions) {
         self.host = host
         self.events = events
         self.clock = clock
+        self.touches = touches
+        self.input = input
         id = U32(canvas)
         webSurface = WebSurface(host: host, canvas: canvas)
         storedTitle = options.title
@@ -59,6 +66,7 @@ public final class WebWindow: Window {
             host.requestFullscreen(canvas)
         }
 
+        host.setAcceptsDrops(canvas, options.acceptsDrops)
         if !options.isVisible {
             host.setVisible(canvas, false)
         }
@@ -70,7 +78,10 @@ public final class WebWindow: Window {
     /// The document's title: a tab has one and a canvas none, so this is
     /// the nearest true thing, and it is what the browser shows.
     public var title: String {
-        get => storedTitle
+        get {
+            checkOpen()
+            return storedTitle
+        }
         set {
             checkOpen()
             storedTitle = newValue
@@ -102,8 +113,11 @@ public final class WebWindow: Window {
     /// Zero, and a write is ignored: a page is not told where its window is
     /// and cannot move it (`WindowPositioning` is absent).
     public var position: Int2 {
-        get => .zero
-        set { }
+        get {
+            checkOpen()
+            return .zero
+        }
+        set { checkOpen() }
     }
 
     /// `devicePixelRatio`: device pixels to a CSS pixel, which moves with
@@ -138,10 +152,12 @@ public final class WebWindow: Window {
         }
         set {
             checkOpen()
+            // Also where it was only asked for: the browser may grant it yet.
+            let mayFill = WebWindow.isFullscreen(requested) || host.isFullscreen(canvas)
             requested = newValue
             if WebWindow.isFullscreen(newValue) {
                 host.requestFullscreen(canvas)
-            } else if host.isFullscreen(canvas) {
+            } else if mayFill {
                 host.exitFullscreen()
             }
         }
@@ -154,8 +170,11 @@ public final class WebWindow: Window {
     /// True, and a write is ignored: whether a canvas resizes is the page's
     /// CSS's business, and the user resizes the browser, not the element.
     public var isResizable: Bool {
-        get => true
-        set { }
+        get {
+            checkOpen()
+            return true
+        }
+        set { checkOpen() }
     }
 
     /// The canvas's CSS `opacity`, over whatever the page has behind it:
@@ -192,13 +211,23 @@ public final class WebWindow: Window {
 
     /// False: a tab that is not drawn is the lifecycle's `Background`, and
     /// says so with `Suspending`, which is what a renderer should read.
-    public var isMinimised: Bool => false
+    public var isMinimised: Bool {
+        get {
+            checkOpen()
+            return false
+        }
+    }
 
     /// Whether it was disposed.
     public var isClosed: Bool => disposed
 
     /// 0: a page has one display, as far as it may know.
-    public var displayIndex: Int => 0
+    public var displayIndex: Int {
+        get {
+            checkOpen()
+            return 0
+        }
+    }
 
     /// How the pointer behaves. `Relative` is pointer lock, granted only in
     /// a user's gesture, so it reads back as what the browser did, not what
@@ -219,7 +248,9 @@ public final class WebWindow: Window {
         }
         set {
             checkOpen()
-            if storedCursorMode == .Relative && newValue != .Relative {
+            // Also where it was only asked for, which the browser may grant
+            // yet, and where it is locked whatever was asked.
+            if newValue != .Relative && (storedCursorMode == .Relative || host.isPointerLocked(canvas)) {
                 host.exitPointerLock()
             }
 
@@ -236,7 +267,10 @@ public final class WebWindow: Window {
     /// The pointer's shape, as a CSS cursor the browser draws in the user's
     /// own theme and size.
     public var cursorShape: CursorShape {
-        get => storedCursorShape
+        get {
+            checkOpen()
+            return storedCursorShape
+        }
         set {
             checkOpen()
             storedCursorShape = newValue
@@ -299,12 +333,14 @@ public final class WebWindow: Window {
     /// favicon, which its HTML owns.
     public fn setIcon(_ pixels: U8[:], size: Int2) {
         checkOpen()
-        let expected = Int(size.x) * Int(size.y) * 4
+        let expected = size.x >= 0 && size.y >= 0 ? Int(size.x) * Int(size.y) * 4 : -1
         precondition(pixels.count == expected, "an icon of \(size.x)x\(size.y) needs \(expected) bytes of RGBA8; got \(pixels.count)")
     }
 
-    /// Lets the pointer go, stops listening to the canvas and queues
-    /// `WindowHidden`. Doing it twice does nothing.
+    /// Lets the pointer go, stops listening to the canvas, lets go of the
+    /// keys, buttons and fingers held on it (a `TouchUp` for each finger), of
+    /// which the page tells no more, and queues `WindowHidden`. Doing it twice
+    /// does nothing.
     public fn dispose() {
         if disposed {
             return
@@ -316,7 +352,19 @@ public final class WebWindow: Window {
         }
 
         host.destroyCanvas(canvas)
+        input.releaseHeld()
+        input.forgetKeys()
+        liftTouches(at: clock.now)
         events.post(.window(.WindowHidden, window: id, at: clock.now))
+    }
+
+    // Lifts every finger: the canvas lost the focus or is gone, so none gets
+    // its touchend, and an application never told a finger lifted keeps
+    // dragging what it was dragging.
+    fn liftTouches(at timestamp: Instant) {
+        for lifted in touches.clear() {
+            events.post(.touch(.TouchUp, window: id, at: timestamp, finger: lifted.finger, position: lifted.position, isCancelled: true))
+        }
     }
 
     /// The CSS cursor of a shape: CSS names cursors by their role, as

@@ -11,8 +11,9 @@ import Vulkan
 /// presented in turn.
 ///
 /// The format, present mode, size and image count asked for are chosen
-/// among what the surface offers: the format asked for in sRGB, else any
-/// sRGB format the interface names; FIFO where the mode asked for is not
+/// among what the surface offers: the format asked for in the sRGB colour
+/// space, else one the interface names there, of the encoding asked for
+/// (sRGB or linear) where there is one; FIFO where the mode asked for is not
 /// offered (FIFO always is); the surface's own size where it has one; and
 /// at least the surface's least image count. A wide gamut asked for takes
 /// the deepest format of a wide colour space the surface offers (half
@@ -27,7 +28,16 @@ import Vulkan
 ///
 /// A surface of no size (a minimised window) has no swapchain: `resize` to
 /// it makes none, and `acquireNextImage` says `.OutOfDate` until a resize to
-/// a size again.
+/// a size again. So it says after a resize the surface refused, as when the
+/// window changes its size meanwhile, and once the surface was taken away
+/// (`VK_ERROR_SURFACE_LOST_KHR`): the next resize then makes the surface
+/// again too, of the handle it was made of.
+///
+/// The images are shown as they are drawn, whichever way a phone is held:
+/// the system turns them where the display is turned
+/// (`chooseTransform`).
+///
+/// It is disposed of with its last reference, where `dispose` was not called.
 ///
 /// A surface other than the device's is made for the swapchain, and its
 /// device must be able to present to it. The swapchain is disposed with its
@@ -45,8 +55,24 @@ import Vulkan
 /// ```
 public final class VulkanSwapChain: SwapChain {
     let device: VulkanDevice
-    let surface: VkSurfaceKHR
-    let owned: VkSurfaceKHR
+    let window: SurfaceHandle
+
+    // The surface of its own; null where it is the device's.
+    var owned: VkSurfaceKHR
+    let ownsSurface: Bool
+
+    // Whether the surface was taken away, so that a resize makes another,
+    // and whether it has.
+    var surfaceLost: Bool = false
+    var surfaceRemade: Bool = false
+
+    // Whether it was made once, so that what is made after is a resize.
+    var built: Bool = false
+
+    // Which way the display was turned as the swapchain was made, and
+    // whether the system turns the images to match.
+    var displayTransform: VkSurfaceTransformFlagBitsKHR = [.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR]
+    var isTurnedBySystem: Bool = false
     let acquired: VkSemaphore[]
     let requestedGamut: ColorGamut
     var presentable: VkSemaphore[] = []
@@ -84,11 +110,12 @@ public final class VulkanSwapChain: SwapChain {
     /// How it presents.
     public private(set) var presentMode: PresentMode = .Fifo
 
-    /// The gamut of the colour space chosen.
+    /// The primaries of the colour space chosen: sRGB's for extended linear
+    /// sRGB, which is a wide chain in half floats.
     public private(set) var gamut: ColorGamut = .Srgb
 
-    /// What its images can be used as: a colour target and a copy's
-    /// destination always, and sampled where the surface allows it.
+    /// What its images can be used as: a colour target always, and a copy's
+    /// destination and sampled where the surface allows them.
     public private(set) var usage: TextureUsage = .ColourTarget
 
     init(_ device: VulkanDevice, _ description: SwapChainDescription) throws(GraphicsError) {
@@ -104,8 +131,9 @@ public final class VulkanSwapChain: SwapChain {
         }
 
         owned = made
-        surface = made.raw.isNull ? device.surface : made
-        if surface.raw.isNull {
+        window = description.surface
+        ownsSurface = !made.raw.isNull
+        if made.raw.isNull && device.surface.raw.isNull {
             throw .Invalid("This device has no surface, so it cannot present.")
         }
 
@@ -130,16 +158,25 @@ public final class VulkanSwapChain: SwapChain {
         // whatever of the swapchain was built, and the surface of its own.
         do {
             try check(result, "vkCreateSemaphore")
-            if !owned.raw.isNull {
+            if ownsSurface {
                 try supported()
             }
 
             try build(description.size, description.format, description.presentMode, description.imageCount)
+            built = true
         } catch {
+            disposed = true
             release()
             throw error
         }
     }
+
+    deinit {
+        dispose()
+    }
+
+    // The surface it presents to: its own, or the device's.
+    var surface: VkSurfaceKHR => ownsSurface ? owned : device.surface
 
     /// How many images it has.
     public var imageCount: Int => images.count
@@ -152,7 +189,11 @@ public final class VulkanSwapChain: SwapChain {
             return (status: .DeviceLost, view: .null)
         }
 
-        if isMinimised || handle.raw.isNull {
+        if device.findLoss() != none {
+            return (status: .DeviceLost, view: .null)
+        }
+
+        if isMinimised || handle.raw.isNull || surfaceLost {
             return (status: .OutOfDate, view: .null)
         }
 
@@ -161,11 +202,15 @@ public final class VulkanSwapChain: SwapChain {
         let arena = CArena()
         let index = arena.put(U32(0))
         var result = VkResult.VK_SUCCESS
-        unsafe {
-            result = device.api.vkAcquireNextImageKHR(device.handle, handle, .max, semaphore, .null, index)
+        if device.refuses("vkAcquireNextImageKHR") && !surfaceRemade {
+            result = .VK_ERROR_SURFACE_LOST_KHR
+        } else {
+            unsafe {
+                result = device.api.vkAcquireNextImageKHR(device.handle, handle, .max, semaphore, .null, index)
+            }
         }
 
-        let status = VulkanSwapChain.status(of: result)
+        let status = told(result, "vkAcquireNextImageKHR")
         if status == .OutOfDate || status == .DeviceLost {
             return (status: status, view: .null)
         }
@@ -184,6 +229,11 @@ public final class VulkanSwapChain: SwapChain {
             return .DeviceLost
         }
 
+        if device.findLoss() != none {
+            imageAcquired = false
+            return .DeviceLost
+        }
+
         if handle.raw.isNull {
             imageAcquired = false
             return .OutOfDate
@@ -197,7 +247,11 @@ public final class VulkanSwapChain: SwapChain {
         let wait = presentable[Int(currentImage)]
         // The hand-over: waits for the last submission (or the acquire) and
         // signals the image's own semaphore, which the present waits on.
-        device.handOver(signalling: wait)
+        let handed = device.handOver(signalling: wait)
+        if handed != .VK_SUCCESS {
+            return told(handed, "vkQueueSubmit")
+        }
+
         let queue = device.queue(for: .Graphics)
         let arena = CArena()
         let info = arena.put(VkPresentInfoKHR(waitSemaphoreCount: 1, pWaitSemaphores: arena.put(wait), swapchainCount: 1, pSwapchains: arena.put(handle), pImageIndices: arena.put(currentImage)))
@@ -213,14 +267,48 @@ public final class VulkanSwapChain: SwapChain {
         }
 
         retired = []
-        return VulkanSwapChain.status(of: result)
+        return told(result, "vkQueuePresentKHR")
+    }
+
+    // A present's or an acquire's result, as the interface's status, with
+    // what it says of the surface and the device kept.
+    fn told(_ result: VkResult, _ call: String) -> SwapChainStatus {
+        heard(result, call)
+        let status = VulkanSwapChain.status(of: result)
+        if status != .Suboptimal || !isTurnedBySystem {
+            return status
+        }
+
+        // Android says suboptimal of every image the system has to turn.
+        // Made again the chain would be the same, unless something changed.
+        let arena = CArena()
+        let capabilities = arena.put(VkSurfaceCapabilitiesKHR())
+        unsafe {
+            let asked = device.instance.api.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.vulkanAdapter.handle, surface, capabilities)
+            return asked == .VK_SUCCESS && VulkanSwapChain.stillFits(capabilities.load(), size, displayTransform) ? .Ready : status
+        }
+    }
+
+    // Keeps what a result says of the surface and the device.
+    fn heard(_ result: VkResult, _ call: String) {
+        surfaceLost = surfaceLost || result == .VK_ERROR_SURFACE_LOST_KHR
+        if result == .VK_ERROR_DEVICE_LOST {
+            device.lost(call)
+        }
+    }
+
+    // `check`, of a call about the surface.
+    fn answered(_ result: VkResult, _ call: String) throws(GraphicsError) {
+        heard(result, call)
+        try check(result, call)
     }
 
     /// Makes the swapchain again at a size, where the surface has one; a
     /// surface of no size (a minimised window) leaves it unmade, and
-    /// `acquireNextImage` says `.OutOfDate` until a resize finds a size.
+    /// `acquireNextImage` says `.OutOfDate` until a resize finds a size. So
+    /// does one the surface refuses, and the next resize tries again.
     ///
-    /// It waits for nothing: the new swapchain is made from the old
+    /// It waits for nothing, unless the surface was taken away: the new swapchain is made from the old
     /// (`oldSwapchain`). The old images' views are retired with the frame,
     /// and the old swapchain and its present semaphores with the next
     /// present, each freed once the device has finished the frames that
@@ -232,10 +320,48 @@ public final class VulkanSwapChain: SwapChain {
 
         imageAcquired = false
         do {
+            if surfaceLost {
+                try remakeSurface()
+            }
+
             try build(size, askedFormat, askedMode, askedCount)
         } catch {
-            fatalError("The swapchain could not be made again at \(size): \(error.message)")
+            unmake()
         }
+    }
+
+    // Makes the surface again, of the same handle. A window has one surface
+    // at a time, and a swapchain goes before its surface, so all that was
+    // made goes first, once the device is done with it.
+    fn remakeSurface() throws(GraphicsError) {
+        _ = device.settle()
+        teardown()
+        let handle = window
+        if ownsSurface {
+            VulkanSurface.destroy(device.instance, owned)
+            owned = .null
+            owned = try VulkanSurface.create(device.instance, handle)
+        } else {
+            VulkanSurface.destroy(device.instance, device.surface)
+            device.surface = .null
+            device.surface = try VulkanSurface.create(device.instance, handle)
+        }
+
+        try supported()
+        surfaceLost = false
+        surfaceRemade = true
+    }
+
+    // Leaves no swapchain to acquire from. The one there is kept, to make
+    // the next from.
+    fn unmake() {
+        if previous.raw.isNull {
+            previous = handle
+            handle = .null
+        }
+
+        retire()
+        imageAcquired = false
     }
 
     /// Lets go of the images, the swapchain and its surface. A second call,
@@ -256,7 +382,9 @@ public final class VulkanSwapChain: SwapChain {
         // submission takes it after.
         imageAcquired = false
         device.withdrawWaits(on: acquired, of: self)
-        device.waitIdle()
+
+        // A lost device is let go of all the same.
+        _ = device.settle()
         release()
     }
 
@@ -283,7 +411,7 @@ public final class VulkanSwapChain: SwapChain {
             return .Suboptimal
         }
 
-        if result == .VK_ERROR_OUT_OF_DATE_KHR {
+        if result == .VK_ERROR_OUT_OF_DATE_KHR || result == .VK_ERROR_SURFACE_LOST_KHR {
             return .OutOfDate
         }
 
@@ -315,20 +443,70 @@ public final class VulkanSwapChain: SwapChain {
             return format
         }
 
-        for format in available where format.colorSpace == .VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && VulkanFormats.fromVulkan(format.format) != .Undefined {
-            return format
-        }
+        // In the sRGB colour space before any other, and in each of the
+        // encoding asked for before the other: colours written for one come
+        // out too dark or too light in the other.
+        for onlySrgbSpace in [true, false] {
+            for sameEncoding in [true, false] {
+                for format in available {
+                    let name = VulkanFormats.fromVulkan(format.format)
+                    if name == .Undefined || onlySrgbSpace && format.colorSpace != .VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || sameEncoding && name.isSrgb != wanted.isSrgb {
+                        continue
+                    }
 
-        for format in available where VulkanFormats.fromVulkan(format.format) != .Undefined {
-            return format
+                    return format
+                }
+            }
         }
 
         return VkSurfaceFormatKHR(format: .VK_FORMAT_UNDEFINED)
     }
 
-    /// The gamut a colour space shows.
+    /// What the images say was done to them before they are shown: nothing,
+    /// where the surface allows it, as nothing here turns a picture. The
+    /// system then turns them where the display is turned.
+    public static fn chooseTransform(_ capabilities: VkSurfaceCapabilitiesKHR) -> VkSurfaceTransformFlagBitsKHR {
+        return capabilities.supportedTransforms.contains(.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? [.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR] : capabilities.currentTransform
+    }
+
+    /// Whether a swapchain of a size, made with the display turned so, is
+    /// what would be made for the surface now.
+    public static fn stillFits(_ capabilities: VkSurfaceCapabilitiesKHR, _ size: Int2, _ transform: VkSurfaceTransformFlagBitsKHR) -> Bool {
+        let extent = chooseExtent(capabilities, size)
+        return capabilities.currentTransform == transform && Int(extent.width) == Int(size.x) && Int(extent.height) == Int(size.y)
+    }
+
+    /// How the images' alpha is taken: as opaque where the surface allows
+    /// it, else as the window system has it, else as the surface does.
+    public static fn chooseAlpha(_ offered: VkCompositeAlphaFlagsKHR) -> VkCompositeAlphaFlagBitsKHR {
+        let order: VkCompositeAlphaFlagBitsKHR[] = [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, .VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR]
+        for alpha in order where offered.contains(alpha) {
+            return alpha
+        }
+
+        return [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR]
+    }
+
+    /// What the images are used as, of what the surface lists: a colour
+    /// target, which every surface does, and a copy's destination and sampled
+    /// where it does.
+    public static fn chooseUsage(_ offered: VkImageUsageFlags) -> VkImageUsageFlags {
+        var usage: VkImageUsageFlags = [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT]
+        if offered.contains(.VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+            usage = usage | .VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        }
+
+        if offered.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) {
+            usage = usage | .VK_IMAGE_USAGE_SAMPLED_BIT
+        }
+
+        return usage
+    }
+
+    /// The primaries of a colour space. Extended linear sRGB's are sRGB's: it
+    /// reaches wider colours with numbers outside 0 to 1.
     public static fn gamut(of space: VkColorSpaceKHR) -> ColorGamut {
-        if space == .VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT || space == .VK_COLOR_SPACE_BT2020_LINEAR_EXT {
+        if space == .VK_COLOR_SPACE_BT2020_LINEAR_EXT {
             return .Rec2020
         }
 
@@ -418,12 +596,12 @@ public final class VulkanSwapChain: SwapChain {
         }
     }
 
-    // Whether images of the format can be sampled as well as drawn into.
-    fn samples(_ format: VkFormat) -> Bool {
+    // Whether images of the format can have the usage.
+    fn takes(_ format: VkFormat, _ usage: VkImageUsageFlags) -> Bool {
         let arena = CArena()
         unsafe {
             return device.instance.api.vkGetPhysicalDeviceImageFormatProperties(device.vulkanAdapter.handle, format, .VK_IMAGE_TYPE_2D, .VK_IMAGE_TILING_OPTIMAL,
-                [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_DST_BIT, .VK_IMAGE_USAGE_SAMPLED_BIT], [], arena.put(VkImageFormatProperties())) == .VK_SUCCESS
+                usage, [], arena.put(VkImageFormatProperties())) == .VK_SUCCESS
         }
     }
 
@@ -438,18 +616,18 @@ public final class VulkanSwapChain: SwapChain {
         var modes: VkPresentModeKHR[] = []
         var capabilities = VkSurfaceCapabilitiesKHR()
         unsafe {
-            try check(api.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, capabilitiesOut), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+            try answered(api.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, capabilitiesOut), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
             capabilities = capabilitiesOut.load()
-            try check(api.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, RawPtr<VkSurfaceFormatKHR>.null), "vkGetPhysicalDeviceSurfaceFormatsKHR")
+            try answered(api.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, RawPtr<VkSurfaceFormatKHR>.null), "vkGetPhysicalDeviceSurfaceFormatsKHR")
             let foundFormats = arena.room(Int(count.load()), VkSurfaceFormatKHR())
-            try check(api.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, foundFormats), "vkGetPhysicalDeviceSurfaceFormatsKHR")
+            try answered(api.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, count, foundFormats), "vkGetPhysicalDeviceSurfaceFormatsKHR")
             for i in 0..<Int(count.load()) {
                 formats.append(foundFormats.load(at: i))
             }
 
-            try check(api.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, count, RawPtr<VkPresentModeKHR>.null), "vkGetPhysicalDeviceSurfacePresentModesKHR")
+            try answered(api.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, count, RawPtr<VkPresentModeKHR>.null), "vkGetPhysicalDeviceSurfacePresentModesKHR")
             let foundModes = arena.room(Int(count.load()), VkPresentModeKHR.VK_PRESENT_MODE_FIFO_KHR)
-            try check(api.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, count, foundModes), "vkGetPhysicalDeviceSurfacePresentModesKHR")
+            try answered(api.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, count, foundModes), "vkGetPhysicalDeviceSurfacePresentModesKHR")
             for i in 0..<Int(count.load()) {
                 modes.append(foundModes.load(at: i))
             }
@@ -466,41 +644,39 @@ public final class VulkanSwapChain: SwapChain {
         if extent.width == 0 || extent.height == 0 {
             // A surface of no size: no swapchain until it has one, and the
             // one there was kept, to make the next from.
-            if previous.raw.isNull {
-                previous = handle
-                handle = .null
-            }
-
-            retire()
+            unmake()
             isMinimised = true
-            imageAcquired = false
             return
         }
 
         isMinimised = false
-        let sampled = capabilities.supportedUsageFlags.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) && samples(chosen.format)
-        var imageUsage: VkImageUsageFlags = [.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .VK_IMAGE_USAGE_TRANSFER_DST_BIT]
-        if sampled {
-            imageUsage = imageUsage | .VK_IMAGE_USAGE_SAMPLED_BIT
+        var imageUsage = VulkanSwapChain.chooseUsage(capabilities.supportedUsageFlags)
+        if imageUsage.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) && !takes(chosen.format, imageUsage) {
+            imageUsage = imageUsage & ~VkImageUsageFlags.VK_IMAGE_USAGE_SAMPLED_BIT
         }
+
+        let transform = VulkanSwapChain.chooseTransform(capabilities)
 
         let info = VkSwapchainCreateInfoKHR(surface: surface, minImageCount: imageCount, imageFormat: chosen.format, imageColorSpace: chosen.colorSpace, imageExtent: extent, imageArrayLayers: 1,
-            imageUsage: imageUsage, imageSharingMode: .VK_SHARING_MODE_EXCLUSIVE, preTransform: capabilities.currentTransform, compositeAlpha: [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR],
+            imageUsage: imageUsage, imageSharingMode: .VK_SHARING_MODE_EXCLUSIVE, preTransform: transform, compositeAlpha: VulkanSwapChain.chooseAlpha(capabilities.supportedCompositeAlpha),
             presentMode: mode, clipped: 1, oldSwapchain: handle.raw.isNull ? previous : handle)
         let swapchainOut = arena.put(VkSwapchainKHR.null)
-        if device.refuses("vkCreateSwapchainKHR") {
-            throw VulkanDevice.refusal("vkCreateSwapchainKHR")
+        var result = VkResult.VK_ERROR_INITIALIZATION_FAILED
+        if !device.refuses("vkCreateSwapchainKHR") && !(built && device.refuses("vkCreateSwapchainKHR for a resize")) {
+            unsafe {
+                result = device.api.vkCreateSwapchainKHR(device.handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, swapchainOut)
+            }
         }
 
-        unsafe {
-            try check(device.api.vkCreateSwapchainKHR(device.handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, swapchainOut), "vkCreateSwapchainKHR")
-        }
-
+        // The one before is retired by the call, which may no more be made
+        // from it, even where the call fails.
         retire()
         if !previous.raw.isNull {
             retired.append(.SwapChain(previous))
             previous = .null
         }
+
+        try answered(result, "vkCreateSwapchainKHR")
 
         unsafe {
             handle = swapchainOut.load()
@@ -510,12 +686,22 @@ public final class VulkanSwapChain: SwapChain {
         gamut = VulkanSwapChain.gamut(of: chosen.colorSpace)
         presentMode = VulkanEnums.presentMode(mode)
         size = Int2(I32(extent.width), I32(extent.height))
-        usage = sampled ? [.ColourTarget, .CopyDestination, .Sampled] : [.ColourTarget, .CopyDestination]
+        displayTransform = capabilities.currentTransform
+        isTurnedBySystem = transform != capabilities.currentTransform
+        usage = .ColourTarget
+        if imageUsage.contains(.VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+            usage = usage | .CopyDestination
+        }
+
+        if imageUsage.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) {
+            usage = usage | .Sampled
+        }
+
         var raw: VkImage[] = []
         unsafe {
-            try check(device.api.vkGetSwapchainImagesKHR(device.handle, handle, count, RawPtr<VkImage>.null), "vkGetSwapchainImagesKHR")
+            try answered(device.api.vkGetSwapchainImagesKHR(device.handle, handle, count, RawPtr<VkImage>.null), "vkGetSwapchainImagesKHR")
             let found = arena.room(Int(count.load()), VkImage.null)
-            try check(device.api.vkGetSwapchainImagesKHR(device.handle, handle, count, found), "vkGetSwapchainImagesKHR")
+            try answered(device.api.vkGetSwapchainImagesKHR(device.handle, handle, count, found), "vkGetSwapchainImagesKHR")
             for i in 0..<Int(count.load()) {
                 raw.append(found.load(at: i))
             }
@@ -525,7 +711,7 @@ public final class VulkanSwapChain: SwapChain {
         let semaphoreOut = arena.put(VkSemaphore.null)
         for image in raw {
             unsafe {
-                try check(device.api.vkCreateSemaphore(device.handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, semaphoreOut), "vkCreateSemaphore")
+                try answered(device.api.vkCreateSemaphore(device.handle, arena.put(VkSemaphoreCreateInfo()), RawPtr<VkAllocationCallbacks>.null, semaphoreOut), "vkCreateSemaphore")
                 presentable.append(semaphoreOut.load())
             }
 

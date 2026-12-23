@@ -157,9 +157,10 @@ struct GpuEncoder {
     var tiled: Int = 0
     var tiles: Int = 0
 
-    // The large paths that would take more, by their keys, and how many
-    // tiles of each showed.
-    var crowded: [CoverageMask.Key: Int] = [:]
+    // The large paths there was no room for, by their keys: how many tiles of
+    // each showed, and how many of the atlas's those take. One is left to
+    // software, not drawn to be counted again, until as many are left.
+    var crowded: [CoverageMask.Key: (showing: Int, takes: Int)] = [:]
 
     // How many floats the window's pass held last frame: room made for as
     // many this frame, so it is not grown and copied as it fills.
@@ -215,8 +216,18 @@ struct GpuEncoder {
         return first === second
     }
 
-    // Whether two faces are the same, as far as what is known of them says.
+    // Whether two faces are the same: what they say of themselves, the
+    // checksum of the file they are of and, of a variable one, the design it
+    // is at, which a letter's outline shows.
     static fn same(_ a: Font, _ b: Font) -> Bool {
+        return named(a, as: b) && a.data.count == b.data.count && checksum(a) == checksum(b) && (!a.isVariable || letter(a) == letter(b))
+    }
+
+    static fn checksum(_ font: Font) -> U32? => font.table("head").map { $0.count >= 12 ? $0.readU32(at: 8, endian: .Big) : 0 }
+
+    static fn letter(_ font: Font) -> Path2D? => font.glyph(for: 'a').map { (try? font.outline(of: $0)) ?? Path2D() }
+
+    static fn named(_ a: Font, as b: Font) -> Bool {
         return a.postScriptName == b.postScriptName && a.fullName == b.fullName && a.family == b.family && a.style == b.style && a.collectionIndex == b.collectionIndex && a.glyphCount == b.glyphCount && a.weight == b.weight && a.metrics == b.metrics
     }
 
@@ -600,7 +611,7 @@ struct GpuEncoder {
         if stroke.dash.isEmpty, let (placing, turn) = space(list.geometry.bounds(path)), (turn?.lean ?? 0) == 0 && (placing.m11 - placing.m22.abs()).abs() < 0.0001 * placing.m11.maximum(1) {
             let half = stroke.width / 2 * placing.m11
             let closed = path.verbs.count > 2 && list.geometry.verb(at: path.verbs.end - 1) == .Close
-            if closed {
+            if closed && contours(list.geometry, path) == 1 {
                 if let (outer, inner) = RoundBox.read(path, list.geometry, .NonZero, placing) {
                     let sharp = outer.radii.x == 0 || outer.radii.y == 0 || outer.radii.z == 0 || outer.radii.w == 0
                     if inner.isEmpty && !outer.isEmpty && (!sharp || stroke.join == .Miter && stroke.miterLimit > 1.5) {
@@ -612,7 +623,7 @@ struct GpuEncoder {
                         }
                     }
                 }
-            } else if path.verbs.count == 2 && path.points.count == 2 && stroke.cap == .Butt {
+            } else if !closed && path.verbs.count == 2 && path.points.count == 2 && stroke.cap == .Butt {
                 let a = placing.transform(list.geometry.point(at: path.points.first))
                 let b = placing.transform(list.geometry.point(at: path.points.first + 1))
                 if (a.x == b.x) != (a.y == b.y) {
@@ -626,6 +637,17 @@ struct GpuEncoder {
         }
 
         return shape(list, path, ink, .NonZero, stroke)
+    }
+
+    // How many contours a path has, those that fill nothing too: a stroke
+    // draws them.
+    fn contours(_ geometry: DrawGeometry, _ path: DrawPath) -> Int {
+        var count = 0
+        for index in path.verbs.first..<path.verbs.end {
+            count += geometry.verb(at: index) == .MoveTo ? 1 : 0
+        }
+
+        return count
     }
 
     // A path by its coverage, kept in the atlas by its points from the pixel
@@ -668,7 +690,7 @@ struct GpuEncoder {
         var first = ShapeHash(seed: 0xcbf29ce484222325)
         var second = ShapeHash(seed: 0x9e3779b97f4a7c15)
         for index in path.verbs.first..<path.verbs.end {
-            let verb = geometry.verb(at: index).pointCount as U64
+            let verb = GpuEncoder.number(geometry.verb(at: index))
             first.add(verb)
             second.add(verb)
         }
@@ -746,7 +768,7 @@ struct GpuEncoder {
         let top = Int((shows.y / F32(side)).floor())
         let across = Int((shows.z / F32(side)).ceiling()) - left
         let down = Int((shows.w / F32(side)).ceiling()) - top
-        if let known = crowded[key], across * down >= known {
+        if let known = crowded[key], across * down >= known.showing && tiled + known.takes > tiles {
             return none
         }
 
@@ -783,7 +805,7 @@ struct GpuEncoder {
                     crowded.removeAll()
                 }
 
-                crowded[key] = across * down
+                crowded[key] = (showing: across * down, takes: used + fresh)
                 return none
             }
 
@@ -832,6 +854,14 @@ struct GpuEncoder {
         return CoverageMask.Key(shape: path.shape, across: path.across, down: (path.down << 32) | place, part: path.part + 10)
     }
 
+    static fn number(_ verb: DrawVerb) -> U64 => match verb {
+        case .MoveTo  => 0
+        case .LineTo  => 1
+        case .QuadTo  => 2
+        case .CubicTo => 3
+        case .Close   => 4
+    }
+
     static fn number(_ cap: LineCap) -> U64 => match cap {
         case .Butt   => 0
         case .Round  => 1
@@ -858,6 +888,11 @@ struct GpuEncoder {
         for index in run.first..<run.end {
             let glyph = list.glyph(at: index)
             let at = placing.transform(glyph.position)
+            // Past this no place is a pixel's.
+            if !(at.x.abs() < 1e6 && at.y.abs() < 1e6) {
+                continue
+            }
+
             // To the nearest quarter of a pixel across and the nearest
             // pixel down, so that a letter is four masks and not one for
             // every place it is in: a line scrolled by part of a pixel is

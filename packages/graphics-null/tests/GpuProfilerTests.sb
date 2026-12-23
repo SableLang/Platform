@@ -222,3 +222,101 @@ fn aRefusedPoolLeavesNothingAlive(_ refused: Int) {
     expectThrows(GraphicsError.self) { _ = try GpuProfiler(device) }
     expect(device.liveResourceCount == 0)
 }
+
+// As on Metal and Vulkan, a query no list has written does not read, so the
+// one an open scope never wrote is not asked for (#249).
+@test(arguments: [[true, false], [false, true], [false, true, false], [false, false], [true, false, false, true]])
+fn aFrameWithAScopeLeftOpenResolvesWithTheRest(_ closed: Bool[]) throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device, scopeCapacity: 4)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 7)
+    for index in 0..<closed.count {
+        let token = profiler.open(list, "\(index)")
+        if closed[index] {
+            profiler.close(list, token)
+        }
+    }
+
+    list.finish()
+    device.graphicsQueue.submit([list])
+    require(try drain(device, profiler))
+    let scopes = profiler.latest.scopes
+    require(scopes.count == closed.count)
+    for index in 0..<closed.count {
+        expect(scopes[index].name == "\(index)" && scopes[index].measured == closed[index])
+        // The null device's reading of the scope's own queries.
+        expect(scopes[index].beginTicks == U64(index * 2 + 1) * 1000)
+        expect(scopes[index].endTicks == (closed[index] ? U64(index * 2 + 2) * 1000 : 0))
+    }
+}
+
+@test
+fn aFrameThatWasNotSubmittedDoesNotResolve() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 1)
+    profiler.close(list, profiler.open(list, "ui"))
+    for _ in 0..<2 {
+        record(device, profiler, 2)
+    }
+
+    expect(!(try profiler.resolve()))
+}
+
+@test
+fn closingAScopeOfAnEarlierFrameChangesNothing() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device, scopeCapacity: 4)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 0)
+    let stale = profiler.open(list, "old")
+    profiler.beginFrame(list, frameIndex: 1)
+    let outer = profiler.open(list, "outer")
+    profiler.close(list, stale)
+    let inner = profiler.open(list, "inner")
+    profiler.close(list, inner)
+    profiler.close(list, inner)
+    profiler.close(list, outer)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    var queries: Int[] = []
+    for written in device.recorder!.ofKind(.WriteTimestamp) {
+        queries.append(written.b)
+    }
+
+    // The old frame's one, then each of the new frame's four once.
+    expect(queries == [0, 0, 2, 3, 1])
+    require(try drain(device, profiler))
+    expect(profiler.latest.frameIndex == 0 && !profiler.latest.scopes[0].measured)
+    require(try drain(device, profiler))
+    expect(profiler.latest.frameIndex == 1)
+    expect(profiler.latest.scopes[0].level == 0 && profiler.latest.scopes[1].level == 1)
+    expect(profiler.latest.scopes[0].measured && profiler.latest.scopes[1].measured)
+}
+
+// A device promises timestamps on its graphics queue alone (#260).
+@test
+fn aScopeOnAnotherQueueIsNotWritten() throws {
+    let device = recordingDevice()
+    let profiler = try GpuProfiler(device)
+    let list = device.beginCommandList()
+    profiler.beginFrame(list, frameIndex: 0)
+    let here = profiler.open(list, "here")
+    let compute = device.beginCommandList(.Compute, name: "async")
+    expect(profiler.open(compute, "there") == none && profiler.dropped == 0)
+    profiler.close(compute, here)
+    compute.finish()
+    profiler.close(list, here)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.computeQueue.submit([compute])
+    expect(device.recorder!.countOf(.WriteTimestamp) == 2)
+}
+
+@test(traps: "begun on a Compute command list")
+fn aFrameIsBegunOnTheGraphicsQueue() {
+    let device = recordingDevice()
+    try! GpuProfiler(device).beginFrame(device.beginCommandList(.Compute, name: "async"), frameIndex: 0)
+}

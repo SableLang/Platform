@@ -28,8 +28,8 @@ import Sable.Math.Geometry
 ///
 /// A drawable is taken as late as `acquireNextImage`, which waits for one to
 /// come free. `present` waits for nothing: the image is shown once what was
-/// submitted before is done. The swapchain is disposed with its device if it
-/// was not before.
+/// submitted before is done. The swapchain is disposed as its last reference
+/// goes, and with its device, if it was not before.
 ///
 /// ```sable
 /// if let device = try? MetalDevice.create() {
@@ -58,8 +58,9 @@ public final class MetalSwapChain: SwapChain {
     /// The images' format.
     public let format: PixelFormat
 
-    /// The gamut of the colour space chosen.
-    public let gamut: ColorGamut
+    /// sRGB's primaries, of an ordinary layer and of a wide one, which is in
+    /// extended linear sRGB.
+    public var gamut: ColorGamut => .Srgb
 
     /// The size of its images.
     public private(set) var size: Int2 = Int2(0, 0)
@@ -81,7 +82,6 @@ public final class MetalSwapChain: SwapChain {
         }
 
         format = MetalSwapChain.chooseFormat(description.format, gamut: description.gamut)
-        gamut = description.gamut == .Srgb ? .Srgb : .Rec2020
         presentMode = description.presentMode == .Immediate ? .Immediate : .Fifo
         drawables = description.imageCount.clamped(to: 2...3)
         unsafe {
@@ -89,6 +89,8 @@ public final class MetalSwapChain: SwapChain {
         }
 
         if !device.frameworks.responds(layer.raw, to: "nextDrawable") {
+            // The handle was never this swapchain's to let go of.
+            disposed = true
             throw .Invalid("The surface's handle is no CAMetalLayer, but \(device.frameworks.className(layer.raw)).")
         }
 
@@ -100,6 +102,10 @@ public final class MetalSwapChain: SwapChain {
             configure(wide: description.gamut != .Srgb)
             setSize(description.size)
         }
+    }
+
+    deinit {
+        dispose()
     }
 
     /// How many images the layer turns between; none while it has no size.
@@ -188,7 +194,7 @@ public final class MetalSwapChain: SwapChain {
     static fn pixels(_ width: CDouble, _ height: CDouble) -> Int2 => Int2(Int(width + 0.5) as I32, Int(height + 0.5) as I32)
 
     public fn acquireNextImage() -> (status: SwapChainStatus, view: TextureViewHandle) {
-        if disposed || device.lossReason != none {
+        if disposed || device.findLoss() != none {
             return (status: .DeviceLost, view: .null)
         }
 
@@ -221,7 +227,8 @@ public final class MetalSwapChain: SwapChain {
                     (currentTexture, view) = try handles(of: taken.texture())
                 } catch {
                     letGo()
-                    return (status: .DeviceLost, view: .null)
+                    MetalLog.swapChainImageRefused(device.logger, reason: error.message)
+                    return (status: .OutOfDate, view: .null)
                 }
             }
 
@@ -230,7 +237,7 @@ public final class MetalSwapChain: SwapChain {
     }
 
     public fn present() -> SwapChainStatus {
-        if disposed || device.lossReason != none {
+        if disposed || device.findLoss() != none {
             return .DeviceLost
         }
 
@@ -247,7 +254,6 @@ public final class MetalSwapChain: SwapChain {
             unsafe {
                 hand.presentDrawable(drawable.asMTLDrawable)
                 device.state.withLock { (s: inout MetalDeviceState) in
-                    device.reap(&s)
                     device.commitResidency(&s)
                     hand.commit()
                     device.issue(&s, [hand], [])
@@ -274,7 +280,14 @@ public final class MetalSwapChain: SwapChain {
         }
 
         let adopted = device.adoptDrawable(texture, TextureDescription(format: format, width: Int(size.x), height: Int(size.y), usage: usage, name: "swapchain image"))
-        let view = try device.createTextureView(adopted)
+        var view = TextureViewHandle.null
+        do {
+            view = try device.createTextureView(adopted)
+        } catch {
+            device.destroy(adopted)
+            throw error
+        }
+
         images.append((texture.raw, adopted, view))
         return (adopted, view)
     }
@@ -307,7 +320,7 @@ public final class MetalSwapChain: SwapChain {
     /// is done, while the layer makes its next ones at the new size. A size
     /// of nothing (a minimised window) leaves none to acquire.
     public fn resize(_ size: Int2) {
-        if disposed || device.lossReason != none {
+        if disposed || device.findLoss() != none {
             return
         }
 

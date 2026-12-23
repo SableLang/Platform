@@ -14,6 +14,7 @@ module NativeWebGpuBindingTests
 // PLATFORM_REQUIRE_WEBGPU says it may not. Each ends by asking that the
 // implementation said nothing unasked (`clean`).
 
+import Sable.Concurrency
 import Sable.Testing
 import Sable.Diagnostics
 import Sable.Math
@@ -22,6 +23,7 @@ import Platform.Graphics
 import Platform.Graphics.Testing
 import Platform.Graphics.WebGPU
 import Platform.Graphics.WebGPU.Testing
+import WebGPU
 
 let green: U32 = 0xFF00_FF00
 let red: U32 = 0xFF00_00FF
@@ -312,7 +314,7 @@ fn aVertexLayoutIsValidatedAgainstItsStride() throws {
     let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
         vertexBuffers: [VertexBufferLayout(stride: 32, attributes: attributes)], depthStencil: .disabled, name: "Mesh"))
     expect(made.isValid)
-    // And a stride too short for them is refused, by the implementation.
+    // And a stride too short for them is refused.
     let error = expectThrows(GraphicsError.self) {
         _ = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)],
             vertexBuffers: [VertexBufferLayout(stride: 16, attributes: attributes)], depthStencil: .disabled, name: "Short"))
@@ -483,6 +485,19 @@ fn anImageGoesUpAndComesBackInTheInterfacesLayout(_ image: TextureCopyRoundTrip)
     clean(device, binding)
 }
 
+// What a list recorded before a destroy names is there for it still, in the
+// frame it is destroyed in (TextureCopyRoundTrip, #398).
+@test(arguments: TextureCopyRoundTrip.cases)
+fn anImageDestroyedBeforeTheSubmitStillComesBack(_ image: TextureCopyRoundTrip) throws {
+    let (device, binding) = try devicePair()
+    let back = try image.run(on: device, destroysEarly: true)
+    for line in image.mismatches(in: back) {
+        expect(false, line)
+    }
+
+    clean(device, binding)
+}
+
 @test
 fn anIndexedDrawFromBuffersDrawsTheTriangle() throws {
     let (device, binding) = try devicePair()
@@ -632,8 +647,8 @@ fn anErrorNobodyAskedAboutIsKeptAndLogged() throws {
 }
 
 // What the binding logs of a record (#217): a loss once, the error before it
-// too, and what comes after a reset. The loss is recorded by hand, since no
-// device can be made to be lost.
+// too, and what comes after a reset. The loss is recorded by hand, since two
+// are wanted and a device is lost once (`aLostDeviceEndsNoProcess`).
 @test
 fn aLossAndWhatCameBeforeItAreEachLoggedOnce() throws {
     let log = FakeLogger()
@@ -663,14 +678,19 @@ fn theBindingReadsAnyRangeOfAMappableBuffer() throws {
     binding.submit([])
     expect(binding.waitIdle())
     var middle = U8[](repeating: 0, count: 3)
-    expect(binding.readBuffer(buffer, offset: 5, into: &middle))
+    try binding.readBuffer(buffer, offset: 5, into: &middle)
     expect(middle[0] == 15 && middle[1] == 16 && middle[2] == 17)
     var tail = U8[](repeating: 0, count: 2)
-    expect(binding.readBuffer(buffer, offset: 14, into: &tail))
+    try binding.readBuffer(buffer, offset: 14, into: &tail)
     expect(tail[0] == 24 && tail[1] == 25)
     var nothing = U8[]()
-    expect(binding.readBuffer(buffer, offset: 0, into: &nothing))
+    try binding.readBuffer(buffer, offset: 0, into: &nothing)
     expect(binding.errors.isClean, binding.errors.report)
+    for offset in [-1, 14] {
+        let outside = expectThrows(GraphicsError.self) { try binding.readBuffer(buffer, offset: offset, into: &middle) }
+        expect((outside?.message ?? "").contains("16 bytes") && middle[0] == 15)
+    }
+
     binding.release(.Buffer, buffer)
     binding.dispose()
 }
@@ -680,10 +700,114 @@ fn aBufferThatCannotBeMappedReadsNothing() throws {
     let binding = try WebGpuRequirement.binding()
     let buffer = try binding.createBuffer(WgpuBufferDescriptor(size: 16, usage: .CopyDst, label: "Unmappable"))
     var bytes = U8[](repeating: 9, count: 4)
-    expect(!binding.readBuffer(buffer, offset: 0, into: &bytes))
+    let error = expectThrows(GraphicsError.self) { try binding.readBuffer(buffer, offset: 0, into: &bytes) }
+    // With wgpu-native's reason (#351), which is of the buffer's usage.
+    let message = error?.message ?? ""
+    expect(error == .Refused(message) && message.contains("could not map the buffer") && message.contains("MAP_READ"), message)
     expect(bytes[0] == 9)
     binding.release(.Buffer, buffer)
     binding.dispose()
+}
+
+@test
+fn aMapThatFailedWithoutAWordSaysItsStatus() {
+    expect(NativeWebGpuBinding.mapFailure(.WGPUMapAsyncStatus_Aborted, "unmapped").hasSuffix(": unmapped"))
+    for silent in [none, ""] as String?[] {
+        expect(NativeWebGpuBinding.mapFailure(.WGPUMapAsyncStatus_Aborted, silent).hasSuffix("status \(WGPUMapAsyncStatus.WGPUMapAsyncStatus_Aborted.rawValue)"))
+    }
+}
+
+// Nothing done with a lost device ends the process (#454), as wgpu-native
+// would at the submit, the wait, the map and the release: what can throw
+// says the device was lost, the rest does nothing, and it is logged once.
+@test
+fn aLostDeviceEndsNoProcess() throws {
+    let log = FakeLogger()
+    let binding = try WebGpuRequirement.binding(NativeWebGpuOptions(logger: log))
+    let device = WebGpuDevice(binding)
+    let source = try device.createBuffer(BufferDescription(size: 16, usage: .CopySource, access: .HostUpload, name: "Source"))
+    let readback = try device.createBuffer(BufferDescription(size: 16, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    let copy = {
+        let list = device.beginCommandList(.Transfer, name: "Copy")
+        list.copyBuffer(source, sourceOffset: 0, to: readback, destinationOffset: 0, size: 16)
+        list.finish()
+        return list
+    }
+
+    device.transferQueue.submit([copy()])
+    let recorded = copy()
+    binding.destroyDevice()
+    device.transferQueue.submit([recorded])
+    device.transferQueue.submit([copy()])
+    device.beginFrame()
+    try device.write(source, offset: 0, [1, 2, 3, 4])
+    device.endFrame()
+    device.waitIdle()
+    var bytes = U8[](repeating: 9, count: 4)
+    let read = expectThrows(GraphicsError.self) { try device.read(readback, offset: 0, into: &bytes) }
+    expect(read == .Refused("'Readback' could not be read back: the WebGPU device was lost.") && bytes == [9, 9, 9, 9])
+    let made = expectThrows(GraphicsError.self) { _ = try device.createBuffer(BufferDescription(size: 16, usage: .Vertex, name: "Late")) }
+    expect((made?.message ?? "").contains("'Late': the device was lost"), made?.message ?? "")
+    expect(binding.errors.deviceLost && binding.errors.count == 0 && binding.errors.messages.count == 1, binding.errors.report)
+    device.dispose()
+    expect(log.messages(at: Level.Error).count == 1, "\(log.messages(at: .Error))")
+}
+
+// An error scope is a device's and not a thread's, so a thread's own objects
+// are made as they should be while another's writes are refused (#457), and
+// every refusal is heard.
+@test
+fn anErrorIsNotCaughtByAnotherThreadsObject() throws {
+    let binding = try WebGpuRequirement.binding()
+    let wrong = try binding.createBuffer(WgpuBufferDescriptor(size: 16, usage: .Uniform, label: "NotADestination"))
+    let rounds = 64
+    let refusals = Mutex<String[]>([])
+    Thread.scope { scope in
+        unsafe {
+            scope.spawn {
+                for _ in 0..<rounds {
+                    binding.writeBuffer(wrong, offset: 0, [1, 2, 3, 4])
+                }
+            }
+
+            scope.spawn {
+                for _ in 0..<(rounds * 4) {
+                    do {
+                        binding.release(.Buffer, try binding.createBuffer(WgpuBufferDescriptor(size: 16, usage: .CopyDst, label: "Good")))
+                    } catch {
+                        refusals.withLock { $0.append(error.message) }
+                    }
+                }
+            }
+        }
+    }
+
+    let caught = refusals.withLock { $0 }
+    expect(caught.isEmpty, "\(caught)")
+    expect(binding.errors.count == rounds, "\(binding.errors.count)")
+    binding.release(.Buffer, wrong)
+    binding.dispose()
+}
+
+// A name with a NUL in it, as one read from an asset may be, is a name
+// without it (#350), wherever a name goes.
+@test
+fn aNameWithANulNamesWhatItCan() throws {
+    let (device, binding) = try devicePair()
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .ColourTarget, name: "a\0b"))
+    let view = try device.createTextureView(texture)
+    _ = try device.createBuffer(BufferDescription(size: 16, usage: .Vertex, name: "\0"))
+    let list = device.beginCommandList(.Graphics, name: "li\0st")
+    list.pushDebugGroup("gr\0oup")
+    list.insertDebugMarker("\0")
+    list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view)], name: "pa\0ss"))
+    list.endRenderPass()
+    list.popDebugGroup()
+    list.finish()
+    device.graphicsQueue.submit([list])
+    let error = expectThrows(GraphicsError.self) { _ = try device.createShader(.Fragment, TestShaders.broken, name: "Bro\0ken") }
+    expect((error?.message ?? "").contains("Broken"), error?.message ?? "")
+    clean(device, binding)
 }
 
 @test
@@ -710,7 +834,7 @@ fn withoutASurfaceThereIsNothingToPresent() throws {
     let (status, texture) = binding.acquireSurfaceTexture()
     expect(status == .Lost && !texture.isValid)
     binding.configureSurface(WgpuSurfaceConfiguration(format: .Bgra8Unorm, usage: .RenderAttachment, width: 8, height: 8, presentMode: .Fifo, alphaMode: .Auto))
-    binding.presentSurface()
+    expect(binding.presentSurface() == .Lost)
     expect(binding.errors.isClean)
     binding.dispose()
 }
@@ -1088,6 +1212,78 @@ fn aVolumeIsSampled() throws {
     let descriptors = try device.createDescriptorSet(setLayout, name: "Volume")
     try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, try device.createTextureView(volume))])
     expect(try drawn(device, made, descriptors).at(32, 32) == green)
+    clean(device, binding)
+}
+
+// Runs a compute shader that stores to a texture of 64×64 texels, in as many
+// layers as asked, through its view, bound as the dimension.
+fn store(_ device: WebGpuDevice, _ shader: U8[], _ view: TextureViewHandle, _ dimension: TextureViewDimension, layers: Int) throws {
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageTexture, stages: .Compute, viewDimension: dimension)], name: "Store"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Store"))
+    let made = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, shader, name: "Store"), layout: layout, name: "Store"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Store")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.storageImage(0, view)])
+    let list = device.beginCommandList(.Compute, name: "Store")
+    list.bindPipeline(made)
+    list.bindDescriptorSet(.PerFrame, descriptors)
+    list.dispatch(size, size, layers)
+    list.finish()
+    device.computeQueue.submit([list])
+}
+
+// A compute shader writes a cube through its faces as an array (#346), and
+// they are read as one, and as a cube.
+@test
+fn aCubeIsStoredToAndReadAsAnArray() throws {
+    let (device, binding) = try devicePair()
+    let cube = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.Storage, .Sampled, .CopySource], arrayLayers: 6, dimension: .TextureCube, name: "Cube"))
+    let view = try device.createTextureView(cube)
+    try store(device, TestShaders.computeLayers, view, .Texture2DArray, layers: 6)
+    expect(try picture(device, cube, layer: 1).at(32, 32) == green)
+    expect(try picture(device, cube, layer: 5).at(32, 32) == red)
+    let (asArray, readsArray) = try covering(device, TestShaders.fragmentArrayTexel, [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, viewDimension: .Texture2DArray)])
+    let faces = try device.createDescriptorSet(asArray, name: "Faces")
+    try device.updateDescriptorSet(faces, [DescriptorWrite.texture(0, view)])
+    expect(try drawn(device, readsArray, faces).at(32, 32) == green)
+    let (asCube, readsCube) = try covering(device, TestShaders.fragmentCubeTexel, [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, viewDimension: .TextureCube), DescriptorBinding(binding: 1, kind: .Sampler, stages: .Fragment)])
+    let whole = try device.createDescriptorSet(asCube, name: "Cube")
+    try device.updateDescriptorSet(whole, [DescriptorWrite.texture(0, view), DescriptorWrite.samplerAt(1, try device.createSampler(.linearClamp))])
+    expect(try drawn(device, readsCube, whole).at(32, 32) == red)
+    clean(device, binding)
+}
+
+// What a compute shader stores is sampled through an sRGB view (#345), which
+// decodes it: a half stored is 128 of 255, and that is 55 once decoded.
+@test
+fn aStoredTextureIsSampledAsItsSrgbTwin() throws {
+    let (device, binding) = try devicePair()
+    let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: size, height: size, usage: [.Storage, .Sampled], name: "Image"))
+    try store(device, TestShaders.computeHalf, try device.createTextureView(texture), .Texture2D, layers: 1)
+    let encoded = try device.createTextureView(texture, format: .Rgba8UNormSrgb, baseMipLevel: 0, mipLevelCount: 0, baseArrayLayer: 0, arrayLayerCount: 0)
+    let (setLayout, made) = try covering(device, TestShaders.fragmentTexel, texelBinding())
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Encoded")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, encoded)])
+    let found = try drawn(device, made, descriptors).at(32, 32)
+    expect(found == 0xFF00_0037, "\(found)")
+    clean(device, binding)
+}
+
+// A vertex shader reads its corners from a storage buffer declared read-only
+// (#344), as instance data is read.
+@test
+fn aVertexShaderReadsAReadOnlyStorageBuffer() throws {
+    let (device, binding) = try devicePair()
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Vertex, isReadOnly: true)], name: "Points"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "Points"))
+    let made = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, TestShaders.vertexFromStorage, name: "Points"), fragment: try device.createShader(.Fragment, TestShaders.fragment, name: "Green"),
+        layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "Points"))
+    let corners = [F32(0), 0.6, -0.6, -0.6, 0.6, -0.6]
+    let points = try device.createBuffer(BufferDescription(size: 24, usage: .Storage, access: .HostUpload, name: "Points"))
+    try device.write(points, offset: 0, words(corners.map { $0.bits }))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "Points")
+    try device.updateDescriptorSet(descriptors, [DescriptorWrite.storage(0, points)])
+    let picture = try drawn(device, made, descriptors)
+    expect(picture.at(32, 40) == green && picture.at(1, 1) != green)
     clean(device, binding)
 }
 

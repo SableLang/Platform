@@ -57,16 +57,20 @@ public final class GlStateCache {
     // wherever it is bound.
     var levels: [U32: GlLevelRange] = [:]
     var boundImages: [U32: GlImageBinding] = [:]
-    var boundRanges: [U32: GlRangeBinding] = [:]
+
+    // Buffer ranges by target, in the upper half of the key, and index.
+    var boundRanges: [U64: GlRangeBinding] = [:]
     var enabled: [U32: Bool] = [:]
-    var viewport: Int[] = [-1, -1, -1, -1]
+    var viewport: F32[] = [-1, -1, -1, -1]
     var depthRange: F32[] = [-1, -1]
     var scissor: Int[] = [-1, -1, -1, -1]
     var blendConstant: F32[] = [-1, -1, -1, -1]
     var rasterizer: RasterizerState? = none
     var depthStencil: DepthStencilState? = none
     var blends: BlendState[] = []
-    var stencilReference: U32 = GlStateCache.unset
+
+    // None until one is set: every number is a reference.
+    var stencilReference: U32? = none
     var stencilReadMask: U32 = GlStateCache.unset
 
     // The last depth function sent, and each draw buffer's blending as
@@ -115,7 +119,7 @@ public final class GlStateCache {
         rasterizer = none
         depthStencil = none
         blends = []
-        stencilReference = GlStateCache.unset
+        stencilReference = none
         stencilReadMask = GlStateCache.unset
         depthFunction = GlStateCache.unset
         targets = GlStateCache.unsentTargets(gl.profile)
@@ -133,7 +137,7 @@ public final class GlStateCache {
         }
 
         boundBuffers = kept
-        var keptRanges: [U32: GlRangeBinding] = [:]
+        var keptRanges: [U64: GlRangeBinding] = [:]
         for (key, range) in boundRanges {
             if range.buffer != name {
                 keptRanges[key] = range
@@ -282,7 +286,7 @@ public final class GlStateCache {
     /// there. The indexed binding sets the general one too on every driver,
     /// so the general target's shadow is dropped.
     public fn bindBufferRange(_ target: U32, _ index: U32, _ buffer: U32, offset: Int, size: Int) {
-        let key = (target << 8) | index
+        let key = (target as U64) << 32 | index as U64
         let wanted = GlRangeBinding(buffer: buffer, offset: offset, size: size)
         if boundRanges[key] == wanted {
             return
@@ -374,11 +378,27 @@ public final class GlStateCache {
     }
 
     /// Sets the viewport, `y` counted from row 0, and the depth range.
+    ///
+    /// Desktop GL takes the fractions of a pixel as they are. GLES has whole
+    /// pixels alone, so there each edge goes to the nearest one: two viewports
+    /// that share an edge share it still, and a side is up to half a pixel off.
     public fn setViewport(x: F32, y: F32, width: F32, height: F32, near: F32, far: F32) {
-        let value = [x as Int, y as Int, width as Int, height as Int]
-        if viewport != value {
-            viewport = value
-            gl.viewport(x: value[0], y: value[1], width: value[2], height: value[3])
+        if gl.profile.atLeast(.Core45) {
+            let value = [x, y, width, height]
+            if viewport != value {
+                viewport = value
+                gl.viewportIndexed(0, x: x, y: y, width: width, height: height)
+            }
+        } else {
+            let left = GlStateCache.nearest(x)
+            let top = GlStateCache.nearest(y)
+            let across = GlStateCache.nearest(x + width) - left
+            let down = GlStateCache.nearest(y + height) - top
+            let value = [left as F32, top as F32, across as F32, down as F32]
+            if viewport != value {
+                viewport = value
+                gl.viewport(x: left, y: top, width: across, height: down)
+            }
         }
 
         let range = [near, far]
@@ -388,6 +408,14 @@ public final class GlStateCache {
 
         depthRange = range
         gl.depthRange(near: near, far: far)
+    }
+
+    // The nearest whole number, of any there is: no conversion traps, and a
+    // NaN is 0. Within 24 bits, which no framebuffer reaches and a difference
+    // of two of them stays in what GL takes.
+    static fn nearest(_ value: F32) -> Int {
+        let most: I32 = 1 << 24
+        return I32.clamping(value.rounded(.ToNearestOrEven)).max(other: -most).min(other: most) as Int
     }
 
     /// Sets the scissor, `y` counted from row 0.
@@ -415,7 +443,12 @@ public final class GlStateCache {
     /// Sets the stencil reference, sending again the comparison the
     /// pipeline chose: GL sets the reference, the comparison and the read
     /// mask in one call, so a reference alone has to carry the other two.
-    public fn setStencilReference(_ reference: U32) {
+    ///
+    /// Of the reference the low eight bits count, which is what a stencil
+    /// buffer has: GL would take a greater one for 255, and Vulkan drops the
+    /// rest.
+    public fn setStencilReference(_ value: U32) {
+        let reference = value & 0xFF
         if stencilReference == reference {
             return
         }
@@ -460,6 +493,10 @@ public final class GlStateCache {
             return
         }
 
+        // At the fixed index, the only choice GLES 3.0 has and the one every
+        // other API makes; and for strips alone, as they do, since GL would cut
+        // a list too at its greatest index.
+        toggle(GL_PRIMITIVE_RESTART_FIXED_INDEX as U32, GlEnums.isStrip(pipeline.topology))
         bindVertexArray(pipeline.vertexArray)
         applyRasterizer(pipeline.rasterizer)
         applyDepthStencil(pipeline.depthStencil)
@@ -499,6 +536,11 @@ public final class GlStateCache {
 
         let biased = state.depthBias != 0 || state.depthBiasSlope != 0
         toggle(GL_POLYGON_OFFSET_FILL as U32, biased)
+        // A wireframe's lines have a switch of their own.
+        if gl.profile.hasWireframe {
+            toggle(GL_POLYGON_OFFSET_LINE as U32, biased)
+        }
+
         if biased {
             gl.polygonOffset(factor: state.depthBiasSlope, units: state.depthBias)
         }
@@ -530,7 +572,7 @@ public final class GlStateCache {
         }
 
         stencilReadMask = state.stencilReadMask as U32
-        let reference = stencilReference == GlStateCache.unset ? 0 : stencilReference as Int
+        let reference = (stencilReference ?? 0) as Int
         gl.stencilFuncSeparate(GL_FRONT as U32, GlEnums.compare(state.front.compare), reference: reference, mask: stencilReadMask)
         gl.stencilFuncSeparate(GL_BACK as U32, GlEnums.compare(state.back.compare), reference: reference, mask: stencilReadMask)
         gl.stencilOpSeparate(GL_FRONT as U32, fail: GlEnums.stencil(state.front.fail), depthFail: GlEnums.stencil(state.front.depthFail), pass: GlEnums.stencil(state.front.pass))

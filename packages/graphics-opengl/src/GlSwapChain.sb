@@ -1,10 +1,11 @@
 module Platform.Graphics.OpenGL
 
+import Platform
 import Platform.Graphics
 import Sable.Math.Geometry
 
 // The swapchain of a GL context: a texture the frame is rendered into,
-// blitted onto the default framebuffer and presented with the device's
+// copied onto the default framebuffer (GlWindowPresenter) and presented with the device's
 // `present` (the context's swapBuffers).
 //
 // GL's default framebuffer cannot be a texture or an attachment of a
@@ -14,6 +15,10 @@ import Sable.Math.Geometry
 // it was made. Its image count is one, because the buffers behind the
 // default framebuffer are the windowing layer's to count, and claiming more
 // would let a renderer keep resources in flight that are not.
+//
+// A window that goes away, or grows past what the driver makes a texture of,
+// is OutOfDate until a resize puts it right, and a lost context is DeviceLost
+// for good.
 final class GlSwapChain: SwapChain {
     static let created: TextureUsage = [.ColourTarget, .Sampled, .CopySource]
 
@@ -26,13 +31,27 @@ final class GlSwapChain: SwapChain {
     var acquired: Bool = false
     var disposed: Bool = false
     var presentCount: Int = 0
+    var isLost: Bool = false
 
     init(device: GlDevice, description: SwapChainDescription) throws(GraphicsError) {
         self.device = device
         size = description.size
-        presentMode = description.presentMode
+        presentMode = GlSwapChain.setMode(description.presentMode, device.setSwapInterval)
         format = description.format.isSrgb ? .Rgba8UNormSrgb : .Rgba8UNorm
         try allocate()
+    }
+
+    // Sets the swap interval a mode is, and gives the mode of the interval in
+    // force. GL waits for the display or does not: it has no way to replace a
+    // queued frame, and tearing where a frame is late is an extension's, so
+    // the modes that ask for either wait as Fifo does.
+    static fn setMode(_ wanted: PresentMode, _ setInterval: ((Int) -> Int)?) -> PresentMode {
+        guard let set = setInterval else {
+            return .Fifo
+        }
+
+        let interval = set(wanted == .Immediate ? 0 : 1)
+        return interval == 0 ? .Immediate : interval < 0 ? .FifoRelaxed : .Fifo
     }
 
     var usage: TextureUsage => GlSwapChain.created
@@ -43,6 +62,10 @@ final class GlSwapChain: SwapChain {
 
     fn acquireNextImage() -> (status: SwapChainStatus, view: TextureViewHandle) {
         precondition(!disposed, "A disposed swapchain was asked for an image.")
+        if isLost || !view.isValid {
+            return (status: isLost ? .DeviceLost : .OutOfDate, view: .null)
+        }
+
         acquired = true
         return (status: .Ready, view: view)
     }
@@ -50,29 +73,34 @@ final class GlSwapChain: SwapChain {
     fn present() -> SwapChainStatus {
         precondition(!disposed, "A disposed swapchain was presented.")
         precondition(acquired, "present() was called without an image acquired.")
-        device.blitToDefaultFramebuffer(texture, size)
-        if let present = device.present {
-            present()
-        }
-
+        device.showOnDefaultFramebuffer(texture, size)
         acquired = false
-        presentCount += 1
-        return .Ready
+        let status = device.present == none ? .Presented : device.present!()
+        match status {
+            case .Presented => {
+                presentCount += 1
+                return .Ready
+            }
+            case .SurfaceLost => return .OutOfDate
+            case .ContextLost => {
+                isLost = true
+                return .DeviceLost
+            }
+        }
     }
 
     fn resize(_ size: Int2) {
         precondition(!disposed, "A disposed swapchain was resized.")
-        if size == self.size {
+        if size == self.size && view.isValid {
             return
         }
 
+        // One the driver cannot make leaves the chain with no image, which the
+        // next acquire says: a window dragged too large is no mistake of the
+        // renderer's, and it may be smaller at the next resize.
         release()
         self.size = size
-        do {
-            try allocate()
-        } catch {
-            preconditionFailure("The swapchain's image could not be made at \(size.x)×\(size.y): \(error.message)")
-        }
+        _ = try? allocate()
     }
 
     fn dispose() {

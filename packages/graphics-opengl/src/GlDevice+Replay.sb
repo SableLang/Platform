@@ -17,8 +17,13 @@ import Sable.Math.Geometry
 // with no pipeline, an instance other than zero on GLES, an indirect draw
 // below GLES 3.2), traps here, at the submit, with the reason.
 extension GlDevice {
-    fn replay(_ commands: GlCommand[:]) {
+    fn replay(_ commands: GlCommand[:], of list: Int) {
         replayState = GlReplayState()
+        replayState.list = list
+        // Where CommandList says each list starts: GL would go on from the
+        // last one's.
+        state.setBlendConstant(red: 0, green: 0, blue: 0, alpha: 0)
+        state.setStencilReference(0)
         for command in commands {
             match command {
                 case .BeginRenderPass(let attachments, _, let area) => beginPass(attachments, area)
@@ -70,7 +75,7 @@ extension GlDevice {
                 case .CopyTexture(let source, let destination, let size)                                => copyTexture(source, destination, size)
                 case .PushDebugGroup(let name) => {
                     if profile.hasDebugOutput {
-                        gl.pushDebugGroup(name)
+                        gl.pushDebugGroup(GlDevice.untilNul(name))
                     }
                 }
                 case .PopDebugGroup => {
@@ -80,7 +85,7 @@ extension GlDevice {
                 }
                 case .InsertDebugMarker(let name) => {
                     if profile.hasDebugOutput {
-                        gl.debugMarker(name)
+                        gl.debugMarker(GlDevice.untilNul(name))
                     }
                 }
             }
@@ -94,7 +99,7 @@ extension GlDevice {
         replayState.passAttachments.append(contentsOf: attachments)
         let framebuffer = trapping { () throws(GraphicsError) in
             return try framebuffers.get(attachments) { (view) throws(GraphicsError) in
-                return try attachmentTarget(view)
+                return attachmentTarget(view)
             }
         }
 
@@ -234,10 +239,10 @@ extension GlDevice {
         }
     }
 
-    // The store actions: an attachment not stored is invalidated, unless the
-    // pass only read it, which leaves it as it was on every backend, and one
-    // stored by a resolve is resolved into its target, by a blit, which is how
-    // GL resolves a multisampled framebuffer.
+    // The store actions: an attachment not stored, or resolved and not kept,
+    // is invalidated, unless the pass only read it, which leaves it as it was
+    // on every backend, and one stored by a resolve is resolved into its
+    // target, by a blit, which is how GL resolves a multisampled framebuffer.
     fn endPass() {
         var discarded: U32[] = []
         var index = 0
@@ -247,7 +252,7 @@ extension GlDevice {
             }
 
             if !attachment.isReadOnly {
-                discarded.append(contentsOf: planes(attachment, index, colourOrDepth: attachment.store == .DontCare, stencil: attachment.stencilStore == .DontCare))
+                discarded.append(contentsOf: planes(attachment, index, colourOrDepth: GlDevice.discards(attachment.store), stencil: GlDevice.discards(attachment.stencilStore)))
             }
 
             index += 1
@@ -258,6 +263,8 @@ extension GlDevice {
         replayState.passHeight = 0
         replayState.passArea = none
     }
+
+    static fn discards(_ store: StoreAction) -> Bool => store == .DontCare || store == .Resolve
 
     // Resolves an attachment into its target, over the pass's area. Depth goes
     // through a framebuffer of its own, which has nothing to draw colour to.
@@ -270,10 +277,7 @@ extension GlDevice {
             return
         }
 
-        let target = trapping { () throws(GraphicsError) in
-            return try attachmentTarget(attachment.resolveView)
-        }
-
+        let target = attachmentTarget(attachment.resolveView)
         let pass = state.drawFramebuffer
         state.bindReadFramebuffer(pass)
         state.toggle(GL_SCISSOR_TEST as U32, false)
@@ -286,13 +290,14 @@ extension GlDevice {
             blit(area, mask: GL_DEPTH_BUFFER_BIT as U32)
             // Taken off again: a depth texture after a depth and stencil one
             // would leave the other's stencil beside it.
-            gl.framebufferTexture2D(GL_DRAW_FRAMEBUFFER as U32, point, GL_TEXTURE_2D as U32, 0, level: 0)
+            GlAttachmentTarget.detach(from: GL_DRAW_FRAMEBUFFER as U32, at: point, gl)
         } else {
             gl.readBuffer((GL_COLOR_ATTACHMENT0 + index) as U32)
             state.bindDrawFramebuffer(readbackTarget())
             target.attach(to: GL_DRAW_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
             gl.drawBuffers([GL_COLOR_ATTACHMENT0 as U32])
             blit(area, mask: GL_COLOR_BUFFER_BIT as U32)
+            GlAttachmentTarget.detach(from: GL_DRAW_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
         }
 
         state.bindDrawFramebuffer(pass)
@@ -306,9 +311,9 @@ extension GlDevice {
         gl.blitFramebuffer(sourceX0: area.x, sourceY0: area.y, sourceX1: right, sourceY1: bottom, destinationX0: area.x, destinationY0: area.y, destinationX1: right, destinationY1: bottom, mask: mask, filter: GL_NEAREST as U32)
     }
 
-    fn attachmentTarget(_ handle: TextureViewHandle) throws(GraphicsError) -> GlAttachmentTarget {
-        let view = try resolve(handle)
-        let texture = try resolve(view.texture)
+    fn attachmentTarget(_ handle: TextureViewHandle) -> GlAttachmentTarget {
+        let view = liveView(handle)
+        let texture = live(view.texture)
         return texture.attachment(level: view.baseMipLevel, layer: view.baseArrayLayer)
     }
 
@@ -320,10 +325,7 @@ extension GlDevice {
             return
         }
 
-        let pipeline = trapping { () throws(GraphicsError) in
-            return try resolve(handle)
-        }
-
+        let pipeline = live(handle)
         replayState.pipelineHandle = handle
         replayState.pipeline = pipeline
         replayState.pipelineApplied = false
@@ -364,10 +366,7 @@ extension GlDevice {
     // binding of the set's layout, as Vulkan's does; any other count would
     // leave a binding at an offset nobody gave it.
     fn checkDynamicOffsets(_ descriptors: DescriptorSetHandle, _ offsets: U32[:]) {
-        let bound = trapping { () throws(GraphicsError) in
-            return try resolve(descriptors)
-        }
-
+        let bound = live(descriptors)
         precondition(offsets.count == bound.dynamicOffsetCount, "Descriptor set '\(bound.name)' was bound with \(offsets.count) dynamic offsets, and its layout has \(bound.dynamicOffsetCount) dynamic descriptors: one offset each, in binding order.")
     }
 
@@ -387,6 +386,7 @@ extension GlDevice {
             preconditionFailure("A draw was recorded with no pipeline bound. Vulkan's validation says the same; GL says nothing and draws with whatever program was used last.")
         }
 
+        precondition(!pipeline.isCompute, "Pipeline '\(pipeline.name)' is a compute pipeline, and a draw was recorded against it.")
         applyPipelineState()
         applyDescriptorSets(pipeline)
         applyPushConstants(pipeline)
@@ -415,10 +415,7 @@ extension GlDevice {
 
             replayState.setDirty[slot] = false
             replayState.sampled[slot] = []
-            let bound = trapping { () throws(GraphicsError) in
-                return try resolve(replayState.boundSets[slot])
-            }
-
+            let bound = live(replayState.boundSets[slot])
             let offsets = replayState.boundOffsets[slot]
             for entry in bound.ordered {
                 guard let resolved = pipeline.layout.plan.resolve(bound.slot, entry.key.binding) else {
@@ -453,9 +450,7 @@ extension GlDevice {
                         let sampler = write.sampler.isValid ? write.sampler : bound.defaultSampler
                         var samplerName: U32 = 0
                         if sampler.isValid {
-                            samplerName = trapping { () throws(GraphicsError) in
-                                return try resolve(sampler)
-                            }.name
+                            samplerName = live(sampler).name
                         }
 
                         state.bindTextureUnit(index, target: texture.target, texture: texture.name, sampler: samplerName)
@@ -579,6 +574,15 @@ extension GlDevice {
         let pipeline = prepareDraw()
         let offset = replayState.indexOffset + firstIndex * GlEnums.indexSize(replayState.indexFormat)
         let type = GlEnums.index(replayState.indexFormat)
+        if !profile.hasBaseVertex {
+            precondition(vertexOffset == 0, "An indexed draw asked for a base vertex of \(vertexOffset), and \(profile) has no glDrawElementsInstancedBaseVertex: it came with GLES 3.2. Bind the vertex buffer at the offset of that vertex instead, which every profile has.")
+        }
+
+        if firstInstance == 0 && !profile.hasBaseVertex {
+            gl.drawElementsInstanced(pipeline.topology, count: indexCount, indexType: type, offset: offset, instanceCount: instanceCount)
+            return
+        }
+
         if firstInstance == 0 {
             gl.drawElementsInstancedBaseVertex(pipeline.topology, count: indexCount, indexType: type, offset: offset, instanceCount: instanceCount, baseVertex: vertexOffset)
             return
@@ -607,17 +611,19 @@ extension GlDevice {
     // every access but the ones it calls incoherent. A colour target read as
     // a texture, the commonest barrier a render graph makes, needs no call,
     // and one would flush the pipeline each pass. The exceptions are storage
-    // buffers and images a shader wrote, which need glMemoryBarrier: so a
-    // barrier is nothing unless ShaderWrite is before it, and is then of what
-    // comes after.
+    // buffers and images a shader wrote, which need glMemoryBarrier with the
+    // bit of each kind of access that comes after: so a barrier is nothing
+    // unless a shader wrote the resource, in this list or one before, and this
+    // use of it is of a kind it has had no barrier for since
+    // (`GlWrittenResources`).
     fn replayBarrier(_ barriers: BarrierGroup) {
         var bits: U32 = 0
-        for barrier in barriers.buffers where barrier.before.contains(.ShaderWrite) {
-            bits |= GlEnums.bufferBarrier(barrier.after)
+        for barrier in barriers.buffers {
+            bits |= written.bits(barrier)
         }
 
-        for barrier in barriers.textures where barrier.before.contains(.ShaderWrite) {
-            bits |= GlEnums.textureBarrier(barrier.after)
+        for barrier in barriers.textures {
+            bits |= written.bits(barrier)
         }
 
         if bits != 0 {
@@ -650,7 +656,7 @@ extension GlDevice {
     // its own, so neither is offered here.
     static fn checkCopyable(_ texture: GlTexture) {
         let format = texture.description.format
-        precondition(!(format.hasDepth && format.hasStencil), "Texture '\(texture.description.name)' is \(format): a buffer copy moves its depth plane alone, and GL moves depth and stencil together in a layout of its own. Use Depth32Float for depth a buffer copy reaches.")
+        precondition(!(format.hasDepth && format.hasStencil), "Texture '\(texture.description.name)' is \(format): a buffer copy moves its depth plane alone, and GL moves depth and stencil together in a layout of its own. Use Depth32Float for depth a buffer copy reaches, which on GLES is an upload alone.")
     }
 
     // Which layers of a texture a copy covers: `size.z` of them, slices of a
@@ -697,6 +703,11 @@ extension GlDevice {
             }
         } else if GlEnums.isLayered(texture.target) {
             gl.texSubImage3D(texture.target, level: destination.mipLevel, x: origin.x as Int, y: origin.y as Int, z: slices.first, width: size.x as Int, height: size.y as Int, depth: slices.count, format: format.format, type: format.type, bufferOffset: sourceOffset)
+        } else if texture.target == GL_TEXTURE_1D as U32 {
+            gl.texSubImage1D(texture.target, level: destination.mipLevel, x: origin.x as Int, width: size.x as Int, format: format.format, type: format.type, bufferOffset: sourceOffset)
+        } else if texture.target == GL_TEXTURE_1D_ARRAY as U32 {
+            // Its layers are GL's rows, and one row each in the buffer.
+            gl.texSubImage2D(texture.target, level: destination.mipLevel, x: origin.x as Int, y: slices.first, width: size.x as Int, height: slices.count, format: format.format, type: format.type, bufferOffset: sourceOffset)
         } else {
             gl.texSubImage2D(texture.target, level: destination.mipLevel, x: origin.x as Int, y: origin.y as Int, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: sourceOffset)
         }
@@ -713,7 +724,8 @@ extension GlDevice {
     }
 
     // A readback into a buffer, through a framebuffer the texture is
-    // attached to: GL reads pixels out of framebuffers, not textures.
+    // attached to: GL reads pixels out of framebuffers, not textures. Depth is
+    // attached as depth, and is read so on the desktop alone.
     fn copyTextureToBuffer(_ source: TextureRegion, _ size: Int3, _ destination: BufferHandle, _ destinationOffset: Int) {
         let buffer = live(destination)
         let texture = live(source.texture)
@@ -722,25 +734,66 @@ extension GlDevice {
             return try GlFormats.of(texture.description.format, profile)
         }
 
+        let isDepth = texture.description.format.hasDepth
+        precondition(!isDepth || !profile.isEmbedded, "Texture '\(texture.description.name)' is \(texture.description.format) and was to be read back, and GLES reads no depth (ES 3.2, section 16.1.2). Draw it into a colour target with a shader, and read that.")
+        let point = (isDepth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0) as U32
         state.bindReadFramebuffer(readbackTarget())
-        state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, buffer.name)
+        gl.readBuffer((isDepth ? GL_NONE : GL_COLOR_ATTACHMENT0) as U32)
         // One read a slice: a framebuffer attaches one layer of an array or
         // one slice of a volume, so a region `size.z` deep is that many
         // reads, from `origin.z + arrayLayer` up as the upload counts them,
         // each an image pitch after the last in the buffer.
         let slices = GlDevice.slices(of: texture, source, size, "A readback")
         let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices.count)
-        storeRows(layout, unpack: false)
         let sliceBytes = layout.imagePitch
         for slice in 0..<slices.count {
-            texture.attachment(level: source.mipLevel, layer: slices.first + slice).attach(to: GL_READ_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
-            gl.readBuffer(GL_COLOR_ATTACHMENT0 as U32)
+            texture.attachment(level: source.mipLevel, layer: slices.first + slice).attach(to: GL_READ_FRAMEBUFFER as U32, at: point, gl)
             let status = gl.checkFramebufferStatus(GL_READ_FRAMEBUFFER as U32)
-            precondition(status == GL_FRAMEBUFFER_COMPLETE as U32, "Texture '\(texture.description.name)' cannot be read back: attached for reading, it is an incomplete framebuffer (status \(status)). GL reads only what it can render to, so a readback source has to be a colour format.")
-            gl.readPixels(x: source.origin.x as Int, y: source.origin.y as Int, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: destinationOffset + slice * sliceBytes)
+            precondition(status == GL_FRAMEBUFFER_COMPLETE as U32, "Texture '\(texture.description.name)' cannot be read back: attached for reading, it is an incomplete framebuffer (status \(status)). GL reads only what it can render to, so a readback source has to be of a format this profile draws to.")
+            let x = source.origin.x as Int
+            let y = source.origin.y as Int
+            let offset = destinationOffset + slice * sliceBytes
+            if GlReadPair.takes(format, texture.description.format, gl) {
+                state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, buffer.name)
+                storeRows(layout, unpack: false)
+                gl.readPixels(x: x, y: y, width: size.x as Int, height: size.y as Int, format: format.format, type: format.type, bufferOffset: offset)
+            } else {
+                readNarrowed(texture.description.format, x: x, y: y, width: size.x as Int, height: size.y as Int, into: buffer, at: offset, rowPitch: layout.rowPitch)
+            }
         }
 
+        GlAttachmentTarget.detach(from: GL_READ_FRAMEBUFFER as U32, at: point, gl)
         state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, 0)
+    }
+
+    // One slice of a readback the driver does not take in the format's own
+    // pair: read as the pair it does, into a buffer of its own, and narrowed on
+    // the way to the one asked for. It waits for the GPU, where a plain
+    // readback does not.
+    fn readNarrowed(_ format: PixelFormat, x: Int, y: Int, width: Int, height: Int, into buffer: GlBuffer, at offset: Int, rowPitch: Int) {
+        let pair = GlReadPair.promised(format)
+        let wide = width * pair.texelSize
+        let staging = gl.genBuffer()
+        state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, staging)
+        gl.bufferData(GL_PIXEL_PACK_BUFFER as U32, size: wide * height, usage: GL_STREAM_READ as U32)
+        gl.pixelStore(GL_PACK_ALIGNMENT as U32, 1)
+        gl.pixelStore(GL_PACK_ROW_LENGTH as U32, 0)
+        gl.readPixels(x: x, y: y, width: width, height: height, format: pair.format, type: pair.type, bufferOffset: 0)
+        var read = U8[](repeating: 0, count: wide * height)
+        gl.getBufferSubData(GL_PIXEL_PACK_BUFFER as U32, offset: 0, into: &read)
+        state.bindBuffer(GL_PIXEL_PACK_BUFFER as U32, 0)
+        state.forget(buffer: staging)
+        gl.deleteBuffer(staging)
+        let block = format.copyBlockSize
+        var row = U8[](repeating: 0, count: width * block)
+        state.bindBuffer(GL_COPY_WRITE_BUFFER as U32, buffer.name)
+        for line in 0..<height {
+            for column in 0..<width {
+                GlReadPair.narrow(format, read, from: line * wide + column * pair.texelSize, into: &row, at: column * block)
+            }
+
+            gl.bufferSubData(GL_COPY_WRITE_BUFFER as U32, offset: offset + line * rowPitch, row)
+        }
     }
 
     // A texture-to-texture copy: glCopyImageSubData, GL 4.3 and GLES 3.2.
@@ -753,20 +806,10 @@ extension GlDevice {
         gl.copyImageSubData(source: from.name, sourceTarget: from.target, sourceLevel: source.mipLevel, sourceX: source.origin.x as Int, sourceY: source.origin.y as Int, sourceZ: read.first, destination: to.name, destinationTarget: to.target, destinationLevel: destination.mipLevel, destinationX: destination.origin.x as Int, destinationY: destination.origin.y as Int, destinationZ: written.first, width: size.x as Int, height: size.y as Int, depth: read.count)
     }
 
-    // Blits a texture onto framebuffer zero, which is how GL presents: see
+    // Puts a texture on framebuffer zero, which is how GL presents: see
     // GlSwapChain for why the swapchain's image is a texture at all.
-    fn blitToDefaultFramebuffer(_ handle: TextureHandle, _ size: Int2) {
-        let texture = live(handle)
-        state.bindReadFramebuffer(readbackTarget())
-        texture.attachment(level: 0, layer: 0).attach(to: GL_READ_FRAMEBUFFER as U32, at: GL_COLOR_ATTACHMENT0 as U32, gl)
-        gl.readBuffer(GL_COLOR_ATTACHMENT0 as U32)
-        state.bindDrawFramebuffer(0)
-        // The scissor off, or a blit takes the last pass's rectangle and
-        // presents a corner of the frame.
-        state.toggle(GL_SCISSOR_TEST as U32, false)
-        // Upside down: the texture has the top of the picture in row 0, and
-        // row 0 of a window is its bottom.
-        gl.blitFramebuffer(sourceX0: 0, sourceY0: 0, sourceX1: size.x as Int, sourceY1: size.y as Int, destinationX0: 0, destinationY0: size.y as Int, destinationX1: size.x as Int, destinationY1: 0, mask: GL_COLOR_BUFFER_BIT as U32, filter: GL_NEAREST as U32)
+    fn showOnDefaultFramebuffer(_ handle: TextureHandle, _ size: Int2) {
+        window.present(live(handle), width: size.x as Int, height: size.y as Int, through: readbackTarget())
     }
 
     // The framebuffer readbacks, resolves and presents attach to, made the
@@ -791,21 +834,64 @@ extension GlDevice {
         return depthResolveFramebuffer
     }
 
-    // What a recorded handle names, at replay: a handle destroyed between
-    // the recording and the submit is the caller's mistake, and traps.
+    // What a recorded handle names, at replay: an object destroyed since the
+    // list began is there for it still, and one that was gone by then is the
+    // caller's mistake, and traps.
     fn live(_ handle: BufferHandle) -> GlBuffer {
+        if let kept = tables.withLock({ $0.retired.buffers.find(handle, for: replayState.list) }) {
+            return kept
+        }
+
         return trapping { () throws(GraphicsError) in
             return try resolve(handle)
         }
     }
 
     fn live(_ handle: TextureHandle) -> GlTexture {
+        if let kept = tables.withLock({ $0.retired.textures.find(handle, for: replayState.list) }) {
+            return kept
+        }
+
+        return trapping { () throws(GraphicsError) in
+            return try resolve(handle)
+        }
+    }
+
+    fn live(_ handle: SamplerHandle) -> GlSampler {
+        if let kept = tables.withLock({ $0.retired.samplers.find(handle, for: replayState.list) }) {
+            return kept
+        }
+
+        return trapping { () throws(GraphicsError) in
+            return try resolve(handle)
+        }
+    }
+
+    fn live(_ handle: PipelineHandle) -> GlPipeline {
+        if let kept = tables.withLock({ $0.retired.pipelines.find(handle, for: replayState.list) }) {
+            return kept
+        }
+
+        return trapping { () throws(GraphicsError) in
+            return try resolve(handle)
+        }
+    }
+
+    fn live(_ handle: DescriptorSetHandle) -> GlDescriptorSet {
+        if let kept = tables.withLock({ $0.retired.sets.find(handle, for: replayState.list) }) {
+            return kept
+        }
+
         return trapping { () throws(GraphicsError) in
             return try resolve(handle)
         }
     }
 
     fn liveView(_ handle: TextureViewHandle) -> GlTextureView {
+        if let kept = tables.withLock({ $0.retired.views.find(handle, for: replayState.list) }) {
+            return kept
+        }
+
         return trapping { () throws(GraphicsError) in
             return try resolve(handle)
         }

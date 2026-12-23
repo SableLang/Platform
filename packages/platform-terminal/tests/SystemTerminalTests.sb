@@ -112,31 +112,61 @@ fn aSignalThatEndsTheProgramFindsTheTerminalGivenBack() async throws {
         }
     }
 
-    let run = try runInTerminal("SystemTerminalTests.aSignalThatEndsTheProgramFindsTheTerminalGivenBack")
-    require(try await run.waitFor("ready"))
-    expect(run.isRaw)
-    run.send(.Terminate)
-    expect(try await run.finish() == ExitStatus(signal: .Terminate))
-    expect(run.output.hasSuffix("farewell"))
-    expect(run.isCooked)
+    for signal in SystemTerminalOptions().endsOn {
+        let run = try runInTerminal("SystemTerminalTests.aSignalThatEndsTheProgramFindsTheTerminalGivenBack")
+        require(try await run.waitFor("ready"))
+        expect(run.isRaw)
+        run.send(signal)
+        expect(try await run.finish() == ExitStatus(signal: signal))
+        expect(run.output.hasSuffix("farewell"))
+        expect(run.isCooked)
+    }
+}
+
+// This program ended by itself, or by what it does wrong, with nothing
+// stopped or let go of.
+fn end(by how: String) -> Never {
+    if how == "exit" {
+        Process.exit(0)
+    }
+
+    if how == "fault" {
+        // Nothing is there to be written to.
+        unsafe {
+            RawPtr<U8>(address: 8).store(1)
+        }
+    }
+
+    if how == "overflow" {
+        print("\(deeper(1))")
+    }
+
+    fatalError("on purpose")
+}
+
+// Calls itself until the stack ends.
+fn deeper(_ depth: Int) -> Int {
+    return depth < 0 ? 0 : deeper(depth + 1) + depth % 3
 }
 
 // The farewell is not written: that waits on Rikarin/Sable#958. The mode is
 // Console's to put back, and its runtime does.
 @test(skip(if: noTerminal(), "no pseudoterminal to run a program in"))
-fn aProgramThatTrapsLeavesTheTerminalsModeAsItWas() async throws {
+fn aProgramThatEndsWithoutStoppingLeavesTheTerminalsModeAsItWas() async throws {
     if isInTerminal() {
         let terminal = try await started()
         _ = try await terminal.read()
-        fatalError("on purpose")
+        end(by: toldInTerminal())
     }
 
-    let run = try runInTerminal("SystemTerminalTests.aProgramThatTrapsLeavesTheTerminalsModeAsItWas")
-    require(try await run.waitFor("ready"))
-    expect(run.isRaw)
-    try await run.terminal.write("x")
-    expect(!(try await run.finish()).success)
-    expect(run.isCooked)
+    for how in ["exit", "trap", "fault", "overflow"] {
+        let run = try runInTerminal("SystemTerminalTests.aProgramThatEndsWithoutStoppingLeavesTheTerminalsModeAsItWas", telling: how)
+        require(try await run.waitFor("ready"))
+        expect(run.isRaw)
+        try await run.terminal.write("x")
+        expect((try await run.finish()).success == (how == "exit"))
+        expect(run.isCooked)
+    }
 }
 
 @test(skip(if: noTerminal(), "no pseudoterminal to run a program in"))
@@ -317,7 +347,7 @@ fn noConsole() -> Bool {
     return (try? SystemTerminal.open()) == none
 }
 
-@test(skip(if: noConsole(), "not a Windows console"))
+@test(collection: "console", skip(if: noConsole(), "not a Windows console"))
 fn aConsoleIsReadAndGivenBack() async throws {
     let terminal = try SystemTerminal.open()
     let before = terminal.consoleReadsLines
@@ -336,4 +366,105 @@ fn aConsoleIsReadAndGivenBack() async throws {
     expect(await terminal.nextEvent() == .Resized(terminal.size!))
     await terminal.stop()
     expect(terminal.consoleReadsLines == before)
+}
+
+// The console is this test's, and the program's it runs: itself again. There
+// is no other way to have a program in one until Rikarin/Sable#959. A fault
+// ("fault", as in the pseudoterminal's test) is left out: Sable's runtime
+// puts a console's mode back after a trap and a stack that ran out, but not
+// after an access violation, until Rikarin/Sable#958.
+@test(collection: "console", skip(if: noConsole(), "not a Windows console"))
+fn aConsoleIsAsItWasHoweverTheProgramInItEnds() async throws {
+    if !toldInTerminal().isEmpty {
+        require(SystemTerminal.standAtConsole())
+        let terminal = try await started()
+        if terminal.consoleReadsLines != false {
+            // What is looked for below would then show nothing.
+            Process.exit(99)
+        }
+
+        match toldInTerminal() {
+            case "stop" => await terminal.stop()
+            case "signal" => {
+                Signals.raise(.Interrupt)
+                while true {
+                    _ = try await terminal.read()
+                }
+            }
+            default => end(by: toldInTerminal())
+        }
+
+        return
+    }
+
+    let looking = try SystemTerminal.open()
+    let before = looking.consoleReadsLines
+    for how in ["stop", "signal", "exit", "trap", "overflow"] {
+        let status = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", "SystemTerminalTests.aConsoleIsAsItWasHoweverTheProgramInItEnds"])
+            .environment("PLATFORM_TEST_TOLD", how)
+            .stdin(.Null)
+            .stdout(.Null)
+            .stderr(.Null)
+            .status()
+        expect(status.success == (how == "stop" || how == "exit"))
+        expect(status.code != 99)
+        expect(looking.consoleReadsLines == before)
+    }
+}
+
+// Lent again and again, Ctrl+Break pressed each time just before it is taken
+// back; false once one could not be pressed. Ctrl+Break and not Ctrl+C, which
+// a program may have been started to ignore, and its children with it.
+fn breakWhileLent(_ terminal: SystemTerminal) async throws -> Bool {
+    let breaks = try Signals.on(.Quit)
+    var heard = breaks.makeAsyncIterator()
+    try await terminal.lend()
+    if !SystemTerminal.breakAtConsole() {
+        return false
+    }
+
+    // Whoever listens is told, as ever.
+    _ = await heard.next()
+    try await terminal.takeBack()
+    for _ in 0..<200 {
+        try await terminal.lend()
+        if !SystemTerminal.breakAtConsole() {
+            return false
+        }
+
+        try await terminal.takeBack()
+    }
+
+    return true
+}
+
+// In a console of its own, with no window, so that no other program is there
+// to hear what is pressed.
+@test(skip(if: Sable.Core.Platform.operatingSystem != .Windows, "not a Windows console"))
+fn anEventOfTheConsolesFromWhileItWasLentEndsNothing() async throws {
+    if toldInTerminal() == "events" {
+        require(SystemTerminal.standAtConsole())
+        let terminal = try await started()
+        if try await breakWhileLent(terminal) {
+            Console.write("came back")
+            Console.flush()
+        }
+
+        // One pressed now does end it. Again and again, since the system's
+        // clock may take one so soon after for one from before.
+        while true {
+            _ = SystemTerminal.breakAtConsole()
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    let ended = try await Command(Runtime.executablePath())
+        .arguments(["--run-test", "SystemTerminalTests.anEventOfTheConsolesFromWhileItWasLentEndsNothing"])
+        .environment("PLATFORM_TEST_TOLD", "events")
+        .noWindow()
+        .output()
+    expect(ended.output.contains("came back"))
+    // 128 and SIGQUIT's number.
+    expect(ended.status.code == 131)
 }

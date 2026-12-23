@@ -114,9 +114,18 @@ const state = {
     lastFrameTime: 0,
     lastPress: null,
     pointerLockCanvas: 0,
+    // The element a lock was asked for on and is not yet answered.
+    pointerLockAsked: null,
+    fullscreenCanvas: 0,
     textInput: null,
     textInputCanvas: 0,
     composing: false,
+    // While deactivateTextInput moves the focus, and the browser ends what was being composed.
+    closingTextInput: false,
+    // The keys whose press an input method took, whose release is its too.
+    composedKeys: new Set(),
+    // Whether the field's last keydown said its key, and so beforeinput need not.
+    fieldKeyHeard: false,
     clipboardText: "",
     clipboardImage: null,
     // Counted up whenever the image is forgotten, so that a decode still going puts none back.
@@ -127,7 +136,14 @@ const state = {
     // with it.
     notifications: new Map(),
     waking: false,
-    droppedFiles: []
+    droppedFiles: [],
+    // The pad seen in each slot at the last poll: its id, and the number it was given.
+    pads: new Map(),
+    nextPad: 1,
+    // What attachDocumentListeners listens to, for shutDown to take off.
+    pageListeners: [],
+    // Counted up by shutDown, so that an answer to what was asked before it is not queued after.
+    session: 0
 };
 
 // ── The ring ─────────────────────────────────────────────────────────────────────────────────
@@ -135,13 +151,14 @@ const state = {
 /** How many events the ring may hold before the *newest* are dropped. */
 const MaxQueuedEvents = 8192;
 
+/** Queues a record. False where the ring was full and refused it. */
 function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, code, device) {
     if (state.count >= MaxQueuedEvents) {
         // Dropping the newest rather than the oldest, which is the opposite of what a ring
         // normally does and is right here: the oldest events are the ones with a matching release
         // still to come, and losing those is how a key gets stuck down. The program reports the count.
         state.dropped++;
-        return;
+        return false;
     }
 
     if ((state.count + 1) * RECORD > state.queue.length) {
@@ -167,6 +184,13 @@ function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, sec
     q[at] = 0;
 
     state.count++;
+    return true;
+}
+
+/** Queues a record that carries a string: held only where the record is taken, or nobody would let it go. */
+function pushText(kind, windowId, timeStamp, modifiers, x, y, text, code) {
+    const handle = state.count < MaxQueuedEvents ? holdString(text) : 0;
+    return push(kind, windowId, timeStamp, modifiers, x, y, 0, 0, handle, code, 0);
 }
 
 /**
@@ -258,11 +282,17 @@ function modifiersOf(event) {
     if (typeof event.getModifierState === "function") {
         if (event.getModifierState("CapsLock")) mask |= Mod.capsLock;
         if (event.getModifierState("NumLock")) mask |= Mod.numLock;
+
+        // AltGr is right alt, and a shortcut bound to Ctrl+Alt must not fire while a German keyboard
+        // types an @. Windows says it is Control and Alt together, so both guesses above are taken
+        // back. Not on a Mac, which has no AltGr and where Firefox says so of either Option.
+        if (event.getModifierState("AltGraph") && !isApple()) {
+            mask = (mask & ~(Mod.leftControl | Mod.leftAlt)) | Mod.rightAlt;
+        }
     }
 
-    // A KeyboardEvent knows which side it was, so a right-alt press corrects the guess above for
-    // itself — which is the case that matters, because AltGr is right alt and a shortcut bound to
-    // "alt" must not fire while a German keyboard types an @.
+    // A KeyboardEvent knows which side it was, so a right-hand press corrects the guess above for
+    // itself.
     if (event.code === "ShiftRight" && event.shiftKey) mask = (mask & ~Mod.leftShift) | Mod.rightShift;
     if (event.code === "ControlRight" && event.ctrlKey) mask = (mask & ~Mod.leftControl) | Mod.rightControl;
     if (event.code === "AltRight" && event.altKey) mask = (mask & ~Mod.leftAlt) | Mod.rightAlt;
@@ -270,6 +300,11 @@ function modifiersOf(event) {
 
     state.modifiers = mask;
     return mask;
+}
+
+/** Whether this is a Mac, an iPhone or an iPad, whose Option key types and whose Command key hides keyups. */
+export function isApple() {
+    return /mac|iphone|ipad/i.test(globalThis.navigator?.platform ?? "");
 }
 
 /**
@@ -315,9 +350,19 @@ export function createCanvas(selector) {
         tabIndex: !element.hasAttribute("tabindex"),
         touchAction: element.style.touchAction ?? "",
         opacity: element.style.opacity ?? "",
+        cursor: element.style.cursor ?? "",
+        visibility: element.style.visibility ?? "",
+        // The CSS size, once the window has written one.
         width: null,
-        height: null
+        height: null,
+        storeWidth: element.width,
+        storeHeight: element.height
     };
+
+    // A window is shown until it is hidden, whatever its canvas was.
+    if (restore.visibility !== "") {
+        element.style.visibility = "";
+    }
 
     // Focusable, or it never sees a key event. -1 keeps it out of the tab order, which is what a
     // full-page canvas wants and what a canvas embedded in a document does not — an application
@@ -350,6 +395,7 @@ export function createCanvas(selector) {
         dpiScale: 0,
         cursor: "default",
         opacity: 1,
+        acceptsDrops: false,
         hidden: false
     };
 
@@ -363,8 +409,8 @@ export function createCanvas(selector) {
 /**
  * Forgets a canvas and undoes what createCanvas did to the page: a canvas it made is removed from
  * the body, or the next one made would be pushed off screen by a 100%-high corpse; an adopted one
- * gets back its tabindex, touch-action, opacity and size. The text input and the pointer lock it held are
- * let go.
+ * gets back its tabindex, its style and its size. The text input, the pointer lock and the full screen
+ * it held are let go.
  */
 export function destroyCanvas(handle) {
     const canvas = state.canvases.get(handle);
@@ -387,6 +433,10 @@ export function destroyCanvas(handle) {
 
     if (state.pointerLockCanvas === handle) {
         exitPointerLock();
+    }
+
+    if (state.fullscreenCanvas === handle || isFullscreen(handle)) {
+        exitFullscreen();
     }
 
     for (const [target, type, listener] of canvas.listeners) {
@@ -415,6 +465,8 @@ export function destroyCanvas(handle) {
 
     element.style.touchAction = canvas.restore.touchAction;
     element.style.opacity = canvas.restore.opacity;
+    element.style.cursor = canvas.restore.cursor;
+    element.style.visibility = canvas.restore.visibility;
 
     if (canvas.restore.width !== null) {
         element.style.width = canvas.restore.width;
@@ -423,6 +475,10 @@ export function destroyCanvas(handle) {
     if (canvas.restore.height !== null) {
         element.style.height = canvas.restore.height;
     }
+
+    // The backing store, which measure() wrote: it is the layout size too where no CSS sets one.
+    element.width = canvas.restore.storeWidth;
+    element.height = canvas.restore.storeHeight;
 }
 
 /**
@@ -531,14 +587,17 @@ export function setClientSize(handle, width, height) {
         return;
     }
 
+    canvas.restore.width ??= canvas.element.style.width ?? "";
+    canvas.restore.height ??= canvas.element.style.height ?? "";
     canvas.element.style.width = `${width}px`;
     canvas.element.style.height = `${height}px`;
 }
 
+/** Shows or hides a canvas; only a change is an event. */
 export function setVisible(handle, visible) {
     const canvas = state.canvases.get(handle);
 
-    if (!canvas) {
+    if (!canvas || canvas.hidden === !visible) {
         return;
     }
 
@@ -550,6 +609,15 @@ export function setVisible(handle, visible) {
 export function isVisible(handle) {
     const canvas = state.canvases.get(handle);
     return !!canvas && !canvas.hidden && document.visibilityState !== "hidden";
+}
+
+/** Whether files and text dropped on the canvas are queued: not until this says so. */
+export function setAcceptsDrops(handle, accepts) {
+    const canvas = state.canvases.get(handle);
+
+    if (canvas) {
+        canvas.acceptsDrops = accepts;
+    }
 }
 
 /**
@@ -575,10 +643,14 @@ export function focus(handle) {
     state.canvases.get(handle)?.element.focus();
 }
 
-/** The canvas has the focus, or its text input, the platform's own hidden field, does. */
+/**
+ * The canvas has the focus, or its text input, the platform's own hidden field, does; and the page has it,
+ * since activeElement stays what it was while the user is in another tab or program.
+ */
 export function isFocused(handle) {
     const canvas = state.canvases.get(handle);
     return !!canvas
+        && document.hasFocus()
         && (document.activeElement === canvas.element
             || (state.textInputCanvas === handle && !!state.textInput && document.activeElement === state.textInput));
 }
@@ -592,7 +664,8 @@ export function setTitle(title) {
 /**
  * A request that only succeeds inside a user gesture. Everywhere else the promise rejects and the
  * page stays as it is, which is why nothing here reports success: the answer arrives later, as a
- * fullscreenchange, and isFullscreen is what tells the truth about it.
+ * fullscreenchange, and isFullscreen is what tells the truth about it. An answer that comes after
+ * exitFullscreen, or after the canvas went, is undone.
  */
 export function requestFullscreen(handle) {
     const canvas = state.canvases.get(handle);
@@ -602,14 +675,30 @@ export function requestFullscreen(handle) {
         return;
     }
 
+    state.fullscreenCanvas = handle;
     const request = element.requestFullscreen || element.webkitRequestFullscreen;
     // The prefixed one returns no promise.
-    request?.call(element)?.catch(() => { });
+    request?.call(element)?.then(() => {
+        if (state.fullscreenCanvas !== handle) {
+            leaveFullscreen(element);
+        }
+    }).catch(() => { });
 }
 
+/** Leaves full screen where a canvas of the program's fills it; a video of the page's own stays. */
 export function exitFullscreen() {
-    const exit = document.exitFullscreen || document.webkitExitFullscreen;
-    exit?.call(document)?.catch(() => { });
+    state.fullscreenCanvas = 0;
+
+    for (const canvas of state.canvases.values()) {
+        leaveFullscreen(canvas.element);
+    }
+}
+
+function leaveFullscreen(element) {
+    if ((document.fullscreenElement || document.webkitFullscreenElement) === element) {
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        exit?.call(document)?.catch(() => { });
+    }
 }
 
 export function isFullscreen(handle) {
@@ -638,11 +727,13 @@ export function requestPointerLock(handle) {
     }
 
     state.pointerLockCanvas = handle;
+    state.pointerLockAsked = canvas.element;
     const request = canvas.element.requestPointerLock;
     const result = request?.call(canvas.element);
     result?.catch?.(() => { });
 }
 
+/** Lets the pointer go, and has a lock that was asked for and is granted later let go of too. */
 export function exitPointerLock() {
     state.pointerLockCanvas = 0;
     document.exitPointerLock?.();
@@ -703,9 +794,15 @@ function press(canvas, event, x, y) {
         : null;
 }
 
+/** Reports a button let go; not one whose press was elsewhere in the page, dragged onto the canvas. */
 function release(canvas, event, button, x, y, modifiers) {
     const held = heldBy(canvas, event);
-    const clicks = held.get(button) ?? 1;
+    const clicks = held.get(button);
+
+    if (clicks === undefined) {
+        return;
+    }
+
     held.delete(button);
     push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiers, x, y, 0, 0, 0, button, clicks);
 }
@@ -755,8 +852,14 @@ function attach(canvas) {
         }
 
         // Capture, so a drag that leaves the canvas still delivers its release. Without it a
-        // button pressed inside and released outside stays down forever.
-        element.setPointerCapture?.(event.pointerId);
+        // button pressed inside and released outside stays down forever. It throws where an element
+        // holds the pointer lock, as the Pointer Events specification has it, and is not needed there:
+        // a locked pointer leaves nothing.
+        try {
+            element.setPointerCapture?.(event.pointerId);
+        } catch {
+            // The press is reported all the same.
+        }
 
         if (!holdsTextInput(canvas)) {
             element.focus?.({ preventScroll: true });
@@ -773,7 +876,12 @@ function attach(canvas) {
             return;
         }
 
-        element.releasePointerCapture?.(event.pointerId);
+        try {
+            element.releasePointerCapture?.(event.pointerId);
+        } catch {
+            // The pointer is gone already, and its capture with it.
+        }
+
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
         const last = Buttons[event.button] ?? 0;
@@ -895,9 +1003,9 @@ function attach(canvas) {
         push(Kind.mouseWheel, canvas.handle, event.timeStamp, modifiersOf(event),
             x, y, event.deltaX * scale, -event.deltaY * scale, 0, notched, 0);
 
-        // Otherwise the page scrolls under the game. Only when the canvas has focus, so a canvas
-        // embedded in a document does not trap the reader's scroll wheel.
-        if (document.activeElement === element) {
+        // Otherwise the page scrolls under the game. Only when the canvas, or its text input, has the
+        // focus, so a canvas embedded in a document does not trap the reader's scroll wheel.
+        if (document.activeElement === element || holdsTextInput(canvas)) {
             event.preventDefault();
         }
     }, { passive: false });
@@ -908,7 +1016,7 @@ function attach(canvas) {
     // for the life of a finger. The program's TouchTracker turns that into the small dense id the event
     // stream promises.
 
-    const touch = (kind, event) => {
+    const touch = (kind, event, cancelled = 0) => {
         const rect = element.getBoundingClientRect();
 
         for (const point of event.changedTouches) {
@@ -917,9 +1025,12 @@ function attach(canvas) {
                 continue;
             }
 
+            // A force of 0 is a screen that measures none, which presses in full; but a finger
+            // lifted presses nothing.
+            const pressure = point.force || (kind === Kind.touchUp ? 0 : 1);
             push(kind, canvas.handle, event.timeStamp, state.modifiers,
                 point.clientX - rect.left, point.clientY - rect.top,
-                0, 0, point.force || 1, 0, point.identifier);
+                0, 0, pressure, cancelled, point.identifier);
         }
 
         event.preventDefault();
@@ -938,8 +1049,9 @@ function attach(canvas) {
 
     // A cancel is the browser taking the gesture — a system edge swipe, a call. Reported as an up
     // so that whatever was being dragged is let go of; an application never told a finger left
-    // keeps drawing the line it was drawing.
-    on(canvas, element, "touchcancel", event => touch(Kind.touchUp, event), { passive: false });
+    // keeps drawing the line it was drawing. The code says that it was a cancel, so that nothing
+    // under the finger is pressed.
+    on(canvas, element, "touchcancel", event => touch(Kind.touchUp, event, 1), { passive: false });
 
     // ── Keyboard ─────────────────────────────────────────────────────────────────────────────
 
@@ -947,10 +1059,11 @@ function attach(canvas) {
         push(Kind.keyDown, canvas.handle, event.timeStamp, modifiersOf(event),
             0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
 
-        // Tab moves focus out of the canvas and F-keys open browser UI. Suppressed while the
-        // canvas has focus, except for the ones a user needs to keep: reload, devtools, and the
-        // whole set once a modifier is held, because Ctrl+W closing the tab is not ours to take.
-        if (shouldSuppress(event)) {
+        // Tab moves focus out of the canvas, F-keys open browser UI and others scroll the page.
+        // Suppressed while the canvas has focus, except for the ones a user needs to keep: reload,
+        // devtools, and the whole set once Ctrl, Alt or Meta is held, because Ctrl+W closing the tab
+        // and Alt+Left going back are not ours to take.
+        if (opensBrowserUi(event) || scrollsPage(event)) {
             event.preventDefault();
         }
     });
@@ -992,10 +1105,25 @@ function attach(canvas) {
     // events were queued, for the program to read the bytes out of — which is the only form in which a
     // browser will ever hand them over.
 
-    on(canvas, element, "dragover", event => event.preventDefault());
+    //
+    // A canvas that takes no drops says so while something is dragged over it, and the browser then
+    // shows that and fires no drop. Left to its default it would open the file in place of the page.
+
+    on(canvas, element, "dragover", event => {
+        event.preventDefault();
+
+        if (!canvas.acceptsDrops && event.dataTransfer) {
+            event.dataTransfer.dropEffect = "none";
+        }
+    });
 
     on(canvas, element, "drop", event => {
         event.preventDefault();
+
+        if (!canvas.acceptsDrops) {
+            return;
+        }
+
         const [x, y] = pointInCanvas(event);
 
         // The browser has the whole list in one event and this used to flatten it into one event
@@ -1005,9 +1133,10 @@ function attach(canvas) {
         push(Kind.dropBegin, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
 
         for (const file of event.dataTransfer?.files ?? []) {
-            state.droppedFiles.push(file);
-            push(Kind.dropFile, canvas.handle, event.timeStamp, state.modifiers,
-                x, y, 0, 0, holdString(file.name), 0, 0);
+            // Held only where its event was taken: a file no event names is one nobody asks for.
+            if (pushText(Kind.dropFile, canvas.handle, event.timeStamp, state.modifiers, x, y, file.name, 0)) {
+                state.droppedFiles.push(file);
+            }
         }
 
         push(Kind.dropComplete, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
@@ -1015,7 +1144,7 @@ function attach(canvas) {
         const text = event.dataTransfer?.getData("text/plain");
 
         if (text) {
-            push(Kind.dropText, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, holdString(text), 0, 0);
+            pushText(Kind.dropText, canvas.handle, event.timeStamp, state.modifiers, x, y, text, 0);
         }
     });
 
@@ -1078,18 +1207,33 @@ function focusLost(handle) {
     push(Kind.windowFocusLost, handle, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
-function shouldSuppress(event) {
-    if (event.ctrlKey || event.metaKey) {
-        return false;
-    }
+/** Whether a chord is the browser's or the system's. AltGr's are not among the keys asked about. */
+function isBrowserChord(event) {
+    return !!(event.ctrlKey || event.metaKey || event.altKey);
+}
 
-    // F5, F11 and F12 stay the browser's: reload, fullscreen and devtools are how a user gets out
-    // of a page that has gone wrong, and a game is not entitled to take them.
-    return event.code === "Tab"
-        || event.code === "Space"
-        || event.code === "Backspace"
-        || event.code.startsWith("Arrow")
-        || (event.code.startsWith("F") && !["F5", "F11", "F12"].includes(event.code));
+/**
+ * Tab and the function keys, kept from the browser on the canvas and in its text field alike. F5, F11
+ * and F12 stay the browser's: reload, fullscreen and devtools are how a user gets out of a page that
+ * has gone wrong, and a game is not entitled to take them.
+ */
+function opensBrowserUi(event) {
+    const name = nameOf(event);
+    return !isBrowserChord(event)
+        && (name === "Tab" || (/^F\d+$/.test(name) && !["F5", "F11", "F12"].includes(name)));
+}
+
+const ScrollKeys = new Set([
+    "Space", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"
+]);
+
+/**
+ * The keys that scroll a page, and Backspace, which goes back in some browsers. The number pad's do so
+ * too while Num Lock is off, and say which they are in `key`. Not kept from the text field, which they
+ * edit.
+ */
+function scrollsPage(event) {
+    return !isBrowserChord(event) && (ScrollKeys.has(nameOf(event)) || ScrollKeys.has(event.key));
 }
 
 // ── Keyboard.code → USB HID usage ────────────────────────────────────────────────────────────
@@ -1135,8 +1279,17 @@ const Keys = {
     BrowserBack: 512
 };
 
+/**
+ * A key's `code`, or its `key` where it has none: an on-screen keyboard has no positions, and names only
+ * what the key does (Enter, Backspace, the arrows), in the words `code` has for the same. A letter's `key`
+ * is no `code`, so it stays unknown, and is text.
+ */
+function nameOf(event) {
+    return event.code && event.code !== "Unidentified" ? event.code : event.key ?? "";
+}
+
 function keyOf(event) {
-    return Keys[event.code] ?? 0;
+    return Keys[nameOf(event)] ?? 0;
 }
 
 /**
@@ -1153,8 +1306,7 @@ function characterOf(event) {
     }
 
     const types = event.getModifierState?.("AltGraph") ?? false;
-    const optionTypes = /mac|iphone|ipad/i.test(globalThis.navigator?.platform ?? "");
-    const chord = event.metaKey || (!types && (event.ctrlKey || (event.altKey && !optionTypes)));
+    const chord = event.metaKey || (!types && (event.ctrlKey || (event.altKey && !isApple())));
     return chord ? 0 : point;
 }
 
@@ -1186,7 +1338,14 @@ export function startFrameLoop(callback) {
 
         state.lastFrameTime = time;
         state.frameHandle = requestAnimationFrame(tick);
-        state.frameCallback?.(time);
+
+        try {
+            state.frameCallback?.(time);
+        } catch (error) {
+            // A program that stopped cannot be asked again: say so once, not at every frame.
+            stopFrameLoop();
+            throw error;
+        }
     };
 
     state.frameHandle = requestAnimationFrame(tick);
@@ -1239,9 +1398,23 @@ export function isCrossOriginIsolated() {
     return globalThis.crossOriginIsolated === true;
 }
 
+/**
+ * Whether the tab is hidden, as one opened in the background is from the start: the listener below says
+ * only when that changes.
+ */
+export function isPageHidden() {
+    return document.visibilityState === "hidden";
+}
+
+/** Listens for the page, until shutDown. */
+function onPage(target, type, listener, options) {
+    target.addEventListener(type, listener, options);
+    state.pageListeners.push([target, type, listener, options]);
+}
+
 function attachDocumentListeners() {
-    document.addEventListener("visibilitychange", () => {
-        push(document.visibilityState === "hidden" ? Kind.pageHidden : Kind.pageVisible,
+    onPage(document, "visibilitychange", () => {
+        push(isPageHidden() ? Kind.pageHidden : Kind.pageVisible,
             0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
     });
 
@@ -1250,12 +1423,12 @@ function attachDocumentListeners() {
     // pagehide fires in the cases that actually happen, including the back/forward cache. There
     // `persisted` says the page may come back as it was, and it is hidden and not over; where it
     // does come back, pageshow says so with `persisted` too.
-    globalThis.addEventListener("pagehide", event => {
+    onPage(globalThis, "pagehide", event => {
         push(event.persisted ? Kind.pageHidden : Kind.pageUnloading,
             0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
     });
 
-    globalThis.addEventListener("pageshow", event => {
+    onPage(globalThis, "pageshow", event => {
         if (event.persisted && document.visibilityState !== "hidden") {
             push(Kind.pageVisible, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         }
@@ -1265,27 +1438,53 @@ function attachDocumentListeners() {
     // a button that focuses it, is heard by no canvas, and the focus event that follows carries no
     // modifiers. Capturing, so that an element that stops its events hides nothing from this.
     for (const type of ["keydown", "keyup", "pointerdown"]) {
-        globalThis.addEventListener(type, modifiersOf, { capture: true, passive: true });
+        onPage(globalThis, type, modifiersOf, { capture: true, passive: true });
     }
 
     // The page itself losing the focus: a key released in another window is never heard of here.
-    globalThis.addEventListener("blur", () => {
+    onPage(globalThis, "blur", () => {
         state.modifiers = 0;
     });
 
     // The one memory signal a page gets, and only in Chromium. `performance.memory` is a
     // heuristic and this is not: the browser is telling us it is about to discard the tab.
-    globalThis.addEventListener("freeze", () => {
+    // At the document, where the Page Lifecycle specification fires it, and it does not bubble.
+    onPage(document, "freeze", () => {
         push(Kind.memoryPressure, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 2, 0, 0);
     });
 
     if (globalThis.matchMedia) {
-        globalThis.matchMedia("(dynamic-range: high)").addEventListener?.("change", () =>
-            push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
+        const range = globalThis.matchMedia("(dynamic-range: high)");
+
+        // An old WebKit's query is no event target.
+        if (range.addEventListener) {
+            onPage(range, "change", () =>
+                push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
+        }
     }
 
-    globalThis.addEventListener("resize", () =>
+    // A pad pulled and another put in its slot between two polls: the next poll gives it a number of its own.
+    onPage(globalThis, "gamepaddisconnected", event => {
+        state.pads.delete(event.gamepad?.index);
+    });
+
+    onPage(globalThis, "resize", () =>
         push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
+
+    // A lock is granted a while after it was asked for, and the program may have let the pointer go, or
+    // its window, meanwhile.
+    onPage(document, "pointerlockchange", () => {
+        const asked = state.pointerLockAsked;
+        state.pointerLockAsked = null;
+
+        if (asked && document.pointerLockElement === asked && state.pointerLockCanvas === 0) {
+            document.exitPointerLock?.();
+        }
+    });
+
+    onPage(document, "pointerlockerror", () => {
+        state.pointerLockAsked = null;
+    });
 
     // ── Clipboard ────────────────────────────────────────────────────────────────────────────
     //
@@ -1293,7 +1492,13 @@ function attachDocumentListeners() {
     // what the last paste delivered — which its documentation says is the only thing a browser
     // will ever let it have, and is why that interface is synchronous.
 
-    document.addEventListener("paste", event => {
+    onPage(document, "paste", event => {
+        // The program has the key and the clipboard, and pastes by them: the browser putting the text
+        // into the field as well would have it typed a second time. A field of the page's own is not ours.
+        if (isTextInputField(event.target)) {
+            event.preventDefault();
+        }
+
         const data = event.clipboardData;
 
         if (!data) {
@@ -1365,7 +1570,12 @@ export function setClipboardText(text) {
     navigator.clipboard.writeText(text).catch(() => { });
     state.clipboardText = text;
     state.clipboardData.clear();
-    state.clipboardData.set("text/plain", text);
+
+    // Empty text is a clipboard with nothing on it, not with a text of nothing.
+    if (text) {
+        state.clipboardData.set("text/plain", text);
+    }
+
     forgetClipboardImage();
     return true;
 }
@@ -1404,7 +1614,7 @@ export function clearClipboard() {
 // invisible one over the caret, focuses it, and reads composition events off it. Invisible rather
 // than absent: an element with display:none or zero size gets no IME at all in Safari, and one
 // parked off-screen makes the candidate window appear in the corner — which is the bug this exists
-// to avoid.
+// to avoid. It takes no pointer: a press where it lies is the canvas's.
 
 function ensureTextInput() {
     if (state.textInput) {
@@ -1431,6 +1641,7 @@ function ensureTextInput() {
         background: "transparent",
         color: "transparent",
         caretColor: "transparent",
+        pointerEvents: "none",
         zIndex: "2147483647"
     });
 
@@ -1439,21 +1650,30 @@ function ensureTextInput() {
     });
 
     input.addEventListener("compositionupdate", event => {
+        if (state.textInputCanvas === 0 || state.closingTextInput) {
+            return;
+        }
+
         const text = event.data ?? "";
         // The caret sits at the end of the pre-edit string: no browser reports where inside a
         // composition it actually is, and the end is where every IME puts it in practice.
-        push(Kind.textEditing, state.textInputCanvas, performance.now(), state.modifiers,
-            0, 0, 0, 0, holdString(text), text.length, 0);
+        // Counted in characters, as the program counts, and not in UTF-16 units.
+        pushText(Kind.textEditing, state.textInputCanvas, performance.now(), state.modifiers,
+            0, 0, text, [...text].length);
     });
 
     input.addEventListener("compositionend", event => {
-        state.composing = false;
-        push(Kind.textEditing, state.textInputCanvas, performance.now(), state.modifiers,
-            0, 0, 0, 0, holdString(""), 0, 0);
+        // Abandoned, by deactivateTextInput or with the canvas: the browser ends it as the focus moves,
+        // with the word so far, which the user did not commit.
+        if (!state.composing) {
+            input.value = "";
+            return;
+        }
+
+        endComposition();
 
         if (event.data) {
-            push(Kind.textInput, state.textInputCanvas, performance.now(), state.modifiers,
-                0, 0, 0, 0, holdString(event.data), 0, 0);
+            pushText(Kind.textInput, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, event.data, 0);
         }
 
         input.value = "";
@@ -1467,9 +1687,10 @@ function ensureTextInput() {
             return;
         }
 
-        if (input.value) {
-            push(Kind.textInput, state.textInputCanvas, performance.now(), state.modifiers,
-                0, 0, 0, 0, holdString(input.value), 0, 0);
+        // Not a paste, which the paste listener has kept for the clipboard, and nothing of a field that
+        // is closing: what is left in it then is a composition abandoned.
+        if (input.value && event.inputType !== "insertFromPaste" && state.textInputCanvas !== 0 && !state.closingTextInput) {
+            pushText(Kind.textInput, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, input.value, 0);
         }
 
         input.value = "";
@@ -1478,11 +1699,50 @@ function ensureTextInput() {
     // Keys still have to reach the game while a text field is open — Escape closes the chat box,
     // Enter sends it — and the canvas is not focused, so they are forwarded from here.
     input.addEventListener("keydown", event => {
-        push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
+        const key = keyOf(event);
+        const modifiers = modifiersOf(event);
+
+        // The input method's: Enter commits its word, the arrows move among its candidates. 229 is what
+        // a browser says of one it has not told us is composing yet, or any more.
+        if (event.isComposing || event.keyCode === 229) {
+            state.composedKeys.add(key);
+            state.fieldKeyHeard = false;
+            return;
+        }
+
+        state.composedKeys.delete(key);
+        state.fieldKeyHeard = key !== 0;
+        push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiers,
+            0, 0, 0, 0, characterOf(event), key, event.repeat ? 1 : 0);
+
+        if (opensBrowserUi(event)) {
+            event.preventDefault();
+        }
+    });
+
+    // Some on-screen keyboards name no key at all, and say only what is to be done to the text. What an
+    // editor does by a key is that key, pressed and let go.
+    input.addEventListener("beforeinput", event => {
+        const key = event.inputType === "deleteContentBackward" ? Keys.Backspace
+            : event.inputType === "insertLineBreak" || event.inputType === "insertParagraph" ? Keys.Enter
+            : 0;
+
+        if (key === 0 || state.fieldKeyHeard || state.composing || event.isComposing) {
+            return;
+        }
+
+        for (const kind of [Kind.keyDown, Kind.keyUp]) {
+            push(kind, state.textInputCanvas, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, key, 0);
+        }
     });
 
     input.addEventListener("keyup", event => {
+        // Its press was the input method's.
+        if (state.composedKeys.delete(keyOf(event))) {
+            modifiersOf(event);
+            return;
+        }
+
         push(Kind.keyUp, state.textInputCanvas, event.timeStamp, modifiersOf(event),
             0, 0, 0, 0, 0, keyOf(event), 0);
     });
@@ -1523,14 +1783,26 @@ export function activateTextInput(handle) {
     return true;
 }
 
+/** Says that nothing is being composed any more. */
+function endComposition() {
+    state.composing = false;
+    pushText(Kind.textEditing, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, "", 0);
+}
+
 /**
  * Closes the text input and gives the focus back to its canvas, straight from the field, so that
- * the move is one the canvas's focus listener knows as its own and not a window focus change.
+ * the move is one the canvas's focus listener knows as its own and not a window focus change. A
+ * composition in progress is abandoned.
  */
 export function deactivateTextInput() {
-    state.composing = false;
+    if (state.composing) {
+        endComposition();
+    }
+
     const canvas = state.canvases.get(state.textInputCanvas);
     const input = state.textInput;
+
+    state.closingTextInput = true;
 
     if (input && document.activeElement === input) {
         if (canvas) {
@@ -1539,6 +1811,8 @@ export function deactivateTextInput() {
             input.blur();
         }
     }
+
+    state.closingTextInput = false;
 
     if (input) {
         input.value = "";
@@ -1576,7 +1850,7 @@ export function hasOnScreenKeyboard() {
 
 /**
  * Where the on-screen keyboard is, as four numbers written into the caller's buffer: x, y, width,
- * height in CSS pixels relative to the viewport, all zero when nothing is covered.
+ * height in CSS pixels from the canvas's top left, all zero when nothing is covered.
  *
  * VirtualKeyboard is Chromium-only and measures nothing until a page sets overlaysContent, which
  * also has the keyboard no longer shorten the visual viewport: so it is asked where the page set it,
@@ -1592,12 +1866,22 @@ export function onScreenKeyboardArea(view) {
     // One set() of four doubles, so the view is written once and never indexed.
     const write = (x, y, width, height) => view.set(Float64Array.of(x, y, width, height), 0);
 
+    // Both measures are the viewport's. The canvas is the text input's, or the page's one.
+    const canvas = state.canvases.get(state.textInputCanvas) ?? state.canvases.values().next().value;
+    const { left, top } = canvas?.element.getBoundingClientRect() ?? { left: 0, top: 0 };
+
     const keyboard = navigator.virtualKeyboard;
 
     if (keyboard?.overlaysContent && keyboard.boundingRect) {
         const rect = keyboard.boundingRect;
-        write(rect.x, rect.y, rect.width, rect.height);
-        return rect.width > 0 && rect.height > 0;
+
+        if (rect.width <= 0 || rect.height <= 0) {
+            write(0, 0, 0, 0);
+            return false;
+        }
+
+        write(rect.x - left, rect.y - top, rect.width, rect.height);
+        return true;
     }
 
     const viewport = globalThis.visualViewport;
@@ -1614,7 +1898,7 @@ export function onScreenKeyboardArea(view) {
         return false;
     }
 
-    write(0, globalThis.innerHeight - covered, globalThis.innerWidth, covered);
+    write(-left, globalThis.innerHeight - covered - top, globalThis.innerWidth, covered);
     return true;
 }
 
@@ -1634,12 +1918,38 @@ const GamepadAxes = 8;
 const GamepadButtons = 24;
 const GamepadRecord = 4 + GamepadAxes + GamepadButtons;
 
+/** The pads by slot, or none in a page whose Permissions-Policy forbids them, where asking throws. */
+function gamepadSlots() {
+    try {
+        return navigator.getGamepads?.() ?? [];
+    } catch {
+        return [];
+    }
+}
+
 /**
- * Writes one record per slot: [index, connected, mapping, buttonCount, axes…, buttons…].
- * Returns how many records were written.
+ * The number of the pad in a slot: its own, never given again, so that one put in another's place is told
+ * from it. By its id, and by the gamepaddisconnected heard between two polls (attachDocumentListeners),
+ * which tells two pads of one model apart.
+ */
+function padNumber(slot, pad) {
+    let seen = state.pads.get(slot);
+
+    if (seen?.id !== pad.id) {
+        seen = { id: pad.id, number: state.nextPad++ };
+        state.pads.set(slot, seen);
+    }
+
+    return seen.number;
+}
+
+/**
+ * Writes one record per slot: [index, the pad's number or 0 for none, mapping, buttonCount, axes…,
+ * buttons…]. Returns how many records were written. The browser takes empty slots off the end of its list,
+ * so a pad that is gone may be one with no record.
  */
 export function pollGamepads(view) {
-    const pads = navigator.getGamepads?.() ?? [];
+    const pads = gamepadSlots();
     const capacity = Math.floor(view.length / GamepadRecord);
     let written = 0;
 
@@ -1653,6 +1963,7 @@ export function pollGamepads(view) {
         let at = written * GamepadRecord;
 
         if (!pad) {
+            state.pads.delete(slot);
             staged[at] = slot;
             staged[at + 1] = 0;
             staged.fill(0, at + 2, at + GamepadRecord);
@@ -1660,8 +1971,8 @@ export function pollGamepads(view) {
             continue;
         }
 
-        staged[at++] = pad.index;
-        staged[at++] = 1;
+        staged[at++] = slot;
+        staged[at++] = padNumber(slot, pad);
         staged[at++] = pad.mapping === "standard" ? 1 : 0;
         staged[at++] = Math.min(pad.buttons.length, GamepadButtons);
 
@@ -1678,6 +1989,12 @@ export function pollGamepads(view) {
         written++;
     }
 
+    for (const slot of [...state.pads.keys()]) {
+        if (slot >= pads.length) {
+            state.pads.delete(slot);
+        }
+    }
+
     if (written > 0) {
         view.set(staged.subarray(0, written * GamepadRecord), 0);
     }
@@ -1686,7 +2003,7 @@ export function pollGamepads(view) {
 }
 
 export function gamepadName(index) {
-    const pad = (navigator.getGamepads?.() ?? [])[index];
+    const pad = gamepadSlots()[index];
     return pad ? pad.id : "";
 }
 
@@ -1695,7 +2012,7 @@ export function gamepadName(index) {
  * Gamepad Extensions define; trigger motors are not exposed to a page at all.
  */
 export function rumble(index, low, high, milliseconds) {
-    const pad = (navigator.getGamepads?.() ?? [])[index];
+    const pad = gamepadSlots()[index];
     const actuator = pad?.vibrationActuator;
 
     if (!actuator?.playEffect) {
@@ -1712,12 +2029,12 @@ export function rumble(index, low, high, milliseconds) {
 }
 
 export function stopRumble(index) {
-    const pad = (navigator.getGamepads?.() ?? [])[index];
+    const pad = gamepadSlots()[index];
     pad?.vibrationActuator?.reset?.().catch(() => { });
 }
 
 export function hasRumble(index) {
-    const pad = (navigator.getGamepads?.() ?? [])[index];
+    const pad = gamepadSlots()[index];
     return !!pad?.vibrationActuator?.playEffect;
 }
 
@@ -1727,6 +2044,11 @@ export function screenWidth() { return screen.width; }
 export function screenHeight() { return screen.height; }
 export function screenAvailWidth() { return screen.availWidth; }
 export function screenAvailHeight() { return screen.availHeight; }
+
+// Where the work area begins on the screen. No standard has availLeft and availTop, and every browser
+// does, but counted over all the screens: the screen's own place is taken off where the browser says it.
+export function screenAvailLeft() { return (screen.availLeft ?? 0) - (screen.left ?? 0); }
+export function screenAvailTop() { return (screen.availTop ?? 0) - (screen.top ?? 0); }
 
 export function isHdr() {
     return !!globalThis.matchMedia?.("(dynamic-range: high)").matches;
@@ -1787,7 +2109,13 @@ export function notificationPermission() {
  * browser that will not ask (outside a click or a key) answers at once, with nothing changed.
  */
 export function requestNotificationPermission() {
-    const answered = () => push(Kind.notificationsAnswered, 0, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+    const session = state.session;
+    const answered = () => {
+        if (session === state.session) {
+            push(Kind.notificationsAnswered, 0, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+    };
+
     globalThis.Notification.requestPermission().then(answered, answered);
 }
 
@@ -1814,7 +2142,7 @@ export function showNotification(tag, title, body) {
         globalThis.focus();
         shown.close();
         forget();
-        push(Kind.notificationPressed, 0, performance.now(), 0, 0, 0, 0, 0, holdString(tag), 0, 0);
+        pushText(Kind.notificationPressed, 0, performance.now(), 0, 0, 0, tag, 0);
     };
 
     return true;
@@ -1850,7 +2178,7 @@ export function clearDroppedFiles(count) {
 
 let started = false;
 
-/** Attaches the document-wide listeners. Called once, by WebPlatform's constructor. */
+/** Attaches the document-wide listeners. Called by WebPlatform's constructor; nothing until shutDown after that. */
 export function initialise() {
     if (started) {
         return;
@@ -1859,4 +2187,37 @@ export function initialise() {
     started = true;
     attachDocumentListeners();
     startBatteryWatch();
+}
+
+/**
+ * Undoes `initialise`, for WebPlatform's dispose, once its canvas is destroyed: listens to the page no more,
+ * and forgets what was queued and held, so that another platform on the page starts with none of it.
+ */
+export function shutDown() {
+    started = false;
+    state.session++;
+
+    for (const [target, type, listener, options] of state.pageListeners.splice(0)) {
+        target.removeEventListener(type, listener, options);
+    }
+
+    stopFrameLoop();
+    state.textInput?.remove();
+    state.textInput = null;
+    state.composedKeys.clear();
+
+    // They stay on the user's screen, and bring the tab forward no more.
+    for (const shown of state.notifications.values()) {
+        shown.onclick = null;
+        shown.onclose = null;
+    }
+
+    state.notifications.clear();
+    state.taken += state.count;
+    state.count = 0;
+    state.lastPress = null;
+    state.strings.clear();
+    state.droppedFiles.length = 0;
+    state.modifiers = 0;
+    state.pointerLockAsked = null;
 }

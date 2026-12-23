@@ -25,12 +25,10 @@ import Sable.IO
 /// device; and work is ordered as the interface's barriers say
 /// (`MetalCommandList`).
 ///
-/// Work the GPU gives up on is a lost device, as on Vulkan: where the device
-/// next waits or submits it traps, naming what Metal said; a swapchain's
-/// acquire and present say `.DeviceLost`, with a window or without; and
-/// `read` and `resolveQueries`, which would give what the GPU never wrote,
-/// throw. What only makes an object, or writes the host's memory, asks the
-/// GPU for nothing and does what it does on a device that is well.
+/// Work the GPU gives up on is a lost device, as on Vulkan, and ends no frame
+/// (`lossReason`): a swapchain's acquire and present say `.DeviceLost`. What
+/// only makes an object, or writes the host's memory, asks the GPU for nothing
+/// and does what it does on a device that is well.
 ///
 /// The device's swapchains are disposed with it, first, where they were not
 /// already.
@@ -46,9 +44,6 @@ import Sable.IO
 /// }
 /// ```
 public final class MetalDevice: GraphicsDevice {
-    // How many command buffers a queue may have begun and not finished.
-    static let commandBuffers: Int = 1024
-
     let state: Mutex<MetalDeviceState> = Mutex(MetalDeviceState())
     let frameworks: MetalFrameworks
     let capabilities: MetalCapabilities
@@ -96,6 +91,12 @@ public final class MetalDevice: GraphicsDevice {
     /// How many bytes of saved pipelines the device was seeded with; zero
     /// where there were none, or they were of another GPU or macOS.
     public private(set) var pipelineCacheSeedBytes: Int = 0
+
+    /// How many times the device, as it was disposed, asked Metal to write its
+    /// pipelines to `MetalDeviceOptions.pipelineCachePath`: once, and again
+    /// while Metal refuses, as it does until it has compiled them; not at all
+    /// where no file can be written there.
+    public internal(set) var pipelineCacheWrites: Int = 0
 
     init(_ adapter: MetalAdapter, _ options: MetalDeviceOptions, graphics: MetalQueue, compute: MetalQueue, transfer: MetalQueue) {
         frameworks = adapter.frameworks
@@ -156,7 +157,14 @@ public final class MetalDevice: GraphicsDevice {
     /// The serial up to which every submission is known to be done.
     public var completedSerial: U64 => state.withLock { $0.completed }
 
-    /// Why the GPU's work was lost; none while the device is well.
+    /// Why the GPU's work was lost, in Metal's words; none while the device is
+    /// well.
+    ///
+    /// A lost device ends nothing: a frame is begun and ended, lists are
+    /// recorded, and what is submitted is dropped. A swapchain's next acquire
+    /// or present says `.DeviceLost`, with a window or without; and `read`
+    /// and `resolveQueries`, which would give what the GPU never wrote,
+    /// throw. Dispose of the device and make another.
     public var lossReason: String? => state.withLock { $0.lost }
 
     /// Makes a device as the options say; or `GraphicsError.Unsupported`
@@ -231,7 +239,7 @@ public final class MetalDevice: GraphicsDevice {
 
     static fn makeQueue(_ frameworks: MetalFrameworks, _ adapter: MetalAdapter, _ kind: QueueKind, _ options: MetalDeviceOptions) throws(GraphicsError) -> MetalQueue {
         unsafe {
-            let made = options.refusedCall == "newCommandQueue" ? none : adapter.handle.newCommandQueueWithMaxCommandBufferCount(CUnsignedLong(commandBuffers))
+            let made = options.refusedCall == "newCommandQueue" ? none : adapter.handle.newCommandQueueWithMaxCommandBufferCount(CUnsignedLong(MetalQueue.maxOpenLists + MetalQueue.spareBuffers))
             guard let queue = made else {
                 throw .Refused("Metal would not make the \(kind) queue.")
             }
@@ -301,25 +309,26 @@ public final class MetalDevice: GraphicsDevice {
     /// Begins a frame: waits until everything submitted up to the end of the
     /// frame `framesInFlight` ago is done, and frees what was destroyed then.
     public fn beginFrame() {
+        var freed: RetiredObject[] = []
         let (slot, serial) = state.withLock { (s: inout MetalDeviceState) in
             requireAlive(s)
             // The slot being left has seen everything submitted so far.
             s.slotSerials[s.slot] = s.slotSerials[s.slot].max(other: s.issued)
             let next = s.frame % framesInFlight
+            // Taken before the wait: what another thread submits and destroys
+            // during it, with one frame in flight, is not waited for.
+            freed = s.retiring[next]
+            s.retiring[next] = []
             return (next, s.slotSerials[next])
         }
 
         waitUntilComplete(serial)
-        requireNotLost()
-        let freed = state.withLock { (s: inout MetalDeviceState) in
-            let objects = s.retiring[slot]
-            s.retiring[slot] = []
+        free(freed)
+        state.withLock { (s: inout MetalDeviceState) in
             s.slot = slot
             s.recording = true
-            return objects
+            s.frame += 1
         }
-
-        free(freed)
     }
 
     /// Ends the frame. What it submitted, and what is submitted before the
@@ -327,50 +336,66 @@ public final class MetalDevice: GraphicsDevice {
     public fn endFrame() {
         state.withLock { (s: inout MetalDeviceState) in
             s.recording = false
-            s.frame += 1
         }
     }
 
-    /// Waits until the GPU has finished everything, and frees what was
-    /// destroyed in every frame but the one being recorded.
+    /// Waits until the GPU has finished everything submitted so far, and
+    /// frees what was destroyed before the wait in every frame but the one
+    /// being recorded. What another thread destroys during it waits for the
+    /// next. A lost device has finished everything.
     public fn waitIdle() {
-        if isDisposed {
-            return
-        }
+        var freed: RetiredObject[] = []
+        let issued = state.withLock { (s: inout MetalDeviceState) -> U64? in
+            if s.disposed {
+                return none
+            }
 
-        waitForQueues()
-        let freed = state.withLock { (s: inout MetalDeviceState) in
-            var objects: RetiredObject[] = []
             for slot in 0..<s.retiring.count {
                 if s.recording && slot == s.slot {
                     continue
                 }
 
-                objects.append(contentsOf: s.retiring[slot])
+                freed.append(contentsOf: s.retiring[slot])
                 s.retiring[slot] = []
             }
 
-            return objects
+            return s.issued
         }
 
+        guard let serial = issued else {
+            return
+        }
+
+        waitUntilComplete(serial)
         free(freed)
     }
 
     // Waits for every submission so far.
     fn waitForQueues() {
         waitUntilComplete(submittedSerial)
-        requireNotLost()
     }
 
     /// Begins a command list for a queue. A list may be recorded on any
-    /// thread, one thread at a time.
+    /// thread, one thread at a time. A queue has room for
+    /// `MetalQueue.maxOpenLists` begun and neither submitted nor disposed,
+    /// and one more traps: Metal would wait for ever for one to finish.
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
-        let slot = state.withLock { (s: inout MetalDeviceState) in
+        let queue = queue(for: kind)
+        let (slot, isFull) = state.withLock { (s: inout MetalDeviceState) in
             requireAlive(s)
-            return s.slot
+            let isFull = queue.openLists >= MetalQueue.maxOpenLists
+            if !isFull {
+                queue.openLists += 1
+            }
+
+            return (s.slot, isFull)
         }
 
-        return MetalCommandList(self, queue(for: kind), name: name, slot: slot)
+        if isFull {
+            fatalError("Command list '\(name)' was begun with \(MetalQueue.maxOpenLists) lists of the \(kind) queue neither submitted nor disposed, which is all a queue has room for. Submit them, or dispose of those not wanted.")
+        }
+
+        return MetalCommandList(self, queue, name: name, slot: slot)
     }
 
     // A command buffer of the queue's, owned.
@@ -416,7 +441,6 @@ public final class MetalDevice: GraphicsDevice {
             }
         }
 
-        // A lost device is let go of all the same.
         waitUntilComplete(submittedSerial)
         let disposedAlready = state.withLock { (s: inout MetalDeviceState) in
             let was = s.disposed
@@ -609,9 +633,9 @@ public final class MetalDevice: GraphicsDevice {
     // Submits lists to their queue, after the points of other queues: first,
     // in a command buffer of their own, the waits, which hold back all that
     // the queue is given after them; then the lists, the last of which
-    // signals the queue's timeline.
+    // signals the queue's timeline. A lost device is given nothing: the lists
+    // are let go of.
     fn submit(to queue: MetalQueue, _ lists: MetalCommandList[:], waitingFor waits: TimelinePoint[:]) -> TimelinePoint {
-        requireNotLost()
         var foreign: TimelinePoint[] = []
         for point in waits where !point.isEmpty && self.queue(for: point.queue) !== queue {
             foreign.append(point)
@@ -630,16 +654,20 @@ public final class MetalDevice: GraphicsDevice {
             buffers.append(prelude)
         }
 
-        for list in lists {
-            let spent = list.spend()
-            buffers.append(spent.buffer)
-            transients.append(contentsOf: spent.transients)
-        }
-
         return call { () in
-            state.withLock { (s: inout MetalDeviceState) in
+            let point = state.withLock { (s: inout MetalDeviceState) -> TimelinePoint? in
                 requireAlive(s)
                 reap(&s)
+                if s.lost != none {
+                    return none
+                }
+
+                for list in lists {
+                    let spent = list.spend()
+                    buffers.append(spent.buffer)
+                    transients.append(contentsOf: spent.transients)
+                }
+
                 commitResidency(&s)
                 let serial = s.issued + 1
                 for list in lists {
@@ -656,10 +684,15 @@ public final class MetalDevice: GraphicsDevice {
                     s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
                 }
 
+                queue.openLists -= lists.count
                 queue.issued += 1
                 let reached = queue.issued
                 unsafe {
-                    buffers[buffers.count - 1].encodeSignalEvent(queue.timeline.raw, value: reached)
+                    // Work given up on does not get as far as its signal.
+                    if !refuses("commit") {
+                        buffers[buffers.count - 1].encodeSignalEvent(queue.timeline.raw, value: reached)
+                    }
+
                     for buffer in buffers {
                         buffer.commit()
                     }
@@ -668,6 +701,20 @@ public final class MetalDevice: GraphicsDevice {
                 issue(&s, buffers, transients)
                 return TimelinePoint(queue: queue.kind, value: reached)
             }
+
+            if let reached = point {
+                return reached
+            }
+
+            for list in lists {
+                list.dispose()
+            }
+
+            for prelude in buffers {
+                frameworks.release(prelude.raw)
+            }
+
+            return .empty
         }
     }
 
@@ -725,8 +772,10 @@ public final class MetalDevice: GraphicsDevice {
     }
 
     // What became of a command buffer: work the GPU gave up on loses the
-    // device, and what Metal's shader validation found, where it is on, is
-    // recorded as its validation's errors are.
+    // device, whose timelines then reach all they were asked to, as no signal
+    // may come that what another queue was given waits for; and what Metal's
+    // shader validation found, where it is on, is recorded as its
+    // validation's errors are.
     fn hearResult(_ s: inout MetalDeviceState, _ buffer: MTLCommandBuffer) {
         unsafe {
             if s.lost == none {
@@ -734,6 +783,12 @@ public final class MetalDevice: GraphicsDevice {
                     s.lost = "the GPU gave up on work it was given: \(MetalFrameworks.string(error.localizedDescription()))"
                 } else if refuses("commit") {
                     s.lost = "the options refused 'commit'"
+                }
+
+                if s.lost != none {
+                    for queue in [graphics, compute, transfer] {
+                        queue.timeline.setSignaledValue(queue.issued)
+                    }
                 }
             }
 
@@ -770,13 +825,14 @@ public final class MetalDevice: GraphicsDevice {
             }
 
             unsafe {
+                // Looked at one by one, oldest first: where one was given up
+                // on, it is hearing of it that lets those after it go on.
                 for buffer in waiting {
                     buffer.waitUntilCompleted()
                     frameworks.release(buffer.raw)
+                    state.withLock { reap(&$0) }
                 }
             }
-
-            state.withLock { reap(&$0) }
         }
     }
 
@@ -784,21 +840,21 @@ public final class MetalDevice: GraphicsDevice {
         precondition(!s.disposed, "The Metal device was used after it was disposed.")
     }
 
-    fn requireNotLost() {
-        if let reason = lossReason {
-            fatalError("The Metal device was lost: \(reason).")
-        }
-    }
-
-    // Throws where the GPU's work was lost, having looked whether it was.
-    fn refuseLost(_ what: String) throws(GraphicsError) {
+    // Why the GPU's work was lost, having looked at what has finished since
+    // the device last did: none while it is well.
+    fn findLoss() -> String? {
         if !isDisposed {
             call { () in
                 state.withLock { reap(&$0) }
             }
         }
 
-        if let reason = lossReason {
+        return lossReason
+    }
+
+    // Throws where the GPU's work was lost, having looked whether it was.
+    fn refuseLost(_ what: String) throws(GraphicsError) {
+        if let reason = findLoss() {
             throw .Refused("\(what) would be of work the GPU did not do: the Metal device was lost: \(reason).")
         }
     }
@@ -808,10 +864,16 @@ public final class MetalDevice: GraphicsDevice {
 
     // Keeps a swapchain, weakly, to dispose of before the device.
     fn adopt(_ chain: MetalSwapChain) {
+        // Held until the lock is given back: one whose last reference went
+        // meanwhile is disposed of with this one, which takes the lock.
+        var held: MetalSwapChain[] = []
         state.withLock { (s: inout MetalDeviceState) in
             var kept: SwapChainLink[] = []
-            for link in s.swapChains where link.chain != none {
-                kept.append(link)
+            for link in s.swapChains {
+                if let other = link.chain {
+                    held.append(other)
+                    kept.append(link)
+                }
             }
 
             kept.append(SwapChainLink(chain))

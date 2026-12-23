@@ -50,6 +50,12 @@ typedef struct _COORD {
     SHORT X;
     SHORT Y;
 } COORD;
+typedef struct _FILETIME {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+} FILETIME;
+typedef FILETIME *LPFILETIME;
+typedef BOOL (*PHANDLER_ROUTINE)(DWORD event);
 typedef void (*WAITORTIMERCALLBACK)(PVOID context, BOOLEAN timedOut);
 #endif
 
@@ -103,6 +109,16 @@ BOOL WINAPI GetNumberOfConsoleInputEvents(HANDLE input, LPDWORD count);
 BOOL WINAPI ReadConsoleInputW(HANDLE input, PINPUT_RECORD records, DWORD room, LPDWORD count);
 BOOL WINAPI WriteConsoleInputW(HANDLE input, const struct _INPUT_RECORD *records, DWORD count, LPDWORD written);
 
+/* Its events, each heard on a thread made for it, and when that was made. */
+BOOL WINAPI SetConsoleCtrlHandler(PHANDLER_ROUTINE handler, BOOL adds);
+BOOL WINAPI GenerateConsoleCtrlEvent(DWORD event, DWORD group);
+HANDLE WINAPI GetCurrentThread(void);
+BOOL WINAPI GetThreadTimes(HANDLE thread, LPFILETIME created, LPFILETIME ended, LPFILETIME kernel, LPFILETIME user);
+void WINAPI GetSystemTimePreciseAsFileTime(LPFILETIME now);
+
+/* What a program's standard streams are: the tests' alone. */
+BOOL WINAPI SetStdHandle(DWORD which, HANDLE handle);
+
 /* A wait of the thread pool's, for the console's input to have some. */
 BOOL WINAPI RegisterWaitForSingleObject(PHANDLE wait, HANDLE object, WAITORTIMERCALLBACK callback, PVOID context, ULONG milliseconds, ULONG flags);
 BOOL WINAPI UnregisterWaitEx(HANDLE wait, HANDLE done);
@@ -117,6 +133,7 @@ CONSTANT(GENERIC_WRITE, DWORD, 0x40000000u);
 CONSTANT(FILE_SHARE_READ, DWORD, 0x1u);
 CONSTANT(FILE_SHARE_WRITE, DWORD, 0x2u);
 CONSTANT(OPEN_EXISTING, DWORD, 3u);
+CONSTANT(STD_INPUT_HANDLE, DWORD, 0xFFFFFFF6u);
 CONSTANT(CP_UTF8, UINT, 65001u);
 CONSTANT(INFINITE, ULONG, 0xFFFFFFFFu);
 CONSTANT(WT_EXECUTEDEFAULT, ULONG, 0u);
@@ -131,6 +148,9 @@ CONSTANT(ENABLE_EXTENDED_FLAGS, DWORD, 0x80u);
 CONSTANT(ENABLE_VIRTUAL_TERMINAL_INPUT, DWORD, 0x200u);
 CONSTANT(ENABLE_PROCESSED_OUTPUT, DWORD, 0x1u);
 CONSTANT(ENABLE_VIRTUAL_TERMINAL_PROCESSING, DWORD, 0x4u);
+
+CONSTANT(CTRL_C_EVENT, DWORD, 0u);
+CONSTANT(CTRL_BREAK_EVENT, DWORD, 1u);
 
 CONSTANT(KEY_EVENT, WORD, 0x1);
 CONSTANT(WINDOW_BUFFER_SIZE_EVENT, WORD, 0x4);

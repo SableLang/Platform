@@ -33,6 +33,7 @@ public final class FakeWebHost: WebHost {
     var canvases: [Int: FakeCanvas] = [:]
     var pads: F64[]?[] = F64[]?[](repeating: none, count: 4)
     var padNames: [Int: String] = [:]
+    var nextPad: Int = 1
     var frameCallback: ((F64) -> Void)? = none
     let rings: Atomic<Int> = Atomic(0)
     var wokenCallback: (() -> Void)? = none
@@ -51,6 +52,13 @@ public final class FakeWebHost: WebHost {
 
     /// Whether the page is cross-origin isolated.
     public var isCrossOriginIsolated: Bool = false
+
+    /// Whether the tab is hidden: set before the platform is made, for one
+    /// opened in the background; `page(.PageHidden)` is a change.
+    public var isPageHidden: Bool = false
+
+    /// Whether the page runs on a Mac, an iPhone or an iPad.
+    public var isApple: Bool = false
 
     /// The modifiers the page last heard were held.
     public var modifiers: KeyModifiers = .None
@@ -73,6 +81,9 @@ public final class FakeWebHost: WebHost {
 
     /// The screen less the system's bars.
     public var screenAvailableSize: Int2 = Int2(1920, 1040)
+
+    /// Where that begins on the screen.
+    public var screenAvailableOrigin: Int2 = .zero
 
     /// Whether the screen is HDR.
     public var isHdr: Bool = false
@@ -109,6 +120,9 @@ public final class FakeWebHost: WebHost {
 
     /// How many times `initialise` was called.
     public private(set) var initialiseCount: Int = 0
+
+    /// How many times `shutDown` was called.
+    public private(set) var shutDownCount: Int = 0
 
     /// The document's title.
     public private(set) var title: String = ""
@@ -187,6 +201,16 @@ public final class FakeWebHost: WebHost {
         initialiseCount += 1
     }
 
+    /// Counts the call, and forgets what was queued and held.
+    public fn shutDown() {
+        shutDownCount += 1
+        queued = []
+        strings = [:]
+        held = []
+        frameCallback = none
+        notifications = [:]
+    }
+
     /// Copies whole records out, oldest first, and keeps the rest.
     public fn drainEvents(into destination: inout F64[:]) -> Int {
         drainCount += 1
@@ -255,6 +279,10 @@ public final class FakeWebHost: WebHost {
         if focused == canvas {
             focused = 0
         }
+
+        if fullscreenCanvas == canvas {
+            fullscreenCanvas = 0
+        }
     }
 
     /// The canvas's layout box, or zero.
@@ -282,9 +310,13 @@ public final class FakeWebHost: WebHost {
         queueResize(canvas)
     }
 
-    /// Shows or hides it, and queues the window's event.
+    /// Shows or hides it, and queues the window's event where it changed.
     public fn setVisible(_ canvas: Int, _ visible: Bool) {
         guard var found = canvases[canvas] else { return }
+        if found.hidden != visible {
+            return
+        }
+
         found.hidden = !visible
         canvases[canvas] = found
         queue(visible ? 1 : 2, canvas: canvas)
@@ -294,6 +326,13 @@ public final class FakeWebHost: WebHost {
     public fn isVisible(_ canvas: Int) -> Bool {
         guard let found = canvases[canvas] else { return false }
         return !found.hidden
+    }
+
+    /// Keeps whether it takes drops.
+    public fn setAcceptsDrops(_ canvas: Int, _ accepts: Bool) {
+        guard var found = canvases[canvas] else { return }
+        found.acceptsDrops = accepts
+        canvases[canvas] = found
     }
 
     /// Keeps the opacity.
@@ -364,6 +403,23 @@ public final class FakeWebHost: WebHost {
         }
     }
 
+    /// The browser locking the pointer to a canvas a while after it was
+    /// asked, whatever the program asked for since.
+    ///
+    /// ```sable
+    /// let host = FakeWebHost()
+    /// let canvas = host.createCanvas(selector: none)
+    /// host.grantsGestures = false
+    /// host.requestPointerLock(canvas)
+    /// host.grantPointerLock(canvas)
+    /// assert(host.isPointerLocked(canvas))
+    /// ```
+    public fn grantPointerLock(_ canvas: Int) {
+        if canvases[canvas] != none {
+            pointerLockCanvas = canvas
+        }
+    }
+
     /// Lets the pointer go.
     public fn exitPointerLock() {
         pointerLockCanvas = 0
@@ -419,7 +475,7 @@ public final class FakeWebHost: WebHost {
         clipboardText = text
         clipboardImageSize = .zero
         clipboardPixels = []
-        clipboardFormats = ["text/plain": text]
+        clipboardFormats = text.isEmpty ? [:] : ["text/plain": text]
         return true
     }
 
@@ -481,11 +537,16 @@ public final class FakeWebHost: WebHost {
     public var isTextInputActive: Bool => textInputCanvas != 0
 
     /// A record per port, as `platform-web.js` writes them: an empty port
-    /// as its number and zeros.
+    /// as its number and zeros, and none for those past the last pad.
     public fn pollGamepads(into destination: inout F64[:]) -> Int {
         let stride = WebGamepad.recordStride
         var written = 0
-        for port in 0..<pads.count {
+        var listed = pads.count
+        while listed > 0 && pads[listed - 1] == none {
+            listed -= 1
+        }
+
+        for port in 0..<listed {
             if (written + 1) * stride > destination.count {
                 break
             }
@@ -644,9 +705,10 @@ public final class FakeWebHost: WebHost {
         queue(30, canvas: canvas, modifiers: modifiers, first: position, second: delta)
     }
 
-    /// A finger, by the browser's identifier.
-    public fn touch(_ kind: PlatformEventKind, canvas: Int, identifier: Int, at position: Vector2, pressure: F64 = 1) {
-        queue(Int(kind as U8), canvas: canvas, first: position, value: pressure, device: identifier)
+    /// A finger, by the browser's identifier; `isCancelled` is a touch the
+    /// browser took away.
+    public fn touch(_ kind: PlatformEventKind, canvas: Int, identifier: Int, at position: Vector2, pressure: F64 = 1, isCancelled: Bool = false) {
+        queue(Int(kind as U8), canvas: canvas, first: position, value: pressure, code: isCancelled ? 1 : 0, device: identifier)
     }
 
     /// Text typed, or a composition's pre-edit text with its caret.
@@ -655,8 +717,12 @@ public final class FakeWebHost: WebHost {
     }
 
     /// Files dropped on a canvas, with any text, bracketed as the listener
-    /// brackets them.
+    /// brackets them; nothing where the canvas takes no drops.
     public fn drop(canvas: Int, files: String[], text: String? = none, at position: Vector2 = Vector2.zero) {
+        if canvases[canvas]?.acceptsDrops != true {
+            return
+        }
+
         queue(82, canvas: canvas, first: position)
         for name in files {
             held.append(name)
@@ -671,6 +737,10 @@ public final class FakeWebHost: WebHost {
 
     /// The page's own event: hidden, visible, unloading, memory pressure.
     public fn page(_ kind: WebEventKind, value: F64 = 0) {
+        if kind == .PageHidden || kind == .PageVisible {
+            isPageHidden = kind == .PageHidden
+        }
+
         queue(Int(kind as U8), canvas: 0, value: value)
     }
 
@@ -691,11 +761,21 @@ public final class FakeWebHost: WebHost {
     }
 
     /// A pad in a port: its axes and buttons' values, as the Gamepad API
-    /// gives them.
+    /// gives them. The pad that is there with new values, where it has the
+    /// same name, and another in its place where it has not; for another of
+    /// the same name, `unplug` it first.
     public fn plug(port: Int, name: String, axes: F64[] = [], buttons: F64[] = [], standard: Bool = true) {
         var record = F64[](repeating: 0, count: WebGamepad.recordStride)
         record[0] = F64(port)
-        record[1] = 1
+        if let present = pads[port] {
+            record[1] = padNames[port] == name ? present[1] : 0
+        }
+
+        if record[1] == 0 {
+            record[1] = F64(nextPad)
+            nextPad += 1
+        }
+
         record[2] = standard ? 1 : 0
         record[3] = F64(buttons.count)
         for index in 0..<axes.count {
@@ -762,6 +842,7 @@ public final class FakeWebHost: WebHost {
 struct FakeCanvas {
     var clientSize: Int2
     var hidden: Bool = false
+    var acceptsDrops: Bool = false
     var cursor: String = "default"
     var opacity: F64 = 1
 }
