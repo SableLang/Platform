@@ -1406,6 +1406,7 @@ const strings = [];
 const dropOne = name => fire(canvasElement, "drop", {
     dataTransfer: { files: [{ name }], getData: () => "" }, offsetX: 1, offsetY: 2, timeStamp: 1
 });
+platform.setAcceptsDrops(view, true);
 dropOne("before");
 strings.push(queued().find(record => record.kind === "dropFile").value);
 platform.clearDroppedFiles(1);
