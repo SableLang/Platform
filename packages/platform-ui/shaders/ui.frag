@@ -19,8 +19,8 @@
 //      of the second image, at the pixel plus inner_radii.xy, and 2 with its
 //      luminance
 //   4  a shadow: outer is the shape it is cast by, params.y the blur's
-//      sigma, inner the box; params.z is 1 for an inset one and params.w 1
-//      for one left out of the box
+//      sigma across and params.w down, inner the box; params.z is 1 for an
+//      inset one and 2 for one left out of the box
 //   5  a step of a Gaussian blur, across for params.z 0 and down for 1:
 //      params.y is its sigma, params.w how far its kernel reaches and
 //      inner.z what its weights add up to; the image is read at the pixel
@@ -193,10 +193,11 @@ float inset(float y, vec4 r, float top, float bottom) {
 }
 
 // A rounded rectangle's coverage blurred: across each line exactly, down
-// the lines by sampling. Each line of a shape that leans is further across
-// the further down it is.
-float blurred(vec2 p, vec4 r, vec4 radii, float sigma, float k) {
-    if (sigma <= 0.0) {
+// the lines by sampling. Its sigma is given across and down, in the shape's
+// own space: one that leans is blurred before it leans, as the software back
+// end blurs it.
+float blurred(vec2 p, vec4 r, vec4 radii, vec2 sigma) {
+    if (min(sigma.x, sigma.y) <= 0.0) {
         return covered(p, r, radii);
     }
 
@@ -204,29 +205,29 @@ float blurred(vec2 p, vec4 r, vec4 radii, float sigma, float k) {
         return 0.0;
     }
 
-    float unit = 0.70710678 / sigma;
-    if (radii == vec4(0.0) && k == 0.0) {
-        vec2 across = below((vec2(r.z, r.x) - p.x) * unit);
-        vec2 down = below((vec2(r.w, r.y) - p.y) * unit);
+    vec2 unit = 0.70710678 / sigma;
+    if (radii == vec4(0.0)) {
+        vec2 across = below((vec2(r.z, r.x) - p.x) * unit.x);
+        vec2 down = below((vec2(r.w, r.y) - p.y) * unit.y);
         return (across.x - across.y) * (down.x - down.y);
     }
 
     const int steps = 16;
-    float low = max(p.y - 3.0 * sigma, r.y);
-    float high = min(p.y + 3.0 * sigma, r.w);
+    float low = max(p.y - 3.0 * sigma.y, r.y);
+    float high = min(p.y + 3.0 * sigma.y, r.w);
     if (high <= low) {
         return 0.0;
     }
 
     float tall = (high - low) / float(steps);
     float sum = 0.0;
-    float before = below(vec2((low - p.y) * unit, 0.0)).x;
+    float before = below(vec2((low - p.y) * unit.y, 0.0)).x;
     for (int i = 0; i < steps; i++) {
         float y = low + (float(i) + 0.5) * tall;
-        float after = below(vec2((low + float(i + 1) * tall - p.y) * unit, 0.0)).x;
+        float after = below(vec2((low + float(i + 1) * tall - p.y) * unit.y, 0.0)).x;
         float left = r.x + inset(y, r, radii.x, radii.w);
         float right = r.z - inset(y, r, radii.y, radii.z);
-        vec2 across = below((vec2(right, left) + k * (y - p.y) - p.x) * unit);
+        vec2 across = below((vec2(right, left) - p.x) * unit.x);
         sum += max(across.x - across.y, 0.0) * (after - before);
         before = after;
     }
@@ -579,11 +580,11 @@ void main() {
             ? texelFetch(atlas, ivec2(floor(pixel + outer.xy)), 0).r
             : covered(p, outer, outer_radii);
     } else {
-        float shade = blurred(p, outer, outer_radii, params.y, lean.x);
+        float shade = blurred(p, outer, outer_radii, params.yw);
         float box = covered(p, inner, inner_radii);
-        if (params.z > 0.5) {
+        if (params.z > 0.5 && params.z < 1.5) {
             shade = (1.0 - shade) * box;
-        } else if (params.w > 0.5) {
+        } else if (params.z > 1.5) {
             shade *= 1.0 - box;
         }
 
