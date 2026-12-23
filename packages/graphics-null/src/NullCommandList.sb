@@ -11,25 +11,26 @@ final class NullCommandList: CommandList {
     let queue: QueueKind
     let name: String
     let device: NullDevice
-    let hasDrawIndirectCount: Bool
-    let hasRayTracing: Bool
     var calls: RecordedCommand[] = []
     var passDepth: Int = 0
 
+    // The pipeline bound last, and whether an index buffer was. Both hold
+    // from pass to pass, and end with the list.
+    var pipeline: PipelineRecord? = none
+    var hasIndices: Bool = false
+
     // The part of its target the open pass is over, which a scissor is cut
-    // to; none where the target's view does not exist.
+    // to.
     var passArea: ScissorRect? = none
     var groupDepth: Int = 0
     var finished: Bool = false
     var disposed: Bool = false
     var submitted: Bool = false
 
-    init(_ queue: QueueKind, name: String, device: NullDevice, hasDrawIndirectCount: Bool, hasRayTracing: Bool) {
+    init(_ queue: QueueKind, name: String, device: NullDevice) {
         self.queue = queue
         self.name = name
         self.device = device
-        self.hasDrawIndirectCount = hasDrawIndirectCount
-        self.hasRayTracing = hasRayTracing
     }
 
     var kind: QueueKind => queue
@@ -51,8 +52,27 @@ final class NullCommandList: CommandList {
         checkGraphics("beginRenderPass")
         precondition(passDepth == 0, "Render passes do not nest. End the current one first — no API allows this, and a tiled GPU could not express it at all.")
         precondition(!description.colourAttachments.isEmpty || description.depthStencil != none, "Render pass '\(description.name)' has no attachments, so it renders to nothing.")
+        precondition(description.colourAttachments.count <= device.features.maxColourAttachments, "Render pass '\(description.name)' has \(description.colourAttachments.count) colour attachments, past this device's limit of \(device.features.maxColourAttachments).")
+        var first: ViewRecord? = none
+        for attachment in description.colourAttachments {
+            let view = attached(attachment.view, "A colour attachment", description.name)
+            first = first ?? view
+            if attachment.resolveView.isValid {
+                _ = attached(attachment.resolveView, "A colour attachment's resolve target", description.name)
+            }
+        }
+
+        if let depth = description.depthStencil {
+            let view = attached(depth.view, "The depth attachment", description.name)
+            first = first ?? view
+            if depth.resolveView.isValid {
+                _ = attached(depth.resolveView, "The depth attachment's resolve target", description.name)
+            }
+        }
+
         passDepth += 1
-        passArea = device.size(of: description.colourAttachments.first?.view ?? description.depthStencil!.view)
+        let whole = ScissorRect(x: 0, y: 0, width: first!.width, height: first!.height)
+        passArea = whole
         // The render area is recorded, and is not decoration: it is what a
         // clear is confined by, so a pass that owns one tile of an atlas and
         // forgets to say so wipes every other tile, with no error and no
@@ -60,12 +80,16 @@ final class NullCommandList: CommandList {
         // to hold that against.
         var x = 0
         var y = 0
-        var area = 0
+        // No size is this one: a pass over the whole of its target is told
+        // from one over nothing.
+        var area = -1
         if let rectangle = description.renderArea {
             x = rectangle.x
             y = rectangle.y
-            area = rectangle.width << 32 | (rectangle.height & 0xFFFFFFFF)
-            passArea = passArea.map { rectangle.cut(to: $0) }
+            // Kept in 31 bits each, so that neither runs into the other.
+            let most = Int(I32.max)
+            area = rectangle.width.max(other: 0).min(other: most) << 32 | rectangle.height.max(other: 0).min(other: most)
+            passArea = rectangle.cut(to: whole)
         }
 
         add(RecordedCommand(kind: .BeginRenderPass, sequence: 0, a: description.colourAttachments.count, b: description.depthStencil == none ? 0 : 1, c: x, d: y, e: area, text: description.name))
@@ -81,7 +105,8 @@ final class NullCommandList: CommandList {
 
     fn setViewport(_ viewport: Viewport) {
         checkGraphics("setViewport")
-        add(RecordedCommand(kind: .SetViewport, sequence: 0, a: Int(viewport.width), b: Int(viewport.height), c: Int(viewport.x), d: Int(viewport.y)))
+        precondition(viewport.x.isFinite && viewport.y.isFinite && viewport.width.isFinite && viewport.height.isFinite, "setViewport on '\(name)' was given \(viewport.width)×\(viewport.height) at \(viewport.x),\(viewport.y), which is no rectangle.")
+        add(RecordedCommand(kind: .SetViewport, sequence: 0, a: NullCommandList.whole(viewport.width), b: NullCommandList.whole(viewport.height), c: NullCommandList.whole(viewport.x), d: NullCommandList.whole(viewport.y)))
     }
 
     fn setScissor(_ scissor: ScissorRect) {
@@ -103,16 +128,26 @@ final class NullCommandList: CommandList {
     fn bindPipeline(_ pipeline: PipelineHandle) {
         checkNotTransfer("bindPipeline")
         precondition(pipeline.isValid, "A null pipeline was bound.")
+        guard let bound = device.record(of: pipeline) else {
+            fatalError("bindPipeline on '\(name)' names a pipeline that does not exist, or has been destroyed.")
+        }
+
+        precondition(bound.isCompute || queue == .Graphics, "bindPipeline on \(queue) list '\(name)' with graphics pipeline '\(bound.name)', which only a graphics queue draws with.")
+        self.pipeline = bound
         add(RecordedCommand(kind: .BindPipeline, sequence: 0, a: pipeline.packed))
     }
 
     fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets: U32[:]) {
         checkNotTransfer("bindDescriptorSet")
+        _ = requirePipeline("bindDescriptorSet")
+        precondition(device.isAlive(descriptors), "bindDescriptorSet on '\(name)' names a descriptor set that does not exist, or has been destroyed.")
         add(RecordedCommand(kind: .BindDescriptorSet, sequence: 0, a: slot as Int, b: descriptors.packed, c: dynamicOffsets.count))
     }
 
     fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
         checkNotTransfer("pushConstants")
+        let bound = requirePipeline("pushConstants")
+        precondition(offset >= 0 && data.count <= bound.pushConstantBytes - offset, "pushConstants on '\(name)' of \(data.count) bytes at \(offset), and the layout of pipeline '\(bound.name)' has \(bound.pushConstantBytes).")
         // The first four bytes as well as the shape: a push is the one call
         // whose payload is the point, and four bytes is every scalar pushed.
         var head = 0
@@ -125,11 +160,15 @@ final class NullCommandList: CommandList {
 
     fn bindVertexBuffer(_ slot: Int, _ buffer: BufferHandle, offset: Int) {
         checkGraphics("bindVertexBuffer")
+        precondition(slot >= 0 && slot < device.features.maxVertexBuffers, "bindVertexBuffer on '\(name)' of slot \(slot), and this device has \(device.features.maxVertexBuffers).")
+        checkRange("bindVertexBuffer", buffer, offset, 0)
         add(RecordedCommand(kind: .BindVertexBuffer, sequence: 0, a: slot, b: buffer.packed, c: offset))
     }
 
     fn bindIndexBuffer(_ buffer: BufferHandle, format: IndexFormat, offset: Int) {
         checkGraphics("bindIndexBuffer")
+        checkRange("bindIndexBuffer", buffer, offset, 0)
+        hasIndices = true
         add(RecordedCommand(kind: .BindIndexBuffer, sequence: 0, a: buffer.packed, b: format as Int, c: offset))
     }
 
@@ -140,38 +179,60 @@ final class NullCommandList: CommandList {
 
     fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
         checkDrawing("drawIndexed")
+        checkIndices("drawIndexed")
         add(RecordedCommand(kind: .DrawIndexed, sequence: 0, a: indexCount, b: instanceCount, c: firstIndex, d: vertexOffset, e: firstInstance))
     }
 
     fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
         checkDrawing("drawIndexedIndirect")
+        checkIndices("drawIndexedIndirect")
+        precondition(drawCount <= 1 || device.features.hasMultiDrawIndirect, "drawIndexedIndirect of \(drawCount) draws needs GraphicsDeviceFeatures.hasMultiDrawIndirect. This device reports it absent, and the fallback is a call for each draw.")
+        checkDraws("drawIndexedIndirect", arguments, offset, drawCount, stride)
         add(RecordedCommand(kind: .DrawIndexedIndirect, sequence: 0, a: arguments.packed, b: offset, c: drawCount, d: stride))
     }
 
     fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
+        precondition(device.features.hasDrawIndirectCount, "drawIndexedIndirectCount needs GraphicsDeviceFeatures.hasDrawIndirectCount. This device reports it absent, and the fallback is drawIndexedIndirect at the run's maximum length with the culled arguments zeroed.")
         checkDrawing("drawIndexedIndirectCount")
-        precondition(hasDrawIndirectCount, "drawIndexedIndirectCount needs GraphicsDeviceFeatures.hasDrawIndirectCount. This device reports it absent, and the fallback is drawIndexedIndirect at the run's maximum length with the culled arguments zeroed.")
+        checkIndices("drawIndexedIndirectCount")
+        checkDraws("drawIndexedIndirectCount", arguments, offset, maxDrawCount, stride)
+        checkRange("drawIndexedIndirectCount", count, countOffset, 4)
         add(RecordedCommand(kind: .DrawIndexedIndirectCount, sequence: 0, a: arguments.packed, b: count.packed, c: offset, d: maxDrawCount, e: stride))
     }
 
     fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
         checkDispatching("dispatch")
+        _ = requireCompute("dispatch")
         add(RecordedCommand(kind: .Dispatch, sequence: 0, a: groupsX, b: groupsY, c: groupsZ))
     }
 
     fn dispatchBase(baseX: Int, baseY: Int, groupsX: Int, groupsY: Int) {
-        dispatch(groupsX, groupsY, 1)
+        checkDispatching("dispatchBase")
+        let bound = requireCompute("dispatchBase")
+        precondition(bound.dispatchBase, "dispatchBase on '\(name)' with '\(bound.name)' bound, which was not made for it: set ComputePipelineDescription.dispatchBase.")
+        add(RecordedCommand(kind: .Dispatch, sequence: 0, a: groupsX, b: groupsY, c: 1, d: baseX, e: baseY))
     }
 
     fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
         checkDispatching("dispatchIndirect")
+        _ = requireCompute("dispatchIndirect")
+        checkRange("dispatchIndirect", arguments, offset, 12)
         add(RecordedCommand(kind: .DispatchIndirect, sequence: 0, a: arguments.packed, b: offset))
     }
 
     fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
         checkNotTransfer("buildAccelerationStructure")
-        precondition(hasRayTracing, "buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing. This device reports it absent — ask the capability and take another tracer.")
+        precondition(device.features.hasRayTracing, "buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing. This device reports it absent — ask the capability and take another tracer.")
         precondition(passDepth == 0, "An acceleration-structure build inside a render pass. A build sits with the dispatches, between passes — no API allows it inside one.")
+        precondition(device.isAlive(target), "buildAccelerationStructure on '\(name)' names an acceleration structure that does not exist, or has been destroyed.")
+        checkRange("buildAccelerationStructure", scratch, scratchOffset, 0)
+        if input.kind == .TopLevel {
+            checkRange("buildAccelerationStructure", input.instances.buffer, input.instances.offset, 0)
+        } else {
+            checkRange("buildAccelerationStructure", input.triangles.vertexBuffer, input.triangles.vertexOffset, 0)
+            checkRange("buildAccelerationStructure", input.triangles.indexBuffer, input.triangles.indexOffset, 0)
+        }
+
         let primitives = input.kind == .TopLevel ? input.instances.count : input.triangles.indexCount / 3
         add(RecordedCommand(kind: .BuildAccelerationStructure, sequence: 0, a: target.packed, b: input.kind as Int, c: primitives, d: scratch.packed, e: scratchOffset))
     }
@@ -185,10 +246,12 @@ final class NullCommandList: CommandList {
 
         for barrier in barriers.buffers {
             checkOwnership(barrier.sourceQueue, barrier.destinationQueue)
+            _ = held(barrier.buffer, "barrier")
         }
 
         for barrier in barriers.textures {
             checkOwnership(barrier.sourceQueue, barrier.destinationQueue)
+            _ = held(barrier.texture, "barrier")
         }
 
         add(RecordedCommand(kind: .Barrier, sequence: 0, a: barriers.buffers.count, b: barriers.textures.count))
@@ -197,6 +260,8 @@ final class NullCommandList: CommandList {
     fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
         checkCopying()
         precondition(source != destination, "A buffer was copied onto itself. Overlapping copies are undefined on every API.")
+        checkRange("copyBuffer", source, sourceOffset, size)
+        checkRange("copyBuffer", destination, destinationOffset, size)
         add(RecordedCommand(kind: .CopyBuffer, sequence: 0, a: source.packed, b: sourceOffset, c: destination.packed, d: destinationOffset, e: size))
     }
 
@@ -215,9 +280,7 @@ final class NullCommandList: CommandList {
     fn copyTexture(_ source: TextureRegion, to destination: TextureRegion, size: Int3) {
         checkCopying()
         for place in [source, destination] {
-            if let image = try? device.textureDescription(place.texture) {
-                checkLayers(place, image, size)
-            }
+            checkLayers(place, held(place.texture, "copyTexture"), size)
         }
 
         add(RecordedCommand(kind: .CopyTexture, sequence: 0, a: source.texture.packed, b: source.mipLevel, c: destination.texture.packed, d: destination.mipLevel, e: size.x as Int))
@@ -229,13 +292,16 @@ final class NullCommandList: CommandList {
             return
         }
 
+        checkQueries("resetQueries", pool, first, count)
         add(RecordedCommand(kind: .ResetQueries, sequence: 0, a: pool.packed, b: first, c: count))
     }
 
     fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
         // Allowed inside a render pass: a pass's cost is a pair of these
-        // around its draws.
-        checkRecording()
+        // around its draws. On a graphics queue, which is all that
+        // GraphicsDeviceFeatures.hasTimestampQueries promises.
+        checkGraphics("writeTimestamp")
+        checkQueries("writeTimestamp", pool, index, 1)
         add(RecordedCommand(kind: .WriteTimestamp, sequence: 0, a: pool.packed, b: index))
     }
 
@@ -263,13 +329,8 @@ final class NullCommandList: CommandList {
 
     // Writes the calls to a recorder, in order, as the list is submitted.
     fn flush(to recorder: CommandRecorder?) {
-        guard let recorder else {
-            return
-        }
-
-        for call in calls {
-            recorder.record(call)
-        }
+        device.noteQueries(calls)
+        recorder?.record(list: calls)
     }
 
     fn add(_ command: RecordedCommand) {
@@ -294,7 +355,81 @@ final class NullCommandList: CommandList {
     fn checkDrawing(_ operation: String) {
         checkGraphics(operation)
         precondition(passDepth > 0, "\(operation) outside a render pass. There is no target to draw into, and no API allows it.")
+        let bound = requirePipeline(operation)
+        precondition(!bound.isCompute, "\(operation) on '\(name)' with '\(bound.name)' bound, a compute pipeline.")
     }
+
+    fn requirePipeline(_ operation: String) -> PipelineRecord {
+        guard let pipeline else {
+            fatalError("\(operation) on '\(name)' with no pipeline bound. Bindings begin and end with a list.")
+        }
+
+        return pipeline
+    }
+
+    fn requireCompute(_ operation: String) -> PipelineRecord {
+        let bound = requirePipeline(operation)
+        precondition(bound.isCompute, "\(operation) on '\(name)' with '\(bound.name)' bound, a graphics pipeline.")
+        return bound
+    }
+
+    fn checkIndices(_ operation: String) {
+        precondition(hasIndices, "\(operation) on '\(name)' with no index buffer bound.")
+    }
+
+    // The attachment a view is, which covers one level of one layer: no API
+    // draws into more.
+    fn attached(_ view: TextureViewHandle, _ what: String, _ pass: String) -> ViewRecord {
+        guard let record = device.record(of: view) else {
+            fatalError("\(what) of render pass '\(pass)' names a texture view that does not exist, or has been destroyed.")
+        }
+
+        precondition(record.levels == 1 && record.layers == 1, "\(what) of render pass '\(pass)' is a view of \(record.levels) mip level(s) and \(record.layers) layer(s). An attachment is one level of one layer: make a view of the one that is drawn to.")
+        return record
+    }
+
+    fn held(_ buffer: BufferHandle, _ operation: String) -> BufferDescription {
+        guard let description = try? device.bufferDescription(buffer) else {
+            fatalError("\(operation) on '\(name)' names a buffer that does not exist, or has been destroyed.")
+        }
+
+        return description
+    }
+
+    fn held(_ texture: TextureHandle, _ operation: String) -> TextureDescription {
+        guard let description = try? device.textureDescription(texture) else {
+            fatalError("\(operation) on '\(name)' names a texture that does not exist, or has been destroyed.")
+        }
+
+        return description
+    }
+
+    // A call's buffer has to exist and hold what it reads or writes there.
+    fn checkRange(_ operation: String, _ buffer: BufferHandle, _ offset: Int, _ size: Int) {
+        let description = held(buffer, operation)
+        precondition(offset >= 0 && size >= 0 && offset <= description.size && size <= description.size - offset, "\(operation) on '\(name)' of \(size) bytes at \(offset) of '\(description.name)', which is \(description.size) bytes.")
+    }
+
+    // The arguments of indirect draws: five 32-bit words each, `stride`
+    // bytes apart.
+    fn checkDraws(_ operation: String, _ arguments: BufferHandle, _ offset: Int, _ count: Int, _ stride: Int) {
+        let description = held(arguments, operation)
+        let room = offset >= 0 && offset <= description.size ? description.size - offset : -1
+        let fits = count == 0 ? room >= 0 : count == 1 ? room >= 20 : count > 1 && stride >= 20 && room >= 20 && count - 1 <= (room - 20) / stride
+        precondition(fits, "\(operation) on '\(name)' of \(count) draw(s) of 20 bytes, \(stride) apart from \(offset), of '\(description.name)', which is \(description.size) bytes.")
+    }
+
+    fn checkQueries(_ operation: String, _ pool: QueryPoolHandle, _ first: Int, _ count: Int) {
+        guard let record = device.record(of: pool) else {
+            fatalError("\(operation) on '\(name)' names a query pool that does not exist, or has been destroyed.")
+        }
+
+        precondition(first >= 0 && count <= record.count - first, "\(operation) on '\(name)' of \(count) queries from \(first) of '\(record.name)', which holds \(record.count).")
+    }
+
+    // A viewport's number as an integer, the nearest there is for one that
+    // is past them.
+    static fn whole(_ value: F32) -> Int => Int(value.max(other: -1.0e18).min(other: 1.0e18))
 
     // What only a graphics queue runs: render passes, draws and the state
     // they read.
@@ -326,23 +461,19 @@ final class NullCommandList: CommandList {
     // of a buffer sized for tight rows, or fails its validation; here it
     // traps with the size it needed.
     fn checkLayout(_ buffer: BufferHandle, _ offset: Int, _ place: TextureRegion, _ size: Int3, _ verb: String) {
-        guard let held = try? device.bufferDescription(buffer) else {
-            fatalError("A buffer↔texture copy names a buffer that does not exist, or has been destroyed.")
-        }
-
-        guard let image = try? device.textureDescription(place.texture) else {
-            fatalError("A buffer↔texture copy names a texture that does not exist, or has been destroyed.")
-        }
-
+        let staging = held(buffer, "A buffer↔texture copy")
+        let image = held(place.texture, "A buffer↔texture copy")
         precondition(size.x > 0 && size.y > 0 && size.z > 0, "A copy of \(size.x)×\(size.y)×\(size.z) texels of '\(image.name)' has an empty extent.")
         checkLayers(place, image, size)
         let layout = image.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: size.z as Int)
-        precondition(offset >= 0 && layout.byteCount <= held.size - offset, "Buffer '\(held.name)' is \(held.size) bytes, and a \(size.x)×\(size.y)×\(size.z) copy of \(image.format) \(verb) at \(offset) needs \(layout.byteCount) past it: rows are padded to \(layout.rowPitch) bytes (TextureCopyLayout), on every backend. Size the buffer from format.copyLayout(width:height:depth:).byteCount.")
+        precondition(offset >= 0 && layout.byteCount <= staging.size - offset, "Buffer '\(staging.name)' is \(staging.size) bytes, and a \(size.x)×\(size.y)×\(size.z) copy of \(image.format) \(verb) at \(offset) needs \(layout.byteCount) past it: rows are padded to \(layout.rowPitch) bytes (TextureCopyLayout), on every backend. Size the buffer from format.copyLayout(width:height:depth:).byteCount.")
     }
 
-    // `size.z` counts layers from the region's in any texture but a 3D one,
-    // which has to have them.
+    // The region's level has to be there, and its layers: `size.z` counts
+    // layers from the region's in any texture but a 3D one, which has to
+    // have them.
     fn checkLayers(_ place: TextureRegion, _ image: TextureDescription, _ size: Int3) {
+        precondition(place.mipLevel >= 0 && place.mipLevel < image.effectiveMipLevels, "A copy of level \(place.mipLevel) of '\(image.name)', which has \(image.effectiveMipLevels).")
         if image.dimension == .Texture3D {
             return
         }

@@ -43,10 +43,22 @@ final class Ran {
     var passes: String[] = []
 }
 
-fn build(_ graph: RenderGraph, _ ran: Ran) throws(RenderGraphError) {
+fn output(_ device: NullDevice) -> (TextureHandle, TextureViewHandle) {
+    let texture = try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "output"))
+    return (texture, try! device.createTextureView(texture))
+}
+
+fn cull(_ device: NullDevice) -> PipelineHandle {
+    let layout = try! device.createPipelineLayout(PipelineLayoutDescription(sets: []))
+    return try! device.createComputePipeline(ComputePipelineDescription(compute: try! device.createShader(.Compute, [1]), layout: layout, name: "Cull"))
+}
+
+fn build(_ device: NullDevice, _ graph: RenderGraph, _ ran: Ran) throws(RenderGraphError) {
+    let (texture, view) = output(device)
+    let pipeline = cull(device)
     let depth = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "depth"))
     let clusters = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.Storage, .Sampled], name: "clusters"))
-    let output = try graph.importTexture(.null, view: .null, TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "output"), entry: .Undefined, exit: .Present)
+    let output = try graph.importTexture(texture, view: view, TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .Sampled], name: "output"), entry: .Undefined, exit: .Present)
     try graph.addPass("prepass") { pass in
         try pass.colourAttachment(depth)
         pass.execute { _ in ran.passes.append("prepass") }
@@ -58,6 +70,7 @@ fn build(_ graph: RenderGraph, _ ran: Ran) throws(RenderGraphError) {
         try pass.writes(clusters)
         pass.execute { context in
             ran.passes.append("cluster")
+            context.commandList.bindPipeline(pipeline)
             context.commandList.dispatch(1)
         }
     }
@@ -72,7 +85,7 @@ fn build(_ graph: RenderGraph, _ ran: Ran) throws(RenderGraphError) {
 fn asyncGraph(_ device: NullDevice, _ ran: Ran = Ran()) throws(RenderGraphError) -> RenderGraph {
     let graph = RenderGraph(device)
     graph.scheduling = .Async
-    try build(graph, ran)
+    try build(device, graph, ran)
     try graph.compile()
     require(graph.schedule!.isMultiQueue, "The frame under test did not reach a second queue.")
     return graph
@@ -200,7 +213,7 @@ fn aSingleQueueFrameSynchronisesNothing() throws {
     let device = timelineDevice()
     let graph = RenderGraph(device)
     let ran = Ran()
-    try build(graph, ran)
+    try build(device, graph, ran)
     device.beginFrame()
     try graph.execute(on: DeviceQueues(device))
     device.endFrame()
@@ -393,5 +406,76 @@ fn workWithNoPointIsDrainedByTheTimelinePathToo() throws {
     let drained = device.recorder!.ofKind(.QueueWaitIdle)
     require(drained.count == 1)
     expect(drained[0].a == QueueKind.Graphics as Int)
+    graph.disposePool()
+}
+
+// A device's timestamps are its graphics queue's, so a pass that was moved
+// is left out of the profiler's frame rather than written where it traps.
+@test
+fn aProfiledFrameTimesThePassesOnTheGraphicsQueue() throws {
+    let device = timelineDevice()
+    let profiler = try GpuProfiler(device)
+    let first = device.beginCommandList()
+    profiler.beginFrame(first, frameIndex: 3)
+    first.finish()
+    device.graphicsQueue.submit([first])
+    let graph = try asyncGraph(device)
+    graph.profiler = profiler
+    try graph.execute(on: DeviceQueues(device))
+    var frames = 0
+    while !(try profiler.resolve()) {
+        require(frames < 8)
+        frames += 1
+        let list = device.beginCommandList()
+        profiler.beginFrame(list, frameIndex: 100)
+        list.finish()
+        device.graphicsQueue.submit([list])
+    }
+
+    var names: String[] = []
+    for scope in profiler.latest.scopes {
+        expect(scope.measured)
+        names.append(scope.name)
+    }
+
+    expect(names == ["prepass", "shade"] && profiler.latest.frameIndex == 3)
+    graph.disposePool()
+}
+
+// A copy between two compute passes runs on their queue, whose list takes it.
+@test
+fn aCopyBetweenComputePassesIsRecordedOnTheComputeQueue() throws {
+    let device = timelineDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let made = try graph.createBuffer(BufferDescription(size: 64, usage: [.Storage, .CopySource], name: "made"))
+    let copied = try graph.createBuffer(BufferDescription(size: 64, usage: [.Storage, .CopyDestination], name: "copied"))
+    let result = try graph.createBuffer(BufferDescription(size: 64, usage: .Storage, name: "result"))
+    try graph.addPass("make") { pass in
+        pass.kind = .Compute
+        try pass.writes(made)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("copy") { pass in
+        pass.kind = .Transfer
+        try pass.reads(made, state: .CopySource)
+        try pass.writes(copied, state: .CopyDestination)
+        pass.execute { context in context.commandList.copyBuffer(context.buffer(made), sourceOffset: 0, to: context.buffer(copied), destinationOffset: 0, size: 64) }
+    }
+
+    try graph.addPass("use") { pass in
+        pass.kind = .Compute
+        try pass.reads(copied)
+        try pass.writes(result)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    try graph.execute(on: DeviceQueues(device))
+    require(graph.schedule!.segments.count == 1)
+    let submitted = device.recorder!.ofKind(.Submit)
+    expect(submitted.count == 1 && submitted[0].a == QueueKind.Compute as Int)
+    expect(count(device, .CopyBuffer) == 1 && count(device, .WaitForPoint) == 0)
     graph.disposePool()
 }
