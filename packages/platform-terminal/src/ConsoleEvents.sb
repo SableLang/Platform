@@ -1,0 +1,113 @@
+module Platform.Terminal.System
+
+import Sable.Concurrency
+import Sable.Core
+import Sable.Interop
+import Sable.Process
+
+// Ctrl+C and Ctrl+Break on a Windows console, heard before Sable's runtime
+// hears them, so that one from while the terminal was lent does not end the
+// program once it is back.
+//
+// The system makes a thread in the program for each event, and promises no
+// order among them: nothing can be waited for that says all have been heard.
+// But when a thread was made can be asked, and that is when the program was
+// given the event, however late the thread runs. What cannot be told is an
+// event the system gives this program only after the terminal is back.
+//
+// The time is the system's clock: set back, it has events dropped that come
+// at a time of the loan's again.
+@immutable
+final class ConsoleEvents: Sendable {
+    let win32: Win32
+    let state: Mutex<ConsoleEventsState>
+
+    // None off Windows. One for the program, as its console is.
+    static let shared: ConsoleEvents? = Win32.shared.map { ConsoleEvents($0) }
+
+    init(_ win32: Win32) {
+        self.win32 = win32
+        state = Mutex(ConsoleEventsState())
+    }
+
+    // The terminal is lent. The two signals are listened for already: so the
+    // runtime's handler is there, and this one, set after it, is called
+    // first; and telling of one ends nothing.
+    fn loanBegins() {
+        state.withLock { (state: inout ConsoleEventsState) in
+            if !state.isHeard {
+                // Never taken away: a thread may be on its way to it.
+                let hears = cFunction { (event: DWORD) in ConsoleEvents.shared?.hear(event) ?? 0 }
+                unsafe {
+                    state.isHeard = win32.api.SetConsoleCtrlHandler(hears, 1) != 0
+                }
+            }
+
+            state.loan.begin(at: now)
+        }
+    }
+
+    // It is not any more, or is about to be taken back.
+    fn loanEnds() {
+        state.withLock { (state: inout ConsoleEventsState) in state.loan.end(at: now) }
+    }
+
+    // On the thread the system made for the event: 1 where no other handler
+    // is to be called.
+    fn hear(_ event: DWORD) -> BOOL {
+        if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+            return 0
+        }
+
+        guard let came = threadMade else {
+            return 0
+        }
+
+        // Told under the lock, so that it is over before the loan is.
+        return state.withLock { (state: inout ConsoleEventsState) in
+            let use = state.loan.hearing(came)
+            if use == .Tell {
+                Signals.raise(event == CTRL_C_EVENT ? .Interrupt : .Quit)
+            }
+
+            return use == .Leave ? 0 : 1
+        }
+    }
+
+    // As precise as the system has it: no thread made before is later.
+    var now: U64 {
+        get {
+            var time = _FILETIME()
+            Memory.withPointer(to: &time) { at in
+                unsafe {
+                    win32.api.GetSystemTimePreciseAsFileTime(at)
+                }
+            }
+
+            return ConsoleEvents.count(time)
+        }
+    }
+
+    // When this thread was made.
+    var threadMade: U64? {
+        get {
+            // Made, ended, and the time it took in the kernel and out of it.
+            var times = _FILETIME[](repeating: _FILETIME(), count: 4)
+            let found = times.withMutablePointer { at in
+                unsafe {
+                    return win32.api.GetThreadTimes(win32.api.GetCurrentThread(), at, at.advanced(by: 1), at.advanced(by: 2), at.advanced(by: 3)) != 0
+                }
+            }
+
+            return found ? ConsoleEvents.count(times[0]) : none
+        }
+    }
+
+    static fn count(_ time: _FILETIME) -> U64 => U64(time.dwHighDateTime) << 32 | U64(time.dwLowDateTime)
+}
+
+// What the lock guards.
+struct ConsoleEventsState {
+    var loan: ConsoleLoan = ConsoleLoan()
+    var isHeard: Bool = false
+}

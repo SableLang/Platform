@@ -19,7 +19,7 @@ import Sable.Text
 /// source is refused by name rather than handed to a driver as a syntax
 /// error several declarations from the cause.
 ///
-/// **Three jobs**, each a place the interface's Vulkan shape shows through:
+/// **Four jobs**, each a place the interface's Vulkan shape shows through:
 ///
 /// - *Bindings.* Resources are declared as Vulkan declares them,
 ///   `layout(set = 2, binding = 1)`. GL has no sets. Where the profile has
@@ -41,6 +41,16 @@ import Sable.Text
 ///   word in GLSL ES at every version, so for an ES profile it is dropped,
 ///   as SPIRV-Cross drops the NoPerspective decoration. For the screen-space
 ///   values it is asked for, every `w` is one and the two agree.
+/// - *Varyings.* Vulkan matches a vertex shader's outputs with a fragment
+///   shader's inputs by location, and GLSL ES 3.00 has no location there and
+///   matches them by name. So for GLES 3.0 and WebGL2 the location goes, and
+///   what it was becomes the name: `uv` at location 0 is `vixen_Varying0` in
+///   both stages, whatever each called it. A block of varyings, which that
+///   language has not either, is refused.
+///
+/// `#extension` has to come before anything that is not a directive, so the
+/// directives a source begins with are put right after `#version`, before all
+/// that is declared here.
 ///
 /// GLSL ES has no default float precision in a fragment or compute stage,
 /// so `highp` is declared for `float` and `int` there: the engine's world is
@@ -66,6 +76,10 @@ public struct GlslTranslator {
     /// change, no buffer, and the interface's 128-byte floor.
     public static let pushConstantUniform: String = "vixen_PushConstants"
 
+    /// What a varying is called where varyings are matched by name, before the
+    /// number of its location.
+    public static let varyingPrefix: String = "vixen_Varying"
+
     /// What `main` is renamed when the clip-space fixup wraps it.
     public static let wrappedEntryPoint: String = "vixen_main"
 
@@ -74,23 +88,30 @@ public struct GlslTranslator {
     /// `layout(binding = n)`, is in `slotOf`'s.
     ///
     /// Throws `GraphicsError.Unsupported` for a texture and a sampler
-    /// declared apart, and `GraphicsError.Invalid` for a binding the layout
-    /// does not declare (the layout and the shader have drifted apart), or
-    /// a declaration whose name cannot be read where the profile binds by
-    /// name.
+    /// declared apart, and for a 1D texture or a block of varyings where the
+    /// profile has none; and `GraphicsError.Invalid` for a binding the layout
+    /// does not declare (the layout and the shader have drifted apart), a set
+    /// or a binding that is not a number (a macro, which only a preprocessor
+    /// could read), or a declaration whose name cannot be read where the
+    /// profile binds by name.
     public static fn translate(_ source: String, stage: ShaderStage, profile: GlProfile, plan: GlBindingPlan, slotOf: DescriptorSetSlot = .PerMaterial) throws(GraphicsError) -> TranslatedShader {
         var named: GlNamedBinding[] = []
         var body = GlslTranslator.withoutComments(source).replacing(GlslTranslator.pattern(#"(?m)^[ \t]*#version[^\r\n]*\r?\n?"#), with: "", maxCount: 1)
         try GlslTranslator.refuseSeparateTextureAndSampler(body)
+        try GlslTranslator.refuseWhatIsMissing(body, profile)
+        let parted = GlslTranslator.directives(of: body)
+        body = parted.rest
 
         // Each layout(...) list and the declaration after it, up to its brace
-        // or semicolon, rewritten; everything between passed through.
-        let qualifierPattern = GlslTranslator.pattern(#"layout\s*\(\s*(?<qualifiers>[^)]*)\)\s*(?<declaration>[^;{]*[;{])"#)
+        // or semicolon, rewritten; everything between passed through. A
+        // qualifier's value may be in parentheses.
+        var varyings: (name: String, location: U32)[] = []
+        let qualifierPattern = GlslTranslator.pattern(#"\blayout\s*\(\s*(?<qualifiers>(?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(?<declaration>[^;{]*[;{])"#)
         var rewritten = ""
         var copied = body.startIndex
         for captures in qualifierPattern.allCaptures(in: body) {
             rewritten += "\(body[copied..<captures.range.lowerBound])"
-            rewritten += try GlslTranslator.rewrite(captures, profile: profile, plan: plan, fallback: slotOf, named: &named)
+            rewritten += try GlslTranslator.rewrite(captures, stage: stage, profile: profile, plan: plan, fallback: slotOf, named: &named, varyings: &varyings)
             copied = captures.range.upperBound
         }
 
@@ -104,7 +125,7 @@ public struct GlslTranslator {
             body = body.replacing(pattern, with: "")
         }
 
-        var text = profile.shaderVersion + "\n"
+        var text = profile.shaderVersion + "\n" + parted.directives
         if !profile.atLeast(.Core45) {
             text += "precision highp float;\n"
             text += "precision highp int;\n"
@@ -120,6 +141,11 @@ public struct GlslTranslator {
         let wraps = stage == .Vertex && !profile.hasClipControl
         if wraps {
             text += "#define main \(GlslTranslator.wrappedEntryPoint)\n"
+        }
+
+        // Renamed by the preprocessor, which knows a name from a part of one.
+        for varying in varyings {
+            text += "#define \(varying.name) \(GlslTranslator.varyingPrefix)\(varying.location)\n"
         }
 
         text += body.trimmedEnd() + "\n"
@@ -249,13 +275,62 @@ public struct GlslTranslator {
         return last >= 0 && bytes[last] == 0x5C
     }
 
+    // The directives a source begins with, blank lines among them, and the
+    // rest of it. Cut where no #if is open, so that a conditional with code in
+    // it stays whole.
+    static fn directives(of body: String) -> (directives: String, rest: String) {
+        var taken = ""
+        var pending = ""
+        var rest = ""
+        var depth = 0
+        var leading = true
+        var continued = false
+        var first = true
+        for line in body.split(separator: '\n') {
+            let whole = first ? "\(line)" : "\n\(line)"
+            first = false
+            let text = line.trimmed()
+            let isDirective = continued || text.hasPrefix("#")
+            if !leading || !(isDirective || text.isEmpty) {
+                leading = false
+                rest += whole
+                continue
+            }
+
+            pending += whole
+            if !continued && isDirective {
+                let word = GlslTranslator.pattern(#"^#\s*(?<word>[a-z]+)"#).captures(in: text)
+                let name = word == none ? "" : "\(word!["word"]!)"
+                if name == "if" || name == "ifdef" || name == "ifndef" {
+                    depth += 1
+                } else if name == "endif" {
+                    depth -= 1
+                }
+            }
+
+            continued = isDirective && text.hasSuffix("\\")
+            if depth == 0 && !continued {
+                taken += pending
+                pending = ""
+            }
+        }
+
+        let kept = taken.trimmed()
+        return (directives: kept.isEmpty ? "" : kept + "\n", rest: pending + rest)
+    }
+
     // One layout(...) list and its declaration, as the profile wants them.
-    static fn rewrite(_ captures: RegexCaptures, profile: GlProfile, plan: GlBindingPlan, fallback: DescriptorSetSlot, named: inout GlNamedBinding[]) throws(GraphicsError) -> String {
+    static fn rewrite(_ captures: RegexCaptures, stage: ShaderStage, profile: GlProfile, plan: GlBindingPlan, fallback: DescriptorSetSlot, named: inout GlNamedBinding[], varyings: inout (name: String, location: U32)[]) throws(GraphicsError) -> String {
         let declaration = "\(captures["declaration"]!)"
         var declaredSet: U32? = none
         var binding: U32? = none
         var kept: String[] = []
-        let keyValue = GlslTranslator.pattern(#"^(?<key>[A-Za-z_]\w*)\s*=\s*(?<value>\d+)$"#)
+        let keyValue = GlslTranslator.pattern(#"^(?<key>[A-Za-z_]\w*)\s*=\s*(?<value>[\s\S]*\S)$"#)
+        // What GLSL ES 3.00 has no location on: all but a vertex shader's
+        // inputs and a fragment shader's outputs.
+        let isByName = !profile.hasExplicitBindings
+        let isVarying = isByName && GlslTranslator.pattern(stage == .Vertex ? #"\bout\b"# : #"\bin\b"#).isMatch(declaration) && stage != .Compute
+        let isUniform = isByName && GlslTranslator.pattern(#"\buniform\b"#).isMatch(declaration)
         // The list is read, not matched in an order: `layout(std140, set = 2,
         // binding = 0)` is what a compiler writes, and a pattern that wanted
         // `set` first matched none of it.
@@ -276,6 +351,24 @@ public struct GlslTranslator {
                     binding = try GlslTranslator.number(pair, in: declaration)
                     continue
                 }
+
+                if key == "location" && isUniform {
+                    continue
+                }
+
+                if key == "location" && isVarying {
+                    let location = try GlslTranslator.number(pair, in: declaration)
+                    guard let name = GlslTranslator.varyingOf(declaration) else {
+                        throw .Invalid("Could not find the identifier of the varying '\(declaration.trimmed())'. On \(profile) varyings are matched by name and not by location, so one this translator cannot read is one nothing could match.")
+                    }
+
+                    varyings.append((name: name, location: location))
+                    continue
+                }
+
+                if key == "component" && isVarying {
+                    throw .Unsupported("'\(declaration.trimmed())' shares its location with another varying (component = \(pair["value"]!)), and \(profile) matches varyings by name. Give each a location of its own.")
+                }
             }
 
             kept.append(qualifier)
@@ -284,7 +377,12 @@ public struct GlslTranslator {
         // A list with no binding, `layout(location = 0) in vec3 normal;`, is
         // none of this rewriter's business.
         guard let index = binding else {
-            return "\(captures.text)"
+            if !isVarying && !isUniform {
+                return "\(captures.text)"
+            }
+
+            let list = kept.isEmpty ? "" : "layout(\(kept.joined(separator: ", "))) "
+            return list + (isVarying && stage == .Vertex ? GlslTranslator.flat(declaration) : declaration)
         }
 
         var slot = fallback
@@ -335,13 +433,70 @@ public struct GlslTranslator {
         return "\(declaration[declaration.startIndex..<type.range.lowerBound])highp \(declaration[type.range.lowerBound..<declaration.endIndex])"
     }
 
-    // The number of a `set =` or a `binding =`, which is a layout's: 32 bits.
+    // The number of a `set =`, a `binding =` or a `location =`, as GLSL writes
+    // one: decimal, octal after a 0, hexadecimal after 0x, a `u` after any,
+    // and parentheses about it. Whatever else is there has to be worked out,
+    // which is a compiler's to do.
     static fn number(_ pair: RegexCaptures, in declaration: String) throws(GraphicsError) -> U32 {
-        guard let value = try? U32.parse("\(pair["value"]!)") else {
-            throw .Invalid("A shader declares \(pair["key"]!) = \(pair["value"]!) for '\(declaration.trimmed())', which is more than 32 bits hold.")
+        var text = "\(pair["value"]!)"
+        while let inner = GlslTranslator.pattern(#"^\(\s*(?<inner>[\s\S]*?)\s*\)$"#).captures(in: text) {
+            text = "\(inner["inner"]!)"
         }
 
-        return value
+        guard let literal = GlslTranslator.pattern(#"^(?:0[xX](?<hex>[0-9A-Fa-f]+)|(?<octal>0[0-7]*)|(?<decimal>[1-9][0-9]*))[uU]?$"#).captures(in: text) else {
+            throw .Invalid("A shader declares \(pair["key"]!) = \(pair["value"]!) for '\(declaration.trimmed())', which is not a number this translator can read: a macro or an expression has to be worked out before the shader comes here.")
+        }
+
+        var value: U64 = 0
+        let radix: U64 = literal["hex"] != none ? 16 : literal["octal"] != none ? 8 : 10
+        for digit in "\(literal["hex"] ?? literal["octal"] ?? literal["decimal"]!)".utf8 {
+            let place = digit <= 0x39 ? digit - 0x30 : (digit | 0x20) - 0x61 + 10
+            value = value * radix + place as U64
+            if value > U32.max as U64 {
+                throw .Invalid("A shader declares \(pair["key"]!) = \(pair["value"]!) for '\(declaration.trimmed())', which is more than 32 bits hold.")
+            }
+        }
+
+        return value as U32
+    }
+
+    // Refuses what the profile's language has no word for, and what could be
+    // mistaken for something else if it were passed on.
+    static fn refuseWhatIsMissing(_ body: String, _ profile: GlProfile) throws(GraphicsError) {
+        if !profile.hasLineTextures {
+            if let found = GlslTranslator.pattern(#"\b[iu]?(?:sampler|image)1D(?:Array)?(?:Shadow)?\b"#).firstMatch(in: body) {
+                throw .Unsupported("The shader reads a \("\(found.text)"), and GLSL ES has no 1D textures. One is made as a 2D texture a texel high there: declare it \("\(found.text)".replacing("1D", with: "2D")) for \(profile), and read its row 0.")
+            }
+        }
+
+        if !profile.hasExplicitBindings {
+            if let found = GlslTranslator.pattern(#"(?:^|[;})\s])(?:in|out)\s+(?<name>[A-Za-z_]\w*)\s*\{"#).captures(in: body) {
+                throw .Unsupported("The shader passes the block '\(found["name"]!)' between its stages, and GLSL ES 3.00 has no blocks of varyings: \(profile) needs each declared on its own.")
+            }
+        }
+    }
+
+    // A vertex shader's output with `flat` said, where it is of integers:
+    // Vulkan asks it of the fragment shader's side alone, and GLSL ES 3.00 of
+    // both.
+    static fn flat(_ declaration: String) -> String {
+        let integers = GlslTranslator.pattern(#"\bout\s+(?:(?:high|medium|low)p\s+)?(?:u?int|[iu]vec[234])\b"#)
+        if GlslTranslator.pattern(#"\bflat\b"#).isMatch(declaration) || !integers.isMatch(declaration) {
+            return declaration
+        }
+
+        return "flat \(declaration)"
+    }
+
+    // The identifier of a varying: the last of its declaration, before an
+    // array's size.
+    static fn varyingOf(_ declaration: String) -> String? {
+        let pattern = GlslTranslator.pattern(#"\b(?:in|out)\s+(?:(?:high|medium|low)p\s+)?[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)?\b(?<name>[A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*;$"#)
+        guard let found = pattern.captures(in: declaration) else {
+            return none
+        }
+
+        return "\(found["name"]!)"
     }
 
     // Refuses a texture and a sampler declared apart: `sampler` and

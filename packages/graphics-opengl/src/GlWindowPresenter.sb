@@ -1,0 +1,174 @@
+module Platform.Graphics.OpenGL
+
+import OpenGL
+import Platform.Graphics
+
+// Puts a picture on the default framebuffer, as it is and the right way up:
+// the texture has its top in row 0, and row 0 of a window is its bottom.
+//
+// A blit does it where it can. It copies texels as they are but for sRGB, which
+// the window is not and says nothing of: a blit decodes an sRGB source, and
+// would show it too dark. On the desktop that is GL_FRAMEBUFFER_SRGB's to do,
+// off for the copy (GL 4.5, section 18.3.1). GLES has no such switch and
+// decodes always (ES 3.2, section 16.2.1), and it does not blit into a
+// multisampled framebuffer at all, so for either the picture is drawn, over
+// the whole window, by a shader that encodes what sampling decoded.
+final class GlWindowPresenter {
+    let gl: any GlApi
+    let state: GlStateCache
+    var vertexArray: U32 = 0
+    var plain: U32 = 0
+    var encoding: U32 = 0
+
+    // Whether the window is multisampled, once it has been asked: its config
+    // is the context's and does not change.
+    var isMultisampled: Bool? = none
+
+    init(_ gl: any GlApi, _ state: GlStateCache) {
+        self.gl = gl
+        self.state = state
+    }
+
+    // Copies `texture`, a 2D one, to the window through a framebuffer to read
+    // it from.
+    fn present(_ texture: GlTexture, width: Int, height: Int, through framebuffer: U32) {
+        state.bindDrawFramebuffer(0)
+        // The scissor off, or the last pass's rectangle cuts the picture.
+        state.toggle(GL_SCISSOR_TEST as U32, false)
+        let isSrgb = texture.description.format.isSrgb
+        if gl.profile.isEmbedded && (isSrgb || multisampled()) {
+            draw(texture, width: width, height: height, encodes: isSrgb)
+            return
+        }
+
+        let point = GL_COLOR_ATTACHMENT0 as U32
+        state.bindReadFramebuffer(framebuffer)
+        texture.attachment(level: 0, layer: 0).attach(to: GL_READ_FRAMEBUFFER as U32, at: point, gl)
+        gl.readBuffer(point)
+        if gl.profile.hasFramebufferSrgbControl {
+            state.toggle(GL_FRAMEBUFFER_SRGB as U32, false)
+        }
+
+        gl.blitFramebuffer(sourceX0: 0, sourceY0: 0, sourceX1: width, sourceY1: height, destinationX0: 0, destinationY0: height, destinationX1: width, destinationY1: 0, mask: GL_COLOR_BUFFER_BIT as U32, filter: GL_NEAREST as U32)
+        if gl.profile.hasFramebufferSrgbControl {
+            state.toggle(GL_FRAMEBUFFER_SRGB as U32, true)
+        }
+
+        GlAttachmentTarget.detach(from: GL_READ_FRAMEBUFFER as U32, at: point, gl)
+    }
+
+    // Asked with the window bound to draw to, which is whose samples it is.
+    fn multisampled() -> Bool {
+        if let known = isMultisampled {
+            return known
+        }
+
+        let found = gl.integer(GL_SAMPLE_BUFFERS as U32) > 0
+        isMultisampled = found
+        return found
+    }
+
+    // Draws the picture over the window, and then forgets what GL is set to,
+    // which this set without the cache.
+    fn draw(_ texture: GlTexture, width: Int, height: Int, encodes: Bool) {
+        if vertexArray == 0 {
+            vertexArray = gl.genVertexArray()
+        }
+
+        gl.bindVertexArray(vertexArray)
+        gl.useProgram(program(encodes: encodes))
+        for capability in [GL_BLEND, GL_CULL_FACE, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_POLYGON_OFFSET_FILL, GL_SAMPLE_ALPHA_TO_COVERAGE] {
+            gl.disable(capability as U32)
+        }
+
+        gl.colourMask(red: true, green: true, blue: true, alpha: true)
+        gl.viewport(x: 0, y: 0, width: width, height: height)
+        gl.activeTexture(0)
+        gl.bindTexture(texture.target, texture.name)
+        gl.bindSampler(0, 0)
+        gl.drawArraysInstanced(GL_TRIANGLES as U32, first: 0, count: 3, instanceCount: 1)
+        // Off its unit too, for the framebuffer the next frame draws it in.
+        gl.bindTexture(texture.target, 0)
+        state.invalidate()
+    }
+
+    fn program(encodes: Bool) -> U32 {
+        let made = encodes ? encoding : plain
+        if made != 0 {
+            return made
+        }
+
+        let program = gl.createProgram()
+        for (stage, source) in [(GL_VERTEX_SHADER, GlWindowPresenter.vertexSource(gl.profile)), (GL_FRAGMENT_SHADER, GlWindowPresenter.fragmentSource(gl.profile, encodes: encodes))] {
+            let shader = gl.createShader(stage as U32)
+            if let log = gl.compileShader(shader, source) {
+                preconditionFailure("The shader that presents the swapchain's image did not compile on \(gl.profile):\n\(log)")
+            }
+
+            gl.attachShader(program, shader)
+            gl.deleteShader(shader)
+        }
+
+        if let log = gl.linkProgram(program) {
+            preconditionFailure("The program that presents the swapchain's image did not link on \(gl.profile):\n\(log)")
+        }
+
+        if encodes {
+            encoding = program
+        } else {
+            plain = program
+        }
+
+        return program
+    }
+
+    // One triangle over the whole of clip space, of no vertex buffer.
+    static fn vertexSource(_ profile: GlProfile) -> String {
+        return """
+            \(profile.shaderVersion)
+            void main() {
+                vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+                gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            """
+    }
+
+    // The texel of the picture a window's pixel is, its rows counted from the
+    // other end; encoded by the curve section 15.1.6 of ES 3.2 gives.
+    static fn fragmentSource(_ profile: GlProfile, encodes: Bool) -> String {
+        let encode = """
+                vec3 linear = clamp(texel.rgb, 0.0, 1.0);
+                vec3 curve = 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055;
+                texel.rgb = mix(curve, 12.92 * linear, vec3(lessThan(linear, vec3(0.0031308))));
+
+            """
+        return """
+            \(profile.shaderVersion)
+            precision highp float;
+            precision highp int;
+            uniform highp sampler2D picture;
+            layout(location = 0) out vec4 colour;
+            void main() {
+                ivec2 pixel = ivec2(gl_FragCoord.xy);
+                vec4 texel = texelFetch(picture, ivec2(pixel.x, textureSize(picture, 0).y - 1 - pixel.y), 0);
+            \(encodes ? encode : "")    colour = texel;
+            }
+
+            """
+    }
+
+    fn dispose() {
+        if vertexArray != 0 {
+            gl.deleteVertexArray(vertexArray)
+        }
+
+        for program in [plain, encoding] where program != 0 {
+            gl.deleteProgram(program)
+        }
+
+        vertexArray = 0
+        plain = 0
+        encoding = 0
+    }
+}
