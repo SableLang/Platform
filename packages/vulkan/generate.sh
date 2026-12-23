@@ -7,6 +7,10 @@
 # Vulkan's own directory (vulkan_core.h, vulkan_metal.h and the rest) is
 # bound with it, through --bind-from.
 #
+# VK_ENABLE_BETA_EXTENSIONS switches on vulkan_beta.h, for the structs of
+# VK_KHR_portability_subset: a device that offers that extension, as MoltenVK's
+# do, says through them alone what of Vulkan it lacks.
+#
 # vulkan_win32.h and vulkan_xlib.h need what windows.h and X11/Xlib.h would
 # give them, which are not on the machine generating it. include/ holds
 # stand-ins of the package's own for the few types they name (Win32's
@@ -51,5 +55,6 @@ fi
     --bind-from "$include/vulkan" --bind-from "$PWD/include" -- \
     -I "$include" -I "$PWD/include" \
     -D VK_USE_PLATFORM_METAL_EXT -D VK_USE_PLATFORM_WIN32_KHR -D VK_USE_PLATFORM_XLIB_KHR \
-    -D VK_USE_PLATFORM_WAYLAND_KHR -D VK_USE_PLATFORM_ANDROID_KHR
+    -D VK_USE_PLATFORM_WAYLAND_KHR -D VK_USE_PLATFORM_ANDROID_KHR \
+    -D VK_ENABLE_BETA_EXTENSIONS
 "$sable" fmt src/Vulkan.sb
