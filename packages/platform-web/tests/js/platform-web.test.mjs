@@ -53,7 +53,7 @@ function makeElement(tag) {
             listeners.set(keyOf(this, type), (listeners.get(keyOf(this, type)) ?? []).concat(listener));
         },
         removeEventListener,
-        focus() { globalThis.document.activeElement = this; },
+        focus(options) { globalThis.document.activeElement = this; this.focusOptions = options; },
         blur() { globalThis.document.activeElement = null; },
         removed: false,
         remove() { this.removed = true; },
@@ -637,7 +637,9 @@ equal(buffer[3], 0, "…and forgets the modifiers, released where the page did n
 
 // ── The text input's field is the canvas's, not another window ───────────────────────────────
 
+canvasElement.focusOptions = undefined;
 platform.focus(handle);
+equal(canvasElement.focusOptions?.preventScroll, true, "asking for the focus does not scroll the page to the canvas");
 fire(canvasElement, "focus", {});
 platform.drainEvents(buffer);
 check(platform.activateTextInput(handle), "text input opens on a canvas");

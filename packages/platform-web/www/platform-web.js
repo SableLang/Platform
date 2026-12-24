@@ -640,7 +640,7 @@ export function opacity(handle) {
 }
 
 export function focus(handle) {
-    state.canvases.get(handle)?.element.focus();
+    state.canvases.get(handle)?.element.focus({ preventScroll: true });
 }
 
 /**
