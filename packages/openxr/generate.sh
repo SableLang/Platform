@@ -35,19 +35,17 @@ vulkan=1.4.363
 sable=${SABLE:-sable}
 include=${OPENXR_INCLUDE:-}
 vulkanInclude=${VULKAN_INCLUDE:-}
-fetched=""
-trap 'if [ -n "$fetched" ]; then rm -rf $fetched; fi' EXIT
+fetched=$(mktemp -d)
+trap 'rm -rf "$fetched"' EXIT
 
 if [ -z "$include" ]; then
-    dir=$(mktemp -d)
-    fetched="$fetched $dir"
+    dir="$fetched/openxr"
     git -c advice.detachedHead=false clone --quiet --depth 1 --branch "release-$version" https://github.com/KhronosGroup/OpenXR-SDK "$dir"
     include="$dir/include"
 fi
 
 if [ -z "$vulkanInclude" ]; then
-    dir=$(mktemp -d)
-    fetched="$fetched $dir"
+    dir="$fetched/vulkan"
     git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$vulkan" https://github.com/KhronosGroup/Vulkan-Headers "$dir"
     vulkanInclude="$dir/include"
 fi
