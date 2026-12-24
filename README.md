@@ -213,7 +213,8 @@ simulator (it needs Xcode). With `--check` each also touches it, types at it,
 puts it away and brings it back, and fails unless it said it was told, which
 is what CI's android and ios jobs run.
 
-`examples/desktop-window` prints every event the desktop reports, and
+`examples/desktop-window` prints every event the desktop reports but the
+pointer's moves, and
 `examples/ui-window` shows an Anbu document in a desktop window (`cd
 examples/ui-window && sable run`). The examples are not members, so the root's
 `sable fmt` and `sable check` skip them; CI's test job runs both in each
