@@ -43,13 +43,20 @@ cp "$example/target/$target/dev/libmobile_window.so" "$out/stage/lib/$abi/"
 "$tools/zipalign" -f -P 16 4 "$out/unaligned.apk" "$out/aligned.apk"
 
 # A key for this machine's builds, which an update must be signed with again.
+# What a tool says is shown only where it fails: both print warnings that are
+# of no use here as they succeed.
+quiet() {
+    local said
+    said=$("$@" 2>&1) || { echo "run.sh: $(basename "$1") failed:" >&2; echo "$said" >&2; exit 1; }
+}
+
 key=$example/target/android/debug.keystore
 if [ ! -f "$key" ]; then
-    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias debug \
-        -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=mobile-window" -noprompt 2>/dev/null
+    quiet keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias debug \
+        -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=mobile-window" -noprompt
 fi
-"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --key-pass pass:android \
-    --out "$out/mobile-window.apk" "$out/aligned.apk" 2>/dev/null
+quiet "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --key-pass pass:android \
+    --out "$out/mobile-window.apk" "$out/aligned.apk"
 echo "$out/mobile-window.apk"
 if [ "$mode" = --build ]; then
     exit 0

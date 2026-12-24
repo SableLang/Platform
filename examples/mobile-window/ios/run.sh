@@ -25,7 +25,7 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$example/target/$target/dev/mobile-window" "$app/"
 cp "$here/Info.plist" "$app/"
-codesign --force --sign - "$app" 2>/dev/null
+signed=$(codesign --force --sign - "$app" 2>&1) || { echo "run.sh: codesign failed:" >&2; echo "$signed" >&2; exit 1; }
 echo "$app"
 if [ "$mode" = --build ]; then
     exit 0
