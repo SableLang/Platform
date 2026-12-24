@@ -67,7 +67,17 @@ fi
 "$adb" logcat -c
 "$adb" shell am start -W -n "$package/android.app.NativeActivity" >/dev/null
 if [ "$mode" != --check ]; then
-    exec "$adb" logcat -v raw -s "$tag:I"
+    # logcat goes on whatever the application does, so it is stopped here once
+    # the application's process has gone.
+    "$adb" logcat -v raw -s "$tag:I" &
+    log=$!
+    trap 'kill "$log" 2>/dev/null || true' EXIT
+    while "$adb" shell pidof "$package" >/dev/null; do
+        sleep 1
+    done
+    # What it said last may still be on its way.
+    sleep 1
+    exit 0
 fi
 
 # An emulator has a hardware keyboard, beside which the one on the screen
