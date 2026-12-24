@@ -1638,6 +1638,8 @@ function ensureTextInput() {
         top: "0px",
         width: "1px",
         height: "1px",
+        // Safari on an iPhone zooms in on a field of less, and stays there.
+        fontSize: "16px",
         padding: "0",
         border: "none",
         outline: "none",

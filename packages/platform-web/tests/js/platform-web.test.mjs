@@ -1474,6 +1474,7 @@ platform.requestNotificationPermission();
 const last = platform.createCanvas("#view");
 platform.activateTextInput(last);
 const lastField = document.activeElement;
+check(parseFloat(lastField.style.fontSize) >= 16, "the text field's font is one an iPhone does not zoom in on");
 press(canvasElement, { code: "KeyA" });
 dropOne("left.txt");
 platform.destroyCanvas(last);
