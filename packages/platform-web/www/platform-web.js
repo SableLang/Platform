@@ -758,7 +758,10 @@ function pointInCanvas(event) {
 // MouseButton, which is Primary/Secondary/Middle by *role*. The browser has already applied the
 // user's left-handed swap by the time the event arrives, so 0 is the button under the index
 // finger whichever hand that is.
-const Buttons = [1, 3, 2, 4, 5];
+//
+// The last is a pen's eraser, which is the primary button too, as desktops have it for a program
+// that knows no pen: it presses and draws, and is not told apart from the tip.
+const Buttons = [1, 3, 2, 4, 5, 1];
 
 /** The buttons a pointer holds down, as MouseButtons, each with its press's clicks. */
 function heldBy(canvas, event) {
@@ -772,9 +775,10 @@ function heldBy(canvas, event) {
     return held;
 }
 
-/** Whether PointerEvent.buttons has a MouseButton in it: its bits are in MouseButton's order. */
+/** Whether PointerEvent.buttons has a MouseButton in it: its bits are in MouseButton's order, and then the eraser's. */
 function isHeldNow(event, button) {
-    return ((event.buttons ?? 0) & (1 << (button - 1))) !== 0;
+    const bits = (1 << (button - 1)) | (button === 1 ? 32 : 0);
+    return ((event.buttons ?? 0) & bits) !== 0;
 }
 
 function press(canvas, event, x, y) {

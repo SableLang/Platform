@@ -573,6 +573,18 @@ equal(buffer[9], 1, "…the primary button");
 equal(buffer[RECORD + 0], Kind.mouseMoved, "…then a move");
 equal(buffer[2 * RECORD + 0], Kind.mouseButtonUp, "…then the release");
 
+// Turned round, a pen draws with its eraser: button 5, and 32 among the buttons.
+fire(canvasElement, "pointerdown", {
+    pointerType: "pen", button: 5, buttons: 32, offsetX: 7, offsetY: 8, detail: 0, timeStamp: 4, pointerId: 3
+});
+fire(canvasElement, "pointermove", { pointerType: "pen", button: -1, buttons: 32, offsetX: 9, offsetY: 8, timeStamp: 4, pointerId: 3 });
+fire(canvasElement, "pointerup", {
+    pointerType: "pen", button: 5, buttons: 0, offsetX: 9, offsetY: 8, detail: 0, timeStamp: 4, pointerId: 3
+});
+equal(platform.drainEvents(buffer), 3, "a pen's eraser presses, moves and lets go");
+equal(`${buffer[0]}:${buffer[9]} ${buffer[RECORD]} ${buffer[2 * RECORD]}:${buffer[2 * RECORD + 9]}`,
+    `${Kind.mouseButtonDown}:1 ${Kind.mouseMoved} ${Kind.mouseButtonUp}:1`, "…as the primary button");
+
 // The browser takes the pen over, for a scroll or a palm: a pointercancel and no pointerup.
 fire(canvasElement, "pointerdown", {
     pointerType: "pen", button: 0, buttons: 1, offsetX: 7, offsetY: 8, detail: 0, timeStamp: 4, pointerId: 3
