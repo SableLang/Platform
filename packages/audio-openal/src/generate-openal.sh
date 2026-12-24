@@ -53,4 +53,5 @@ check alext.h aaefb57565e53e550d3f827b54bbe0960649daf79805cbb9de86a65081dfa4b5
 "$sable" bindgen "$include/AL/al.h" "$include/AL/alc.h" "$include/AL/alext.h" \
     --module Platform.Audio.OpenAL --dynamic OpenALFunctions --internal \
     -o "$here/OpenALBinding.sb" -- -I "$include" -I "$include/AL" -DAL_ALEXT_PROTOTYPES
-exec "$sable" fmt "$here/OpenALBinding.sb"
+# Not with exec, which would leave the trap, and so the directory, behind.
+"$sable" fmt "$here/OpenALBinding.sb"
