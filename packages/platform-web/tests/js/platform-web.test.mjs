@@ -253,21 +253,14 @@ for (const [name, value] of Object.entries(Mod)) {
     equal(value, modifierValues.get(name[0].toUpperCase() + name.slice(1)), `Mod.${name} is KeyModifiers' bit`);
 }
 
-// The HID table names only keys Key has, and WebKeys lets every one of them through: a number
-// the table sends and WebKeys refuses is a key that silently never arrives.
+// The HID table names only keys Key has, which WebKeys lets through (`Key.of`; KeyTests has every
+// one of them), each of them once.
 const Keys = scriptTable("Keys");
 const keyValues = new Set(enumValues(sable("../platform/src/Key.sb")).values());
-const webKeys = sable("src/WebKeys.sb");
-const allowed = code => code === 512
-    || (code >= 4 && code <= 101 && code !== 50)
-    || (code >= 104 && code <= 115)
-    || (code >= 224 && code <= 231);
-check(webKeys.includes("code >= 4 && code <= 101 && code != 50") && webKeys.includes("code == 512"),
-    "WebKeys' ranges are the ones this test mirrors");
+equal(new Set(Object.values(Keys)).size, Object.keys(Keys).length, "no two codes are one key");
 
 for (const [code, usage] of Object.entries(Keys)) {
     check(keyValues.has(usage), `Keys.${code} (${usage}) is a value of Key`);
-    check(allowed(usage), `Keys.${code} (${usage}) is let through by WebKeys`);
 }
 
 // ── Every export is a WebHost call, and every WebHost call has its export ────────────────────
@@ -463,6 +456,12 @@ equal(buffer[RECORD + 3], 1 << 5, "…and corrects the modifier mask to the righ
 fire(canvasElement, "keydown", { code: "Unidentified", timeStamp: 1, getModifierState: () => false });
 platform.drainEvents(buffer);
 equal(buffer[9], 0, "a key with no HID position is Key.Unknown, for the program to drop");
+
+for (const [code, usage] of [["NumpadEqual", 103], ["AudioVolumeMute", 127], ["NumpadComma", 133], ["IntlRo", 135], ["KanaMode", 136], ["IntlYen", 137], ["Convert", 138], ["NonConvert", 139], ["Lang1", 144], ["Lang2", 145]]) {
+    fire(canvasElement, "keydown", { code, timeStamp: 1, getModifierState: () => false });
+    platform.drainEvents(buffer);
+    equal(buffer[9], usage, `${code} is HID ${usage}`);
+}
 
 fire(canvasElement, "keydown", { code: "KeyA", timeStamp: 1, repeat: true, getModifierState: n => n === "CapsLock" });
 platform.drainEvents(buffer);

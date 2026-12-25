@@ -1677,10 +1677,17 @@ const Keys = {
     Numpad1: 89, Numpad2: 90, Numpad3: 91, Numpad4: 92, Numpad5: 93,
     Numpad6: 94, Numpad7: 95, Numpad8: 96, Numpad9: 97, Numpad0: 98, NumpadDecimal: 99,
 
-    IntlBackslash: 100, ContextMenu: 101,
+    IntlBackslash: 100, ContextMenu: 101, Power: 102, NumpadEqual: 103,
 
     F13: 104, F14: 105, F15: 106, F16: 107, F17: 108, F18: 109,
     F19: 110, F20: 111, F21: 112, F22: 113, F23: 114, F24: 115,
+
+    Help: 117, Undo: 122, Cut: 123, Copy: 124, Paste: 125, Find: 126,
+    AudioVolumeMute: 127, AudioVolumeUp: 128, AudioVolumeDown: 129,
+
+    // Brazilian, Japanese and Korean keyboards' own.
+    NumpadComma: 133,
+    IntlRo: 135, KanaMode: 136, IntlYen: 137, Convert: 138, NonConvert: 139, Lang1: 144, Lang2: 145,
 
     ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, MetaLeft: 227,
     ControlRight: 228, ShiftRight: 229, AltRight: 230, MetaRight: 231,
