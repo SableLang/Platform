@@ -126,6 +126,7 @@ bind MTLRenderCommandEncoder setRenderPipelineState: setVertexBytes:length:atInd
     drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance: \
     drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance: \
     drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset: \
+    drawPrimitives:indirectBuffer:indirectBufferOffset: \
     updateFence:afterStages: waitForFence:beforeStages: useResources:count:usage:stages: \
     sampleCountersInBuffer:atSampleIndex:withBarrier:
 bind MTLAccelerationStructureCommandEncoder \
