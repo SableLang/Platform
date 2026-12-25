@@ -62,6 +62,7 @@ messages="$messages,-[UIPress key],-[UIPress timestamp],-[NSProcessInfo systemUp
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
 # A message box.
+messages="$messages,-[UIScreen nativeScale]"
 messages="$messages,-[UIApplication preferredContentSizeCategory]"
 messages="$messages,-[UIEvent coalescedTouchesForTouch:]"
 messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
