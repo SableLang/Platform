@@ -78,6 +78,11 @@ messages="$messages,-[UITraitCollection displayScale]"
 messages="$messages,-[UIScreen nativeScale]"
 messages="$messages,-[UIApplication preferredContentSizeCategory]"
 messages="$messages,-[UIEvent coalescedTouchesForTouch:]"
+
+# A mouse or a trackpad.
+messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:]"
+messages="$messages,-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
+messages="$messages,-[UIPanGestureRecognizer translationInView:],-[UIPanGestureRecognizer setTranslation:inView:]"
 messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
 
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
