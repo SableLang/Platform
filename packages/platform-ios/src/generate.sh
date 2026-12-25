@@ -44,7 +44,8 @@ messages="$messages,+[NSDictionary dictionary],+[NSArray array],+[NSData dataWit
 # The scene, the window and the view.
 messages="$messages,-[UISceneConfiguration initWithName:sessionRole:],-[UISceneConfiguration setDelegateClass:],-[UISceneSession role]"
 messages="$messages,-[UIWindow initWithWindowScene:],-[UIWindow setWindowScene:],-[UIWindow setRootViewController:],-[UIWindow makeKeyAndVisible]"
-messages="$messages,-[UIViewController setView:]"
+messages="$messages,-[UIViewController setView:],-[UIViewController setNeedsStatusBarAppearanceUpdate],-[UIViewController setNeedsUpdateOfHomeIndicatorAutoHidden]"
+messages="$messages,-[UIViewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures],-[UIViewController setNeedsUpdateOfSupportedInterfaceOrientations]"
 messages="$messages,-[UIView initWithFrame:],-[UIView setMultipleTouchEnabled:],-[UIView setOpaque:],-[UIView setBackgroundColor:],-[UIView bounds],-[UIView layer]"
 messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection]"
 messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle]"
