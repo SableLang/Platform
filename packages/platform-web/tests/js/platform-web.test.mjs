@@ -1487,6 +1487,18 @@ platform.destroyCanvas(shownAgain);
 equal(canvasElement.style.visibility, "hidden", "…and hidden again after it");
 canvasElement.style.visibility = "";
 
+// ── The displays change when the screen does ─────────────────────────────────────────────────
+
+kinds();
+fire(globalThis, "resize", {});
+equal(kinds(), "", "a resize of the window changes no display");
+globalThis.screen = { ...globalThis.screen, width: 2560, height: 1440, availWidth: 2560, availHeight: 1440 };
+equal(kinds(), "displaysChanged", "a page moved to another screen says so, though nothing was resized");
+equal(kinds(), "", "…once");
+globalThis.devicePixelRatio = 1.5;
+fire(globalThis, "resize", {});
+equal(kinds(), "displaysChanged", "another scale is another display");
+
 // ── A second platform on the page has none of the first one's events ─────────────────────────
 
 Notification.throws = false;

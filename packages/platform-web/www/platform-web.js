@@ -100,6 +100,8 @@ const state = {
     // whole session, which is how one queued a moment ago is found again (countClicks).
     taken: 0,
     dropped: 0,
+    // The screen as it was last looked at (lookAtScreen), or null while the page is not listened to.
+    screen: null,
     strings: new Map(),
     nextString: 1,
     canvases: new Map(),
@@ -198,6 +200,7 @@ function pushText(kind, windowId, timeStamp, modifiers, x, y, text, code) {
  * Returns the number of records written; a caller that gets back its capacity calls again.
  */
 export function drainEvents(view) {
+    lookAtScreen();
     const capacity = Math.floor(view.length / RECORD);
     const taken = Math.min(capacity, state.count);
 
@@ -1480,8 +1483,8 @@ function attachDocumentListeners() {
         state.pads.delete(event.gamepad?.index);
     });
 
-    onPage(globalThis, "resize", () =>
-        push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
+    state.screen = describeScreen();
+    onPage(globalThis, "resize", lookAtScreen);
 
     // A lock is granted a while after it was asked for, and the program may have let the pointer go, or
     // its window, meanwhile.
@@ -2075,6 +2078,27 @@ export function isHdr() {
     return !!globalThis.matchMedia?.("(dynamic-range: high)").matches;
 }
 
+// What WebDisplays says of the screen, but for HDR, whose query tells of its own changes.
+function describeScreen() {
+    return [screen.width, screen.height, screen.availWidth, screen.availHeight, screenAvailLeft(), screenAvailTop(), globalThis.devicePixelRatio].join(" ");
+}
+
+// Queues DisplaysChanged where the screen is another than it was: the page was moved to a second one, or
+// its size, work area or scale changed. Looked at as the window is resized and once a pump, since most
+// browsers have no event for a move. Before `initialise` and after `shutDown` nothing is looked at.
+function lookAtScreen() {
+    if (state.screen === null) {
+        return;
+    }
+
+    const now = describeScreen();
+
+    if (now !== state.screen) {
+        state.screen = now;
+        push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
 // Not exported: `initialise` is the only caller and it is in this file. An `export` here would
 // claim a WebHost call that does not exist, which tests/js/platform-web.test.mjs refuses.
 function startBatteryWatch() {
@@ -2221,6 +2245,7 @@ export function initialise() {
  */
 export function shutDown() {
     started = false;
+    state.screen = null;
     state.session++;
 
     for (const [target, type, listener, options] of state.pageListeners.splice(0)) {
