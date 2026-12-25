@@ -81,8 +81,12 @@ extension GlDevice {
                 case .Barrier(let barriers)                         => replayBarrier(barriers)
                 case .ClearBuffer(let buffer, let offset, let size) => clearBuffer(buffer, offset, size)
                 case .CopyBuffer(let source, let sourceOffset, let destination, let destinationOffset, let size) => {
-                    state.bindBuffer(GL_COPY_READ_BUFFER as U32, live(source).name)
-                    state.bindBuffer(GL_COPY_WRITE_BUFFER as U32, live(destination).name)
+                    let from = live(source)
+                    let to = live(destination)
+                    GlDevice.checkRange(from, sourceOffset, size, "copyBuffer")
+                    GlDevice.checkRange(to, destinationOffset, size, "copyBuffer")
+                    state.bindBuffer(GL_COPY_READ_BUFFER as U32, from.name)
+                    state.bindBuffer(GL_COPY_WRITE_BUFFER as U32, to.name)
                     gl.copyBufferSubData(GL_COPY_READ_BUFFER as U32, GL_COPY_WRITE_BUFFER as U32, readOffset: sourceOffset, writeOffset: destinationOffset, size: size)
                 }
                 case .CopyBufferToTexture(let source, let sourceOffset, let destination, let size)      => copyBufferToTexture(source, sourceOffset, destination, size)
@@ -677,13 +681,23 @@ extension GlDevice {
 
     // Transfers
 
+    // GL drops a transfer that does not fit with an error nobody asked it for,
+    // and the target keeps what it had. So each is checked before it is sent.
+    static fn checkRange(_ buffer: GlBuffer, _ offset: Int, _ size: Int, _ what: String) {
+        precondition(offset >= 0 && size >= 0 && size <= buffer.description.size - offset, "\(what) of \(size) bytes at \(offset) of '\(buffer.description.name)', which is \(buffer.description.size) bytes.")
+    }
+
+    // The bytes a copy of so many texels a row touches: the padding after its
+    // last row is none of them.
+    static fn needed(_ layout: TextureCopyLayout, _ width: Int) -> Int => layout.byteCount - layout.rowPitch + width * layout.blockSize
+
     // glClearBufferSubData is GL 4.3's and no GLES's, where the zeros are
     // copied from a buffer of them, made at the first clear.
     static var zeroCount: Int => 65_536
 
     fn clearBuffer(_ handle: BufferHandle, _ offset: Int, _ size: Int) {
         let buffer = live(handle)
-        precondition(offset >= 0 && size >= 0 && size <= buffer.description.size - offset, "clearBuffer of \(size) bytes at \(offset) of '\(buffer.description.name)', which is \(buffer.description.size) bytes.")
+        GlDevice.checkRange(buffer, offset, size, "clearBuffer")
         if size == 0 {
             return
         }
@@ -732,16 +746,27 @@ extension GlDevice {
     // alone, four bytes a texel (`PixelFormat.copyBlockSize`), which is how
     // Vulkan and WebGPU copy; GL moves both planes together, in a layout of
     // its own, so neither is offered here.
+    // Nor has a multisampled texture's texel one value to copy.
     static fn checkCopyable(_ texture: GlTexture) {
         let format = texture.description.format
+        precondition(texture.description.sampleCount == 1, "Texture '\(texture.description.name)' has \(texture.description.sampleCount) samples, and a buffer copy is of a texture of one. Resolve it in a render pass, and copy that.")
         precondition(!(format.hasDepth && format.hasStencil), "Texture '\(texture.description.name)' is \(format): a buffer copy moves its depth plane alone, and GL moves depth and stencil together in a layout of its own. Use Depth32Float for depth a buffer copy reaches, which on GLES is an upload alone.")
     }
 
     // Which layers of a texture a copy covers: `size.z` of them, slices of a
     // volume or layers of an array or a cube, from `origin.z + arrayLayer`
-    // up. A texture has to have them all: GL would drop the copy with an
-    // error nobody asked it for.
+    // up. A texture has to have them all, and the level, and the texels there:
+    // of a compressed one, in whole blocks.
     static fn slices(of texture: GlTexture, _ place: TextureRegion, _ size: Int3, _ what: String) -> (first: Int, count: Int) {
+        let description = texture.description
+        let level = place.mipLevel
+        precondition(level >= 0 && level < description.effectiveMipLevels, "\(what) of level \(level) was recorded on texture '\(description.name)', which has \(description.effectiveMipLevels).")
+        let block = description.format.blockExtent
+        let width = ((description.width >> level).max(other: 1) + block.width - 1) / block.width * block.width
+        let height = ((description.height >> level).max(other: 1) + block.height - 1) / block.height * block.height
+        let x = place.origin.x as Int
+        let y = place.origin.y as Int
+        precondition(x >= 0 && y >= 0 && size.x as Int <= width - x && size.y as Int <= height - y, "\(what) of \(size.x)×\(size.y) texels from (\(x), \(y)) was recorded on level \(level) of texture '\(description.name)', which is \(width)×\(height) there.")
         let count = (size.z as Int).max(other: 1)
         let first = (place.origin.z as Int).saturatingAdd(place.arrayLayer)
         let has = texture.layers(at: place.mipLevel)
@@ -766,6 +791,7 @@ extension GlDevice {
 
         let slices = GlDevice.slices(of: texture, destination, size, "An upload")
         let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices.count)
+        GlDevice.checkRange(buffer, sourceOffset, GlDevice.needed(layout, size.x as Int), "An upload")
         storeRows(layout, unpack: true)
         state.bindBuffer(GL_PIXEL_UNPACK_BUFFER as U32, buffer.name)
         // The active unit is said too: a texture already bound to unit 0 is not
@@ -828,6 +854,7 @@ extension GlDevice {
         // each an image pitch after the last in the buffer.
         let slices = GlDevice.slices(of: texture, source, size, "A readback")
         let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices.count)
+        GlDevice.checkRange(buffer, destinationOffset, GlDevice.needed(layout, size.x as Int), "A readback")
         let sliceBytes = layout.imagePitch
         for slice in 0..<slices.count {
             texture.attachment(level: source.mipLevel, layer: slices.first + slice).attach(to: GL_READ_FRAMEBUFFER as U32, at: point, gl)
