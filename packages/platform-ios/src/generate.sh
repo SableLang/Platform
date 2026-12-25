@@ -29,7 +29,7 @@ messages="+[NSString stringWithUTF8String:],-[NSString UTF8String]"
 # The device, the screen, power and the thermal state.
 messages="$messages,+[UIDevice currentDevice],-[UIDevice model],-[UIDevice systemName],-[UIDevice systemVersion]"
 messages="$messages,-[UIDevice setBatteryMonitoringEnabled:],-[UIDevice batteryLevel],-[UIDevice batteryState]"
-messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen nativeBounds],-[UIScreen maximumFramesPerSecond]"
+messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen maximumFramesPerSecond]"
 messages="$messages,+[NSProcessInfo processInfo],-[NSProcessInfo thermalState],-[NSProcessInfo isLowPowerModeEnabled]"
 
 # Files.
@@ -46,14 +46,14 @@ messages="$messages,-[UISceneConfiguration initWithName:sessionRole:],-[UISceneC
 messages="$messages,-[UIWindow initWithWindowScene:],-[UIWindow setWindowScene:],-[UIWindow setRootViewController:],-[UIWindow makeKeyAndVisible]"
 messages="$messages,-[UIViewController setView:]"
 messages="$messages,-[UIView initWithFrame:],-[UIView setMultipleTouchEnabled:],-[UIView setOpaque:],-[UIView setBackgroundColor:],-[UIView bounds],-[UIView layer]"
-messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection],-[UIView layoutIfNeeded]"
-messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle],-[UITraitCollection displayScale]"
-messages="$messages,+[UIColor blackColor],-[UIResponder becomeFirstResponder],-[UIResponder resignFirstResponder],-[UIResponder isFirstResponder]"
+messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection]"
+messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle]"
+messages="$messages,+[UIColor blackColor],-[UIResponder becomeFirstResponder],-[UIResponder resignFirstResponder]"
 messages="$messages,-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:],-[CALayer setFrame:],-[CALayer setContents:]"
-messages="$messages,-[CALayer setContentsGravity:],+[CATransaction begin],+[CATransaction setDisableActions:],+[CATransaction commit]"
+messages="$messages,+[CATransaction begin],+[CATransaction setDisableActions:],+[CATransaction commit]"
 
 # The frame loop.
-messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:],-[CADisplayLink invalidate]"
+messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:]"
 messages="$messages,+[NSRunLoop mainRunLoop]"
 
 # Touches, keys and the keyboard.
