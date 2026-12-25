@@ -110,8 +110,10 @@ globalThis.devicePixelRatio = 2;
 globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040 };
 // The `change` listeners the resolution queries hold, so that a test can see one taken off.
 const mediaListeners = new Set();
+// The queries that hold, for a test to say.
+const mediaMatches = new Set();
 globalThis.matchMedia = query => ({
-    matches: false,
+    matches: mediaMatches.has(query),
     addEventListener(_, listener) { if (query.startsWith("(resolution")) mediaListeners.add(listener); },
     removeEventListener(_, listener) { mediaListeners.delete(listener); }
 });
@@ -269,6 +271,7 @@ const calls = {
     droppedEvents: ["droppedEvents"],
     now: ["now"],
     colorScheme: ["colorScheme"],
+    accessibility: ["accessibility"],
     isCrossOriginIsolated: ["isCrossOriginIsolated"],
     isApple: ["isApple"],
     modifiers: ["modifiers"],
@@ -761,6 +764,19 @@ platform.focus(handle);
 check(platform.isFocused(handle), "focus is the canvas's");
 platform.setClientSize(handle, 320, 200);
 equal(canvasElement.style.width, "320px", "a size asked for is a CSS size");
+
+// ── Accessibility ────────────────────────────────────────────────────────────────────────────
+
+equal(platform.accessibility(), 0, "a browser that knows no query answers for nothing");
+mediaMatches.add("(prefers-reduced-motion: no-preference)").add("(forced-colors: none)");
+equal(platform.accessibility(), 5, "…one that does says neither is asked for");
+mediaMatches.clear();
+mediaMatches.add("(prefers-reduced-motion: reduce)").add("(prefers-contrast: more)");
+equal(platform.accessibility(), 15, "…or that both are");
+mediaMatches.clear();
+mediaMatches.add("(forced-colors: active)");
+equal(platform.accessibility(), 12, "…forced colours are high contrast");
+mediaMatches.clear();
 
 // ── Gamepads ─────────────────────────────────────────────────────────────────────────────────
 

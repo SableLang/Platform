@@ -257,6 +257,39 @@ export function colorScheme() {
     return globalThis.matchMedia("(prefers-color-scheme: light)").matches ? 1 : 0;
 }
 
+/**
+ * What the browser says of the user's accessibility settings, in bits: 1 it answers for reduced
+ * motion, 2 it is wanted, 4 it answers for contrast, 8 more is wanted.
+ *
+ * A browser that does not know a feature matches none of its values, so one that matches some value
+ * is one that answers. High contrast is `prefers-contrast: more`, or `forced-colors: active`, which
+ * is what Windows' contrast themes are in a browser.
+ */
+export function accessibility() {
+    if (!globalThis.matchMedia) {
+        return 0;
+    }
+
+    const holds = query => globalThis.matchMedia(query).matches;
+    const reduces = holds("(prefers-reduced-motion: reduce)");
+    const contrasts = holds("(prefers-contrast: more)") || holds("(forced-colors: active)");
+    let said = 0;
+
+    if (reduces) {
+        said |= 3;
+    } else if (holds("(prefers-reduced-motion: no-preference)")) {
+        said |= 1;
+    }
+
+    if (contrasts) {
+        said |= 12;
+    } else if (holds("(prefers-contrast)") || holds("(prefers-contrast: no-preference)") || holds("(forced-colors: none)")) {
+        said |= 4;
+    }
+
+    return said;
+}
+
 function holdString(text) {
     const handle = state.nextString++;
     state.strings.set(handle, text);
