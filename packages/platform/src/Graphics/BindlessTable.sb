@@ -68,8 +68,8 @@ public final class BindlessTable {
     ///
     /// `capacity` 0 is the device's `maxBindlessDescriptors`. `kind` is
     /// `SampledTexture` or `StorageTexture`. A released slot is rewritten to
-    /// `fallback` when one is given, so that a stale index reads something
-    /// harmless. Throws `GraphicsError.Unsupported` on a device without
+    /// `fallback` when one is given, once no frame in flight reads it, so that
+    /// a stale index reads something harmless. Throws `GraphicsError.Unsupported` on a device without
     /// bindless, and `GraphicsError.Invalid` for another kind or a capacity
     /// beyond the device's.
     public init(_ device: any GraphicsDevice, stages: ShaderStage = .Fragment, capacity: Int = 0, binding: U32 = 0, slot: DescriptorSetSlot = .Bindless, kind: DescriptorKind = .SampledTexture, fallback: TextureViewHandle = .null, name: String = "Bindless") throws(GraphicsError) {
@@ -125,17 +125,36 @@ public final class BindlessTable {
     public static fn isSupported(by device: any GraphicsDevice) -> Bool => device.features.hasBindless && device.features.maxBindlessDescriptors > 0
 
     /// Moves the retirement ring on a frame: indices released
-    /// `framesInFlight` frames ago may be handed out again. Called once a
-    /// frame.
-    public fn beginFrame() {
-        state.withLock { (s: inout TableState) in
+    /// `framesInFlight` frames ago hold the `fallback`, where there is one,
+    /// and may be handed out again. Called once a frame.
+    ///
+    /// Throws what the device does for a fallback's write, the first of them,
+    /// and never where there is no fallback. The ring has moved on all the
+    /// same and every index is free: a slot whose write was refused keeps the
+    /// view it had until another is added.
+    public fn beginFrame() throws(GraphicsError) {
+        let refusal: GraphicsError? = state.withLock { (s: inout TableState) in
             precondition(!s.disposed, "a bindless table was used after it was disposed")
             s.slot = (s.slot + 1) % framesInFlight
+            var refusal: GraphicsError? = none
             for index in s.retiring[s.slot] {
+                if fallback.isValid {
+                    do {
+                        try write(index, fallback, &s)
+                    } catch {
+                        refusal = refusal ?? error
+                    }
+                }
+
                 s.free.append(index)
             }
 
             s.retiring[s.slot] = []
+            return refusal
+        }
+
+        if let refused = refusal {
+            throw refused
         }
     }
 
@@ -181,11 +200,11 @@ public final class BindlessTable {
 
     /// Releases one count of a view. True when that was its last, and its
     /// index is retired; false while others still hold it, or when it was
-    /// not there. A fallback write the device refuses is thrown, and leaves
-    /// the view in the table.
+    /// not there. The slot is not written: a frame recorded before this reads
+    /// the view that it was recorded with.
     @discardable
-    public fn remove(_ view: TextureViewHandle) throws(GraphicsError) -> Bool {
-        return try state.withLock { (s: inout TableState) throws(GraphicsError) in
+    public fn remove(_ view: TextureViewHandle) -> Bool {
+        return state.withLock { (s: inout TableState) in
             precondition(!s.disposed, "a bindless table was used after it was disposed")
             guard let existing = s.live[view] else {
                 return false
@@ -194,12 +213,6 @@ public final class BindlessTable {
             if existing.references > 1 {
                 s.live[view] = TableSlot(index: existing.index, references: existing.references - 1)
                 return false
-            }
-
-            // The fallback first: a write the device refuses leaves the view
-            // where it was, still counted.
-            if fallback.isValid {
-                try write(existing.index, fallback, &s)
             }
 
             s.live[view] = none
