@@ -24,7 +24,9 @@ import Sable.IO
 /// anywhere else). Asked for from another thread, as a task awaiting one
 /// usually is, it is shown at the platform's next pump; asked for after the
 /// platform is disposed, or still waiting or on screen when it is, the answer
-/// is nothing chosen, and `None` for a message box.
+/// is nothing chosen, and `None` for a message box. So it is where the task
+/// that asked is cancelled while it waits for the pump: it is not shown. One
+/// on screen stays until the user answers, since SDL cannot take it away.
 ///
 /// What a dialog shows (its title, a message, a filter's name and extensions,
 /// the name it suggests) is shown without the NULs in it, if any.
@@ -95,8 +97,8 @@ public final class DesktopDialogs: NativeDialogs {
     /// gives it Return: Escape does nothing there. `None` where the system would not show one.
     public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
         let answer = Promise<MessageBoxResult, Never>()
-        onOwnerThread(show: { _ = answer.succeed(self.present(options, owner: owner)) }, refuse: { _ = answer.succeed(.None) })
-        return await answer.value()
+        let request = onOwnerThread(show: { _ = answer.succeed(self.present(options, owner: owner)) }, refuse: { _ = answer.succeed(.None) })
+        return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: { self.withdraw(request) })
     }
 
     // Shows a message box, on the platform's thread, and gives the answer.
@@ -290,7 +292,7 @@ public final class DesktopDialogs: NativeDialogs {
         let function = callback.function
         let context = callback.context
         let list = filters
-        onOwnerThread(show: {
+        let request = onOwnerThread(show: {
             let isHeld = self.queue.withLock { (waiting: inout DialogQueue) in
                 waiting.shown.append(ShownPicker(id: id, refuse: { _ = chosen.succeed([]) }, held: held))
                 return waiting.holdsPickers
@@ -301,7 +303,7 @@ public final class DesktopDialogs: NativeDialogs {
             }
         }, refuse: { _ = chosen.succeed([]) })
 
-        let paths = await chosen.value()
+        let paths = await withTaskCancellationHandler(operation: { await chosen.value() }, onCancel: { self.withdraw(request) })
         queue.withLock { (waiting: inout DialogQueue) in
             waiting.shown = waiting.shown.filter { $0.id != id }
         }
@@ -355,15 +357,18 @@ public final class DesktopDialogs: NativeDialogs {
     }
 
     // Shows a dialog now on the platform's thread, and from another at the
-    // platform's next pump; refuses it once the platform is disposed.
-    fn onOwnerThread(show: @escaping () -> (), refuse: @escaping () -> ()) {
+    // platform's next pump; refuses it once the platform is disposed. Gives
+    // the number of the request that waits, 0 where none does.
+    fn onOwnerThread(show: @escaping () -> (), refuse: @escaping () -> ()) -> Int {
         let here = Thread.current.id == ownerThread
-        let accepted = queue.withLock { (waiting: inout DialogQueue) in
-            if waiting.isOpen && !here {
-                waiting.requests.append(DialogRequest(show: show, refuse: refuse))
+        let (accepted, id) = queue.withLock { (waiting: inout DialogQueue) in
+            if !waiting.isOpen || here {
+                return (waiting.isOpen, 0)
             }
 
-            return waiting.isOpen
+            waiting.lastRequest += 1
+            waiting.requests.append(DialogRequest(id: waiting.lastRequest, show: show, refuse: refuse))
+            return (true, waiting.lastRequest)
         }
 
         if !accepted {
@@ -373,6 +378,21 @@ public final class DesktopDialogs: NativeDialogs {
         } else {
             // The pump that shows it may be a wait away.
             waker.wake()
+        }
+
+        return id
+    }
+
+    // On whichever thread cancels: a request that still waits is refused.
+    fn withdraw(_ id: Int) {
+        let withdrawn = queue.withLock { (waiting: inout DialogQueue) in
+            let found = waiting.requests.first(where: { $0.id == id })
+            waiting.requests = waiting.requests.filter { $0.id != id }
+            return found
+        }
+
+        if let request = withdrawn {
+            request.refuse()
         }
     }
 
@@ -453,6 +473,7 @@ public final class DesktopDialogs: NativeDialogs {
 // A dialog asked for from another thread than the platform's: what shows it
 // at the next pump, and what answers it where the platform goes first.
 struct DialogRequest {
+    let id: Int
     let show: () -> ()
     let refuse: () -> ()
 }
@@ -461,6 +482,7 @@ struct DialogRequest {
 // takes them.
 struct DialogQueue {
     var requests: DialogRequest[] = []
+    var lastRequest: Int = 0
     var isOpen: Bool = true
 
     // The pickers SDL has and has not called back for.
