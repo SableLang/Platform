@@ -583,7 +583,8 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //   1  coverage from the atlas, at the pixel plus inner.xy
 //   2  an image in outer, its texel at (pixel - outer.xy) * inner.xy +
 //      inner.zw; params.y is 1 for bilinear, 2 for bicubic and 0 for the
-//      nearest
+//      nearest. Where params.zw is not 0, no more of the image than that is
+//      read by the bilinear, its edge texels taken again past it
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
 //      inner.xy; params.y is 1 to give linear color, for a target that
 //      encodes what it is given, and params.z 1 to cover it with the atlas
@@ -650,7 +651,7 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
         float4 found = in.params.y > 1.5
             ? bicubic(images.image, at)
             : in.params.y > 0.5
-            ? images.image.sample(images.smooth_sampler, at / size, level(0.0))
+            ? images.image.sample(images.smooth_sampler, (in.params.z > 0.0 ? clamp(at, float2(0.5), in.params.zw - 0.5) : at) / size, level(0.0))
             : texel(images.image, clamp(floor(at), float2(0.0), size - 1.0));
         made *= found * covered(p, in.outer, in.outer_radii, in.turn, in.lean);
     } else if (kind == 3) {

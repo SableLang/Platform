@@ -1579,7 +1579,7 @@ struct GpuEncoder {
         }
 
         let placing = state.transform
-        let margin = filter.reach(under: placing).ceiling() + 1
+        let margin = GpuEncoder.margin(filter, placing)
         let reach = Matrix3x2(scale: Vector2(scale, scale)).transform(extent)
         let room = state.canvas
         var bounds = Vector4(
@@ -1686,17 +1686,96 @@ struct GpuEncoder {
         return passes.count - 1
     }
 
-    // The two passes, across and down, of a blur of this sigma in the
-    // window's pixels over an earlier pass's image in the region, its edge
-    // pixels taken again past it: the reach (3σ, rounded up) and the
-    // weights the software back end's.
+    // The widest blur there is, as the software back end's: all that a window
+    // shows is one color long before.
+    static let widest: F64 = 500_000
+
+    // How far past what is drawn on a blur is taken to read. What is further
+    // off weighs next to nothing in one so wide.
+    static let furthest: F32 = 2048
+
+    // How far a filter reads, in the window's pixels: a shadow's offset all of
+    // it, and a blur as far as is worth it.
+    static fn margin(_ filter: DrawFilter, _ placing: Matrix3x2) -> F32 {
+        var total: F32 = 1
+        for function in filter.functions {
+            var moved: F32 = 0
+            if case .DropShadow(let x, let y, _, _) = function {
+                let across = (x * placing.m11 + y * placing.m21).abs()
+                let down = (x * placing.m12 + y * placing.m22).abs()
+                moved = (across > down ? across : down).ceiling()
+            }
+
+            let spread = function.reach(under: placing) - moved
+            total += moved + (spread < furthest ? spread : furthest)
+        }
+
+        return total.ceiling()
+    }
+
+    // A blur of this sigma in the window's pixels of an earlier pass's image
+    // in the region, its edge pixels taken again past it.
+    //
+    // From a sigma of 16 on it is worked out on an image of cells, as the
+    // software back end's is (Anbu's BlurGrid): each the mean of so many
+    // pixels a side, a power of two that leaves the cells a sigma under 16.
+    // So the kernel is never longer than 48 either way, and what a wide blur
+    // costs is what a narrow one does. A pass halves the image, each pixel
+    // read where four meet; the cells reach one past the region, so that the
+    // edge taken again past them is the region's.
     mutating fn blur(_ sigma: F32, _ bounds: Vector4, _ from: Int) -> Int {
-        let s = F64(sigma)
-        let radius = Int((3 * s).rounded(.Up))
-        if radius == 0 {
+        let given = F64(sigma)
+        let wide = given < GpuEncoder.widest ? given : GpuEncoder.widest
+        if !(given > 0) {
             return from
         }
 
+        var step = 1.0
+        var last = from
+        var cells = bounds
+        while wide / step >= 16 {
+            if step == 1 {
+                // The region alone, whatever else is on the image.
+                var copy = GpuEncoder.pass(bounds)
+                copy.add(GpuEncoder.shown(passes[last]), .Layer(last), bounds, clip: bounds, round: .all)
+                passes.append(copy)
+                last = passes.count - 1
+            }
+
+            step *= 2
+            let size = F32(step)
+            let next = Vector4((bounds.x / size).floor() - 1, (bounds.y / size).floor() - 1, (bounds.z / size).ceiling() + 1, (bounds.w / size).ceiling() + 1)
+            last = scaled(last, onto: next, by: 2)
+            cells = next
+        }
+
+        // What the means and the reading between them leave of the sigma.
+        let square = step * step
+        let left = step == 1 ? wide : (wide * wide / square - (1 - 1 / square) / 12 - 1 / 6).squareRoot()
+        last = gaussian(left, cells, last)
+        return step == 1 ? last : scaled(last, onto: bounds, by: 1 / F32(step))
+    }
+
+    // A pass that draws an earlier one's image over the region, each of its
+    // pixels being so many of the image's, read between the four about it.
+    mutating fn scaled(_ from: Int, onto bounds: Vector4, by size: F32) -> Int {
+        var quad = GpuQuad(kind: .Image, color: Vector4(repeating: 1))
+        quad.outer.edges = bounds
+        quad.inner.edges = Vector4(size, size, bounds.x * size - F32(passes[from].x), bounds.y * size - F32(passes[from].y))
+        quad.first = 1
+        // The image is on a texture that may be larger.
+        quad.second = F32(passes[from].width)
+        quad.third = F32(passes[from].height)
+        var pass = GpuEncoder.pass(bounds)
+        pass.add(quad, .Layer(from), bounds, clip: bounds, round: .all)
+        passes.append(pass)
+        return passes.count - 1
+    }
+
+    // The two passes, across and down, of a Gaussian of a sigma under 16: the
+    // reach (3σ, rounded up) and the weights the software back end's.
+    mutating fn gaussian(_ s: F64, _ bounds: Vector4, _ from: Int) -> Int {
+        let radius = Int((3 * s).rounded(.Up))
         var total = 1.0
         for d in 1...radius {
             total += 2 * F64.exp(-F64(d * d) / (2 * s * s))

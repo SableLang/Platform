@@ -11,7 +11,8 @@
 //   1  coverage from the atlas, at the pixel plus inner.xy
 //   2  an image in outer, its texel at (pixel - outer.xy) * inner.xy +
 //      inner.zw; params.y is 1 for bilinear, 2 for bicubic and 0 for the
-//      nearest
+//      nearest. Where params.zw is not 0, no more of the image than that is
+//      read by the bilinear, its edge texels taken again past it
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
 //      inner.xy; params.y is 1 to give linear color, for a target that
 //      encodes what it is given, and params.z 1 to cover it with the atlas
@@ -582,7 +583,7 @@ void main() {
         vec4 texel = params.y > 1.5
             ? bicubic(at)
             : params.y > 0.5
-            ? textureLod(sampler2D(image, smooth_sampler), at / size, 0.0)
+            ? textureLod(sampler2D(image, smooth_sampler), (params.z > 0.0 ? clamp(at, vec2(0.5), params.zw - 0.5) : at) / size, 0.0)
             : texelFetch(image, ivec2(clamp(floor(at), vec2(0.0), size - 1.0)), 0);
         made *= texel * covered(p, outer, outer_radii);
     } else if (kind == 3) {
