@@ -350,6 +350,8 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
         // The question to the person that is open, if one is: an answer to any
         // other comes after a stop, and is not wanted.
         request: null,
+        // Why there is no microphone, by the browser's name for it.
+        failure: "",
         stream: null,
         source: null,
         processor: null
@@ -366,6 +368,10 @@ export function captureSampleRate(handle) {
 export function captureIsRunning(handle) {
     const state = captures.get(handle);
     return !!state && state.processor !== null && state.context.state === "running";
+}
+
+export function captureFailure(handle) {
+    return captures.get(handle)?.failure ?? "";
 }
 
 export function captureAvailable(handle) {
@@ -401,6 +407,7 @@ export function captureStart(handle) {
 
     const request = {};
     state.request = request;
+    state.failure = "";
 
     navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
         // Stopped or closed while the person was deciding.
@@ -414,16 +421,18 @@ export function captureStart(handle) {
 
         try {
             connectCapture(handle, state);
-        } catch {
+        } catch (error) {
             // Firefox connects no microphone to a context of another rate. Let
             // go of it, or the browser shows it in use with nobody listening.
             captureStop(handle);
+            state.failure = error?.name || "Error";
         }
-    }, () => {
-        // Refused, or no microphone: captureIsRunning stays false, and another
-        // start asks again.
+    }, error => {
+        // Refused, or no microphone: captureIsRunning stays false,
+        // captureFailure says why, and another start asks again.
         if (state.request === request) {
             state.request = null;
+            state.failure = error?.name || "Error";
         }
     });
 }
@@ -433,7 +442,10 @@ function connectCapture(handle, state) {
 
     for (const track of state.stream.getTracks()) {
         // Unplugged, or the permission withdrawn. A track we stop says nothing.
-        track.onended = () => captureStop(handle);
+        track.onended = () => {
+            captureStop(handle);
+            state.failure = "Ended";
+        };
     }
 
     state.source = context.createMediaStreamSource(state.stream);

@@ -596,26 +596,42 @@ test("an answer that comes after a stop opens no microphone", async () => {
     assert.equal(wanted.track.stopped, false);
     assert.equal(audio.captureIsRunning(handle), true);
 
+    // A refusal says why, until the next start asks again.
+    const denied = audio.captureCreate(48000, 1, 16);
+    audio.captureStart(denied);
+    assert.equal(audio.captureFailure(denied), "");
+    questions[2].refuse(Object.assign(new Error("no"), { name: "NotAllowedError" }));
+    await settled();
+    assert.equal(audio.captureFailure(denied), "NotAllowedError");
+    audio.captureStart(denied);
+    assert.equal(audio.captureFailure(denied), "");
+    audio.captureClose(denied);
+    assert.equal(audio.captureFailure(denied), "");
+
     // A refusal late the same way leaves the open question open.
     const other = audio.captureCreate(48000, 1, 16);
     audio.captureStart(other);
     audio.captureStop(other);
     audio.captureStart(other);
-    questions[2].refuse(new Error("NotAllowedError"));
+    questions[4].refuse(new Error("NotAllowedError"));
     await settled();
+    assert.equal(audio.captureFailure(other), "");
     audio.captureStart(other);
-    assert.equal(questions.length, 4);
+    assert.equal(questions.length, 6);
 });
 
 test("a microphone that is unplugged stops, and one no context takes is let go", async () => {
     const { handle, track } = await capturing();
+    assert.equal(audio.captureFailure(handle), "");
     track.onended();
     assert.equal(audio.captureIsRunning(handle), false);
+    assert.equal(audio.captureFailure(handle), "Ended");
 
     browser.refusesMicrophoneRate = true;
     const refused = await capturing();
     assert.equal(audio.captureIsRunning(refused.handle), false);
     assert.equal(refused.track.stopped, true);
+    assert.notEqual(audio.captureFailure(refused.handle), "");
     assert.deepEqual(rejections, []);
 });
 
