@@ -133,6 +133,7 @@ export function imports(program) {
             requestNotificationPermission: () => platform.requestNotificationPermission(),
             showNotification: (tag, tagCount, title, titleCount, body, bodyCount) =>
                 platform.showNotification(text(tag, tagCount), text(title, titleCount), text(body, bodyCount)),
+            closeNotification: (tag, count) => platform.closeNotification(text(tag, count)),
             droppedFileCount: () => platform.droppedFileCount(),
             droppedFileName: index => hold(platform.droppedFileName(index)),
             clearDroppedFiles: count => platform.clearDroppedFiles(count),

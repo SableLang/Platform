@@ -79,7 +79,8 @@ messages="$messages,-[UNUserNotificationCenter setDelegate:],-[UNMutableNotifica
 messages="$messages,-[UNMutableNotificationContent setBody:]"
 messages="$messages,+[UNNotificationRequest requestWithIdentifier:content:trigger:],-[UNNotificationRequest identifier]"
 messages="$messages,-[UNNotificationResponse notification],-[UNNotificationResponse actionIdentifier]"
-messages="$messages,-[UNNotification request]"
+messages="$messages,-[UNNotification request],-[UNUserNotificationCenter removePendingNotificationRequestsWithIdentifiers:]"
+messages="$messages,-[UNUserNotificationCenter removeDeliveredNotificationsWithIdentifiers:]"
 
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \

@@ -2169,6 +2169,11 @@ export function showNotification(tag, title, body) {
     return true;
 }
 
+export function closeNotification(tag) {
+    state.notifications.get(tag)?.close();
+    state.notifications.delete(tag);
+}
+
 // ── Dropped files ────────────────────────────────────────────────────────────────────────────
 //
 // Parked in arrival order, matching the order of the dropFile events in the same drain. The event

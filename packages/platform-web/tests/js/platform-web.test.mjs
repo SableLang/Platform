@@ -329,6 +329,7 @@ const calls = {
     notificationPermission: ["notificationPermission"],
     requestNotificationPermission: ["requestNotificationPermission"],
     showNotification: ["showNotification"],
+    closeNotification: ["closeNotification"],
     droppedFileCount: ["droppedFileCount"],
     droppedFileName: ["droppedFileName"],
     clearDroppedFiles: ["clearDroppedFiles"]
@@ -1124,6 +1125,13 @@ equal(pressed[0][0], 91, "…a NotificationPressed");
 equal(platform.takeString(pressed[0][8]), "7", "…whose string is the tag");
 equal(focused, 1, "…the tab is brought forward");
 check(shown[0].closed, "…and the notification goes");
+
+platform.showNotification("8", "Pushed", "");
+platform.closeNotification("9");
+check(!shown[1].closed, "closing one that is not there closes no other");
+platform.closeNotification("8");
+check(shown[1].closed, "one is closed by its tag");
+platform.closeNotification("8");
 
 Notification.throws = true;
 check(!platform.showNotification("8", "Built", ""), "a browser that lets only a service worker post is said to refuse");
