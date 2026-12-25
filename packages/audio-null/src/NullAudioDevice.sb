@@ -44,7 +44,11 @@ public final class NullAudioDevice: AudioDevice {
     var scratch: F32[] = []
     var clock: JoinHandle<(), Never>? = none
     var owed: Int = 0
-    var disposed: Bool = false
+    let disposed: Atomic<Bool> = Atomic(false)
+
+    // The thread that is in the source's render, which cannot wait for it to
+    // return; -1 while none is.
+    let renderer: Atomic<Int> = Atomic(-1)
 
     init(info: AudioDeviceInfo, format: AudioFormat, bufferFrames: Int, bufferCount: Int, paced: Bool) {
         self.info = info
@@ -85,7 +89,11 @@ public final class NullAudioDevice: AudioDevice {
     /// Starts pulling from a source: prepared here, and rendered when a test
     /// asks or, paced, as the clock says.
     public fn start(_ source: any AudioRenderSource) throws(AudioError) {
-        if disposed {
+        if isRendering {
+            throw .Refused("A source cannot start its device from its own render.")
+        }
+
+        if disposed.load() {
             throw .Refused("The Null audio device was disposed.")
         }
 
@@ -97,6 +105,8 @@ public final class NullAudioDevice: AudioDevice {
             throw .Refused("The device is already running.")
         }
 
+        // One its source stopped still has its thread.
+        stop()
         self.source = source
         source.prepare(format, maxFrames: bufferFrames)
         scratch = F32[](repeating: 0, count: bufferFrames * format.channels)
@@ -115,9 +125,14 @@ public final class NullAudioDevice: AudioDevice {
     }
 
     /// Stops pulling, and lets go of the source; a paced device's thread is
-    /// joined before this returns.
+    /// joined before this returns, unless it is the source's `render` that
+    /// asks.
     public fn stop() {
         running.store(false)
+        if isRendering {
+            return
+        }
+
         if let thread = clock {
             thread.join()
         }
@@ -135,9 +150,11 @@ public final class NullAudioDevice: AudioDevice {
 
     /// Stops. There is nothing else to let go of.
     public fn dispose() {
+        disposed.store(true)
         stop()
-        disposed = true
     }
+
+    var isRendering: Bool => renderer.load() == Thread.current.id
 
     /// Renders the source's next frames into `destination`: as many whole
     /// frames as it holds, in blocks of at most `bufferFrames`. Says how many
@@ -167,13 +184,21 @@ public final class NullAudioDevice: AudioDevice {
 
         let frames = destination.count / channels
         var written = 0
-        while written < frames {
+        while written < frames && running.load() {
             let block = bufferFrames.min(other: frames - written)
+            renderer.store(Thread.current.id)
             current.render(&destination[written * channels..<(written + block) * channels], frameCount: block)
-            written += block
+            renderer.store(-1)
+            rendered.add(block)
+            // Stopped from the render, whose block is not heard.
+            let heard = running.load()
+            for i in (heard ? written + block : written) * channels..<(heard ? (written + block) * channels : destination.count) {
+                destination[i] = 0
+            }
+
+            written += heard ? block : 0
         }
 
-        rendered.add(written)
         return written
     }
 

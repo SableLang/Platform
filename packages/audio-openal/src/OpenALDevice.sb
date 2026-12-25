@@ -65,7 +65,17 @@ public final class OpenALDevice: AudioDevice {
     var quantised: I16[]
     var renderSource: (any AudioRenderSource)? = none
     var pump: JoinHandle<(), Never>? = none
-    var disposed: Bool = false
+    let disposed: Atomic<Bool> = Atomic(false)
+
+    // Whether the context and all on it are gone: by the pump's thread, where
+    // it was the source that disposed of the device.
+    var released: Bool = false
+
+    // The thread that is in the source's render, which cannot wait for it to
+    // return; -1 while none is. And whether that render has stopped the
+    // device, which a start that is filling the first buffers looks at.
+    let renderer: Atomic<Int> = Atomic(-1)
+    let stoppedInRender: Atomic<Bool> = Atomic(false)
 
     // Whether OpenAL says when the device goes away, and whether it did.
     let reportsLoss: Bool
@@ -211,7 +221,11 @@ public final class OpenALDevice: AudioDevice {
     /// starts OpenAL's source playing, and (unless this is a loopback
     /// device) starts the thread that refills them.
     public fn start(_ renderSource: any AudioRenderSource) throws(AudioError) {
-        if disposed {
+        if isRendering {
+            throw .Refused("A source cannot start its device from its own render.")
+        }
+
+        if disposed.load() {
             throw .Refused("The OpenAL device was disposed.")
         }
 
@@ -226,12 +240,16 @@ public final class OpenALDevice: AudioDevice {
         }
 
         self.renderSource = renderSource
+        stoppedInRender.store(false)
         renderSource.prepare(format, maxFrames: bufferFrames)
         next = 0
         empty = 0
         let failure = al.current(context) {
             for buffer in buffers {
                 fill(buffer)
+                if stoppedInRender.load() {
+                    return al.error()
+                }
             }
 
             unsafe {
@@ -257,6 +275,11 @@ public final class OpenALDevice: AudioDevice {
         }
 
         started = true
+        if stoppedInRender.load() {
+            finish()
+            return
+        }
+
         running.store(true)
         if !loopback {
             // The thread refills on this device, which is not Sendable: it
@@ -272,10 +295,12 @@ public final class OpenALDevice: AudioDevice {
 
     /// Stops pulling: the thread is joined, the source stopped, and its
     /// queue emptied, so that a `start` begins afresh. What it pulled from is
-    /// let go of.
+    /// let go of. From the source's own `render` it returns at once, and the
+    /// rest is done once that has.
     public fn stop() {
         running.store(false)
-        if !started {
+        if isRendering {
+            stoppedInRender.store(true)
             return
         }
 
@@ -284,21 +309,31 @@ public final class OpenALDevice: AudioDevice {
         }
 
         pump = none
-        unqueue()
-        renderSource = none
-        started = false
+        finish()
     }
 
     /// Stops, and lets go of the source, the buffers, the context and the
-    /// device.
+    /// device: once `render` has returned, where it is the source's that asks.
     public fn dispose() {
-        if disposed {
-            return
+        disposed.store(true)
+        stop()
+    }
+
+    var isRendering: Bool => renderer.load() == Thread.current.id
+
+    // What a stop leaves to do once no render is under way: by the thread that
+    // stopped the device, or the pump's or a loopback's where the source did.
+    fn finish() {
+        if started && !released {
+            unqueue()
         }
 
-        stop()
-        disposed = true
-        OpenALDevice.release(al, device: device, context: context, source: source, buffers: buffers)
+        started = false
+        renderSource = none
+        if disposed.load() && !released {
+            released = true
+            OpenALDevice.release(al, device: device, context: context, source: source, buffers: buffers)
+        }
     }
 
     /// Mixes the next frames into `destination` (interleaved floats, in this
@@ -341,6 +376,10 @@ public final class OpenALDevice: AudioDevice {
             }
         }
 
+        if stoppedInRender.load() && !refilling {
+            finish()
+        }
+
         return done
     }
 
@@ -373,6 +412,10 @@ public final class OpenALDevice: AudioDevice {
                     Thread.sleep(nap)
                 }
             }
+        }
+
+        if stoppedInRender.load() {
+            finish()
         }
     }
 
@@ -426,6 +469,10 @@ public final class OpenALDevice: AudioDevice {
         var refilled = 0
         while empty > 0 && refilled < buffers.count {
             fill(buffers[next])
+            if !running.load() {
+                return refilled
+            }
+
             var buffer = buffers[next]
             Memory.withPointer(to: &buffer) { place in
                 unsafe {
@@ -463,7 +510,9 @@ public final class OpenALDevice: AudioDevice {
     fn fill(_ buffer: CUnsignedInt) {
         let channels = format.channels
         if let current = renderSource {
+            renderer.store(Thread.current.id)
             current.render(&mix, frameCount: bufferFrames)
+            renderer.store(-1)
         }
 
         rendered.add(bufferFrames)
