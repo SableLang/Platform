@@ -12,13 +12,23 @@
 # ($AFFECTED set, see ci.yml) a run whose change reaches none of its tests
 # writes no records, so there a missing file is a selection of nothing.
 #
+# Records in which no test finished are a failure as well, but there: the filter
+# the job names matches nothing. With --passed before the pattern, a test has
+# to have passed in each, for a job of one test that is there to be run.
+#
 # It exits 1 for a skip that is not allowed and for missing records, and 2
 # where it cannot tell: records that are not whole (a run ends its own with an
 # "ended" event), no jq, or a pattern grep does not take.
 set -u
 
+needed='.event == "finished"'
+if [ "${1:-}" = --passed ]; then
+    needed='.event == "finished" and .outcome == "passed"'
+    shift
+fi
+
 if [ $# -lt 2 ]; then
-    echo "usage: $0 <allowed-pattern> <records.jsonl>..." >&2
+    echo "usage: $0 [--passed] <allowed-pattern> <records.jsonl>..." >&2
     exit 2
 fi
 
@@ -44,6 +54,11 @@ for records in "$@"; do
         if ! jq -e -s 'any(.[]; .event == "ended")' "$records" > /dev/null; then
             echo "::error::the test records at $records are not whole"
             exit 2
+        fi
+
+        if [ -z "${AFFECTED:-}" ] && ! jq -e -s "any(.[]; $needed)" "$records" > /dev/null; then
+            echo "::error::no test ran, or none passed that had to, in $records"
+            status=1
         fi
 
         if ! found=$(jq -r 'select(.event == "finished" and .outcome == "skipped") | "\(.name): \(.reason // .message // "")"' "$records"); then
