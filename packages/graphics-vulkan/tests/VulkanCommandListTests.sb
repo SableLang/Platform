@@ -1275,3 +1275,186 @@ fn aLayoutWithGapsRuns() throws {
         device.destroy(setLayout)
     }
 }
+
+// The words of a buffer of ones that the compute shader, multiplying by 7 and
+// adding each one's number, was dispatched over as a test says: those it wrote
+// are `7 + i`, `i` counted from where its binding starts.
+fn dispatched(_ device: VulkanDevice, words: Int, dispatchBase: Bool = false, dynamicOffset: Int? = none, _ record: (any CommandList) throws -> Void) throws -> U32[] {
+    // A shader of its own for a dynamic binding: MoltenVK ignores the offset
+    // where one was used with a plain buffer before (#854).
+    let isDynamic = dynamicOffset != none
+    let slot: DescriptorSetSlot = isDynamic ? .PerView : .PerFrame
+    let shader = try device.createShader(.Compute, isDynamic ? movedToSet(TestShaders.compute, 1) : TestShaders.compute, name: "multiply")
+    let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: slot, bindings: [DescriptorBinding(binding: 0, kind: isDynamic ? .DynamicStorageBuffer : .StorageBuffer, stages: .Compute)], name: "data"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "multiply"))
+    let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: layout, name: "multiply", dispatchBase: dispatchBase))
+    let data = try device.createBuffer(BufferDescription(size: words * 4, usage: [.Storage, .CopySource], access: .HostUpload, name: "data"))
+    let readback = try device.createBuffer(BufferDescription(size: words * 4, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+    let descriptors = try device.createDescriptorSet(setLayout, name: "data")
+    try device.updateDescriptorSet(descriptors, [isDynamic ? .dynamicStorage(0, data, size: 256) : .storage(0, data)])
+    var ones = zeros(words * 4)
+    for i in 0..<words {
+        ones.writeU32(1, at: i * 4, endian: .Little)
+    }
+
+    try device.write(data, offset: 0, ones)
+    var push = zeros(4)
+    push.writeU32(7, at: 0, endian: .Little)
+    let list = device.beginCommandList(.Compute, name: "multiply")
+    list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: data, before: .HostAccess, after: .ShaderWrite)]))
+    list.bindPipeline(pipeline)
+    list.bindDescriptorSet(slot, descriptors, dynamicOffsets: dynamicOffset.map { [U32($0)] } ?? [])
+    list.pushConstants(.Compute, offset: 0, push)
+    try record(list)
+    list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: data, before: .ShaderWrite, after: .CopySource)]))
+    list.copyBuffer(data, sourceOffset: 0, to: readback, destinationOffset: 0, size: words * 4)
+    list.finish()
+    device.computeQueue.submit([list])
+    device.waitIdle()
+    var raw = zeros(words * 4)
+    try device.read(readback, offset: 0, into: &raw)
+    device.destroy(descriptors)
+    device.destroy(readback)
+    device.destroy(data)
+    device.destroy(pipeline)
+    device.destroy(layout)
+    device.destroy(setLayout)
+    device.destroy(shader)
+    return (0..<words).map { raw.readU32(at: $0 * 4, endian: .Little) }.toArray()
+}
+
+// Whether those words were written, numbered from `base`, and no other.
+fn onlyWritten(_ words: U32[], _ range: Range<Int>, from base: Int = 0) -> Bool {
+    for i in 0..<words.count where words[i] != (range.contains(i) ? U32(7 + i - base) : 1) {
+        return false
+    }
+
+    return true
+}
+
+// None of these was run on a device before (#850).
+@test
+fn anIndirectDispatchReadsItsGroupsFromTheBuffer() throws {
+    try VulkanTestDevice.run { device in
+        let arguments = try device.createBuffer(BufferDescription(size: 28, usage: .Indirect, access: .HostUpload, name: "arguments"))
+        var groups = zeros(28)
+        for (at, count) in [(0, 4), (4, 1), (8, 1), (16, 2), (20, 1), (24, 1)] as (Int, U32)[] {
+            groups.writeU32(count, at: at, endian: .Little)
+        }
+
+        try device.write(arguments, offset: 0, groups)
+        let words = try dispatched(device, words: 256) { $0.dispatchIndirect(arguments, offset: 16) }
+        expect(onlyWritten(words, 0..<128), "\(words)")
+        device.destroy(arguments)
+    }
+}
+
+@test
+fn aDispatchStartsAtItsBase() throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.hasDispatchBase, "this device has no dispatch base")
+        let words = try dispatched(device, words: 256, dispatchBase: true) { $0.dispatchBase(baseX: 3, baseY: 0, groupsX: 1, groupsY: 1) }
+        expect(onlyWritten(words, 192..<256), "\(words)")
+    }
+}
+
+@test
+fn aDynamicOffsetMovesTheBinding() throws {
+    try VulkanTestDevice.run { device in
+        let words = try dispatched(device, words: 512, dynamicOffset: 1024) { $0.dispatch(1) }
+        expect(onlyWritten(words, 256..<320, from: 256), "\(words)")
+    }
+}
+
+// Two instances over one another, added: a red one and a green one.
+@test(arguments: [false, true])
+fn everyInstanceOfADrawIsDrawn(_ indirect: Bool) throws {
+    try VulkanTestDevice.run { device in
+        let vertex = try device.createShader(.Vertex, TestShaders.meshVertex, name: "mesh vertex")
+        let fragment = try device.createShader(.Fragment, TestShaders.meshFragment, name: "mesh fragment")
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Vertex, offset: 0, size: 8)], name: "mesh"))
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm, blend: .additive)],
+            vertexBuffers: [VertexBufferLayout(stride: 8, attributes: [VertexElement(location: 0, format: .Float32X2, offset: 0)]), VertexBufferLayout(stride: 16, attributes: [VertexElement(location: 1, format: .Float32X4, offset: 0)], stepMode: .Instance)],
+            rasterizer: .twoSided, depthStencil: .disabled, name: "instances"))
+        let corners = try device.createBuffer(BufferDescription(size: 24, usage: .Vertex, access: .HostUpload, name: "corners"))
+        let colors = try device.createBuffer(BufferDescription(size: 48, usage: .Vertex, access: .HostUpload, name: "colors"))
+        let indices = try device.createBuffer(BufferDescription(size: 12, usage: .Index, access: .HostUpload, name: "indices"))
+        let arguments = try device.createBuffer(BufferDescription(size: 40, usage: .Indirect, access: .HostUpload, name: "arguments"))
+        try device.write(corners, offset: 0, floats([-1, -1, 3, -1, -1, 3]))
+        // Blue is the third's, which is not drawn.
+        try device.write(colors, offset: 0, floats([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]))
+        var numbers = zeros(12)
+        for i in 0..<3 {
+            numbers.writeU16(U16(i), at: i * 2, endian: .Little)
+        }
+
+        try device.write(indices, offset: 0, numbers)
+        // Three indices, two instances, after 20 bytes that draw nothing.
+        var words = zeros(40)
+        words.writeU32(3, at: 20, endian: .Little)
+        words.writeU32(2, at: 24, endian: .Little)
+        try device.write(arguments, offset: 0, words)
+        let pixels = try render(device) { list in
+            list.bindPipeline(pipeline)
+            list.pushConstants(.Vertex, offset: 0, zeros(8))
+            list.bindVertexBuffer(0, corners)
+            list.bindVertexBuffer(1, colors)
+            list.bindIndexBuffer(indices)
+            if indirect {
+                list.drawIndexedIndirect(arguments, offset: 20)
+            } else {
+                list.drawIndexed(3, instanceCount: 2)
+            }
+        }
+
+        let at = (side / 2 * side + side / 2) * 4
+        expect(pixels[at..<(at + 3)].toArray() == [255, 255, 0], "\(pixels[at..<(at + 4)].toArray())")
+        for buffer in [corners, colors, indices, arguments] {
+            device.destroy(buffer)
+        }
+
+        device.destroy(pipeline)
+        device.destroy(layout)
+        device.destroy(fragment)
+        device.destroy(vertex)
+    }
+}
+
+@test
+fn aProfilerReadsItsFramesScopesInOrder() throws {
+    try VulkanTestDevice.run { device in
+        try skip(if: !device.features.canTimeFrames, "this device times no frames")
+        let profiler = try GpuProfiler(device)
+        let from = try device.createBuffer(BufferDescription(size: 1 << 20, usage: .CopySource, name: "from"))
+        let to = try device.createBuffer(BufferDescription(size: 1 << 20, usage: .CopyDestination, name: "to"))
+        var read = 0
+        for frame in 0..<6 {
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: "timed")
+            profiler.beginFrame(list, frameIndex: frame)
+            for name in ["first", "second"] {
+                let scope = profiler.open(list, name)
+                list.copyBuffer(from, sourceOffset: 0, to: to, destinationOffset: 0, size: 1 << 20)
+                list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: to, before: .CopyDestination, after: .CopyDestination)]))
+                profiler.close(list, scope)
+            }
+
+            list.finish()
+            device.graphicsQueue.submit([list])
+            device.endFrame()
+            // So that it does not hang on how fast the GPU is.
+            device.waitIdle()
+            if try profiler.resolve() {
+                read += 1
+                let scopes = profiler.latest.scopes
+                expect(scopes.map { $0.name } == ["first", "second"] && scopes.allSatisfy { $0.measured }, "\(scopes)")
+                expect(profiler.latest.milliseconds >= 0)
+            }
+        }
+
+        expect(read > 0 && profiler.abandoned == 0)
+        profiler.dispose()
+        device.destroy(from)
+        device.destroy(to)
+    }
+}
