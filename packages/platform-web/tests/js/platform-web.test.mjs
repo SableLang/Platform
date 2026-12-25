@@ -1201,6 +1201,27 @@ equal(bareElement.style.height, "", "…on both axes");
 equal(bareElement.width, 300, "…and has the store it had, which it is laid out by");
 equal(bareElement.height, 150, "…on both axes");
 
+// One the page keeps out of its layout (display: none) has no box to find that out by, until it is shown.
+const { getBoundingClientRect: laidOut } = bareElement;
+bareElement.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+const unshown = platform.createCanvas("#bare");
+observe(bareElement);
+equal(`${bareElement.width}x${bareElement.height} ${bareElement.style.width}`, "300x150 ", "a canvas with no box keeps its attributes, and is not pinned");
+equal(platform.pixelWidth(unshown), 300, "…which are its size meanwhile");
+bareElement.getBoundingClientRect = laidOut;
+
+for (let round = 0; round < 3; round++) {
+    observe(bareElement);
+}
+
+equal(`${platform.clientWidth(unshown)} ${bareElement.width} ${bareElement.style.width}`, "300 600 300px", "…and shown, it is pinned and does not grow");
+bareElement.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+observe(bareElement);
+equal(`${platform.clientWidth(unshown)} ${bareElement.width}`, "300 600", "…and out of the layout again it has the size it had");
+bareElement.getBoundingClientRect = laidOut;
+platform.destroyCanvas(unshown);
+equal(`${bareElement.width}x${bareElement.height} ${bareElement.style.width}`, "300x150 ", "…and is given back as it was");
+
 // ── A canvas made is a canvas removed ────────────────────────────────────────────────────────
 
 observesPixels = false;

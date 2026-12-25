@@ -463,10 +463,6 @@ export function createCanvas(selector) {
     // and swallow the sequence halfway through, which shows up as a drag that stops moving.
     element.style.touchAction = "none";
 
-    if (!created) {
-        pinIntrinsicSize(element, restore);
-    }
-
     const canvas = {
         handle,
         element,
@@ -482,6 +478,8 @@ export function createCanvas(selector) {
         pens: new Map(),
         penTouches: new Set(),
         lastPointer: null,
+        // Whether what sizes the element is still to be found out, which takes a box.
+        unpinned: !created,
         clientSize: [0, 0],
         pixelSize: [0, 0],
         dpiScale: 0,
@@ -612,8 +610,22 @@ function on(canvas, target, type, listener, options) {
 }
 
 function measure(canvas, force) {
-    const rect = canvas.element.getBoundingClientRect();
+    const { element } = canvas;
     const ratio = globalThis.devicePixelRatio || 1;
+    let rect = element.getBoundingClientRect();
+
+    // No box: the page shows it nowhere (display: none). Its size is what it was, and at first
+    // what its attributes say, for a store of 1 by 1 would be the size it is shown at.
+    if (rect.width === 0 && rect.height === 0) {
+        if (canvas.dpiScale !== 0) {
+            return;
+        }
+
+        rect = { width: element.width / ratio, height: element.height / ratio };
+    } else if (canvas.unpinned) {
+        canvas.unpinned = false;
+        pinIntrinsicSize(element, canvas.restore);
+    }
 
     // Logical points from the layout box, physical pixels as the browser counts them where it
     // says. It rounds the box's two edges, so that where the box is counts too, and the size times
@@ -1129,6 +1141,9 @@ function attach(canvas) {
 
         if (holdsTextInput(canvas)) {
             event.preventDefault();
+        } else if (event.button === 1 || event.button > 2) {
+            event.preventDefault();
+            element.focus({ preventScroll: true });
         }
     });
 
