@@ -14,7 +14,7 @@ frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
 
 messages="+[NSString stringWithUTF8String:],-[NSString dataUsingEncoding:],+[NSData dataWithBytes:length:],-[NSData bytes],-[NSData length]"
 messages="$messages,+[NSPasteboard generalPasteboard],+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally]"
-messages="$messages,-[NSPasteboard clearContents],-[NSPasteboard setData:forType:],-[NSPasteboard stringForType:]"
+messages="$messages,-[NSPasteboard clearContents],-[NSPasteboard setData:forType:],-[NSPasteboard stringForType:],-[NSPasteboard availableTypeFromArray:],+[NSArray arrayWithObject:]"
 
 "$sable" bindgen --objc "$frameworks/AppKit.framework/Headers/AppKit.h" \
     --bind "$messages" --internal --module Platform.SystemClipboard -o "$here/MacOSBinding.sb"
