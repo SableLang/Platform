@@ -36,10 +36,6 @@ sable check
 ```
 
 ```bash
-sable test --affected origin/master
-```
-
-```bash
 sable test --doc --affected origin/master
 ```
 
@@ -72,6 +68,6 @@ tests fail on any warning.
 ## Before opening a pull request
 
 - `sable fmt --check` and `sable check` pass, and so do
-  `sable test --affected origin/master` and
-  `sable test --doc --affected origin/master`.
+  `sable test --doc --affected origin/master`, which runs the tests and the
+  doc examples.
 - Anything not run or not verified is said plainly in the description.

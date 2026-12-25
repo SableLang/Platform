@@ -54,12 +54,13 @@ commands; this file is what to hold to while changing things.
 ```bash
 sable fmt --check
 sable check
-sable test --affected origin/master
 sable test --doc --affected origin/master
 ```
 
 - Each covers every member from the root; a member's own directory runs
   only that member.
+- `--doc` runs the tests and the doc examples in one run; `sable test`
+  without it leaves the examples out, so there is no need of both.
 - **Run only the tests your change reaches, never the whole suite.**
   `sable test --affected origin/master` selects the test modules of the
   units your branch changed (commits, staged and unstaged edits, new files)

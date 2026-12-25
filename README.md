@@ -100,14 +100,11 @@ sable check
 ```
 
 ```bash
-sable test
-```
-
-```bash
 sable test --doc
 ```
 
-Each covers every member from the root; `sable test` says at the end how
+Each covers every member from the root. `--doc` runs the tests and the doc
+examples; `sable test` alone leaves the examples out. It says at the end how
 each member did.
 
 `graphics-vulkan`'s tests need a Vulkan loader and driver, and skip with the
