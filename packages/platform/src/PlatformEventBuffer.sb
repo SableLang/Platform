@@ -31,7 +31,7 @@ import Sable.Concurrency
 /// ```
 @immutable
 public final class PlatformEventBuffer {
-    /// How many events may wait before the newest are dropped.
+    /// How many events may wait before some are dropped (`post`).
     ///
     /// A bound rather than growth without end: a consumer that stops
     /// draining (a hung frame, Windows' modal resize loop) must cost a
@@ -51,17 +51,32 @@ public final class PlatformEventBuffer {
     public var pendingCount: Int => state.withLock { $0.pending.count }
 
     /// How many events have been dropped, over the queue's life, because it
-    /// was full. Not zero means input was lost, which is worth logging once:
-    /// a dropped event is how a key gets stuck down, the release being the
-    /// one that did not fit.
+    /// was full; moves folded into the one after them are not among them. Not
+    /// zero means input was lost, which is worth logging once
+    /// (`Platform.droppedEventCount`).
     public var droppedCount: Int => state.withLock { $0.dropped }
 
     /// Adds an event; safe from any thread. False when the queue was full
     /// and the event was dropped.
+    ///
+    /// A full queue makes room out of what says least. Pointer and finger moves
+    /// and axis readings that follow each other are folded into the last of
+    /// them, which has the place, and the distance of all. Where there are none
+    /// to fold, the oldest move or reading goes, for an event that is neither:
+    /// a release that was lost is a key stuck down. Only a queue full of
+    /// presses, releases and the application's own events drops one of those.
     @discardable
     public fn post(_ event: PlatformEvent) -> Bool {
         return state.withLock { (queue: inout PlatformEventQueue) in
             if queue.pending.count == PlatformEventBuffer.capacity {
+                // Folded into the last, it needs no room.
+                if let last = queue.pending.last, let both = PlatformEventQueue.folded(last, event) {
+                    queue.pending[queue.pending.count - 1] = both
+                    return true
+                }
+            }
+
+            if queue.pending.count == PlatformEventBuffer.capacity && !queue.makeRoom(for: event) {
                 queue.dropped += 1
                 return false
             }
@@ -81,7 +96,7 @@ public final class PlatformEventBuffer {
             }
 
             let taken = queue.pending as PlatformEvent[]
-            queue.pending.removeAll(keepingCapacity: true)
+            queue.empty()
             return taken
         }
     }
@@ -90,7 +105,7 @@ public final class PlatformEventBuffer {
     /// kept: it is the queue's history, not its contents.
     public fn clear() {
         state.withLock { (queue: inout PlatformEventQueue) in
-            queue.pending.removeAll(keepingCapacity: true)
+            queue.empty()
         }
     }
 }
@@ -99,4 +114,94 @@ public final class PlatformEventBuffer {
 struct PlatformEventQueue {
     var pending: PlatformEvent[] = []
     var dropped: Int = 0
+
+    // Before this, there is no move or reading: a full queue is not looked
+    // through from its start for each event.
+    var firstMove: Int = 0
+
+    // Whether a full queue has nothing left to fold but at its end.
+    var isFolded: Bool = false
+
+    mutating fn empty() {
+        pending.removeAll(keepingCapacity: true)
+        firstMove = 0
+        isFolded = false
+    }
+
+    // Whether there is room in the full queue now.
+    mutating fn makeRoom(for event: PlatformEvent) -> Bool {
+        if !isFolded {
+            fold()
+            if pending.count < PlatformEventBuffer.capacity {
+                return true
+            }
+
+            isFolded = true
+        }
+
+        if PlatformEventQueue.isMove(event) {
+            return false
+        }
+
+        while firstMove < pending.count && !PlatformEventQueue.isMove(pending[firstMove]) {
+            firstMove += 1
+        }
+
+        if firstMove == pending.count {
+            return false
+        }
+
+        pending.remove(at: firstMove)
+        dropped += 1
+        return true
+    }
+
+    // Folds each move or reading into the next of the same pointer or axis,
+    // where only moves and readings are between them.
+    mutating fn fold() {
+        var kept: PlatformEvent[] = []
+        kept.reserveCapacity(PlatformEventBuffer.capacity)
+        // Where the moves at the end of those kept begin.
+        var run = 0
+        for event in pending {
+            if !PlatformEventQueue.isMove(event) {
+                kept.append(event)
+                run = kept.count
+                continue
+            }
+
+            var isFolded = false
+            for at in run..<kept.count {
+                if let both = PlatformEventQueue.folded(kept[at], event) {
+                    kept[at] = both
+                    isFolded = true
+                    break
+                }
+            }
+
+            if !isFolded {
+                kept.append(event)
+            }
+        }
+
+        pending = kept
+        firstMove = 0
+    }
+
+    static fn isMove(_ event: PlatformEvent) -> Bool => event.kind == .MouseMoved || event.kind == .TouchMoved || event.kind == .GamepadAxisMoved
+
+    // One event for two of the same pointer or axis, one after the other; none
+    // where they are of two.
+    static fn folded(_ first: PlatformEvent, _ second: PlatformEvent) -> PlatformEvent? {
+        if first.kind != second.kind || first.windowId != second.windowId {
+            return none
+        }
+
+        return match second.kind {
+            case .MouseMoved       => .mouseMoved(window: second.windowId, at: second.timestamp, position: second.position, delta: first.delta + second.delta, modifiers: second.modifiers)
+            case .TouchMoved       => first.deviceId == second.deviceId ? .touch(.TouchMoved, window: second.windowId, at: second.timestamp, finger: second.deviceId, position: second.position, delta: first.delta + second.delta, pressure: second.value) : none
+            case .GamepadAxisMoved => first.deviceId == second.deviceId && first.gamepadAxis == second.gamepadAxis ? second : none
+            case _                 => none
+        }
+    }
 }
