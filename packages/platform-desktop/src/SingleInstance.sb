@@ -1,5 +1,6 @@
 module Platform.Desktop
 
+import Sable.Interop
 import Sable.IO
 import Sable.Text
 
@@ -26,6 +27,11 @@ import Sable.Text
 /// `ReopenRequested` for a later start with none, on which the application
 /// brings its window to the front.
 ///
+/// Windows and Wayland let only the program the user just started come to the
+/// front, which is the later one. It passes that on: on Windows it allows it to
+/// others before it ends, and on Wayland its token goes with the paths, and
+/// the first window that is asked to the front after (`Window.focus`) uses it.
+///
 /// Paths and URLs are all that is handed over: what else a command line may
 /// say (`--new-window`, a line number) is the application's own, and goes in a
 /// URL of its own scheme (`editor://new-window?line=4`).
@@ -40,7 +46,7 @@ import Sable.Text
 /// let folder = try! Temp.directory()
 /// let first = try! SingleInstance.claim("Editor", in: folder.path)!
 /// assert(try! SingleInstance.claim("Editor", opening: [FilePath("/a.txt")], in: folder.path) == none)
-/// assert(first.handed() == [["\(FilePath("/a.txt").absolute())"]] && first.handed().isEmpty)
+/// assert(first.handed() == [HandedStart(opened: ["\(FilePath("/a.txt").absolute())"])] && first.handed().isEmpty)
 /// first.release()
 /// ```
 public final class SingleInstance {
@@ -60,8 +66,9 @@ public final class SingleInstance {
     /// The paths are made absolute against this process's folder, and the URLs
     /// are left as they are. `folder` is where the lock is kept, for a test:
     /// none for the user's cache. Traps on an empty URL, and on one with a NUL
-    /// in it, which is none.
-    public static fn claim(_ name: String, opening paths: FilePath[:] = [], urls: String[:] = [], in folder: FilePath? = none) throws(IoError) -> SingleInstance? {
+    /// in it, which is none. `activationToken` is what a compositor gave this
+    /// start.
+    public static fn claim(_ name: String, opening paths: FilePath[:] = [], urls: String[:] = [], in folder: FilePath? = none, activationToken: String? = Environment.variable("XDG_ACTIVATION_TOKEN")) throws(IoError) -> SingleInstance? {
         precondition(!name.trimmed().isEmpty, "an instance needs an application's name")
         precondition(urls.allSatisfy { !$0.isEmpty && !$0.contains("\0") }, "a URL to open is empty, or has a NUL in it")
         guard let base = folder ?? Environment.knownFolder(.Cache) else {
@@ -80,14 +87,16 @@ public final class SingleInstance {
         if try lock.tryLock() {
             let first = SingleInstance(lock, inbox)
             if !paths.isEmpty || !urls.isEmpty {
-                try first.hand(paths, urls)
+                // Its own window is shown with the token already.
+                try first.hand(paths, urls, none)
             }
 
             return first
         }
 
         let instance = SingleInstance(lock, inbox)
-        try instance.hand(paths, urls)
+        SingleInstance.allowForeground()
+        try instance.hand(paths, urls, activationToken)
         // The first may have ended before it looked: then this is the first.
         if try lock.tryLock() {
             return instance
@@ -127,13 +136,25 @@ public final class SingleInstance {
         return "_\(text)-\(number:08x)"
     }
 
-    // Writes the paths and the URLs into the inbox, each ended by a NUL, which
-    // none has in it. Renamed there once whole, under the first number no other start
+    // Lets any program come to the front, on Windows, where only the one the
+    // user just started may: this one, which is about to end.
+    static fn allowForeground() {
+        unsafe {
+            if let win32 = Win32.shared {
+                _ = win32.api.AllowSetForegroundWindow(CUnsignedLong.max)
+            }
+        }
+    }
+
+    // Writes the token, which may be empty, the paths and the URLs into the
+    // inbox, each ended by a NUL, which none has in it. Renamed there once whole, under the first number no other start
     // has taken: several started at once see the same ones there, and all but
     // one find theirs gone and try the next. Failing, it leaves nothing: the
     // file goes with 'written'.
-    fn hand(_ paths: FilePath[:], _ urls: String[:]) throws(IoError) {
+    fn hand(_ paths: FilePath[:], _ urls: String[:], _ token: String?) throws(IoError) {
         var bytes: U8[] = []
+        bytes.append(contentsOf: (token ?? "").utf8)
+        bytes.append(0)
         for path in paths {
             bytes.append(contentsOf: path.absolute().bytes)
             bytes.append(0)
@@ -171,10 +192,9 @@ public final class SingleInstance {
         return last + 1
     }
 
-    /// What was handed over since it was last asked, in order: the paths of
-    /// each start and then its URLs, none for one with none. The platform asks, where it was
-    /// given the instance.
-    public fn handed() -> String[][] {
+    /// What was handed over since it was last asked, a start after another. The
+    /// platform asks, where it was given the instance.
+    public fn handed() -> HandedStart[] {
         var found: (Int, FilePath)[] = []
         for name in (try? Directory.list(inbox)) ?? [] {
             if name.hasSuffix(".asked") {
@@ -185,7 +205,7 @@ public final class SingleInstance {
         }
 
         found.sort { $0.0 < $1.0 }
-        var all: String[][] = []
+        var all: HandedStart[] = []
         for (_, file) in found {
             guard let bytes = try? File.readBytes(file) else {
                 continue
@@ -196,12 +216,24 @@ public final class SingleInstance {
                 continue
             }
 
-            var opened: String[] = []
-            for part in bytes.split(0, omittingEmpty: true) {
-                opened.append("\(FilePath(bytes: part))")
+            var start = HandedStart()
+            var isToken = true
+            for part in bytes.split(0) {
+                if part.isEmpty {
+                    isToken = false
+                    continue
+                }
+
+                if isToken {
+                    start.activationToken = .fromUtf8Lossy(part)
+                } else {
+                    start.opened.append("\(FilePath(bytes: part))")
+                }
+
+                isToken = false
             }
 
-            all.append(opened)
+            all.append(start)
         }
 
         return all
