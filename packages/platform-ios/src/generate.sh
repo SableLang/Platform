@@ -62,7 +62,7 @@ messages="$messages,-[UIPress key],-[UIKey keyCode],-[UIKey modifierFlags],-[UIK
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
 # A message box.
-messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:]"
+messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
 
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/UIKit.framework/Headers/UIKit.h" \
