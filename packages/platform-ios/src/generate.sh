@@ -56,6 +56,8 @@ messages="$messages,+[CATransaction begin],+[CATransaction setDisableActions:],+
 # The frame loop.
 messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:]"
 messages="$messages,+[NSRunLoop mainRunLoop]"
+messages="$messages,-[NSObject performSelector:withObject:afterDelay:],-[NSObject performSelectorOnMainThread:withObject:waitUntilDone:]"
+messages="$messages,+[NSObject cancelPreviousPerformRequestsWithTarget:]"
 
 # Touches, keys and the keyboard.
 messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce],-[UITouch timestamp]"
