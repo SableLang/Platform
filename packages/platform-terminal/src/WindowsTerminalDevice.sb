@@ -26,6 +26,9 @@ final class WindowsTerminalDevice: TerminalDevice {
 
     // What was typed and not taken yet, and a token that says to look again.
     let typed: Mutex<U8[]>
+
+    // Held for each part written, so that none comes between two of another's.
+    let putting: Mutex<Bool>
     let came: Channel<Bool>
 
     init() throws(IoError) {
@@ -49,6 +52,7 @@ final class WindowsTerminalDevice: TerminalDevice {
         state = Mutex(WindowsTerminalState())
         decoder = Mutex(ConsoleInputDecoder())
         typed = Mutex([])
+        putting = Mutex(false)
         came = Channel(capacity: 1, fullMode: .DropWrite)
     }
 
@@ -259,10 +263,15 @@ final class WindowsTerminalDevice: TerminalDevice {
 
     // On a thread that may wait: the console holds a write up while its user
     // selects text.
-    fn write(_ bytes: U8[:]) async throws(IoError) {
+    fn write(_ bytes: U8[:], while hold: TerminalHold) async throws(IoError) -> Bool {
         let all = bytes.toArray()
-        try await Task.blocking { () throws(IoError) in try self.put(all) }
+        return try await Task.blocking { () throws(IoError) in
+            try self.put(all, while: { hold.isHeld })
+        }
     }
+
+    // None waits but in the console's own call, which nothing ends.
+    fn wakeWriters() { }
 
     // On a thread of its own, since nothing takes back a write the console
     // holds up: one that is, is waited for no longer than a second, and comes
@@ -271,33 +280,48 @@ final class WindowsTerminalDevice: TerminalDevice {
         let all = bytes.toArray()
         let written = ManualResetEvent()
         _ = Thread.spawn {
-            _ = try? self.put(all)
+            _ = try? self.put(all, while: { true })
             written.set()
         }
 
         _ = written.wait(within: 1_000_000_000)
     }
 
-    fn put(_ bytes: U8[:]) throws(IoError) {
+    // A part at a time, each under the lock and only while `isHeld`: whether
+    // all was written.
+    fn put(_ bytes: U8[:], while isHeld: () -> Bool) throws(IoError) -> Bool {
         var from = 0
         while from < bytes.count {
-            // A console takes only so much at once.
-            let part = bytes[from..<(from + 16384 < bytes.count ? from + 16384 : bytes.count)]
-            var written: DWORD = 0
-            let done = part.withPointer { at in
-                return Memory.withPointer(to: &written) { count in
-                    unsafe {
-                        return win32.api.WriteFile(screen, at.cast(to: Opaque.self), DWORD(part.count), count, .null) != 0
-                    }
+            guard let written = try putting.withLock({ (_: inout Bool) throws(IoError) in
+                isHeld() ? try self.putPart(bytes[from...]) : none
+            }) else {
+                return false
+            }
+
+            from += written
+        }
+
+        return true
+    }
+
+    // How much of it the console took.
+    fn putPart(_ bytes: U8[:]) throws(IoError) -> Int {
+        // A console takes only so much at once.
+        let part = bytes[..<(bytes.count > 16384 ? 16384 : bytes.count)]
+        var written: DWORD = 0
+        let done = part.withPointer { at in
+            return Memory.withPointer(to: &written) { count in
+                unsafe {
+                    return win32.api.WriteFile(screen, at.cast(to: Opaque.self), DWORD(part.count), count, .null) != 0
                 }
             }
-
-            if !done {
-                throw win32.failure("the console")
-            }
-
-            from += Int(written)
         }
+
+        if !done {
+            throw win32.failure("the console")
+        }
+
+        return Int(written)
     }
 }
 
