@@ -1414,6 +1414,22 @@ const queued = () => {
 };
 const kinds = () => queued().map(record => record.kind).join(" ");
 
+// The page put away or left: a hidden tab has no frames, so the program is called inside the event (#781).
+const heard = [];
+kinds();
+platform.startFrameLoop(() => { heard.push(kinds()); });
+document.visibilityState = "hidden";
+fire(document, "visibilitychange", {});
+fire(document, "freeze", {});
+fire(globalThis, "pagehide", { persisted: true });
+fire(globalThis, "pagehide", { persisted: false });
+equal(heard.join("|"), "pageHidden|memoryPressure|pageHidden|pageUnloading", "a page hidden, frozen or left has the program hear of it at once");
+document.visibilityState = "visible";
+fire(document, "visibilitychange", {});
+equal(heard.length, 4, "…and one shown again waits for the next frame, which comes");
+equal(kinds(), "pageVisible", "…with that");
+platform.stopFrameLoop();
+
 /** Fires an event, and says whether its default was prevented. */
 const prevents = (element, type, event) => {
     let stopped = false;

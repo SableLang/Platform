@@ -1742,17 +1742,30 @@ export function startFrameLoop(callback) {
 
         state.lastFrameTime = time;
         state.frameHandle = requestAnimationFrame(tick);
-
-        try {
-            state.frameCallback?.(time);
-        } catch (error) {
-            // A program that stopped cannot be asked again: say so once, not at every frame.
-            stopFrameLoop();
-            throw error;
-        }
+        runFrame(time);
     };
 
     state.frameHandle = requestAnimationFrame(tick);
+}
+
+function runFrame(time) {
+    try {
+        state.frameCallback?.(time);
+    } catch (error) {
+        // A program that stopped cannot be asked again: say so once, not at every frame.
+        stopFrameLoop();
+        throw error;
+    }
+}
+
+/**
+ * One frame now, inside the event that says the page is being hidden, frozen or left: a hidden tab has
+ * no more of them, and it may never be shown again. What the program does not save here is lost.
+ */
+function runLastFrame() {
+    // The time away is no frame's, for the refresh rate.
+    state.lastFrameTime = 0;
+    runFrame(performance.now());
 }
 
 export function stopFrameLoop() {
@@ -1883,6 +1896,7 @@ function attachDocumentListeners() {
     onPage(document, "visibilitychange", () => {
         push(isPageHidden() ? Kind.pageHidden : Kind.pageVisible,
             0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        if (isPageHidden()) runLastFrame();
     });
 
     // pagehide, not beforeunload, to say that the page is over (to ask first is setAsksBeforeLeaving's).
@@ -1894,6 +1908,7 @@ function attachDocumentListeners() {
     onPage(globalThis, "pagehide", event => {
         push(event.persisted ? Kind.pageHidden : Kind.pageUnloading,
             0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        runLastFrame();
     });
 
     onPage(globalThis, "pageshow", event => {
@@ -1919,6 +1934,7 @@ function attachDocumentListeners() {
     // At the document, where the Page Lifecycle specification fires it, and it does not bubble.
     onPage(document, "freeze", () => {
         push(Kind.memoryPressure, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 2, 0, 0);
+        runLastFrame();
     });
 
     // It was not discarded, and runs again.
