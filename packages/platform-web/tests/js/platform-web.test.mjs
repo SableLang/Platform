@@ -109,7 +109,8 @@ globalThis.document = {
 globalThis.devicePixelRatio = 2;
 // What a phone covers of the page, as its style sheet has it: left, top, right and bottom.
 let covered = [0, 0, 0, 0];
-globalThis.getComputedStyle = () => ({ paddingLeft: `${covered[0]}px`, paddingTop: `${covered[1]}px`, paddingRight: `${covered[2]}px`, paddingBottom: `${covered[3]}px` });
+globalThis.getComputedStyle = element => element.tagName === "CANVAS" ? (element.computed ?? {})
+    : { paddingLeft: `${covered[0]}px`, paddingTop: `${covered[1]}px`, paddingRight: `${covered[2]}px`, paddingBottom: `${covered[3]}px` };
 globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040 };
 // The `change` listeners the resolution queries hold, so that a test can see one taken off.
 const mediaListeners = new Set();
@@ -1925,5 +1926,43 @@ platform.initialize();
 platform.initialize();
 fire(document, "visibilitychange", {});
 equal(kinds(), "pageVisible", "a second platform hears the page, once");
+
+// ── A border, padding and a transform (#883) ─────────────────────────────────────────────────
+
+// Laid out at 300 by 200 with 5 of padding and a border of 10, and shown at half that by a transform.
+const framed = makeElement("canvas");
+framed.computed = {
+    width: "300px", height: "200px", boxSizing: "content-box",
+    paddingLeft: "5px", paddingTop: "5px", paddingRight: "5px", paddingBottom: "5px",
+    borderLeftWidth: "10px", borderTopWidth: "10px", borderRightWidth: "10px", borderBottomWidth: "10px"
+};
+framed.getBoundingClientRect = () => ({ left: 100, top: 40, width: 165, height: 115 });
+const inner = document.querySelector;
+document.querySelector = selector => (selector === "#framed" ? framed : inner(selector));
+const boxed = platform.createCanvas("#framed");
+document.querySelector = inner;
+platform.drainEvents(buffer);
+equal(`${platform.clientWidth(boxed)}x${platform.clientHeight(boxed)}`, "300x200", "a canvas's size is its content's, as laid out");
+fire(framed, "pointermove", { pointerType: "mouse", pointerId: 1, button: -1, buttons: 0, offsetX: 5 + 100, offsetY: 5 + 50, timeStamp: 1 });
+fire(framed, "touchstart", { changedTouches: [{ identifier: 1, clientX: 100 + (15 + 100) / 2, clientY: 40 + (15 + 50) / 2, force: 1 }], timeStamp: 1 });
+taken = platform.drainEvents(buffer);
+const touched = [...Array(taken).keys()].find(index => buffer[index * RECORD] === Kind.touchDown);
+near(buffer[4], 100, "the mouse counts from the content's corner");
+near(buffer[5], 50, "…down too");
+near(buffer[touched * RECORD + 4], 100, "a finger at that place says the same");
+near(buffer[touched * RECORD + 5], 50, "…down too");
+platform.activateTextInput(boxed);
+platform.setCandidateArea(boxed, 100, 50, 10, 20);
+const under = document.activeElement.style;
+equal(`${under.left} ${under.top} ${under.width} ${under.height}`, "157.5px 72.5px 5px 10px", "the caret's field is where the caret is shown");
+platform.deactivateTextInput();
+platform.setClientSize(boxed, 320, 240);
+equal(framed.style.width, "320px", "a size asked for is the content's");
+framed.computed.boxSizing = "border-box";
+framed.computed.width = "330px";
+platform.setClientSize(boxed, 320, 240);
+equal(`${framed.style.width} ${framed.style.height}`, "350px 270px", "…with the border and padding on it where CSS counts them");
+platform.destroyCanvas(boxed);
+platform.drainEvents(buffer);
 
 console.log(`${passed} assertions passed`);

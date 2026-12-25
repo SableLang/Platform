@@ -523,6 +523,8 @@ export function createCanvas(selector) {
         lastPointer: null,
         // Whether what sizes the element is still to be found out, which takes a box.
         unpinned: !created,
+        // Where its content begins in its padding box, as measure() last found it.
+        inset: [0, 0],
         clientSize: [0, 0],
         pixelSize: [0, 0],
         dpiScale: 0,
@@ -631,23 +633,23 @@ export function destroyCanvas(handle) {
  * read clears the canvas, which the measure after adoption does anyway.
  */
 function pinIntrinsicSize(element, restore) {
-    const before = element.getBoundingClientRect();
+    const before = boxOf(element);
     const width = element.width;
     const height = element.height;
     element.width = Math.max(1, width) * 2;
     element.height = Math.max(1, height) * 2;
-    const after = element.getBoundingClientRect();
+    const after = boxOf(element);
     element.width = width;
     element.height = height;
 
     if (after.width !== before.width) {
         restore.width = element.style.width ?? "";
-        element.style.width = `${before.width}px`;
+        element.style.width = `${before.width + before.around[0]}px`;
     }
 
     if (after.height !== before.height) {
         restore.height = element.style.height ?? "";
-        element.style.height = `${before.height}px`;
+        element.style.height = `${before.height + before.around[1]}px`;
     }
 }
 
@@ -656,34 +658,77 @@ function on(canvas, target, type, listener, options) {
     canvas.listeners.push([target, type, listener]);
 }
 
+/**
+ * A canvas's content box, which its picture fills and everything said of it counts from: where it
+ * begins in the viewport (`left`, `top`), its size as it is laid out, and how many of the
+ * viewport's pixels go to one of its own across and down (`scale`), which a CSS transform or zoom
+ * of it or of what it is in makes other than 1. So a canvas under `transform: scale(0.5)` is the
+ * size it was, drawn at half, and a pointer at its far corner is at that size. A canvas that is
+ * turned or skewed is counted as the upright box around it.
+ *
+ * `inset` is where it begins in the padding box, which offsetX counts from, and `around` what is to
+ * be added to a size for a CSS width or height to give it.
+ */
+function boxOf(element) {
+    const rect = element.getBoundingClientRect();
+    const style = globalThis.getComputedStyle?.(element) ?? {};
+    const px = side => parseFloat(style[side]) || 0;
+    const padding = [px("paddingLeft"), px("paddingTop")];
+    const before = [px("borderLeftWidth") + padding[0], px("borderTopWidth") + padding[1]];
+    const across = before[0] + px("paddingRight") + px("borderRightWidth");
+    const down = before[1] + px("paddingBottom") + px("borderBottomWidth");
+    const isBorderBox = style.boxSizing === "border-box";
+    const around = isBorderBox ? [across, down] : [0, 0];
+
+    // What it is laid out at, fractions too, which offsetWidth rounds; the rectangle on the screen
+    // where the style does not say.
+    const laid = (text, both, shown, extra) => {
+        const size = parseFloat(text);
+        return Math.max(0, Number.isNaN(size) ? shown - both : size - extra);
+    };
+    const width = laid(style.width, across, rect.width, around[0]);
+    const height = laid(style.height, down, rect.height, around[1]);
+
+    // Rounding is no transform.
+    const ratio = (shown, size) => (size > 0 && shown > 0 && Math.abs(shown - size) > 0.1 ? shown / size : 1);
+    const scale = [ratio(rect.width, width + across), ratio(rect.height, height + down)];
+
+    return {
+        left: rect.left + before[0] * scale[0], top: rect.top + before[1] * scale[1],
+        width, height, scale, inset: padding, around, isShown: rect.width !== 0 || rect.height !== 0
+    };
+}
+
 function measure(canvas, force) {
     const { element } = canvas;
     const ratio = globalThis.devicePixelRatio || 1;
-    let rect = element.getBoundingClientRect();
+    let box = boxOf(element);
 
     // No box: the page shows it nowhere (display: none). Its size is what it was, and at first
     // what its attributes say, for a store of 1 by 1 would be the size it is shown at.
-    if (rect.width === 0 && rect.height === 0) {
+    if (!box.isShown) {
         if (canvas.dpiScale !== 0) {
             return;
         }
 
-        rect = { width: element.width / ratio, height: element.height / ratio };
+        box = { ...box, width: element.width / ratio, height: element.height / ratio };
     } else if (canvas.unpinned) {
         canvas.unpinned = false;
         pinIntrinsicSize(element, canvas.restore);
     }
 
-    // Logical points from the layout box, physical pixels as the browser counts them where it
+    canvas.inset = box.inset;
+
+    // Logical points from the content's box, physical pixels as the browser counts them where it
     // says. It rounds the box's two edges, so that where the box is counts too, and the size times
     // the ratio may be one pixel out. That product is for a browser that does not say (Safari), and
     // for a count that is of an earlier layout, whose observer is still to be called.
     const pixels = (length, count) =>
         Math.max(1, count > 0 && Math.abs(count - length * ratio) <= 1 ? count : Math.round(length * ratio));
-    const clientWidth = Math.max(1, Math.round(rect.width));
-    const clientHeight = Math.max(1, Math.round(rect.height));
-    const pixelWidth = pixels(rect.width, canvas.counted?.inlineSize);
-    const pixelHeight = pixels(rect.height, canvas.counted?.blockSize);
+    const clientWidth = Math.max(1, Math.round(box.width));
+    const clientHeight = Math.max(1, Math.round(box.height));
+    const pixelWidth = pixels(box.width, canvas.counted?.inlineSize);
+    const pixelHeight = pixels(box.height, canvas.counted?.blockSize);
 
     const sizeChanged =
         clientWidth !== canvas.clientSize[0] ||
@@ -731,16 +776,21 @@ export function pixelHeight(handle) { return sized(handle, 1, "pixelSize"); }
  * it or none. All of it is 0 unless the page's viewport is `viewport-fit=cover`: any other is laid out clear.
  */
 export function safeInset(handle, side) {
-    const box = state.canvases.get(handle)?.element.getBoundingClientRect();
+    const element = state.canvases.get(handle)?.element;
     const covered = state.covered[side];
 
-    if (!box || !covered) {
+    if (!element || !covered) {
         return 0;
     }
 
+    const box = boxOf(element);
+    const { scale } = box;
+    const right = box.left + box.width * scale[0];
+    const bottom = box.top + box.height * scale[1];
+
     const between = side === 0 ? box.left : side === 1 ? box.top
-        : side === 2 ? globalThis.innerWidth - (box.left + box.width) : globalThis.innerHeight - (box.top + box.height);
-    return Math.max(0, Math.min(covered - between, side % 2 === 0 ? box.width : box.height));
+        : side === 2 ? globalThis.innerWidth - right : globalThis.innerHeight - bottom;
+    return Math.max(0, Math.min((covered - between) / scale[side % 2], side % 2 === 0 ? box.width : box.height));
 }
 
 // Reads what is covered, and says so to each canvas where it is another. As the window is resized or
@@ -801,8 +851,9 @@ export function setClientSize(handle, width, height) {
 
     canvas.restore.width ??= canvas.element.style.width ?? "";
     canvas.restore.height ??= canvas.element.style.height ?? "";
-    canvas.element.style.width = `${width}px`;
-    canvas.element.style.height = `${height}px`;
+    const { around } = boxOf(canvas.element);
+    canvas.element.style.width = `${width + around[0]}px`;
+    canvas.element.style.height = `${height + around[1]}px`;
 }
 
 /** Shows or hides a canvas; only a change is an event. */
@@ -959,11 +1010,12 @@ export function isPointerLocked(handle) {
 // ── Listeners ────────────────────────────────────────────────────────────────────────────────
 
 // offsetX/offsetY, not clientX minus a bounding rect. They are already the position inside the
-// target's padding box, and reading them costs nothing — whereas getBoundingClientRect() forces the
+// target's padding box, in its own pixels whatever transform it is under, and reading them costs nothing — whereas getBoundingClientRect() forces the
 // browser to flush layout, in a listener that fires at the display's refresh rate. TouchEvent has no
 // offsetX, which is why the touch listeners do take the rect, once per event rather than per finger.
-function pointInCanvas(event) {
-    return [event.offsetX, event.offsetY];
+// What padding there is, measure() found.
+function pointInCanvas(canvas, event) {
+    return [event.offsetX - canvas.inset[0], event.offsetY - canvas.inset[1]];
 }
 
 // PointerEvent.button, which is left/middle/right/back/forward by *position*, onto the platform's
@@ -1105,7 +1157,7 @@ function attach(canvas) {
             element.focus?.({ preventScroll: true });
         }
 
-        const [x, y] = pointInCanvas(event);
+        const [x, y] = pointInCanvas(canvas, event);
         canvas.lastPointer = [x, y];
 
         if (event.pointerType === "pen") {
@@ -1126,7 +1178,7 @@ function attach(canvas) {
             // The pointer is gone already, and its capture with it.
         }
 
-        const [x, y] = pointInCanvas(event);
+        const [x, y] = pointInCanvas(canvas, event);
         canvas.lastPointer = [x, y];
         const last = Buttons[event.button] ?? 0;
 
@@ -1151,7 +1203,7 @@ function attach(canvas) {
             return;
         }
 
-        const [x, y] = canvas.lastPointer ?? pointInCanvas(event);
+        const [x, y] = canvas.lastPointer ?? pointInCanvas(canvas, event);
 
         for (const button of [...heldBy(canvas, event).keys()]) {
             release(canvas, event, button, x, y, state.modifiers);
@@ -1166,7 +1218,7 @@ function attach(canvas) {
             return;
         }
 
-        const [x, y] = pointInCanvas(event);
+        const [x, y] = pointInCanvas(canvas, event);
 
         // Under pointer lock the position is frozen and movementX/Y is the real device motion,
         // which is the entire point of the mode. Differencing positions there reads the lock, not
@@ -1269,7 +1321,7 @@ function attach(canvas) {
         // deltaY is positive scrolling down and its deltaX positive scrolling right, so y alone is
         // negated. The OS's natural-scrolling setting is already in both, as the contract asks.
         const scale = event.deltaMode === 1 ? 1 / 3 : event.deltaMode === 2 ? 1 : 1 / 100;
-        const [x, y] = pointInCanvas(event);
+        const [x, y] = pointInCanvas(canvas, event);
 
         // The same field says which kind of device produced it, and it says so in one direction
         // only. Lines and pages are units no continuous surface reports, so a non-pixel deltaMode
@@ -1295,7 +1347,7 @@ function attach(canvas) {
     // stream promises.
 
     const touch = (kind, event, canceled = 0) => {
-        const rect = element.getBoundingClientRect();
+        const box = boxOf(element);
 
         for (const point of event.changedTouches) {
             // An Apple Pencil comes as a touch too on iPadOS, and as the pen pointer above.
@@ -1307,7 +1359,7 @@ function attach(canvas) {
             // lifted presses nothing.
             const pressure = point.force || (kind === Kind.touchUp ? 0 : 1);
             push(kind, canvas.handle, event.timeStamp, state.modifiers,
-                point.clientX - rect.left, point.clientY - rect.top,
+                (point.clientX - box.left) / box.scale[0], (point.clientY - box.top) / box.scale[1],
                 0, 0, pressure, canceled, point.identifier);
         }
 
@@ -1399,7 +1451,7 @@ function attach(canvas) {
         }
 
         // Fired every few hundred milliseconds of a drag held still, too.
-        const [x, y] = pointInCanvas(event);
+        const [x, y] = pointInCanvas(canvas, event);
         const last = canvas.dragged;
 
         if (last === null || last[0] !== x || last[1] !== y) {
@@ -1424,7 +1476,7 @@ function attach(canvas) {
             return;
         }
 
-        const [x, y] = pointInCanvas(event);
+        const [x, y] = pointInCanvas(canvas, event);
 
         if (canvas.dragged === null) {
             push(Kind.dropBegin, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
@@ -2367,13 +2419,13 @@ export function setCandidateArea(handle, x, y, width, height) {
         return;
     }
 
-    const rect = canvas.element.getBoundingClientRect();
+    const { left, top, scale } = boxOf(canvas.element);
 
     Object.assign(input.style, {
-        left: `${rect.left + x}px`,
-        top: `${rect.top + y}px`,
-        width: `${Math.max(1, width)}px`,
-        height: `${Math.max(1, height)}px`
+        left: `${left + x * scale[0]}px`,
+        top: `${top + y * scale[1]}px`,
+        width: `${Math.max(1, width * scale[0])}px`,
+        height: `${Math.max(1, height * scale[1])}px`
     });
 }
 
@@ -2400,12 +2452,14 @@ export function onScreenKeyboardArea(view) {
         return false;
     }
 
-    // One set() of four doubles, so the view is written once and never indexed.
-    const write = (x, y, width, height) => view.set(Float64Array.of(x, y, width, height), 0);
+    // One set() of four doubles, so the view is written once and never indexed: from the viewport's
+    // pixels to the canvas's.
+    const write = (x, y, width, height) =>
+        view.set(Float64Array.of(x / scale[0], y / scale[1], width / scale[0], height / scale[1]), 0);
 
     // Both measures are the viewport's. The canvas is the text input's, or the page's one.
     const canvas = state.canvases.get(state.textInputCanvas) ?? state.canvases.values().next().value;
-    const { left, top } = canvas?.element.getBoundingClientRect() ?? { left: 0, top: 0 };
+    const { left, top, scale } = canvas ? boxOf(canvas.element) : { left: 0, top: 0, scale: [1, 1] };
 
     const keyboard = navigator.virtualKeyboard;
 
@@ -2430,8 +2484,8 @@ export function onScreenKeyboardArea(view) {
 
     // Zoomed by a pinch the viewport is so many times smaller, and that is no keyboard: what is
     // left of the window at the zoom is. It begins where the viewport ends.
-    const scale = viewport.scale || 1;
-    const hidden = (globalThis.innerHeight - viewport.height * scale) / scale;
+    const zoom = viewport.scale || 1;
+    const hidden = (globalThis.innerHeight - viewport.height * zoom) / zoom;
     const from = viewport.offsetTop + viewport.height;
     const covered = Math.min(globalThis.innerHeight - from, hidden);
 

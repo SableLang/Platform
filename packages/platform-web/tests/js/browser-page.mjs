@@ -325,5 +325,39 @@ for (const [state, change] of [["on", "platform.activateTextInput(1); platform.s
     check(true, `a press over the text field reaches the canvas, text input ${state}`);
 }
 
+// A canvas with a border, padding and a scale, in a copy of the module of its own: a mouse and what
+// it is told of say one place.
+const placed = await evaluate(`(async () => {
+    const platform = await import("/platform-web.js?alone");
+    const framed = document.createElement("canvas");
+    framed.id = "framed";
+    framed.width = 300;
+    framed.height = 200;
+    Object.assign(framed.style, { position: "fixed", left: "20px", top: "300px", border: "10px solid", padding: "5px", transform: "scale(0.5)", transformOrigin: "0 0" });
+    document.body.appendChild(framed);
+    platform.initialize();
+    const handle = platform.createCanvas("#framed");
+    const events = new Float64Array(12 * 64);
+    const last = () => { const taken = platform.drainEvents(events); return [...events.slice((taken - 1) * 12 + 4, (taken - 1) * 12 + 6)]; };
+    last();
+    window.framed_ = { platform, last };
+    const size = () => [platform.clientWidth(handle), platform.clientHeight(handle), framed.width / devicePixelRatio, framed.height / devicePixelRatio].join();
+    const first = size();
+    const point = new Touch({ identifier: 1, target: framed, clientX: 20 + (15 + 100) / 2, clientY: 300 + (15 + 50) / 2 });
+    framed.dispatchEvent(new TouchEvent("touchstart", { changedTouches: [point], cancelable: true }));
+    const finger = last();
+    platform.setClientSize(handle, 280, 180);
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const second = size();
+    last();
+    return { first, second, finger };
+})()`);
+check(placed.first === "300,200,300,200", `a canvas's size is its content's, as laid out (${placed.first})`);
+check(placed.second === "280,180,280,180", `a size asked for is the size got (${placed.second})`);
+await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20 + (15 + 100) / 2, y: 300 + (15 + 50) / 2 });
+const pointed = await until("window.framed_.last()", value => value.length === 2, "the mouse reached the framed canvas");
+check(Math.abs(pointed[0] - 100) <= 1 && Math.abs(pointed[1] - 50) <= 1, `the mouse is at 100, 50 of the content (${pointed})`);
+check(Math.abs(placed.finger[0] - 100) <= 1 && Math.abs(placed.finger[1] - 50) <= 1, `…and so is a finger there (${placed.finger})`);
+
 console.log(`\n${passed} checks passed. The program printed:\n${await evaluate(output())}`);
 finish(0);
