@@ -1882,7 +1882,11 @@ function ensureTextInput() {
     return input;
 }
 
-export function activateTextInput(handle) {
+// A TextInputPurpose, as the field's type and inputmode. An address stays a field of text: one of
+// type email or url takes characters away and gives no caret.
+const purposes = [["text", "text"], ["password", "text"], ["text", "decimal"], ["text", "email"], ["text", "url"], ["text", "tel"]];
+
+export function activateTextInput(handle, purpose = 0) {
     const canvas = state.canvases.get(handle);
 
     if (!canvas) {
@@ -1891,6 +1895,7 @@ export function activateTextInput(handle) {
 
     state.textInputCanvas = handle;
     const input = ensureTextInput();
+    [input.type, input.inputMode] = purposes[purpose] ?? purposes[0];
     input.value = "";
     input.focus({ preventScroll: true });
     return true;

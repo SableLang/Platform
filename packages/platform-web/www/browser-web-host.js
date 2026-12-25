@@ -108,7 +108,7 @@ export function imports(program) {
             readClipboardImage: (address, count) => platform.readClipboardImage(bytes(address, count)),
             clipboardData: (address, count) => hold(platform.clipboardData(text(address, count))),
             clearClipboard: () => platform.clearClipboard(),
-            activateTextInput: handle => platform.activateTextInput(handle),
+            activateTextInput: (handle, purpose) => platform.activateTextInput(handle, purpose),
             deactivateTextInput: () => platform.deactivateTextInput(),
             setCandidateArea: (handle, x, y, width, height) => platform.setCandidateArea(handle, x, y, width, height),
             hasOnScreenKeyboard: () => platform.hasOnScreenKeyboard(),
