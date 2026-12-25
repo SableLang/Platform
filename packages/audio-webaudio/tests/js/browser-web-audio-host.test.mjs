@@ -92,7 +92,9 @@ test("each takes as many arguments as the Sable gives", () => {
 
 test("BrowserWebAudioHost answers every WebAudioHost member, and each is an export", () => {
     const members = [...read(join(pkg, "src/WebAudioHost.sb")).matchAll(/^ {4}fn (\w+)/gm)].map(match => match[1]);
-    assert.deepEqual([...members].sort(), Object.keys(audio).sort());
+    // `unavailableReason` is a property, which asks this one.
+    assert.deepEqual([...members, "isAvailable"].sort(), Object.keys(audio).sort());
+    assert.match(source, /^ {4}public var unavailableReason: String\? => jsIsAvailable\(\)/m);
 
     for (const member of members) {
         assert.match(source, new RegExp(`^ {4}public fn ${member}\\b`, "m"));
