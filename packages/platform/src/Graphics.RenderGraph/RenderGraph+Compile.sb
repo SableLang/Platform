@@ -1,0 +1,345 @@
+module Platform.Graphics.RenderGraph
+
+import Platform.Graphics
+import Sable.Collections
+
+// Checking what was declared, dropping what nobody reads, and giving each pass
+// that is left its queue.
+extension RenderGraph {
+    /// Works out what the frame needs: which passes run, on which queues,
+    /// with which barriers and waits. Done once a build, which cannot be
+    /// declared into after it; `execute` does it when it has not been. A
+    /// build is executed once too, as its barriers are from the states its
+    /// imports came in.
+    public fn compile() throws(RenderGraphError) {
+        if compiled {
+            return
+        }
+
+        stepCount = 0
+        noted = []
+        try validateReads()
+        try validateSampleCounts()
+        cull()
+        combineUses()
+        lint()
+        computeLifetimes()
+        buildSegments()
+        planSharing()
+        planBarriers()
+        var queues: QueueKind[] = []
+        for pass in passes {
+            queues.append(pass.queue)
+        }
+
+        schedule = RenderGraphSchedule(segments: segments, queues: queues, handovers: handovers)
+        compiled = true
+    }
+
+    // A read of what no earlier pass wrote reads last frame's memory:
+    // passes run in declaration order, so a later producer does not count.
+    fn validateReads() throws(RenderGraphError) {
+        var written: Bool[] = []
+        for resource in resources {
+            written.append(resource.isImported)
+        }
+
+        stepCount += resources.count
+        for pass in passes {
+            stepCount += 1 + pass.uses.count
+            for use in pass.uses where !use.isWrite && !written[use.resource] {
+                throw .Graph("Pass '\(pass.name)' reads '\(resources[use.resource].name)', which no earlier pass writes and which was not imported. Passes run in declaration order, so a producer declared later does not count — and the contents it would read are whatever was in that memory last frame.")
+            }
+
+            for use in pass.uses where use.isWrite {
+                written[use.resource] = true
+            }
+        }
+    }
+
+    fn validateSampleCounts() throws(RenderGraphError) {
+        for pass in passes where pass.attachments.count >= 2 {
+            let first = resources[pass.attachments[0].texture.index - 1]
+            for attachment in pass.attachments {
+                let resource = resources[attachment.texture.index - 1]
+                if resource.textureDescription.sampleCount != first.textureDescription.sampleCount {
+                    throw .Graph("Pass '\(pass.name)' attaches '\(first.name)' at \(first.textureDescription.sampleCount)× and '\(resource.name)' at \(resource.textureDescription.sampleCount)×. Every attachment of one pass has the same sample count — raising it on the colour targets and leaving the depth target behind is the usual way here.")
+                }
+            }
+        }
+    }
+
+    // Keeps what has an effect (a side effect, a write to an import) and what
+    // a kept pass reads. Once through from the back does: only a later pass
+    // reads what one wrote, and by then it is known whether that is kept.
+    fn cull() {
+        var readLater = Bool[](repeating: false, count: resources.count)
+        stepCount += resources.count
+        var index = passes.count - 1
+        while index >= 0 {
+            let pass = passes[index]
+            stepCount += 1 + pass.uses.count
+            pass.survives = pass.hasSideEffect
+            for use in pass.uses where use.isWrite && (resources[use.resource].isImported || readLater[use.resource]) {
+                pass.survives = true
+            }
+
+            if pass.survives {
+                for use in pass.uses where !use.isWrite {
+                    readLater[use.resource] = true
+                }
+            }
+
+            index -= 1
+        }
+    }
+
+    // One use for each resource of a kept pass, whatever it declared of it.
+    fn combineUses() {
+        // Where a resource is among the pass's; -1 where it is not.
+        var place = Int[](repeating: -1, count: resources.count)
+        stepCount += resources.count
+        for pass in passes {
+            pass.combinedUses = []
+            stepCount += 1
+            if !pass.survives {
+                continue
+            }
+
+            stepCount += 2 * pass.uses.count
+            var combined: CombinedUse[] = []
+            for use in pass.uses {
+                let index = place[use.resource]
+                if index < 0 {
+                    place[use.resource] = combined.count
+                    combined.append(CombinedUse(resource: use.resource, state: use.state, isRead: !use.isWrite, isWrite: use.isWrite))
+                } else {
+                    combined[index].state = combined[index].state | use.state
+                    combined[index].isRead = combined[index].isRead || !use.isWrite
+                    combined[index].isWrite = combined[index].isWrite || use.isWrite
+                }
+            }
+
+            for use in combined {
+                place[use.resource] = -1
+            }
+
+            pass.combinedUses = combined
+        }
+    }
+
+    // VX2102: a kept pass reads an import that came in `Undefined`, from which
+    // a barrier lets the driver discard what is in it.
+    //
+    // VX2101: a kept pass overwrites what an earlier one wrote before
+    // anything read it. A pass that reads it too, as one that loads an
+    // attachment does, does not discard it.
+    fn lint() {
+        var lastWriter: Int[] = []
+        var consumed: Bool[] = []
+        for _ in resources {
+            lastWriter.append(-1)
+            consumed.append(false)
+        }
+
+        // The same names may say the same thing twice.
+        var said: Set<String> = Set()
+        stepCount += resources.count
+        for pass in passes where pass.survives {
+            stepCount += 1 + pass.uses.count
+            for use in pass.combinedUses {
+                let index = use.resource
+                let resource = resources[index]
+                if use.isRead && resource.isImported && resource.entryState == .Undefined && lastWriter[index] < 0 {
+                    let message = "VX2102: '\(pass.name)' reads '\(resource.name)', which was imported with no entry state and which no earlier pass writes — its contents may be thrown away. Import it in the state it was left in."
+                    if said.insert(message) {
+                        noted.append(message)
+                    }
+                }
+
+                if use.isRead {
+                    consumed[index] = true
+                }
+
+                if !use.isWrite {
+                    continue
+                }
+
+                let writer = lastWriter[index]
+                if writer >= 0 && !consumed[index] && writer != pass.index && !passes[writer].primes {
+                    let message = "VX2101: '\(passes[writer].name)' writes '\(resources[index].name)' and '\(pass.name)' overwrites it before anything reads it — the first write is discarded every frame."
+                    if said.insert(message) {
+                        noted.append(message)
+                    }
+                }
+
+                lastWriter[index] = pass.index
+                consumed[index] = false
+            }
+        }
+    }
+
+    fn computeLifetimes() {
+        used = []
+        for resource in resources {
+            resource.firstUse = -1
+            resource.lastUse = -1
+        }
+
+        stepCount += resources.count
+        for pass in passes where pass.survives {
+            stepCount += 1 + pass.uses.count
+            for use in pass.uses {
+                let resource = resources[use.resource]
+                if resource.firstUse < 0 {
+                    resource.firstUse = pass.index
+                    used.append(resource)
+                }
+
+                resource.lastUse = pass.index
+            }
+        }
+
+        stepCount += used.count
+        for resource in used where !resource.isImported {
+            passes[resource.lastUse].expiring.append(resource)
+        }
+    }
+
+    // A segment each time the queue changes. A frame that imports and
+    // begins or ends off the graphics queue gets an empty graphics segment
+    // there, to acquire the imports from and give them back to.
+    fn buildSegments() {
+        segments = []
+        let hoisting = scheduling == .Async && device.features.hasAsyncCompute
+        var earliest: GraphPass? = none
+        // The transfer passes since a pass on the compute queue, with nothing
+        // on the graphics queue between them.
+        var copies: GraphPass[] = []
+        var follows = false
+        stepCount += passes.count * 2 + resources.count
+        for pass in passes {
+            pass.queue = hoisting && pass.survives && pass.kind == .Compute && !pass.hasAttachments && pass.declaresProduction ? .Compute : .Graphics
+            if pass.queue == .Compute {
+                for copy in copies {
+                    copy.queue = .Compute
+                }
+
+                copies = []
+                follows = true
+            } else if pass.survives {
+                if follows && mayCopyOnCompute(pass) {
+                    copies.append(pass)
+                } else {
+                    copies = []
+                    follows = false
+                }
+            }
+
+            if earliest == none && pass.survives {
+                earliest = pass
+            }
+        }
+
+        guard let first = earliest else {
+            segments.append(RenderGraphSegment(index: 0, queue: .Graphics, firstPass: 0, lastPass: -1))
+            return
+        }
+
+        var imported = false
+        for resource in resources where resource.isImported {
+            imported = true
+        }
+
+        if imported && first.queue != .Graphics {
+            segments.append(RenderGraphSegment(index: 0, queue: .Graphics, firstPass: first.index, lastPass: first.index - 1))
+        }
+
+        var opened: RenderGraphSegment? = none
+        for pass in passes where pass.survives {
+            if let current = opened, current.queue == pass.queue {
+                current.lastPass = pass.index
+            } else {
+                let made = RenderGraphSegment(index: segments.count, queue: pass.queue, firstPass: pass.index, lastPass: pass.index)
+                segments.append(made)
+                opened = made
+            }
+
+            pass.segment = segments.count - 1
+        }
+
+        if imported && opened!.queue != .Graphics {
+            segments.append(RenderGraphSegment(index: segments.count, queue: .Graphics, firstPass: passes.count, lastPass: passes.count - 1))
+        }
+    }
+
+    // Whether a transfer pass may stay on the compute queue, between two
+    // passes there. Not one that copies a depth texture, which Vulkan allows
+    // on a graphics queue alone.
+    fn mayCopyOnCompute(_ pass: GraphPass) -> Bool {
+        if pass.kind != .Transfer || pass.hasAttachments {
+            return false
+        }
+
+        for use in pass.uses where use.isTexture && resources[use.resource].textureDescription.format.isDepthStencil {
+            return false
+        }
+
+        return true
+    }
+
+    // On more than one queue, a resource several queues only read is made
+    // concurrent, so that none has to hand it to another.
+    fn planSharing() {
+        for resource in resources {
+            resource.readerQueues = 0
+            resource.writerQueues = 0
+            resource.sharing = resource.isTexture ? resource.textureDescription.sharing : resource.bufferDescription.sharing
+        }
+
+        stepCount += resources.count * 2 + segments.count
+        var leaves = false
+        for segment in segments where segment.queue != .Graphics {
+            leaves = true
+        }
+
+        if !leaves {
+            return
+        }
+
+        for pass in passes where pass.survives {
+            stepCount += 1 + pass.uses.count
+            let bit = 1 << (pass.queue as Int)
+            for use in pass.uses {
+                let resource = resources[use.resource]
+                if use.isWrite {
+                    resource.writerQueues |= bit
+                } else {
+                    resource.readerQueues |= bit
+                }
+            }
+        }
+
+        for resource in resources where !resource.isImported && resource.sharing != .Concurrent {
+            if RenderGraph.bits(resource.readerQueues) > 1 && RenderGraph.bits(resource.writerQueues) <= 1 {
+                resource.sharing = .Concurrent
+                if resource.isTexture {
+                    resource.textureDescription.sharing = .Concurrent
+                } else {
+                    resource.bufferDescription.sharing = .Concurrent
+                }
+            }
+        }
+    }
+
+    static fn bits(_ mask: Int) -> Int {
+        var count = 0
+        var rest = mask
+        while rest != 0 {
+            count += rest & 1
+            rest >>= 1
+        }
+
+        return count
+    }
+}

@@ -1,0 +1,140 @@
+module Platform.Graphics.RenderGraph
+
+import Platform.Graphics
+import Sable.Collections
+
+// What each resource has to wait for, and be moved to, between its uses.
+extension RenderGraph {
+    // Follows each resource from use to use. A use that writes it, changes
+    // its state or takes it from another queue changes it: it waits for the
+    // change before and for whoever has read it since, and whoever comes
+    // after waits for it. A use that finds it as it wants it waits for the
+    // last change alone, so that reads overlap.
+    fn planBarriers() {
+        handovers = 0
+        for resource in resources {
+            resource.currentState = resource.isImported ? resource.entryState : .Undefined
+            resource.currentQueue = .Graphics
+            resource.currentSegment = 0
+            // An import comes from its owner on the graphics queue, where a
+            // frame that has one begins: what its owner did to it is before
+            // the first segment.
+            resource.changeSegment = resource.isImported ? 0 : -1
+            resource.readerSegments = []
+            resource.justWritten = false
+        }
+
+        for segment in segments {
+            segment.tail = []
+            segment.waits = []
+        }
+
+        stepCount += resources.count + segments.count
+        for pass in passes {
+            stepCount += 1 + pass.uses.count
+            pass.barriers = []
+            if !pass.survives {
+                continue
+            }
+
+            let segment = segments[pass.segment]
+            for use in pass.combinedUses {
+                let index = use.resource
+                let resource = resources[index]
+                if resource.changeSegment >= 0 {
+                    RenderGraph.addWait(segment, segments[resource.changeSegment])
+                }
+
+                let crosses = resource.sharing == .Exclusive && resource.currentQueue != pass.queue
+                let changes = crosses || resource.currentState != use.state || use.isWrite || resource.justWritten
+                if changes {
+                    stepCount += resource.readerSegments.count
+                    for reader in resource.readerSegments {
+                        RenderGraph.addWait(segment, segments[reader])
+                    }
+
+                    let transfers = crosses && resource.currentState != .Undefined
+                    let from = transfers ? resource.currentQueue : pass.queue
+                    let barrier = PlannedBarrier(resource: index, before: resource.currentState, after: use.state, from: from, to: pass.queue)
+                    pass.barriers.append(barrier)
+                    if transfers {
+                        segments[resource.currentSegment].tail.append(barrier)
+                        handovers += 1
+                        RenderGraph.addWait(segment, segments[resource.currentSegment])
+                    }
+
+                    resource.currentState = use.state
+                    resource.changeSegment = pass.segment
+                    resource.readerSegments = []
+                }
+
+                resource.currentQueue = pass.queue
+                resource.currentSegment = pass.segment
+                resource.justWritten = use.isWrite
+                // Segments come in order, so one there already is the last.
+                if !changes && resource.readerSegments.last != pass.segment {
+                    resource.readerSegments.append(pass.segment)
+                }
+            }
+        }
+
+        planRestores()
+    }
+
+    // Puts each import back as its owner expects: in its exit state, on the
+    // graphics queue, and with every other queue done with it.
+    fn planRestores() {
+        let last = segments[segments.count - 1]
+        stepCount += resources.count
+        for index in 0..<resources.count {
+            let resource = resources[index]
+            if !resource.isImported {
+                continue
+            }
+
+            stepCount += resource.readerSegments.count
+            RenderGraph.addWait(last, segments[resource.changeSegment])
+            for reader in resource.readerSegments {
+                RenderGraph.addWait(last, segments[reader])
+            }
+
+            let wantsState = resource.exitState != .Undefined && resource.currentState != resource.exitState
+            let wantsQueue = resource.sharing == .Exclusive && resource.currentQueue != .Graphics
+            if !wantsState && !wantsQueue {
+                continue
+            }
+
+            let after = resource.exitState != .Undefined ? resource.exitState : resource.currentState
+            let transfers = wantsQueue && resource.currentState != .Undefined
+            let from = transfers ? resource.currentQueue : .Graphics
+            let barrier = PlannedBarrier(resource: index, before: resource.currentState, after: after, from: from, to: .Graphics)
+            last.tail.append(barrier)
+            if transfers {
+                segments[resource.currentSegment].tail.append(barrier)
+                handovers += 1
+                RenderGraph.addWait(last, segments[resource.currentSegment])
+            }
+
+            resource.currentState = after
+            resource.currentQueue = .Graphics
+        }
+    }
+
+    // One wait for each queue does: a segment that waits for a later one of a
+    // queue waits for all that queue did before it.
+    static fn addWait(_ consumer: RenderGraphSegment, _ producer: RenderGraphSegment) {
+        if producer.index >= consumer.index || producer.queue == consumer.queue {
+            return
+        }
+
+        for index in 0..<consumer.waits.count where consumer.waits[index].queue == producer.queue {
+            if producer.index > consumer.waits[index].index {
+                consumer.waits[index] = producer
+            }
+
+            return
+        }
+
+        consumer.waits.append(producer)
+    }
+}
