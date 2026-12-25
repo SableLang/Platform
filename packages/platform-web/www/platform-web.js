@@ -259,7 +259,8 @@ export function colorScheme() {
 
 /**
  * What the browser says of the user's accessibility settings, in bits: 1 it answers for reduced
- * motion, 2 it is wanted, 4 it answers for contrast, 8 more is wanted.
+ * motion, 2 it is wanted, 4 it answers for contrast, 8 more is wanted, 16 it answers for
+ * transparency, 32 less is wanted, 64 it answers for inverted colours, 128 they are inverted.
  *
  * A browser that does not know a feature matches none of its values, so one that matches some value
  * is one that answers. High contrast is `prefers-contrast: more`, or `forced-colors: active`, which
@@ -285,6 +286,18 @@ export function accessibility() {
         said |= 12;
     } else if (holds("(prefers-contrast)") || holds("(prefers-contrast: no-preference)") || holds("(forced-colors: none)")) {
         said |= 4;
+    }
+
+    if (holds("(prefers-reduced-transparency: reduce)")) {
+        said |= 48;
+    } else if (holds("(prefers-reduced-transparency: no-preference)")) {
+        said |= 16;
+    }
+
+    if (holds("(inverted-colors: inverted)")) {
+        said |= 192;
+    } else if (holds("(inverted-colors: none)")) {
+        said |= 64;
     }
 
     return said;

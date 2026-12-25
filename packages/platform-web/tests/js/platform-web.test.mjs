@@ -790,6 +790,12 @@ mediaMatches.clear();
 mediaMatches.add("(forced-colors: active)");
 equal(platform.accessibility(), 12, "…forced colours are high contrast");
 mediaMatches.clear();
+mediaMatches.add("(prefers-reduced-transparency: no-preference)").add("(inverted-colors: none)");
+equal(platform.accessibility(), 80, "…neither less transparency nor inverted colours");
+mediaMatches.clear();
+mediaMatches.add("(prefers-reduced-transparency: reduce)").add("(inverted-colors: inverted)");
+equal(platform.accessibility(), 240, "…or both");
+mediaMatches.clear();
 
 equal(platform.pointers(), 0, "a machine with no pointer has none");
 mediaMatches.add("(pointer: coarse)").add("(any-pointer: coarse)").add("(any-pointer: fine)");
