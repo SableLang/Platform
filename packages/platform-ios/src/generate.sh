@@ -38,7 +38,7 @@ messages="$messages,+[NSFileManager defaultManager],-[NSFileManager URLsForDirec
 
 # The clipboard and URLs.
 messages="$messages,+[UIPasteboard generalPasteboard],-[UIPasteboard hasStrings],-[UIPasteboard string],-[UIPasteboard setString:],-[UIPasteboard setItems:]"
-messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication isIdleTimerDisabled],-[UIApplication setIdleTimerDisabled:],-[UIApplication canOpenURL:]"
+messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication isIdleTimerDisabled],-[UIApplication setIdleTimerDisabled:]"
 messages="$messages,+[NSDictionary dictionary],+[NSArray array],+[NSData dataWithBytes:length:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"
 
 # The scene, the window and the view.
@@ -84,6 +84,10 @@ messages="$messages,-[UIDocumentPickerViewController initForOpeningContentTypes:
 messages="$messages,-[UIDocumentPickerViewController setDelegate:],-[UIDocumentPickerViewController setAllowsMultipleSelection:],-[UIDocumentPickerViewController setDirectoryURL:]"
 messages="$messages,+[UTType typeWithFilenameExtension:],+[UTType typeWithIdentifier:],-[NSArray arrayByAddingObject:]"
 messages="$messages,+[NSURL fileURLWithPath:isDirectory:],-[NSURL startAccessingSecurityScopedResource],-[NSURL stopAccessingSecurityScopedResource]"
+
+# What the system opens the application with.
+messages="$messages,-[UISceneConnectionOptions URLContexts],-[UISceneConnectionOptions userActivities],-[UIOpenURLContext URL],-[NSUserActivity webpageURL]"
+messages="$messages,-[NSURL isFileURL],-[NSURL absoluteString]"
 
 # Gamepads.
 messages="$messages,+[GCController controllers],-[GCController extendedGamepad],-[GCController vendorName],-[GCController productCategory],-[GCController playerIndex]"
