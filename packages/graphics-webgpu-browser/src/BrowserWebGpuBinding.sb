@@ -1,0 +1,941 @@
+module Platform.Graphics.WebGPU.Browser
+
+import Platform
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Sable.Diagnostics
+
+/// WebGPU as a browser has it: `WebGpuBinding` over a page's
+/// `navigator.gpu`.
+///
+/// `open` asks the browser for a device, which it gives later; the binding it
+/// then makes is given to `WebGpuDevice.create`, and from there on a page
+/// draws as every other program does.
+///
+/// What needs no answer is written down (`WebGpuStream`) and handed to the
+/// page as something does, or as a list is submitted, so that a frame crosses
+/// to JavaScript a few times however much it draws. An object is a number
+/// here, which the page is told to keep it at.
+///
+/// The browser checks most of what it is given later than the call. What it
+/// throws at once, a `create...` call throws as `GraphicsError.Invalid`; what
+/// it finds afterwards (WGSL that does not compile, a pipeline that does not
+/// match its layout) is in its console, and logged by `tick`, which
+/// `WebGpuDevice.beginFrame` calls: what was made is of no use then, and
+/// drawing with it draws nothing.
+///
+/// Nothing is waited for, as the page's one thread is the one that would have
+/// to hear of it: `wait` and `waitIdle` are false and `readBuffer` throws
+/// `GraphicsError.Unsupported`.
+///
+/// ```sable
+/// // A page's device, drawing to a window's canvas, or why there is none.
+/// fn start(_ host: any WebGpuHost, _ surface: SurfaceHandle, _ draw: @escaping (WebGpuDevice) -> Void) {
+///     BrowserWebGpuBinding.open(host, BrowserWebGpuOptions(surface: surface)) { opening in
+///         match opening {
+///             case .Opened(let binding) => draw(WebGpuDevice(binding))
+///             case .Refused(let error)  => print("No WebGPU: \(error.message)")
+///         }
+///     }
+/// }
+/// ```
+public final class BrowserWebGpuBinding: WebGpuBinding {
+    let host: any WebGpuHost
+    let device: Int
+    let logger: Logger?
+    var stream: WebGpuStream = WebGpuStream()
+    var spare: U32[] = []
+    var made: U32 = 0
+    var acquired: WebGpuObject = .null
+    var knownLoss: String? = none
+    var isLossLogged: Bool = false
+    var disposed: Bool = false
+
+    /// What the browser says of the adapter: a name at most, and no kind but
+    /// a CPU's.
+    public let adapterInfo: WebGpuAdapterInfo
+
+    /// The device's limits: the adapter's, which it was asked for.
+    public let limits: WebGpuLimits
+
+    /// The canvas presented to, or nothing.
+    public let target: SurfaceHandle
+
+    init(_ host: any WebGpuHost, _ device: Int, _ options: BrowserWebGpuOptions) {
+        self.host = host
+        self.device = device
+        logger = options.logger
+        target = options.surface.kind == .Web ? options.surface : .nothing
+        adapterInfo = WebGpuAdapterInfo(name: host.adapterName(device), kind: host.isFallbackAdapter(device) ? .Cpu : .Unknown, driverDescription: "navigator.gpu")
+        limits = BrowserWebGpuBinding.limits(host.limits(device))
+    }
+
+    /// Asks the browser for an adapter and a device that has all of the
+    /// adapter's limits, and every feature of its that the backend uses.
+    /// `opened` is told how it went: later, from the page, but where there is
+    /// no WebGPU at all, or a surface that is no canvas, at once.
+    public static fn open(_ host: any WebGpuHost, _ options: BrowserWebGpuOptions = BrowserWebGpuOptions(), _ opened: @escaping (BrowserWebGpuOpening) -> Void) {
+        let surface = options.surface
+        if surface.kind != .Web && surface.kind != .None && surface.kind != .Headless {
+            opened(.Refused(.Unsupported("A browser's WebGPU presents to a canvas, a Web surface, and was given a \(surface.kind).")))
+            return
+        }
+
+        if !host.isAvailable() {
+            opened(.Refused(.Unsupported("This browser has no WebGPU: there is no navigator.gpu, which a page served over plain HTTP from another machine does not have either.")))
+            return
+        }
+
+        host.open(canvas: surface.kind == .Web ? surface.handle : 0, powerPreference: Int(options.powerPreference as U32)) { device, reason in
+            if device == 0 {
+                opened(.Refused(.Unsupported("The browser gave no WebGPU device: \(reason)")))
+            } else {
+                opened(.Opened(BrowserWebGpuBinding(host, device, options)))
+            }
+        }
+    }
+
+    // As `WebGpuHost.limits` gives them.
+    static fn limits(_ said: F64[]) -> WebGpuLimits {
+        fn at(_ index: Int) -> Int => index < said.count ? Int(said[index]) : 0
+        return WebGpuLimits(maxTextureDimension2D: at(0), maxTextureDimension3D: at(1), maxTextureArrayLayers: at(2), maxBindGroups: at(3), maxUniformBufferBindingSize: at(4), minUniformBufferOffsetAlignment: at(5),
+            minStorageBufferOffsetAlignment: at(6), maxVertexBuffers: at(7), maxBufferSize: at(8), maxVertexAttributes: at(9), maxColorAttachments: at(10), maxDynamicUniformBuffersPerPipelineLayout: at(11), maxComputeWorkgroupSizeX: at(12),
+            maxComputeWorkgroupSizeY: at(13), maxComputeWorkgroupSizeZ: at(14))
+    }
+
+    /// Why the browser says the device is lost.
+    public var lossReason: String? {
+        get {
+            if knownLoss == none && !disposed {
+                knownLoss = host.lossReason(device)
+            }
+
+            return knownLoss
+        }
+    }
+
+    /// False: a browser takes WGSL alone.
+    public var takesSpirV: Bool => false
+
+    /// The browser's own first, and then the others every canvas takes.
+    public var surfaceFormats: WgpuTextureFormat[] {
+        get {
+            if !hasSurface {
+                return []
+            }
+
+            let isRgba = host.canvasFormat(device) == Int(WgpuTextureFormat.Rgba8Unorm as U32)
+            return isRgba ? [.Rgba8Unorm, .Bgra8Unorm, .Rgba16Float] : [.Bgra8Unorm, .Rgba8Unorm, .Rgba16Float]
+        }
+    }
+
+    /// `Fifo`: a page is shown with the display.
+    public var surfacePresentModes: WgpuPresentMode[] => hasSurface ? [.Fifo] : []
+
+    /// What the specification has every canvas take, whatever its format.
+    public var surfaceUsages: WgpuTextureUsage => hasSurface ? [.RenderAttachment, .CopySrc, .CopyDst, .TextureBinding] : .None
+
+    /// Opaque, and premultiplied over the page.
+    public var surfaceAlphaModes: WgpuCompositeAlphaMode[] => hasSurface ? [.Opaque, .Premultiplied] : []
+
+    /// True: the specification has every canvas be viewed so.
+    public var viewsSurfaceTwins: Bool => hasSurface
+
+    /// Whether the browser gave the feature.
+    public fn hasFeature(_ feature: WgpuFeatureName) -> Bool {
+        return host.hasFeature(device, Int(feature as U32))
+    }
+
+    // What is written down, and handed over.
+
+    // Hands the page what was written so far. What it throws at is no
+    // caller's any more, and logged.
+    fn flush() {
+        if stream.isEmpty || disposed {
+            return
+        }
+
+        let failure = host.run(device, stream.bytes)
+        stream.clear()
+        if let reason = failure {
+            logger?.error("WebGPU: \(reason)")
+        }
+    }
+
+    // A number for an object of the page's.
+    fn number() -> WebGpuObject {
+        if let last = spare.popLast() {
+            return WebGpuObject(value: U64(last))
+        }
+
+        made += 1
+        return WebGpuObject(value: U64(made))
+    }
+
+    // The number may be given again: whatever names the object was written
+    // before.
+    fn free(_ object: WebGpuObject) {
+        if object.isValid {
+            spare.append(U32(object.value))
+        }
+    }
+
+    // Has the page make an object now, and throws what it threw.
+    fn make(_ operation: WebGpuOperation, _ arguments: (inout WebGpuStream) -> Void) throws(GraphicsError) -> WebGpuObject {
+        if let reason = lossReason {
+            throw .DeviceLost(reason)
+        }
+
+        flush()
+        let object = number()
+        stream.call(operation) { into in
+            into.object(object)
+            arguments(&into)
+        }
+
+        let failure = host.run(device, stream.bytes)
+        stream.clear()
+        if let reason = failure {
+            free(object)
+            throw .Invalid(reason)
+        }
+
+        return object
+    }
+
+    /// Has the page make a buffer.
+    public fn createBuffer(_ descriptor: WgpuBufferDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateBuffer) { into in
+            into.size(descriptor.size)
+            into.u32(descriptor.usage as U32)
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page make a texture.
+    public fn createTexture(_ descriptor: WgpuTextureDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateTexture) { into in
+            into.u32(descriptor.format as U32)
+            into.int(descriptor.width)
+            into.int(descriptor.height)
+            into.int(descriptor.depthOrArrayLayers)
+            into.int(descriptor.mipLevelCount)
+            into.int(descriptor.sampleCount)
+            into.u32(descriptor.dimension as U32)
+            into.u32(descriptor.usage as U32)
+            BrowserWebGpuBinding.formats(descriptor.viewFormats, &into)
+            into.text(descriptor.label)
+        }
+    }
+
+    static fn formats(_ formats: WgpuTextureFormat[], _ into: inout WebGpuStream) {
+        into.int(formats.count)
+        for format in formats {
+            into.u32(format as U32)
+        }
+    }
+
+    /// Has the page make a view of a texture.
+    public fn createTextureView(_ texture: WebGpuObject, _ descriptor: WgpuTextureViewDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateTextureView) { into in
+            into.object(texture)
+            into.u32(descriptor.format as U32)
+            into.u32(descriptor.dimension as U32)
+            into.int(descriptor.baseMipLevel)
+            into.int(descriptor.mipLevelCount)
+            into.int(descriptor.baseArrayLayer)
+            into.int(descriptor.arrayLayerCount)
+            into.u32(descriptor.aspect as U32)
+            into.u32(descriptor.usage as U32)
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page make a sampler.
+    public fn createSampler(_ descriptor: WgpuSamplerDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateSampler) { into in
+            into.u32(descriptor.addressU as U32)
+            into.u32(descriptor.addressV as U32)
+            into.u32(descriptor.addressW as U32)
+            into.u32(descriptor.magFilter as U32)
+            into.u32(descriptor.minFilter as U32)
+            into.u32(descriptor.mipmapFilter as U32)
+            into.f32(descriptor.lodMinClamp)
+            into.f32(descriptor.lodMaxClamp)
+            into.u32(descriptor.compare as U32)
+            into.u32(U32(descriptor.maxAnisotropy))
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page make a shader module of WGSL; SPIR-V is
+    /// `GraphicsError.Unsupported`. That the source does not compile is said
+    /// later, in the log.
+    public fn createShaderModule(_ descriptor: WgpuShaderModuleDescriptor) throws(GraphicsError) -> WebGpuObject {
+        if descriptor.source != .Wgsl {
+            throw .Unsupported("Shader '\(descriptor.label)' is SPIR-V, and a browser takes WGSL alone.")
+        }
+
+        return try make(.CreateShaderModule) { into in
+            into.data(descriptor.code)
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page make a bind group layout.
+    public fn createBindGroupLayout(_ descriptor: WgpuBindGroupLayoutDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateBindGroupLayout) { into in
+            into.int(descriptor.entries.count)
+            for entry in descriptor.entries {
+                into.u32(entry.binding)
+                into.u32(entry.visibility as U32)
+                into.u32(entry.bufferType as U32)
+                into.bool(entry.hasDynamicOffset)
+                into.u32(entry.samplerType as U32)
+                into.u32(entry.textureSampleType as U32)
+                into.u32(entry.textureViewDimension as U32)
+                into.bool(entry.multisampled)
+                into.u32(entry.storageAccess as U32)
+                into.u32(entry.storageFormat as U32)
+            }
+
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page make a pipeline layout.
+    public fn createPipelineLayout(_ descriptor: WgpuPipelineLayoutDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreatePipelineLayout) { into in
+            into.int(descriptor.bindGroupLayouts.count)
+            for layout in descriptor.bindGroupLayouts {
+                into.object(layout)
+            }
+
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page make a bind group.
+    public fn createBindGroup(_ descriptor: WgpuBindGroupDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateBindGroup) { into in
+            into.object(descriptor.layout)
+            into.int(descriptor.entries.count)
+            for entry in descriptor.entries {
+                into.u32(entry.binding)
+                into.object(entry.buffer)
+                into.size(entry.offset)
+                into.size(entry.size)
+                into.object(entry.sampler)
+                into.object(entry.textureView)
+            }
+
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page compile a render pipeline. That it does not is said later,
+    /// in the log.
+    public fn createRenderPipeline(_ descriptor: WgpuRenderPipelineDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateRenderPipeline) { into in
+            into.object(descriptor.layout)
+            into.object(descriptor.vertexModule)
+            into.text(descriptor.vertexEntryPoint)
+            into.int(descriptor.vertexBuffers.count)
+            for buffer in descriptor.vertexBuffers {
+                into.size(buffer.arrayStride)
+                into.u32(buffer.stepMode as U32)
+                into.int(buffer.attributes.count)
+                for attribute in buffer.attributes {
+                    into.u32(attribute.format as U32)
+                    into.size(attribute.offset)
+                    into.u32(attribute.shaderLocation)
+                }
+            }
+
+            into.object(descriptor.fragmentModule)
+            into.text(descriptor.fragmentEntryPoint)
+            into.int(descriptor.colorTargets.count)
+            for target in descriptor.colorTargets {
+                into.u32(target.format as U32)
+                into.bool(target.blendEnabled)
+                BrowserWebGpuBinding.blend(target.color, &into)
+                BrowserWebGpuBinding.blend(target.alpha, &into)
+                into.u32(target.writeMask as U32)
+            }
+
+            into.u32(descriptor.topology as U32)
+            into.u32(descriptor.stripIndexFormat as U32)
+            into.u32(descriptor.frontFace as U32)
+            into.u32(descriptor.cullMode as U32)
+            into.bool(descriptor.unclippedDepth)
+            into.bool(descriptor.depthStencil != none)
+            if let depth = descriptor.depthStencil {
+                into.u32(depth.format as U32)
+                into.bool(depth.depthWriteEnabled)
+                into.u32(depth.depthCompare as U32)
+                BrowserWebGpuBinding.face(depth.front, &into)
+                BrowserWebGpuBinding.face(depth.back, &into)
+                into.u32(depth.stencilReadMask)
+                into.u32(depth.stencilWriteMask)
+                into.i32(depth.depthBias)
+                into.f32(depth.depthBiasSlopeScale)
+                into.f32(depth.depthBiasClamp)
+            }
+
+            into.int(descriptor.sampleCount)
+            into.text(descriptor.label)
+        }
+    }
+
+    static fn blend(_ part: WgpuBlendComponent, _ into: inout WebGpuStream) {
+        into.u32(part.operation as U32)
+        into.u32(part.sourceFactor as U32)
+        into.u32(part.destinationFactor as U32)
+    }
+
+    static fn face(_ face: WgpuStencilFaceState, _ into: inout WebGpuStream) {
+        into.u32(face.compare as U32)
+        into.u32(face.failOp as U32)
+        into.u32(face.depthFailOp as U32)
+        into.u32(face.passOp as U32)
+    }
+
+    /// Has the page compile a compute pipeline, as `createRenderPipeline`.
+    public fn createComputePipeline(_ descriptor: WgpuComputePipelineDescriptor) throws(GraphicsError) -> WebGpuObject {
+        return try make(.CreateComputePipeline) { into in
+            into.object(descriptor.layout)
+            into.object(descriptor.computeModule)
+            into.text(descriptor.entryPoint)
+            into.text(descriptor.label)
+        }
+    }
+
+    /// Has the page forget an object: JavaScript releases it once nothing of
+    /// the browser's names it either.
+    public fn release(_ kind: WebGpuObjectKind, _ handle: WebGpuObject) {
+        if !handle.isValid || disposed {
+            return
+        }
+
+        stream.call(.Release) { $0.object(handle) }
+        free(handle)
+    }
+
+    // The queue.
+
+    /// Has the page write the bytes, where they are.
+    public fn writeBuffer(_ buffer: WebGpuObject, offset: Int, _ data: U8[:]) {
+        if !data.isEmpty && !disposed {
+            host.writeBuffer(device, Int(buffer.value), offset: offset, data)
+        }
+    }
+
+    /// Throws: a buffer is mapped by a promise, which nothing here can wait
+    /// for.
+    public fn readBuffer(_ buffer: WebGpuObject, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
+        if let reason = lossReason {
+            throw .DeviceLost(reason)
+        }
+
+        throw .Unsupported("A browser cannot be waited for, and gives what a buffer holds by a promise: nothing is read back from the GPU in a page.")
+    }
+
+    /// Hands over what was recorded, and submits it. Always 0, as no
+    /// submission can be waited for.
+    @discardable
+    public fn submit(_ commands: WebGpuObject[:]) -> U64 {
+        stream.call(.Submit) { into in
+            into.int(commands.count)
+            for command in commands {
+                into.object(command)
+            }
+        }
+
+        flush()
+        return 0
+    }
+
+    /// False: a browser cannot be waited for.
+    public fn wait(for submission: U64) -> Bool => false
+
+    /// False: a browser cannot be waited for.
+    public fn waitIdle() -> Bool => false
+
+    /// Hands over what was let go of, and logs what the browser found wrong
+    /// since the last time. The browser's events run by themselves.
+    public fn tick() {
+        if disposed {
+            return
+        }
+
+        flush()
+        while let error = host.takeError(device) {
+            logger?.error("WebGPU: \(error)")
+        }
+
+        if !isLossLogged, let reason = lossReason {
+            isLossLogged = true
+            logger?.error("The WebGPU device was lost: \(reason)")
+        }
+    }
+
+    // Encoding.
+
+    /// Takes a command encoder.
+    public fn createCommandEncoder(label: String) -> WebGpuObject {
+        let encoder = number()
+        stream.call(.CreateCommandEncoder) { into in
+            into.object(encoder)
+            into.text(label)
+        }
+
+        return encoder
+    }
+
+    /// Finishes an encoder. A command buffer always: what the browser refuses
+    /// of it, it says after the submission.
+    public fn finishCommandEncoder(_ encoder: WebGpuObject, label: String) -> WebGpuObject {
+        let buffer = number()
+        stream.call(.FinishCommandEncoder) { into in
+            into.object(encoder)
+            into.object(buffer)
+            into.text(label)
+        }
+
+        free(encoder)
+        return buffer
+    }
+
+    /// Sets bytes of a buffer to zero.
+    public fn clearBuffer(_ encoder: WebGpuObject, _ buffer: WebGpuObject, offset: Int, size: Int) {
+        stream.call(.ClearBuffer) { into in
+            into.object(encoder)
+            into.object(buffer)
+            into.size(offset)
+            into.size(size)
+        }
+    }
+
+    /// Copies bytes between buffers.
+    public fn copyBufferToBuffer(_ encoder: WebGpuObject, source: WebGpuObject, sourceOffset: Int, destination: WebGpuObject, destinationOffset: Int, size: Int) {
+        stream.call(.CopyBufferToBuffer) { into in
+            into.object(encoder)
+            into.object(source)
+            into.size(sourceOffset)
+            into.object(destination)
+            into.size(destinationOffset)
+            into.size(size)
+        }
+    }
+
+    /// Copies texels from a buffer into a texture.
+    public fn copyBufferToTexture(_ encoder: WebGpuObject, source: WgpuTexelCopyBufferInfo, destination: WgpuTexelCopyTextureInfo, width: Int, height: Int, depthOrLayers: Int) {
+        stream.call(.CopyBufferToTexture) { into in
+            into.object(encoder)
+            BrowserWebGpuBinding.place(source, &into)
+            BrowserWebGpuBinding.place(destination, &into)
+            BrowserWebGpuBinding.extent(width, height, depthOrLayers, &into)
+        }
+    }
+
+    /// Copies texels from a texture into a buffer.
+    public fn copyTextureToBuffer(_ encoder: WebGpuObject, source: WgpuTexelCopyTextureInfo, destination: WgpuTexelCopyBufferInfo, width: Int, height: Int, depthOrLayers: Int) {
+        stream.call(.CopyTextureToBuffer) { into in
+            into.object(encoder)
+            BrowserWebGpuBinding.place(source, &into)
+            BrowserWebGpuBinding.place(destination, &into)
+            BrowserWebGpuBinding.extent(width, height, depthOrLayers, &into)
+        }
+    }
+
+    /// Copies texels between textures.
+    public fn copyTextureToTexture(_ encoder: WebGpuObject, source: WgpuTexelCopyTextureInfo, destination: WgpuTexelCopyTextureInfo, width: Int, height: Int, depthOrLayers: Int) {
+        stream.call(.CopyTextureToTexture) { into in
+            into.object(encoder)
+            BrowserWebGpuBinding.place(source, &into)
+            BrowserWebGpuBinding.place(destination, &into)
+            BrowserWebGpuBinding.extent(width, height, depthOrLayers, &into)
+        }
+    }
+
+    static fn place(_ buffer: WgpuTexelCopyBufferInfo, _ into: inout WebGpuStream) {
+        into.object(buffer.buffer)
+        into.size(buffer.offset)
+        into.int(buffer.bytesPerRow)
+        into.int(buffer.rowsPerImage)
+    }
+
+    static fn place(_ texture: WgpuTexelCopyTextureInfo, _ into: inout WebGpuStream) {
+        into.object(texture.texture)
+        into.int(texture.mipLevel)
+        into.int(texture.originX)
+        into.int(texture.originY)
+        into.int(texture.originZ)
+        into.u32(texture.aspect as U32)
+    }
+
+    static fn extent(_ width: Int, _ height: Int, _ depthOrLayers: Int, _ into: inout WebGpuStream) {
+        into.int(width)
+        into.int(height)
+        into.int(depthOrLayers)
+    }
+
+    // The debug calls, which an encoder and a pass of either kind all have.
+    fn pushGroup(_ target: WebGpuObject, _ name: String) {
+        stream.call(.PushDebugGroup) { into in
+            into.object(target)
+            into.text(name)
+        }
+    }
+
+    fn popGroup(_ target: WebGpuObject) {
+        stream.call(.PopDebugGroup) { $0.object(target) }
+    }
+
+    fn mark(_ target: WebGpuObject, _ name: String) {
+        stream.call(.InsertDebugMarker) { into in
+            into.object(target)
+            into.text(name)
+        }
+    }
+
+    /// Opens a named group on an encoder.
+    public fn encoderPushDebugGroup(_ encoder: WebGpuObject, _ name: String) {
+        pushGroup(encoder, name)
+    }
+
+    /// Closes the innermost group on an encoder.
+    public fn encoderPopDebugGroup(_ encoder: WebGpuObject) {
+        popGroup(encoder)
+    }
+
+    /// Marks a point on an encoder.
+    public fn encoderInsertDebugMarker(_ encoder: WebGpuObject, _ name: String) {
+        mark(encoder, name)
+    }
+
+    // Render passes.
+
+    /// Begins a render pass.
+    public fn beginRenderPass(_ encoder: WebGpuObject, _ descriptor: WgpuRenderPassDescriptor) -> WebGpuObject {
+        let pass = number()
+        stream.call(.BeginRenderPass) { into in
+            into.object(encoder)
+            into.object(pass)
+            into.int(descriptor.colorAttachments.count)
+            for color in descriptor.colorAttachments {
+                into.object(color.view)
+                into.object(color.resolveTarget)
+                into.u32(color.loadOp as U32)
+                into.u32(color.storeOp as U32)
+                into.f64(color.clearR)
+                into.f64(color.clearG)
+                into.f64(color.clearB)
+                into.f64(color.clearA)
+                into.u32(color.depthSlice)
+            }
+
+            into.bool(descriptor.depthStencil != none)
+            if let depth = descriptor.depthStencil {
+                into.object(depth.view)
+                into.u32(depth.depthLoadOp as U32)
+                into.u32(depth.depthStoreOp as U32)
+                into.f32(depth.depthClearValue)
+                into.bool(depth.depthReadOnly)
+                into.u32(depth.stencilLoadOp as U32)
+                into.u32(depth.stencilStoreOp as U32)
+                into.u32(depth.stencilClearValue)
+                into.bool(depth.stencilReadOnly)
+            }
+
+            into.text(descriptor.label)
+        }
+
+        return pass
+    }
+
+    fn endPass(_ pass: WebGpuObject) {
+        stream.call(.EndPass) { $0.object(pass) }
+        free(pass)
+    }
+
+    fn setPipeline(_ pass: WebGpuObject, _ pipeline: WebGpuObject) {
+        stream.call(.SetPipeline) { into in
+            into.object(pass)
+            into.object(pipeline)
+        }
+    }
+
+    fn setBindGroup(_ pass: WebGpuObject, _ group: U32, _ bindGroup: WebGpuObject, _ offsets: U32[:]) {
+        stream.call(.SetBindGroup) { into in
+            into.object(pass)
+            into.u32(group)
+            into.object(bindGroup)
+            into.int(offsets.count)
+            for offset in offsets {
+                into.u32(offset)
+            }
+        }
+    }
+
+    /// Ends a render pass.
+    public fn endRenderPass(_ pass: WebGpuObject) {
+        endPass(pass)
+    }
+
+    /// Binds a pipeline in a render pass.
+    public fn renderPassSetPipeline(_ pass: WebGpuObject, _ pipeline: WebGpuObject) {
+        setPipeline(pass, pipeline)
+    }
+
+    /// Binds a bind group in a render pass.
+    public fn renderPassSetBindGroup(_ pass: WebGpuObject, group: U32, _ bindGroup: WebGpuObject, dynamicOffsets: U32[:]) {
+        setBindGroup(pass, group, bindGroup, dynamicOffsets)
+    }
+
+    /// Binds a vertex buffer.
+    public fn renderPassSetVertexBuffer(_ pass: WebGpuObject, slot: U32, _ buffer: WebGpuObject, offset: Int, size: Int) {
+        stream.call(.SetVertexBuffer) { into in
+            into.object(pass)
+            into.u32(slot)
+            into.object(buffer)
+            into.size(offset)
+            into.size(size)
+        }
+    }
+
+    /// Binds the index buffer.
+    public fn renderPassSetIndexBuffer(_ pass: WebGpuObject, _ buffer: WebGpuObject, format: WgpuIndexFormat, offset: Int, size: Int) {
+        stream.call(.SetIndexBuffer) { into in
+            into.object(pass)
+            into.object(buffer)
+            into.u32(format as U32)
+            into.size(offset)
+            into.size(size)
+        }
+    }
+
+    /// Sets the viewport.
+    public fn renderPassSetViewport(_ pass: WebGpuObject, x: F32, y: F32, width: F32, height: F32, minDepth: F32, maxDepth: F32) {
+        stream.call(.SetViewport) { into in
+            into.object(pass)
+            into.f32(x)
+            into.f32(y)
+            into.f32(width)
+            into.f32(height)
+            into.f32(minDepth)
+            into.f32(maxDepth)
+        }
+    }
+
+    /// Sets the scissor rectangle.
+    public fn renderPassSetScissorRect(_ pass: WebGpuObject, x: U32, y: U32, width: U32, height: U32) {
+        stream.call(.SetScissorRect) { into in
+            into.object(pass)
+            into.u32(x)
+            into.u32(y)
+            into.u32(width)
+            into.u32(height)
+        }
+    }
+
+    /// Sets the blend constant.
+    public fn renderPassSetBlendConstant(_ pass: WebGpuObject, r: F64, g: F64, b: F64, a: F64) {
+        stream.call(.SetBlendConstant) { into in
+            into.object(pass)
+            into.f64(r)
+            into.f64(g)
+            into.f64(b)
+            into.f64(a)
+        }
+    }
+
+    /// Sets the stencil reference.
+    public fn renderPassSetStencilReference(_ pass: WebGpuObject, _ reference: U32) {
+        stream.call(.SetStencilReference) { into in
+            into.object(pass)
+            into.u32(reference)
+        }
+    }
+
+    /// Draws without indices.
+    public fn renderPassDraw(_ pass: WebGpuObject, vertexCount: U32, instanceCount: U32, firstVertex: U32, firstInstance: U32) {
+        stream.call(.Draw) { into in
+            into.object(pass)
+            into.u32(vertexCount)
+            into.u32(instanceCount)
+            into.u32(firstVertex)
+            into.u32(firstInstance)
+        }
+    }
+
+    /// Draws with indices.
+    public fn renderPassDrawIndexed(_ pass: WebGpuObject, indexCount: U32, instanceCount: U32, firstIndex: U32, baseVertex: I32, firstInstance: U32) {
+        stream.call(.DrawIndexed) { into in
+            into.object(pass)
+            into.u32(indexCount)
+            into.u32(instanceCount)
+            into.u32(firstIndex)
+            into.i32(baseVertex)
+            into.u32(firstInstance)
+        }
+    }
+
+    // A call whose arguments are in a buffer.
+    fn indirect(_ operation: WebGpuOperation, _ pass: WebGpuObject, _ arguments: WebGpuObject, _ offset: Int) {
+        stream.call(operation) { into in
+            into.object(pass)
+            into.object(arguments)
+            into.size(offset)
+        }
+    }
+
+    /// Draws with arguments the GPU wrote.
+    public fn renderPassDrawIndirect(_ pass: WebGpuObject, _ arguments: WebGpuObject, offset: Int) {
+        indirect(.DrawIndirect, pass, arguments, offset)
+    }
+
+    /// Draws with indices and arguments the GPU wrote.
+    public fn renderPassDrawIndexedIndirect(_ pass: WebGpuObject, _ arguments: WebGpuObject, offset: Int) {
+        indirect(.DrawIndexedIndirect, pass, arguments, offset)
+    }
+
+    /// Opens a named group in a render pass.
+    public fn renderPassPushDebugGroup(_ pass: WebGpuObject, _ name: String) {
+        pushGroup(pass, name)
+    }
+
+    /// Closes the innermost group in a render pass.
+    public fn renderPassPopDebugGroup(_ pass: WebGpuObject) {
+        popGroup(pass)
+    }
+
+    /// Marks a point in a render pass.
+    public fn renderPassInsertDebugMarker(_ pass: WebGpuObject, _ name: String) {
+        mark(pass, name)
+    }
+
+    // Compute passes.
+
+    /// Begins a compute pass.
+    public fn beginComputePass(_ encoder: WebGpuObject, label: String) -> WebGpuObject {
+        let pass = number()
+        stream.call(.BeginComputePass) { into in
+            into.object(encoder)
+            into.object(pass)
+            into.text(label)
+        }
+
+        return pass
+    }
+
+    /// Ends a compute pass.
+    public fn endComputePass(_ pass: WebGpuObject) {
+        endPass(pass)
+    }
+
+    /// Binds a pipeline in a compute pass.
+    public fn computePassSetPipeline(_ pass: WebGpuObject, _ pipeline: WebGpuObject) {
+        setPipeline(pass, pipeline)
+    }
+
+    /// Binds a bind group in a compute pass.
+    public fn computePassSetBindGroup(_ pass: WebGpuObject, group: U32, _ bindGroup: WebGpuObject, dynamicOffsets: U32[:]) {
+        setBindGroup(pass, group, bindGroup, dynamicOffsets)
+    }
+
+    /// Runs a compute shader.
+    public fn computePassDispatch(_ pass: WebGpuObject, groupsX: U32, groupsY: U32, groupsZ: U32) {
+        stream.call(.Dispatch) { into in
+            into.object(pass)
+            into.u32(groupsX)
+            into.u32(groupsY)
+            into.u32(groupsZ)
+        }
+    }
+
+    /// Runs a compute shader over a grid the GPU wrote.
+    public fn computePassDispatchIndirect(_ pass: WebGpuObject, _ arguments: WebGpuObject, offset: Int) {
+        indirect(.DispatchIndirect, pass, arguments, offset)
+    }
+
+    /// Opens a named group in a compute pass.
+    public fn computePassPushDebugGroup(_ pass: WebGpuObject, _ name: String) {
+        pushGroup(pass, name)
+    }
+
+    /// Closes the innermost group in a compute pass.
+    public fn computePassPopDebugGroup(_ pass: WebGpuObject) {
+        popGroup(pass)
+    }
+
+    /// Marks a point in a compute pass.
+    public fn computePassInsertDebugMarker(_ pass: WebGpuObject, _ name: String) {
+        mark(pass, name)
+    }
+
+    // The canvas.
+
+    /// Configures the canvas, whose backing store becomes that size.
+    public fn configureSurface(_ configuration: WgpuSurfaceConfiguration) {
+        if !hasSurface {
+            return
+        }
+
+        letGoOfAcquired()
+        stream.call(.ConfigureSurface) { into in
+            into.u32(configuration.format as U32)
+            into.u32(configuration.usage as U32)
+            into.int(configuration.width)
+            into.int(configuration.height)
+            into.u32(configuration.alphaMode as U32)
+            BrowserWebGpuBinding.formats(configuration.viewFormats, &into)
+        }
+
+        flush()
+    }
+
+    /// Takes the canvas's texture, which is this frame's alone: the page shows
+    /// it as the frame ends, and the next has another.
+    public fn acquireSurfaceTexture() -> (status: WgpuSurfaceStatus, texture: WebGpuObject) {
+        if lossReason != none || disposed {
+            return (status: .Lost, texture: .null)
+        }
+
+        if !hasSurface {
+            return (status: .Error, texture: .null)
+        }
+
+        letGoOfAcquired()
+        do {
+            acquired = try make(.AcquireSurfaceTexture) { _ in }
+        } catch {
+            logger?.error("WebGPU: \(error.message)")
+            return (status: .Error, texture: .null)
+        }
+
+        return (status: .SuccessOptimal, texture: acquired)
+    }
+
+    /// Lets go of the texture: the browser shows what was drawn to it once the
+    /// frame's code returns.
+    public fn presentSurface() -> WgpuSurfaceStatus {
+        let hadOne = acquired.isValid
+        letGoOfAcquired()
+        return lossReason != none ? .Lost : hadOne ? .SuccessOptimal : .Error
+    }
+
+    fn letGoOfAcquired() {
+        release(.Texture, acquired)
+        acquired = .null
+    }
+
+    /// Lets go of the device and of all that was made on it.
+    public fn dispose() {
+        if !disposed {
+            disposed = true
+            stream.clear()
+            host.close(device)
+        }
+    }
+}
