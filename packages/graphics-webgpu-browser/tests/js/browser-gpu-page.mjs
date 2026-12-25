@@ -261,7 +261,7 @@ check(first.width === Math.round(320 * await evaluate("devicePixelRatio")), "at 
 
 await evaluate(`document.getElementById("canvas").style.width = "200px"`);
 const second = await until(pixels, value => value.width !== first.width && drawn(value), "the triangle was drawn at the canvas's new size");
-check(second.width === Math.round(200 * await evaluate("devicePixelRatio")), `the swap chain followed the canvas (${second.width}x${second.height})`);
+check(second.width === Math.round(200 * await evaluate("devicePixelRatio")), `the swapchain followed the canvas (${second.width}x${second.height})`);
 
 const end = await evaluate(output);
 check(!/failed: |WebGPU: /.test(end), "nothing was logged against it");
