@@ -800,6 +800,12 @@ virtualKeyboard.boundingRect = { x: 0, y: 350, width: 800, height: 250 };
 check(platform.onScreenKeyboardArea(area), "…and by the browser's own measure, where the page asked for it");
 equal(area.join(), "0,350,800,250", "…which is what is written");
 delete navigator.virtualKeyboard;
+// Zoomed to twice its size, by two fingers.
+globalThis.visualViewport = { height: 300, offsetTop: 0, scale: 2 };
+check(!platform.onScreenKeyboardArea(area), "a page that is zoomed has no keyboard for that");
+globalThis.visualViewport = { height: 200, offsetTop: 50, scale: 2 };
+check(platform.onScreenKeyboardArea(area), "…and may have one");
+equal(area.join(), "0,250,800,100", "…which covers what is under the part in view");
 delete globalThis.visualViewport;
 platform.deactivateTextInput();
 platform.drainEvents(buffer);

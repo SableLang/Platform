@@ -1907,14 +1907,19 @@ export function onScreenKeyboardArea(view) {
         return false;
     }
 
-    const covered = globalThis.innerHeight - (viewport.height + viewport.offsetTop);
+    // Zoomed by a pinch the viewport is so many times smaller, and that is no keyboard: what is
+    // left of the window at the zoom is. It begins where the viewport ends.
+    const scale = viewport.scale || 1;
+    const hidden = (globalThis.innerHeight - viewport.height * scale) / scale;
+    const from = viewport.offsetTop + viewport.height;
+    const covered = Math.min(globalThis.innerHeight - from, hidden);
 
     if (covered <= 1) {
         write(0, 0, 0, 0);
         return false;
     }
 
-    write(-left, globalThis.innerHeight - covered - top, globalThis.innerWidth, covered);
+    write(-left, from - top, globalThis.innerWidth, covered);
     return true;
 }
 
