@@ -38,6 +38,10 @@ commands; this file is what to hold to while changing things.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
 - **One spelling for each thing.** Before adding API, look for what exists
   (here, in Anbu, and in Sable's library); extend it rather than add a rival.
+- **An error says what went wrong in `description()`,** and nowhere else: whole
+  sentences, each with a capital (but for a name or a path) and a full stop, so
+  that whoever prints it adds neither. What it holds of a system's reason is a
+  part of its sentence.
 - **US spelling,** in names, messages, comments and text: `color`, `center`,
   `initialize`, `canceled`. `tools/spelling.sh` finds the British ones, and CI
   runs it. A name from outside keeps its own, listed in
