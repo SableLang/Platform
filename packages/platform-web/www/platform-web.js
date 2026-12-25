@@ -466,6 +466,7 @@ export function createCanvas(selector) {
         restore,
         listeners: [],
         observer: null,
+        counted: null,
         scaleWatch: null,
         // The buttons each pointer holds, by its id: a map from MouseButton to the press's clicks.
         held: new Map(),
@@ -606,13 +607,16 @@ function measure(canvas, force) {
     const rect = canvas.element.getBoundingClientRect();
     const ratio = globalThis.devicePixelRatio || 1;
 
-    // Logical points from the layout box, physical pixels from the backing store. Deriving the
-    // second from the first by multiplication is how a swapchain ends up one pixel out: the
-    // browser rounds, and it is the browser's rounding that has to be honoured.
+    // Logical points from the layout box, physical pixels as the browser counts them where it
+    // says. It rounds the box's two edges, so that where the box is counts too, and the size times
+    // the ratio may be one pixel out. That product is for a browser that does not say (Safari), and
+    // for a count that is of an earlier layout, whose observer is still to be called.
+    const pixels = (length, count) =>
+        Math.max(1, count > 0 && Math.abs(count - length * ratio) <= 1 ? count : Math.round(length * ratio));
     const clientWidth = Math.max(1, Math.round(rect.width));
     const clientHeight = Math.max(1, Math.round(rect.height));
-    const pixelWidth = Math.max(1, Math.round(rect.width * ratio));
-    const pixelHeight = Math.max(1, Math.round(rect.height * ratio));
+    const pixelWidth = pixels(rect.width, canvas.counted?.inlineSize);
+    const pixelHeight = pixels(rect.height, canvas.counted?.blockSize);
 
     const sizeChanged =
         clientWidth !== canvas.clientSize[0] ||
@@ -1287,8 +1291,17 @@ function attach(canvas) {
     // ── Resize and scale ─────────────────────────────────────────────────────────────────────
 
     if (globalThis.ResizeObserver) {
-        canvas.observer = new ResizeObserver(() => measure(canvas, false));
-        canvas.observer.observe(element);
+        canvas.observer = new ResizeObserver(entries => {
+            canvas.counted = entries.at(-1)?.devicePixelContentBoxSize?.[0] ?? null;
+            measure(canvas, false);
+        });
+
+        // This box is called back too where the canvas only moved between two pixels.
+        try {
+            canvas.observer.observe(element, { box: "device-pixel-content-box" });
+        } catch {
+            canvas.observer.observe(element);
+        }
     } else {
         on(canvas, globalThis, "resize", () => measure(canvas, false));
     }

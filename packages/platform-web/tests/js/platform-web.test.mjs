@@ -120,12 +120,20 @@ globalThis.matchMedia = query => ({
 
 // Each observer, with the element it watches, for a test to call back as the layout would.
 const observers = [];
+// Whether the browser counts a box in device pixels: Safari does not.
+let observesPixels = true;
 globalThis.ResizeObserver = class {
     constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); }
-    observe(element) { this.element = element; }
+    observe(element, options) {
+        if (options && !observesPixels) throw new TypeError("not a box");
+        this.element = element;
+        this.box = options?.box;
+    }
     disconnect() { this.disconnected = true; }
 };
 const observe = element => observers.filter(o => o.element === element && !o.disconnected).forEach(o => o.callback([]));
+const observePixels = (element, inlineSize, blockSize) =>
+    observers.filter(o => o.element === element && !o.disconnected).forEach(o => o.callback([{ devicePixelContentBoxSize: [{ inlineSize, blockSize }] }]));
 globalThis.__id = -1;
 globalThis.addEventListener = document.addEventListener;
 globalThis.removeEventListener = removeEventListener;
@@ -409,6 +417,17 @@ equal(taken, 1, "creating the canvas queued its size");
 equal(buffer[0], Kind.windowResized, "…as a WindowResized");
 equal(buffer[4], 800, "…carrying the logical width");
 equal(buffer[6], 1600, "…and the framebuffer width");
+
+// A box between two pixels is as many as the browser says, which rounds its edges.
+observePixels(canvasElement, 1599, 1200);
+equal(canvasElement.width, 1599, "the store is the browser's own count of pixels");
+equal(platform.pixelWidth(handle), 1599, "…and so is the framebuffer");
+equal(platform.drainEvents(buffer), 1, "…which is a resize, though the box is the size it was");
+observePixels(canvasElement, 1700, 1200);
+equal(canvasElement.width, 1600, "a count that is not of this layout is not taken");
+observe(canvasElement);
+equal(canvasElement.width, 1600, "with no count it is the size times the ratio");
+platform.drainEvents(buffer);
 
 // ── Keyboard: KeyboardEvent.code onto USB HID, by position ───────────────────────────────────
 
@@ -1181,7 +1200,10 @@ equal(bareElement.height, 150, "…on both axes");
 
 // ── A canvas made is a canvas removed ────────────────────────────────────────────────────────
 
+observesPixels = false;
 const made = platform.createCanvas(null);
+observesPixels = true;
+equal(observers.at(-1).box, undefined, "a browser that counts no pixels is asked for the box it knows");
 check(made > 0, "a canvas is made where no selector is given");
 const madeElement = observers.at(-1).element;
 check(madeElement.style.position === "fixed" && madeElement.style.inset === "0", "…over the viewport, in a page with no CSS of its own");
