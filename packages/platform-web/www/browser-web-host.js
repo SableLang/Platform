@@ -104,6 +104,8 @@ export function imports(program) {
             hasClipboardText: () => platform.hasClipboardText(),
             clipboardText: () => hold(platform.clipboardText()),
             setClipboardText: (address, count) => platform.setClipboardText(text(address, count)),
+            setClipboardImage: (address, count, width, height) => platform.setClipboardImage(bytes(address, count), width, height),
+            setClipboardData: (address, count, format, length) => platform.setClipboardData(bytes(address, count), text(format, length)),
             clipboardImageWidth: () => platform.clipboardImageWidth(),
             clipboardImageHeight: () => platform.clipboardImageHeight(),
             readClipboardImage: (address, count) => platform.readClipboardImage(bytes(address, count)),

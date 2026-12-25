@@ -1879,6 +1879,80 @@ export function setClipboardText(text) {
     return true;
 }
 
+// What a page may write beside text, where the browser does not say.
+const writtenFormats = ["text/plain", "text/html", "image/png"];
+
+// Asks the browser to put one format on the clipboard: `content` is a blob or
+// the promise of one, which Safari wants within the gesture. False where it
+// has no way to, or does not take the format.
+function writeClipboard(format, content) {
+    const Item = globalThis.ClipboardItem;
+
+    if (!Item || !navigator.clipboard?.write || !(Item.supports?.(format) ?? writtenFormats.includes(format))) {
+        return false;
+    }
+
+    try {
+        navigator.clipboard.write([new Item({ [format]: content })]).catch(() => { });
+    } catch {
+        return false;
+    }
+
+    state.clipboardText = "";
+    state.clipboardData.clear();
+    forgetClipboardImage();
+    return true;
+}
+
+export function setClipboardImage(view, width, height) {
+    if (!globalThis.OffscreenCanvas) {
+        return false;
+    }
+
+    // The program's memory is its own again once this returns.
+    const pixels = new Uint8ClampedArray(view);
+    const encode = async () => {
+        const surface = new OffscreenCanvas(width, height);
+        surface.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+        return await surface.convertToBlob({ type: "image/png" });
+    };
+
+    const encoded = encode();
+    // One this browser cannot encode is refused by the write; or by nobody,
+    // where none was asked for.
+    encoded.catch(() => { });
+
+    if (!writeClipboard("image/png", encoded)) {
+        return false;
+    }
+
+    state.clipboardImage = { width, height, pixels };
+    return true;
+}
+
+export function setClipboardData(view, format) {
+    let text;
+
+    // A paste brings a format as text, so one that is not text would not be read back.
+    try {
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(new Uint8Array(view));
+    } catch {
+        return false;
+    }
+
+    if (!writeClipboard(format, new Blob([text], { type: format }))) {
+        return false;
+    }
+
+    state.clipboardData.set(format, text);
+
+    if (format === "text/plain") {
+        state.clipboardText = text;
+    }
+
+    return true;
+}
+
 export function clipboardImageWidth() { return state.clipboardImage?.width ?? 0; }
 export function clipboardImageHeight() { return state.clipboardImage?.height ?? 0; }
 

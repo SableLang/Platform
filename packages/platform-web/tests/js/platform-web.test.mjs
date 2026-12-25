@@ -315,6 +315,8 @@ const calls = {
     hasClipboardText: ["hasClipboardText"],
     clipboardText: ["clipboardText"],
     setClipboardText: ["setClipboardText"],
+    setClipboardImage: ["setClipboardImage"],
+    setClipboardData: ["setClipboardData"],
     clipboardImageSize: ["clipboardImageWidth", "clipboardImageHeight"],
     readClipboardImage: ["readClipboardImage"],
     clipboardData: ["clipboardData"],
@@ -1075,6 +1077,53 @@ equal(platform.clipboardData("text/plain"), "copied", "…and is the one format 
 check(platform.setClipboardText(""), "empty text is written");
 equal(platform.clipboardData("text/plain"), null, "…and leaves no text there, as clearing does");
 check(platform.setClipboardText("copied"), "…and text after it");
+
+{
+    const utf8 = text => new TextEncoder().encode(text);
+    const shot = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+    check(!platform.setClipboardData(utf8("<b>x</b>"), "text/html"), "a browser with no ClipboardItem writes no HTML");
+    const canvasBefore = globalThis.OffscreenCanvas;
+    let drawn = null;
+    globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
+    globalThis.OffscreenCanvas = class {
+        constructor(width, height) { this.size = `${width}x${height}`; }
+        getContext() { return { putImageData: image => { drawn = image; } }; }
+        async convertToBlob({ type }) { return { type, size: this.size }; }
+    };
+    check(!platform.setClipboardImage(shot, 2, 1), "…and no image");
+    equal(platform.clipboardText(), "copied", "…and what was there stays");
+
+    const written = [];
+    globalThis.ClipboardItem = class { constructor(formats) { this.formats = formats; } };
+    navigator.clipboard.write = async items => { written.push(items[0].formats); };
+    check(platform.setClipboardImage(shot, 2, 1), "an image is written");
+    shot.fill(0);
+    const png = await written[0]["image/png"];
+    equal(`${png.type} ${png.size}`, "image/png 2x1", "…as a PNG of its size");
+    equal([...drawn.data].join(), "1,2,3,4,5,6,7,8", "…of the pixels as they were at the call");
+    equal(platform.clipboardImageWidth(), 2, "…and reads back");
+    const back = new Uint8Array(8);
+    check(platform.readClipboardImage(back) && back[7] === 8, "…its pixels too");
+    check(!platform.hasClipboardText(), "…in place of the text");
+
+    check(platform.setClipboardData(utf8("<b>x</b>"), "text/html"), "HTML is written");
+    equal(await written[1]["text/html"].text(), "<b>x</b>", "…as it was given");
+    equal(platform.clipboardData("text/html"), "<b>x</b>", "…and reads back");
+    equal(platform.clipboardImageWidth(), 0, "…in place of the image");
+    check(!platform.setClipboardData(utf8("x"), "application/x-thing"), "a format no browser is known to take is refused");
+    check(!platform.setClipboardData(Uint8Array.of(0xff), "text/html"), "…and bytes that are not text");
+    globalThis.ClipboardItem.supports = format => format.startsWith("web ");
+    check(platform.setClipboardData(utf8("x"), "web application/x-thing"), "a browser that says what it takes is asked");
+    check(!platform.setClipboardData(utf8("x"), "text/html"), "…and believed");
+    navigator.clipboard.write = () => { throw new Error("no"); };
+    check(!platform.setClipboardData(utf8("y"), "web application/x-thing"), "a write that throws is refused");
+    equal(platform.clipboardData("web application/x-thing"), "x", "…and leaves what was there");
+    check(platform.setClipboardText("copied"), "text goes on");
+    globalThis.OffscreenCanvas = canvasBefore;
+    delete globalThis.ClipboardItem;
+    delete globalThis.ImageData;
+}
+
 delete navigator.clipboard;
 
 platform.clearClipboard();
