@@ -114,7 +114,7 @@ bind MTLBlitCommandEncoder copyFromBuffer:sourceOffset:toBuffer:destinationOffse
     copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options: \
     copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options: \
     copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin: \
-    fillBuffer:range:value: updateFence: waitForFence:
+    fillBuffer:range:value: generateMipmapsForTexture: updateFence: waitForFence:
 bind MTLComputeCommandEncoder setComputePipelineState: setBytes:length:atIndex: setBuffer:offset:atIndex: \
     setStageInRegion: dispatchThreadgroups:threadsPerThreadgroup: \
     dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: updateFence: waitForFence: \
