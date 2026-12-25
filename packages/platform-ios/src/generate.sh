@@ -85,6 +85,14 @@ messages="$messages,-[UIDocumentPickerViewController setDelegate:],-[UIDocumentP
 messages="$messages,+[UTType typeWithFilenameExtension:],+[UTType typeWithIdentifier:],-[NSArray arrayByAddingObject:]"
 messages="$messages,+[NSURL fileURLWithPath:isDirectory:],-[NSURL startAccessingSecurityScopedResource],-[NSURL stopAccessingSecurityScopedResource]"
 
+# Gamepads.
+messages="$messages,+[GCController controllers],-[GCController extendedGamepad],-[GCController vendorName],-[GCController productCategory],-[GCController playerIndex]"
+messages="$messages,-[GCExtendedGamepad leftThumbstick],-[GCExtendedGamepad rightThumbstick],-[GCExtendedGamepad dpad],-[GCExtendedGamepad leftTrigger],-[GCExtendedGamepad rightTrigger]"
+messages="$messages,-[GCExtendedGamepad buttonA],-[GCExtendedGamepad buttonB],-[GCExtendedGamepad buttonX],-[GCExtendedGamepad buttonY],-[GCExtendedGamepad leftShoulder],-[GCExtendedGamepad rightShoulder]"
+messages="$messages,-[GCExtendedGamepad leftThumbstickButton],-[GCExtendedGamepad rightThumbstickButton],-[GCExtendedGamepad buttonMenu],-[GCExtendedGamepad buttonOptions],-[GCExtendedGamepad buttonHome]"
+messages="$messages,-[GCControllerDirectionPad xAxis],-[GCControllerDirectionPad yAxis],-[GCControllerDirectionPad up],-[GCControllerDirectionPad down],-[GCControllerDirectionPad left],-[GCControllerDirectionPad right]"
+messages="$messages,-[GCControllerAxisInput value],-[GCControllerButtonInput value],-[GCControllerButtonInput isPressed]"
+
 # A mouse or a trackpad.
 messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:]"
 messages="$messages,-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
@@ -94,6 +102,7 @@ messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferr
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/UIKit.framework/Headers/UIKit.h" \
     "$frameworks/QuartzCore.framework/Headers/QuartzCore.h" \
+    "$frameworks/GameController.framework/Headers/GameController.h" \
     "$frameworks/UniformTypeIdentifiers.framework/Headers/UniformTypeIdentifiers.h" \
     --bind "$messages" --internal --module Platform.iOS -o "$here/UIKitBinding.sb" \
     -- "$target" -isysroot "$sdk"
