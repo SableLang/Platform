@@ -80,7 +80,8 @@ if [ "$mode" = --check ]; then
     restore() {
         local index=0
         for setting in $settings; do
-            if [ "${was[$index]}" = null ]; then
+            # Nothing is not a value adb passes on.
+            if [ "${was[$index]}" = null ] || [ -z "${was[$index]}" ]; then
                 "$adb" shell settings delete secure "$setting" >/dev/null
             else
                 "$adb" shell settings put secure "$setting" "${was[$index]}"
