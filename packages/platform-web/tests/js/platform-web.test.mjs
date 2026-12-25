@@ -1063,6 +1063,7 @@ equal(bareElement.height, 150, "…on both axes");
 const made = platform.createCanvas(null);
 check(made > 0, "a canvas is made where no selector is given");
 const madeElement = observers.at(-1).element;
+check(madeElement.style.position === "fixed" && madeElement.style.inset === "0", "…over the viewport, in a page with no CSS of its own");
 check(madeElement !== canvasElement && madeElement !== bareElement && !madeElement.removed, "…a new element");
 platform.destroyCanvas(made);
 check(madeElement.removed, "…and destroying it takes it out of the page");

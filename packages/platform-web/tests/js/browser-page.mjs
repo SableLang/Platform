@@ -257,6 +257,18 @@ const output = () => "window.webCanvas.output";
 await until(output(), text => text.includes("main returns"), "main printed that it returns");
 check(true, "main ran to its end and returned to the page");
 
+// What `createCanvas(null)` makes is laid out by the browser, which no stub does.
+const filling = await evaluate(`(() => {
+    const canvas = document.createElement("canvas");
+    Object.assign(canvas.style, { position: "fixed", inset: "0", width: "100%", height: "100%", display: "block" });
+    document.body.appendChild(canvas);
+    const rect = canvas.getBoundingClientRect();
+    canvas.remove();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, across: innerWidth, down: innerHeight };
+})()`);
+check(filling.x === 0 && filling.y === 0 && filling.width === filling.across && filling.height === filling.down,
+    `a canvas styled as the default one is covers the viewport (${filling.width}x${filling.height} of ${filling.across}x${filling.down})`);
+
 const canvas = await evaluate(`(() => {
     const canvas = document.getElementById("canvas");
     const rect = canvas.getBoundingClientRect();

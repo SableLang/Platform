@@ -348,6 +348,10 @@ export function createCanvas(selector) {
         }
 
         element = document.createElement("canvas");
+        // Over the whole viewport, whatever the page's own CSS: a height that is a share of a body
+        // with none of its own counts for nothing.
+        element.style.position = "fixed";
+        element.style.inset = "0";
         element.style.width = "100%";
         element.style.height = "100%";
         element.style.display = "block";
