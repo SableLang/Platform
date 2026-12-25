@@ -997,8 +997,26 @@ function attach(canvas) {
         const locked = document.pointerLockElement === element;
         const previous = canvas.lastPointer;
 
-        const dx = locked ? (event.movementX || 0) : (previous ? x - previous[0] : 0);
-        const dy = locked ? (event.movementY || 0) : (previous ? y - previous[1] : 0);
+        let [fromX, fromY] = previous ?? [x, y];
+
+        // A browser folds the moves since the last frame into one event, and gives them here, the
+        // event itself the last: a pen's stroke has its curve in them. Their place is found from
+        // the event's, since the offset of a folded one is not reliably on the canvas.
+        const folded = event.getCoalescedEvents?.() ?? [];
+
+        for (const move of folded.length > 1 ? folded.slice(0, -1) : []) {
+            const atX = locked ? x : x + move.clientX - event.clientX;
+            const atY = locked ? y : y + move.clientY - event.clientY;
+            push(Kind.mouseMoved, canvas.handle, move.timeStamp, modifiersOf(event), atX, atY,
+                locked ? (move.movementX || 0) : atX - fromX, locked ? (move.movementY || 0) : atY - fromY, 0, 0, 0);
+            fromX = atX;
+            fromY = atY;
+        }
+
+        // The event's own movement is the sum of theirs.
+        const last = folded.length > 1 ? folded[folded.length - 1] : event;
+        const dx = locked ? (last.movementX || 0) : x - fromX;
+        const dy = locked ? (last.movementY || 0) : y - fromY;
 
         canvas.lastPointer = [x, y];
 

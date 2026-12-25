@@ -508,6 +508,16 @@ equal(buffer[0], Kind.mouseMoved, "a move");
 equal(buffer[6], 3, "…whose delta is the difference from the last position");
 equal(buffer[7], 4, "…on both axes");
 
+// Three moves folded into one event, which is the last of them.
+const folded = [[10, 11, 5], [13, 11, 6], [14, 15, 7]].map(([clientX, clientY, timeStamp]) => ({ clientX, clientY, timeStamp }));
+fire(canvasElement, "pointermove", {
+    pointerType: "mouse", pointerId: 1, button: -1, buttons: 2, offsetX: 14, offsetY: 15, clientX: 14, clientY: 15, timeStamp: 7,
+    getCoalescedEvents: () => folded
+});
+equal(platform.drainEvents(buffer), 3, "each move folded into an event is told of");
+equal([0, 1, 2].map(i => buffer.slice(i * RECORD + 4, i * RECORD + 8).join()).join(" "), "10,11,2,1 13,11,3,0 14,15,1,4", "…in order, the deltas adding up");
+check(buffer[2] < buffer[RECORD + 2] && buffer[RECORD + 2] < buffer[2 * RECORD + 2], "…each with its own time");
+
 mouse("pointerup", 2, 0, 8, 10, 1);
 equal(platform.drainEvents(buffer), 1, "the button let go");
 equal(buffer[0], Kind.mouseButtonUp, "…is its release");
