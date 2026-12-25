@@ -298,6 +298,7 @@ const calls = {
     requestPointerLock: ["requestPointerLock"],
     exitPointerLock: ["exitPointerLock"],
     isPointerLocked: ["isPointerLocked"],
+    setAsksBeforeLeaving: ["setAsksBeforeLeaving"],
     startFrameLoop: ["startFrameLoop"],
     stopFrameLoop: ["stopFrameLoop"],
     waker: ["wakeSoon"],
@@ -1049,6 +1050,17 @@ fire(globalThis, "pageshow", { persisted: true });
 document.visibilityState = "visible";
 fire(globalThis, "pageshow", { persisted: false });
 equal(platform.drainEvents(buffer), 0, "nothing for one in a tab not looked at, nor for a page's first showing");
+let asked = 0;
+const leave = () => fire(globalThis, "beforeunload", { preventDefault() { asked++; } });
+leave();
+equal(asked, 0, "a tab is closed with no question");
+platform.setAsksBeforeLeaving(true);
+leave();
+equal(asked, 1, "…which the browser asks where the program has something to lose");
+platform.setAsksBeforeLeaving(false);
+leave();
+equal(asked, 1, "…and only then");
+
 fire(globalThis, "pagehide", { persisted: false });
 platform.drainEvents(buffer);
 equal(buffer[0], Kind.pageUnloading, "a page that cannot come back is over");

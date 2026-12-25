@@ -63,6 +63,7 @@ export function imports(program) {
             initialise: () => platform.initialise(),
             shutDown: () => platform.shutDown(),
             isPageHidden: () => platform.isPageHidden(),
+            setAsksBeforeLeaving: asks => platform.setAsksBeforeLeaving(asks),
             drainEvents: (address, count) => platform.drainEvents(doubles(address, count)),
             droppedEvents: () => platform.droppedEvents(),
             now: () => platform.now(),

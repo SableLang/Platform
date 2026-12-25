@@ -49,7 +49,6 @@ const Kind = {
     windowResized: 4,
     windowFocusGained: 5,
     windowFocusLost: 6,
-    windowCloseRequested: 10,
     windowDpiChanged: 11,
     windowMouseEntered: 12,
     windowMouseLeft: 13,
@@ -1562,6 +1561,25 @@ export function isPageHidden() {
     return document.visibilityState === "hidden";
 }
 
+function askToLeave(event) {
+    event.preventDefault();
+
+    // What browsers before the standard's asked for.
+    event.returnValue = true;
+}
+
+/**
+ * Has the browser ask "Leave site?" before the tab is closed or goes elsewhere. Listened for only while
+ * it is wanted: a page that listens is kept out of the back/forward cache by some browsers.
+ */
+export function setAsksBeforeLeaving(asks) {
+    if (asks) {
+        globalThis.addEventListener("beforeunload", askToLeave);
+    } else {
+        globalThis.removeEventListener("beforeunload", askToLeave);
+    }
+}
+
 /** Listens for the page, until shutDown. */
 function onPage(target, type, listener, options) {
     target.addEventListener(type, listener, options);
@@ -1574,7 +1592,8 @@ function attachDocumentListeners() {
             0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
     });
 
-    // pagehide, not beforeunload. beforeunload is unreliable on mobile — a tab discarded under
+    // pagehide, not beforeunload, to say that the page is over (to ask first is setAsksBeforeLeaving's).
+    // beforeunload is unreliable on mobile — a tab discarded under
     // memory pressure never fires it — and it is the event browsers are progressively restricting.
     // pagehide fires in the cases that actually happen, including the back/forward cache. There
     // `persisted` says the page may come back as it was, and it is hidden and not over; where it
@@ -2444,6 +2463,7 @@ export function shutDown() {
         target.removeEventListener(type, listener, options);
     }
 
+    setAsksBeforeLeaving(false);
     stopFrameLoop();
     state.textInput?.remove();
     state.textInput = null;
