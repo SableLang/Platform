@@ -71,11 +71,14 @@ said() {
     tr -d '\r' < "$log"
 }
 
+# Not grep -q, which stops at the line: what writes the rest is then ended by
+# a broken pipe, and pipefail calls that not found.
+#
 # expect <pattern> [<seconds>]: waits for a line, 60 seconds unless it says
 # otherwise, or fails with all there were.
 expect() {
     for _ in $(seq "${2:-60}"); do
-        if said | grep -qE "$1"; then
+        if said | grep -E "$1" >/dev/null; then
             echo "said: $1"
             return
         fi

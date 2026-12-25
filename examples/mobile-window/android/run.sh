@@ -98,11 +98,14 @@ said() {
     "$adb" logcat -d -v raw -s "$tag:I"
 }
 
+# Not grep -q, which stops at the line: what writes the rest is then ended by
+# a broken pipe, and pipefail calls that not found.
+#
 # expect <pattern> [<seconds>]: waits for a line, 60 seconds unless it says
 # otherwise, or fails with all there were.
 expect() {
     for _ in $(seq "${2:-60}"); do
-        if said | grep -qE "$1"; then
+        if said | grep -E "$1" >/dev/null; then
             echo "said: $1"
             return
         fi
@@ -147,7 +150,7 @@ expect '^answered .*None$'
 for _ in $(seq 12); do
     "$adb" shell input keyevent KEYCODE_HOME
     sleep 5
-    if said | grep -q '^Suspending$'; then
+    if said | grep '^Suspending$' >/dev/null; then
         break
     fi
 done
@@ -159,7 +162,7 @@ expect '^WindowFocusLost$'
 # Back puts the on-screen keyboard away first, where it is up.
 "$adb" shell input keyevent KEYCODE_BACK
 sleep 2
-if ! said | grep -q '^KeyUp Back$'; then
+if ! said | grep '^KeyUp Back$' >/dev/null; then
     "$adb" shell input keyevent KEYCODE_BACK
 fi
 expect '^KeyUp Back$'
