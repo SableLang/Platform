@@ -115,6 +115,7 @@ static const int errorNoTerminal = ENXIO;
 
 static const short pollReadable = POLLIN;
 static const short pollWritable = POLLOUT;
+static const short pollRefused = POLLNVAL;
 
 static const unsigned long getWindowSize = TIOCGWINSZ;
 static const unsigned long setWindowSize = TIOCSWINSZ;
