@@ -852,6 +852,11 @@ platform.setTitle("Game");
 equal(document.title, "Game", "the title is the document's");
 platform.setCursor(handle, "pointer");
 equal(canvasElement.style.cursor, "pointer", "the cursor is the canvas's CSS");
+platform.drainEvents(buffer);
+platform.setVisible(handle, true);
+platform.setVisible(handle, true);
+equal(platform.drainEvents(buffer), 1, "a window made shown says so, once");
+equal(buffer[0], Kind.windowShown, "…as its event");
 platform.setVisible(handle, false);
 equal(canvasElement.style.visibility, "hidden", "hiding is CSS visibility");
 check(!platform.isVisible(handle), "…and reads back");
@@ -1437,7 +1442,8 @@ const prevents = (element, type, event) => {
     return stopped;
 };
 
-// Only a change of visibility is an event.
+// Only a change of visibility is an event, and what a window made shown says first.
+platform.setVisible(view, true);
 queued();
 platform.setVisible(view, true);
 equal(kinds(), "", "showing a canvas that is shown is no event");

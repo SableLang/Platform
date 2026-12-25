@@ -535,7 +535,8 @@ export function createCanvas(selector) {
         // Where what is dragged over it was last, while something is.
         dragged: null,
         fillsScreen: false,
-        hidden: false
+        // Null until the window says which it is made as, which is an event for a shown one alone.
+        hidden: null
     };
 
     state.canvases.set(handle, canvas);
@@ -856,7 +857,7 @@ export function setClientSize(handle, width, height) {
     canvas.element.style.height = `${height + around[1]}px`;
 }
 
-/** Shows or hides a canvas; only a change is an event. */
+/** Shows or hides a canvas; only a change is an event, and the first call for a window made shown. */
 export function setVisible(handle, visible) {
     const canvas = state.canvases.get(handle);
 
@@ -865,7 +866,13 @@ export function setVisible(handle, visible) {
     }
 
     canvas.element.style.visibility = visible ? "" : "hidden";
+    const isMadeHidden = canvas.hidden === null && !visible;
     canvas.hidden = !visible;
+
+    if (isMadeHidden) {
+        return;
+    }
+
     push(visible ? Kind.windowShown : Kind.windowHidden, handle, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
 }
 
