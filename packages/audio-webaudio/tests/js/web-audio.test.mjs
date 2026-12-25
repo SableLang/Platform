@@ -95,7 +95,7 @@ class AudioContext {
     }
 
     createMediaStreamSource(stream) {
-        if (browser.refusesMicrophoneRate) {
+        if (browser.refusesMicrophoneRate || (browser.microphoneRate && browser.microphoneRate !== this.sampleRate)) {
             throw new Error("NotSupportedError");
         }
 
@@ -176,7 +176,7 @@ const rejections = [];
 process.on("unhandledRejection", error => rejections.push(error));
 
 beforeEach(() => {
-    browser = { allowsSound: true, refusesRates: false, hardwareRate: 44100, contextsLeft: 100, refusesMicrophoneRate: false, closes: true };
+    browser = { allowsSound: true, refusesRates: false, hardwareRate: 44100, contextsLeft: 100, refusesMicrophoneRate: false, microphoneRate: 0, closes: true };
     contexts = [];
     timers = new Map();
     questions = [];
@@ -471,8 +471,8 @@ test("close stops, closes the context, and forgets the handle", async () => {
 // ── The microphone ───────────────────────────────────────────────────────────────────────────
 
 /** A microphone, asked for and allowed. */
-async function capturing({ channels = 1, buffered = 16 } = {}) {
-    const handle = audio.captureCreate(48000, channels, buffered);
+async function capturing({ channels = 1, buffered = 16, rate = 48000 } = {}) {
+    const handle = audio.captureCreate(rate, channels, buffered);
     audio.captureStart(handle);
     const allowed = stream();
     questions.at(-1).allow(allowed);
@@ -641,6 +641,55 @@ test("a microphone that is unplugged stops, and one no context takes is let go",
     assert.equal(refused.track.stopped, true);
     assert.notEqual(audio.captureFailure(refused.handle), "");
     assert.deepEqual(rejections, []);
+});
+
+test("a microphone of another rate is heard through a context of its own, resampled", async () => {
+    // Known by the track, or only by the browser's own rate.
+    for (const says of [true, false]) {
+        contexts = [];
+        questions = [];
+        browser.microphoneRate = browser.hardwareRate = 24000;
+        const handle = audio.captureCreate(48000, 2, 64);
+        audio.captureStart(handle);
+        const allowed = stream();
+        allowed.track.getSettings = () => (says ? { sampleRate: 24000 } : {});
+        questions[0].allow(allowed);
+        await settled();
+
+        assert.deepEqual(contexts.map(context => [context.sampleRate, context.state]), [[48000, "closed"], [24000, "running"]]);
+        assert.equal(audio.captureIsRunning(handle), true);
+        assert.equal(audio.captureFailure(handle), "");
+        assert.equal(audio.captureSampleRate(handle), 48000, "the format is what was granted");
+
+        // Twice the frames, on the line between those heard, over two blocks.
+        deliver(contexts[1], 2);
+        deliver(contexts[1], 2, 3);
+        assert.equal(audio.captureAvailable(handle), 7);
+        const heard = new Float32Array(14);
+        audio.captureRead(handle, heard);
+        assert.deepEqual([...heard], [1, -1, 1.5, -1.5, 2, -2, 2.5, -2.5, 3, -3, 3.5, -3.5, 4, -4]);
+
+        // The same context the next time.
+        audio.captureStop(handle);
+        audio.captureStart(handle);
+        questions[1].allow(stream());
+        await settled();
+        assert.equal(contexts.length, 2);
+        assert.equal(audio.captureIsRunning(handle), true);
+        audio.captureClose(handle);
+    }
+});
+
+test("a microphone of a higher rate is averaged down, and no frame is lost between blocks", async () => {
+    browser.microphoneRate = browser.hardwareRate = 40000;
+    const { handle } = await capturing({ channels: 2, rate: 16000 });
+    deliver(contexts.at(-1), 4);
+    deliver(contexts.at(-1), 1, 5);
+    assert.equal(audio.captureAvailable(handle), 2);
+    const heard = new Float32Array(4);
+    audio.captureRead(handle, heard);
+    // Of 1 to 5, two and a half each.
+    assert.ok(Math.abs(heard[0] - 1.8) < 1e-6 && Math.abs(heard[2] - 4.2) < 1e-6, String(heard));
 });
 
 test("a suspended microphone is not running, and starting it resumes it", async () => {

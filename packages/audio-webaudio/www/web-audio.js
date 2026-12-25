@@ -380,6 +380,10 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
 
     captures.set(handle, {
         context,
+        // What the program was granted. The context may come to run at another
+        // rate (`listen`), and what it hears is resampled to this one.
+        rate: context.sampleRate,
+        resample: null,
         channels,
         // Interleaved, like everything else that crosses.
         ring: new Float32Array(bufferedFrames * channels),
@@ -403,7 +407,7 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
 
 export function captureSampleRate(handle) {
     const state = captures.get(handle);
-    return state ? Math.round(state.context.sampleRate) : 0;
+    return state ? Math.round(state.rate) : 0;
 }
 
 export function captureIsRunning(handle) {
@@ -476,6 +480,15 @@ export function captureStart(handle) {
             track.onended = () => failed({ name: "Ended" });
         }
 
+        try {
+            listen(state);
+        } catch (error) {
+            // No context takes it. Let go of it, or the browser shows it in
+            // use with nobody listening.
+            failed(error);
+            return;
+        }
+
         const connect = hasWorklet => {
             // Stopped, or started again, while the script was loaded.
             if (state.stream !== stream) {
@@ -485,8 +498,6 @@ export function captureStart(handle) {
             try {
                 connectCapture(state, hasWorklet);
             } catch (error) {
-                // Firefox connects no microphone to a context of another rate. Let
-                // go of it, or the browser shows it in use with nobody listening.
                 failed(error);
             }
         };
@@ -507,6 +518,113 @@ export function captureStart(handle) {
     });
 }
 
+/**
+ * Makes the stream a source of the context, or of another: Firefox connects no
+ * microphone to a context of another rate than its own. The next is opened at
+ * the rate the track says it has, and the last at the browser's own. Throws the
+ * first refusal where none takes it.
+ */
+function listen(state) {
+    let refusal;
+
+    try {
+        state.source = state.context.createMediaStreamSource(state.stream);
+        return;
+    } catch (error) {
+        refusal = error;
+    }
+
+    const own = state.stream.getTracks()[0]?.getSettings?.().sampleRate;
+
+    for (const rate of own ? [own, undefined] : [undefined]) {
+        let context = null;
+
+        try {
+            context = new (contextConstructor())(rate ? { sampleRate: rate } : undefined);
+            state.source = context.createMediaStreamSource(state.stream);
+        } catch {
+            if (context) {
+                letGo(context.close());
+            }
+
+            continue;
+        }
+
+        letGo(state.context.close());
+        letGo(context.resume());
+        state.context = context;
+        state.worklet = null;
+        state.resample = context.sampleRate === state.rate ? null : resampler(context.sampleRate, state.rate, state.channels);
+        return;
+    }
+
+    throw refusal;
+}
+
+/**
+ * Turns blocks of one rate into blocks of another, going on from one block to
+ * the next. Up, a frame is on the line between the two it lies between; down, it
+ * is the mean of those it stands for, so that what the lower rate cannot carry
+ * does not come back as another tone.
+ */
+function resampler(from, to, channels) {
+    const step = from / to;
+    const last = new Float32Array(channels);
+    const sum = new Float64Array(channels);
+    let begun = false;
+    // Up: where the next frame lies, from the block's first. Down: how much of
+    // the next frame is still to be heard.
+    let at = 0;
+    let left = step;
+
+    return (frames, sample) => {
+        const heard = [];
+
+        for (let frame = 0; frame < frames; frame++) {
+            if (step < 1) {
+                for (; begun && at <= frame; at += step) {
+                    for (let channel = 0; channel < channels; channel++) {
+                        heard.push(last[channel] + (sample(frame, channel) - last[channel]) * (at - frame + 1));
+                    }
+                }
+
+                begun = true;
+
+                for (let channel = 0; channel < channels; channel++) {
+                    last[channel] = sample(frame, channel);
+                }
+
+                continue;
+            }
+
+            const taken = Math.min(1, left);
+            left -= taken;
+
+            for (let channel = 0; channel < channels; channel++) {
+                sum[channel] += sample(frame, channel) * taken;
+            }
+
+            // Told by less than a rounding: a frame is whole.
+            if (left > 1e-9) {
+                continue;
+            }
+
+            left = step - (1 - taken);
+
+            for (let channel = 0; channel < channels; channel++) {
+                heard.push(sum[channel] / step);
+                sum[channel] = sample(frame, channel) * (1 - taken);
+            }
+        }
+
+        if (step < 1) {
+            at -= frames;
+        }
+
+        return heard;
+    };
+}
+
 /** Gives a context the worklet's script, and says whether it took it. */
 function addWorklet(context) {
     const url = URL.createObjectURL(new Blob([workletSource], { type: "text/javascript" }));
@@ -518,6 +636,13 @@ function addWorklet(context) {
 /** Puts frames of a block in the ring, what it has room for; `sample` gives a frame's channel. */
 function hear(state, frames, sample) {
     const { ring, channels } = state;
+
+    if (state.resample) {
+        const heard = state.resample(frames, sample);
+        frames = heard.length / channels;
+        sample = (frame, channel) => heard[frame * channels + channel];
+    }
+
     const room = (ring.length - (state.written - state.read)) / channels;
     const taking = Math.min(frames, room);
     state.overruns += frames - taking;
@@ -533,7 +658,6 @@ function hear(state, frames, sample) {
 
 function connectCapture(state, hasWorklet) {
     const { context, channels } = state;
-    state.source = context.createMediaStreamSource(state.stream);
 
     if (hasWorklet) {
         state.processor = new AudioWorkletNode(context, "platform-capture", {
