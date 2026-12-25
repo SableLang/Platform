@@ -153,6 +153,9 @@ struct GpuEncoder {
     var refused: Bool = false
     var played: Path2D = Path2D()
 
+    // A glyph's outline, where its size is looked at.
+    var letter: DrawGeometry = DrawGeometry()
+
     // How many tiles of the atlas the frame has read, and how many it may.
     var tiled: Int = 0
     var tiles: Int = 0
@@ -331,7 +334,9 @@ struct GpuEncoder {
             }
             case .DrawGlyphs(let run, let font, let size, let paint, _) => {
                 if let ink = GpuInk.of(list.paint(at: paint), state.transform, &pictures) {
-                    glyphs(list, run, Int(font.id) - 1, size, ink)
+                    if !glyphs(list, run, Int(font.id) - 1, size, ink) {
+                        software(list, index, index)
+                    }
                 } else {
                     software(list, index, index)
                 }
@@ -655,7 +660,7 @@ struct GpuEncoder {
     // shape elsewhere is the same mask, and one that scrolls is not drawn
     // again for each place it is in.
     mutating fn shape(_ list: DrawList, _ path: DrawPath, _ ink: GpuInk, _ rule: FillRule, _ stroke: Stroke?) -> Bool {
-        guard let found = coverage(list, path, rule, stroke) else {
+        guard let found = coverage(list.geometry, path, state.transform, rule, stroke) else {
             return false
         }
 
@@ -670,10 +675,9 @@ struct GpuEncoder {
     // none where that is not the atlas's to hold, and no masks, the frame
     // `full`, where the atlas has no room. `exact` puts its corner where it
     // is, and not on a quarter of a pixel.
-    mutating fn coverage(_ list: DrawList, _ path: DrawPath, _ rule: FillRule, _ stroke: Stroke?, exact: Bool = false) -> Coverage? {
-        let geometry = list.geometry
-        let around = state.transform.transform(geometry.bounds(path))
-        let more = stroke == none ? 0 : 2 * CoverageAtlas.reach(stroke!, under: state.transform) * DrawScale.of(state.transform)
+    mutating fn coverage(_ geometry: DrawGeometry, _ path: DrawPath, _ transform: Matrix3x2, _ rule: FillRule, _ stroke: Stroke?, exact: Bool = false) -> Coverage? {
+        let around = transform.transform(geometry.bounds(path))
+        let more = stroke == none ? 0 : 2 * CoverageAtlas.reach(stroke!, under: transform) * DrawScale.of(transform)
         let large = around.width + more > F32(GpuEncoder.maskLimit) || around.height + more > F32(GpuEncoder.maskLimit)
         // Past this no place is a pixel's, and a small path has no size.
         if !(around.minX.abs() < 1e6 && around.minY.abs() < 1e6 && around.width < 1e6 && around.height < 1e6) {
@@ -686,7 +690,7 @@ struct GpuEncoder {
         let quarterY = exact ? around.minY * 4 : (around.minY * 4).rounded()
         let x = (quarterX / 4).floor()
         let y = (quarterY / 4).floor()
-        let placing = state.transform * Matrix3x2(translation: Vector2(quarterX / 4 - around.minX - x, quarterY / 4 - around.minY - y))
+        let placing = transform * Matrix3x2(translation: Vector2(quarterX / 4 - around.minX - x, quarterY / 4 - around.minY - y))
         var first = ShapeHash(seed: 0xcbf29ce484222325)
         var second = ShapeHash(seed: 0x9e3779b97f4a7c15)
         for index in path.verbs.first..<path.verbs.end {
@@ -874,9 +878,12 @@ struct GpuEncoder {
         case .Bevel => 2
     }
 
-    mutating fn glyphs(_ list: DrawList, _ run: DrawSlice, _ font: Int, _ size: F32, _ ink: GpuInk) {
+    // A run's letters, each by its mask; one too large for that is in tiles, as
+    // a path is. False, and nothing drawn, where those take more of the atlas
+    // than a frame's may.
+    mutating fn glyphs(_ list: DrawList, _ run: DrawSlice, _ font: Int, _ size: F32, _ ink: GpuInk) -> Bool {
         if font < 0 || font >= fonts.count || !(size > 0) || ink.isClear {
-            return
+            return true
         }
 
         let units = fonts[font].metrics.scale(forSize: size)
@@ -904,13 +911,34 @@ struct GpuEncoder {
             let key = CoverageMask.Key(shape: (U64(font) << 32) | U64(glyph.id), across: across, down: down, part: U8(quarterX & 3))
             var found = atlas.find(key)
             if found == none {
+                let shape = outline(glyph.id, fonts[font])
+                letter.removeAll()
+                let path = letter.append(path: shape)
+                let around = linear.transform(letter.bounds(path))
+                if around.width > F32(GpuEncoder.maskLimit) || around.height > F32(GpuEncoder.maskLimit) {
+                    let whole = Matrix3x2(linear.m11, linear.m12, linear.m21, linear.m22, F32(quarterX) / 4, F32(y))
+                    guard let large = coverage(letter, path, whole, .NonZero, none, exact: true) else {
+                        return false
+                    }
+
+                    if full {
+                        return true
+                    }
+
+                    for tile in large.masks {
+                        letters.append(Letter(mask: tile, x: large.x, y: large.y))
+                    }
+
+                    continue
+                }
+
                 let part = Matrix3x2(translation: Vector2(F32(quarterX & 3) / 4, 0))
-                found = atlas.add(key, outline(glyph.id, fonts[font]), linear * part, .NonZero)
+                found = atlas.add(key, shape, linear * part, .NonZero)
             }
 
             guard let kept = found else {
                 full = true
-                return
+                return true
             }
 
             if kept.width > 0 {
@@ -920,15 +948,17 @@ struct GpuEncoder {
 
         if ink.isTranslucent && overlap(letters) {
             together(letters, ink)
-            return
+            return true
         }
 
         for letter in letters {
             mask(letter.mask, letter.x, letter.y, ink)
         }
+
+        return true
     }
 
-    // A glyph's mask, and the pixel it is placed at.
+    // A glyph's mask, or a tile of one, and the pixel it is placed at.
     struct Letter {
         var mask: CoverageMask
         var x: Int
@@ -956,10 +986,8 @@ struct GpuEncoder {
                 let right = one.right.min(other: other.right)
                 var y = top
                 while y < bottom {
-                    let a = (one.mask.y + y - one.top) * atlas.size + one.mask.x - one.left
-                    let b = (other.mask.y + y - other.top) * atlas.size + other.mask.x - other.left
                     for x in other.left..<right {
-                        if (atlas.pixels[a + x] as Int) + (atlas.pixels[b + x] as Int) > 255 {
+                        if covered(one, x, y) + covered(other, x, y) > 255 {
                             return true
                         }
                     }
@@ -970,6 +998,15 @@ struct GpuEncoder {
         }
 
         return false
+    }
+
+    // How much of a pixel a letter covers, of 255.
+    fn covered(_ letter: Letter, _ x: Int, _ y: Int) -> Int {
+        if letter.mask.whole {
+            return 255
+        }
+
+        return atlas.pixels[(letter.mask.y + y - letter.top) * atlas.size + letter.mask.x + x - letter.left] as Int
     }
 
     // The letters as one shape, as software fills a run: drawn whole in a
@@ -1115,7 +1152,7 @@ struct GpuEncoder {
     // not on a quarter of a pixel, as what it cuts is. Says not where the
     // atlas has none of the path.
     mutating fn cut(_ list: DrawList, _ index: Int, _ path: DrawPath, _ rule: FillRule) -> Bool {
-        guard let found = coverage(list, path, rule, none, exact: true) else {
+        guard let found = coverage(list.geometry, path, state.transform, rule, none, exact: true) else {
             return false
         }
 
@@ -1432,7 +1469,7 @@ struct GpuEncoder {
             back.inner.edges = Vector4(1, 1, outer.edges.x - under.x, outer.edges.y - under.y)
             over = RoundBox.intersection(under, outer.edges)
         } else {
-            through = coverage(list, path, .NonZero, none)
+            through = coverage(list.geometry, path, state.transform, .NonZero, none)
             if through == none {
                 return false
             }
