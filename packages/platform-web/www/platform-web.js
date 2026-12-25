@@ -841,7 +841,7 @@ export function dpiScale(handle) {
 /**
  * A request, and a weak one. A canvas sized by CSS — the normal case, and what createCanvas makes
  * — is laid out by the page and this does nothing lasting; the ResizeObserver then reports what
- * the page decided, which is the number Window.clientSize reads back.
+ * the page decided, which is the number Window.size reads back.
  */
 export function setClientSize(handle, width, height) {
     const canvas = state.canvases.get(handle);
