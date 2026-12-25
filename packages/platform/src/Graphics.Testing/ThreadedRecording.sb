@@ -1,0 +1,109 @@
+module Platform.Graphics.Testing
+
+import Platform.Graphics
+import Sable.Concurrency
+
+/// A device used by several threads at once (`GraphicsDevice.shared`): the
+/// conformance check each backend that has
+/// `GraphicsDeviceFeatures.hasThreadedRecording` runs on a device of its own.
+///
+/// In each of several frames, four threads and the device's own each make
+/// buffers, write to one, record a copy of it into another, and make and
+/// destroy objects all the while. Two of the four submit their lists
+/// themselves; the others hand theirs to the device's thread.
+///
+/// ```sable
+/// fn check(_ device: any GraphicsDevice) throws(GraphicsError) {
+///     let wrong = try ThreadedRecording.run(on: device)
+///     assert(wrong.isEmpty, wrong.joined(separator: "\n"))
+/// }
+/// ```
+public struct ThreadedRecording {
+    /// How many frames there are.
+    public static let frames: Int = 6
+
+    /// How many threads record in each, the device's own among them.
+    public static let threads: Int = 5
+
+    /// How many copies each thread records in a frame.
+    public static let copies: Int = 24
+
+    static let bytes: Int = 256
+
+    /// What went wrong, a line each: a call that threw, or a copy whose bytes
+    /// are another's.
+    public static fn run(on device: any GraphicsDevice) throws(GraphicsError) -> String[] {
+        guard let shared = device.shared else {
+            return ["\(device.adapter.name) gives no other thread its device"]
+        }
+
+        var wrong: String[] = []
+        for frame in 0..<frames {
+            device.beginFrame()
+            let work: Mutex<Work> = Mutex(Work())
+            Thread.scope { scope in
+                for thread in 1..<threads {
+                    scope.spawn { record(on: shared.value, frame: frame, thread: thread, into: work) }
+                }
+
+                record(on: device, frame: frame, thread: 0, into: work)
+            }
+
+            let done = work.withLock { $0 }
+            wrong.append(contentsOf: done.wrong)
+            var lists: (any CommandList)[] = []
+            for list in done.lists {
+                lists.append(list.value)
+            }
+
+            _ = device.graphicsQueue.submit(lists)
+            device.endFrame()
+            device.waitIdle()
+            for (buffer, value) in done.copied {
+                var found: U8[:] = U8[](repeating: 0, count: bytes)
+                try device.read(buffer, offset: 0, into: &found)
+                if found.contains(where: { $0 != value }) {
+                    wrong.append("frame \(frame): a copy of \(value) reads \(found[0])")
+                }
+
+                device.destroy(buffer)
+            }
+        }
+
+        return wrong
+    }
+
+    static fn record(on device: any GraphicsDevice, frame: Int, thread: Int, into work: Mutex<Work>) {
+        do {
+            let list = device.beginCommandList(.Graphics, name: "thread \(thread)")
+            for copy in 0..<copies {
+                let value = ((frame * threads + thread) * copies + copy) % 251 + 1
+                let source = try device.createBuffer(BufferDescription(size: bytes, usage: .CopySource, access: .HostUpload, name: "source"))
+                let target = try device.createBuffer(BufferDescription(size: bytes, usage: .CopyDestination, access: .HostReadback, name: "target"))
+                try device.write(source, offset: 0, U8[](repeating: value as U8, count: bytes))
+                list.copyBuffer(source, sourceOffset: 0, to: target, destinationOffset: 0, size: bytes)
+                device.destroy(source)
+                device.destroy(try device.createSampler(.linearClamp))
+                work.withLock { $0.copied.append((target, value as U8)) }
+            }
+
+            if thread % 2 == 1 {
+                list.finish()
+                _ = device.graphicsQueue.submit([list])
+            } else {
+                let handed = list.handOver()
+                work.withLock { $0.lists.append(handed) }
+            }
+        } catch {
+            let message = "frame \(frame), thread \(thread): \(error.message)"
+            work.withLock { $0.wrong.append(message) }
+        }
+    }
+}
+
+// What the threads of a frame made.
+struct Work: Sendable {
+    var lists: ThreadShared<any CommandList>[] = []
+    var copied: (BufferHandle, U8)[] = []
+    var wrong: String[] = []
+}
