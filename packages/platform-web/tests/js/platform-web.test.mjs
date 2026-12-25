@@ -318,6 +318,8 @@ const calls = {
     pollGamepads: ["pollGamepads"],
     gamepadName: ["gamepadName"],
     rumble: ["rumble"],
+    rumbleTriggers: ["rumbleTriggers"],
+    hasTriggerRumble: ["hasTriggerRumble"],
     stopRumble: ["stopRumble"],
     hasRumble: ["hasRumble"],
     screenSize: ["screenWidth", "screenHeight"],
@@ -800,6 +802,24 @@ stubGamepad.vibrationActuator = { playEffect: (kind, options) => { effects.push(
 check(platform.rumble(1, 0.75, 0.25, 100), "a pad with an actuator rumbles");
 equal(effects[0][1].strongMagnitude, 0.75, "low is the strong motor");
 equal(effects[0][1].weakMagnitude, 0.25, "high is the weak one");
+equal(effects[0][0], "dual-rumble", "…as the effect every pad has");
+check(!platform.hasTriggerRumble(1) && !platform.rumbleTriggers(1, 1, 1, 100), "a pad that lists no trigger-rumble has no trigger motors");
+stubGamepad.vibrationActuator = {
+    effects: ["dual-rumble", "trigger-rumble"],
+    playEffect: (kind, options) => { effects.push([kind, options]); return Promise.resolve(); }
+};
+check(platform.hasTriggerRumble(1), "one that lists it has them");
+check(platform.rumble(1, 0.75, 0.25, 60000), "its main motors rumble");
+check(platform.rumbleTriggers(1, 0.5, 1, 60000), "…and its triggers");
+equal(effects.at(-1)[0], "trigger-rumble", "…by the effect that has all four");
+equal(effects.at(-1)[1].leftTrigger, 0.5, "…the left trigger");
+equal(effects.at(-1)[1].rightTrigger, 1, "…the right one");
+equal(effects.at(-1)[1].strongMagnitude, 0.75, "…with the main motors as they were");
+platform.rumble(1, 0, 0, 100);
+equal(effects.at(-1)[1].leftTrigger, 0.5, "…and the triggers go on when the main motors change");
+platform.stopRumble(1);
+platform.rumble(1, 1, 1, 100);
+equal(effects.at(-1)[1].leftTrigger, 0, "…until they are stopped");
 
 const area = new Float64Array(4);
 check(!platform.onScreenKeyboardArea(area), "no on-screen keyboard is measured here");

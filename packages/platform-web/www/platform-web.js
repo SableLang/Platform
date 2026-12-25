@@ -2093,30 +2093,68 @@ export function gamepadName(index) {
     return pad ? pad.id : "";
 }
 
+// What each pad was last asked to play, for the main motors and the triggers' apart, with when it
+// ends.
+const rumbles = new WeakMap();
+
 /**
- * Rumble, where the pad and the browser both have it. Dual-rumble is the only effect the
- * Gamepad Extensions define; trigger motors are not exposed to a page at all.
+ * Plays both pairs of motors as one effect: a pad plays one at a time, so an effect for the triggers
+ * alone would stop the main motors, and the other way round. The pair not asked for goes on as it
+ * was, and ends with this effect, or not before it is over.
  */
-export function rumble(index, low, high, milliseconds) {
-    const pad = gamepadSlots()[index];
-    const actuator = pad?.vibrationActuator;
+function playRumble(index, pair, first, second, milliseconds) {
+    const actuator = gamepadSlots()[index]?.vibrationActuator;
 
     if (!actuator?.playEffect) {
         return false;
     }
 
-    actuator.playEffect("dual-rumble", {
+    const now = performance.now();
+    const playing = rumbles.get(actuator) ?? { main: [0, 0, 0], triggers: [0, 0, 0] };
+    playing[pair] = [first, second, now + milliseconds];
+    rumbles.set(actuator, playing);
+
+    const magnitude = (motors, at) => motors[2] > now ? motors[at] : 0;
+    const effect = {
         duration: milliseconds,
-        strongMagnitude: low,
-        weakMagnitude: high
-    }).catch(() => { });
+        strongMagnitude: pair === "main" ? first : magnitude(playing.main, 0),
+        weakMagnitude: pair === "main" ? second : magnitude(playing.main, 1)
+    };
+
+    if (hasTriggerRumble(index)) {
+        effect.leftTrigger = pair === "triggers" ? first : magnitude(playing.triggers, 0);
+        effect.rightTrigger = pair === "triggers" ? second : magnitude(playing.triggers, 1);
+        actuator.playEffect("trigger-rumble", effect).catch(() => { });
+    } else {
+        actuator.playEffect("dual-rumble", effect).catch(() => { });
+    }
 
     return true;
 }
 
+/** Rumble of the main motors, where the pad and the browser both have it. */
+export function rumble(index, low, high, milliseconds) {
+    return playRumble(index, "main", low, high, milliseconds);
+}
+
+/** Rumble of the motors in the triggers, where the pad and the browser both have it. */
+export function rumbleTriggers(index, left, right, milliseconds) {
+    return hasTriggerRumble(index) && playRumble(index, "triggers", left, right, milliseconds);
+}
+
+/** Whether the triggers have motors: `trigger-rumble` is among the actuator's effects, in Chromium. */
+export function hasTriggerRumble(index) {
+    const actuator = gamepadSlots()[index]?.vibrationActuator;
+    return !!actuator?.playEffect && !!actuator.effects?.includes("trigger-rumble");
+}
+
 export function stopRumble(index) {
-    const pad = gamepadSlots()[index];
-    pad?.vibrationActuator?.reset?.().catch(() => { });
+    const actuator = gamepadSlots()[index]?.vibrationActuator;
+
+    if (actuator) {
+        rumbles.delete(actuator);
+        actuator.reset?.().catch(() => { });
+    }
 }
 
 export function hasRumble(index) {

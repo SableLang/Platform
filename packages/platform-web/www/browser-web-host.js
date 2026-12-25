@@ -117,6 +117,8 @@ export function imports(program) {
             gamepadName: index => hold(platform.gamepadName(index)),
             rumble: (index, low, high, milliseconds) => platform.rumble(index, low, high, milliseconds),
             stopRumble: index => platform.stopRumble(index),
+            rumbleTriggers: (index, left, right, milliseconds) => platform.rumbleTriggers(index, left, right, milliseconds),
+            hasTriggerRumble: index => platform.hasTriggerRumble(index),
             hasRumble: index => platform.hasRumble(index),
             screenWidth: () => platform.screenWidth(),
             screenHeight: () => platform.screenHeight(),
