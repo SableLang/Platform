@@ -3,12 +3,19 @@
 # AppKit's pasteboard, with `sable bindgen --objc`.
 #
 #     packages/platform-clipboard/src/generate-objc.sh
+#     packages/platform-clipboard/src/generate-objc.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # Runs on macOS, over the SDK `xcrun --show-sdk-path` names; SABLE names the
 # sable to run. As platform-desktop's of the same name, which says how the
 # messages are named and sent and why nothing links with a framework.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-clipboard/src/generate-objc.sh packages/platform-clipboard/src/MacOSBinding.sb
+fi
 sable=${SABLE:-sable}
 frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
 

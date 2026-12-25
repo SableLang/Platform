@@ -3,6 +3,10 @@
 # `sable bindgen`.
 #
 #     packages/platform-desktop/src/generate-dbus.sh
+#     packages/platform-desktop/src/generate-dbus.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # DBUS_CFLAGS gives the two -I flags of its headers, dbus/dbus.h's first and
 # then dbus/dbus-arch-deps.h's (else pkg-config is asked for them: Debian's are
@@ -18,6 +22,9 @@
 # the same module, has it. --internal keeps the declarations the module's own.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-desktop/src/generate-dbus.sh packages/platform-desktop/src/DBusBinding.sb
+fi
 sable=${SABLE:-sable}
 version=1.12
 flags=${DBUS_CFLAGS:-$(pkg-config --cflags dbus-1)}

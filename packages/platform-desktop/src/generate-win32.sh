@@ -3,6 +3,10 @@
 # the Windows readers and WindowsShell call, with `sable bindgen`.
 #
 #     packages/platform-desktop/src/generate-win32.sh
+#     packages/platform-desktop/src/generate-win32.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # Runs on Windows alone (Git's bash), which has the headers: GitHub's
 # windows-2025 runner made the one committed, from the Windows SDK
@@ -32,6 +36,9 @@
 # module's own. `sable fix` takes out the types it writes and inference gives.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-desktop/src/generate-win32.sh packages/platform-desktop/src/Win32Binding.sb
+fi
 sable=${SABLE:-sable}
 include=${WIN32_INCLUDE:-}
 if [ -z "$include" ]; then

@@ -6,6 +6,10 @@
 #
 #     packages/opengl/generate.sh
 #     KHRONOS_REGISTRIES=/path/with/OpenGL-Registry/and/EGL-Registry packages/opengl/generate.sh
+#     packages/opengl/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # KHRONOS_REGISTRIES names a directory holding clones of OpenGL-Registry and
 # EGL-Registry, each checked out at its pin; without it, they are fetched at
@@ -34,6 +38,9 @@
 # platform's are as EGL is called.
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = check ]; then
+    exec "../../tools/check-generated.sh" packages/opengl/generate.sh packages/opengl/src/OpenGL.sb packages/opengl/src/EGL/EglBinding.sb
+fi
 
 gl_pin=6af574a14089ccfee87efe230ebcdd8742859813   # OpenGL-Registry, 2026-10-06
 egl_pin=aa39a34729e6d20b0b982e279c351976a5c91075  # EGL-Registry, 2026-11-23

@@ -5,6 +5,10 @@
 #
 #     packages/platform-terminal/src/generate-posix.sh            # this system's
 #     LINUX_SYSROOT=<sysroot> packages/platform-terminal/src/generate-posix.sh linux
+#     packages/platform-terminal/src/generate-posix.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # On macOS it reads the SDK `xcrun --show-sdk-path` names, on Linux /usr/include.
 # LINUX_SYSROOT names a directory holding a Linux's usr/include, to write
@@ -18,6 +22,11 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
+check=""
+if [ "${1:-}" = check ]; then
+    check=1
+    shift
+fi
 system=${1:-$(uname -s)}
 case $system in
     Darwin | macos)
@@ -38,6 +47,9 @@ case $system in
         exit 2
         ;;
 esac
+if [ -n "$check" ]; then
+    exec "$here/../../../tools/check-generated.sh" "packages/platform-terminal/src/generate-posix.sh $name" "packages/platform-terminal/src/$(basename "$out")"
+fi
 
 "$sable" bindgen "$here/../include/posix.h" --internal --module Platform.Terminal.System -o "$out" -- "$@"
 # Its declarations are the system's alone.

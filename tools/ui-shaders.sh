@@ -5,8 +5,15 @@
 # runs. Each is kept as
 # Base64, as a package has no way to carry a file into a program. Run it after
 # changing a shader, and commit both.
+#
+# `check`, as its argument, writes nothing, and fails where what is committed
+# is not what it would write (tools/check-generated.sh). Another glslc may
+# write other SPIR-V.
 set -e
 cd "$(dirname "$0")/../packages/platform-ui"
+if [ "${1:-}" = check ]; then
+    exec "../../tools/check-generated.sh" tools/ui-shaders.sh packages/platform-ui/src/UiShaders.sb
+fi
 out=src/UiShaders.sb
 made=$(mktemp -d)
 trap 'rm -rf "$made"' EXIT

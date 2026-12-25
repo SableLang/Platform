@@ -3,6 +3,10 @@
 # parts of the NDK the backend calls, with `sable bindgen`.
 #
 #     packages/platform-android/src/generate.sh
+#     packages/platform-android/src/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # The NDK is ANDROID_NDK_HOME's, or the one of the version pinned here under
 # ANDROID_HOME's ndk/ (else ~/Library/Android/sdk's or ~/Android/Sdk's): r30,
@@ -16,6 +20,9 @@
 # module's own.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-android/src/generate.sh packages/platform-android/src/AndroidBinding.sb
+fi
 sable=${SABLE:-sable}
 version=30.0.16248370
 ndk=${ANDROID_NDK_HOME:-}

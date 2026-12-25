@@ -21,6 +21,10 @@
 #
 #     packages/openxr/generate.sh
 #     OPENXR_INCLUDE=/usr/include VULKAN_INCLUDE=/usr/include packages/openxr/generate.sh
+#     packages/openxr/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # OPENXR_INCLUDE names a directory holding openxr/openxr.h, VULKAN_INCLUDE one
 # holding vulkan/vulkan_core.h; their versions must be the pins'. Without
@@ -29,6 +33,9 @@
 # run (default: the one on the path).
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = check ]; then
+    exec "../../tools/check-generated.sh" packages/openxr/generate.sh packages/openxr/src/OpenXR.sb
+fi
 
 version=1.1.65
 vulkan=1.4.363

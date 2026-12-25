@@ -4,6 +4,10 @@
 # with `sable bindgen --objc`.
 #
 #     packages/metal/generate.sh
+#     packages/metal/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # Runs on macOS, over the SDK `xcrun --show-sdk-path` names (the macOS 27 SDK
 # when last run); SABLE names the sable to run.
@@ -21,6 +25,9 @@
 
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = check ]; then
+    exec "../../tools/check-generated.sh" packages/metal/generate.sh packages/metal/src/Metal.sb
+fi
 sable=${SABLE:-sable}
 frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
 

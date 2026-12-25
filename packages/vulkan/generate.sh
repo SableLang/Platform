@@ -21,6 +21,10 @@
 #
 #     packages/vulkan/generate.sh
 #     VULKAN_INCLUDE=/opt/homebrew/include packages/vulkan/generate.sh
+#     packages/vulkan/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # VULKAN_INCLUDE names a directory holding vulkan/vulkan_core.h; its
 # VK_HEADER_VERSION must be the pin's. Without it, the headers are fetched
@@ -31,6 +35,9 @@
 # whatever headers it finds.
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = check ]; then
+    exec "../../tools/check-generated.sh" packages/vulkan/generate.sh packages/vulkan/src/Vulkan.sb
+fi
 
 version=1.4.363
 sable=${SABLE:-sable}

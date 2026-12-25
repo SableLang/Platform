@@ -4,6 +4,10 @@
 # bindgen --objc`.
 #
 #     packages/user-notifications/src/generate.sh
+#     packages/user-notifications/src/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # Runs on macOS with Xcode, over the SDK `xcrun` names; SABLE names the sable
 # to run. iOS has the same messages. The two that take a completion block are
@@ -13,6 +17,9 @@
 # gives.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/user-notifications/src/generate.sh packages/user-notifications/src/UserNotificationsBinding.sb
+fi
 sable=${SABLE:-sable}
 frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
 

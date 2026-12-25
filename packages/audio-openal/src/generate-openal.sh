@@ -5,6 +5,10 @@
 #
 #     packages/audio-openal/src/generate-openal.sh
 #     OPENAL_INCLUDE=/opt/homebrew/opt/openal-soft/include packages/audio-openal/src/generate-openal.sh
+#     packages/audio-openal/src/generate-openal.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # OPENAL_INCLUDE names a directory holding AL/al.h; its headers must be the
 # pin's, byte for byte (the headers carry no version to check, so their
@@ -23,6 +27,9 @@
 # (ALC_SOFT_loopback's among them) are declared and in the table.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/audio-openal/src/generate-openal.sh packages/audio-openal/src/OpenALBinding.sb
+fi
 sable=${SABLE:-sable}
 version=1.25.2
 include=${OPENAL_INCLUDE:-}

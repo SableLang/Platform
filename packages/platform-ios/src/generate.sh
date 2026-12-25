@@ -5,6 +5,10 @@
 # that make an image of pixels.
 #
 #     packages/platform-ios/src/generate.sh
+#     packages/platform-ios/src/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # Runs on macOS with Xcode, over the SDK `xcrun --sdk iphonesimulator` names
 # (iOS 27.2's when last run); SABLE names the sable to run.
@@ -19,6 +23,9 @@
 # module's own. `sable fix` takes out the types it writes and inference gives.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-ios/src/generate.sh packages/platform-ios/src/UIKitBinding.sb packages/platform-ios/src/CoreGraphicsBinding.sb
+fi
 sable=${SABLE:-sable}
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 frameworks=$sdk/System/Library/Frameworks

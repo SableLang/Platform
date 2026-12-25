@@ -2,6 +2,10 @@
 # Regenerates SdlBinding.sb, beside it, the binding of SDL 3, with `sable bindgen`.
 #
 #     packages/platform-desktop/src/generate-sdl.sh
+#     packages/platform-desktop/src/generate-sdl.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # SDL_INCLUDE names the directory holding SDL3/ (else Homebrew's, /usr/local
 # and /usr are tried); SABLE names the sable to run. The headers have to be of
@@ -17,6 +21,9 @@
 # inside Platform.Desktop.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-desktop/src/generate-sdl.sh packages/platform-desktop/src/SdlBinding.sb
+fi
 sable=${SABLE:-sable}
 version=3.4.22
 include=""

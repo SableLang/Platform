@@ -5,6 +5,10 @@
 #
 #     packages/webgpu/generate.sh
 #     WGPU_NATIVE_DIR=/path/to/wgpu-macos-aarch64-release packages/webgpu/generate.sh
+#     packages/webgpu/generate.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # WGPU_NATIVE_DIR names an unzipped wgpu-native release (include/webgpu/ and
 # wgpu-native-meta/); its tag must be the pin. Without it the release's Linux
@@ -16,6 +20,9 @@
 # from wgpu-native opened as the program runs: nothing links with it.
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = check ]; then
+    exec "../../tools/check-generated.sh" packages/webgpu/generate.sh packages/webgpu/src/WebGPU.sb
+fi
 
 version=v29.0.1.1
 sha256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
@@ -49,4 +56,7 @@ include="$release/include/webgpu"
 sed -i.orig "1s|from wgpu.h:|from wgpu-native $version's wgpu.h and webgpu.h (generate.sh):|" src/WebGPU.sb
 rm -f src/WebGPU.sb.orig
 
+# bindgen writes the type of the U32.max constants twice, which the lints say
+# (S3340).
+"$sable" fix src/WebGPU.sb
 "$sable" fmt src/WebGPU.sb

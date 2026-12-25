@@ -59,7 +59,9 @@ tests fail on any warning.
 2. Give it a root module `Platform.<Area>.<Backend>` with an index file
    `src/lib.sb` holding the module's comment and no declarations.
 3. Generate its C binding with `sable bindgen`, and keep the script that
-   generated it beside it, with the headers' version pinned. A binding big
+   generated it beside it, with the headers' version pinned. The script takes
+   `check` (`tools/check-generated.sh`), which CI's `bindings` job runs for
+   headers that can be fetched or are the package's own. A binding big
    enough to be worth sharing (Vulkan's) is a package of its own,
    `packages/<api>`, that the backend depends on; a small one lives in the
    backend.

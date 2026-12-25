@@ -3,6 +3,10 @@
 # with `sable bindgen`.
 #
 #     packages/platform-desktop/src/generate-wayland.sh
+#     packages/platform-desktop/src/generate-wayland.sh check
+#
+# `check` writes nothing, and fails where what is committed is not what it
+# would write (tools/check-generated.sh).
 #
 # WAYLAND_INCLUDE gives the directory of wayland-client-core.h (else pkg-config
 # is asked for it: Debian's is in libwayland-dev); SABLE names the sable to
@@ -16,6 +20,9 @@
 # keeps the declarations the module's own.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = check ]; then
+    exec "$here/../../../tools/check-generated.sh" packages/platform-desktop/src/generate-wayland.sh packages/platform-desktop/src/WaylandBinding.sb
+fi
 sable=${SABLE:-sable}
 version=1.20.0
 include=${WAYLAND_INCLUDE:-$(pkg-config --variable=includedir wayland-client)}
