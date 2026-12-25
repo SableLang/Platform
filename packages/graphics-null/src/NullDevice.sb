@@ -244,6 +244,10 @@ public final class NullDevice: GraphicsDevice {
     /// otherwise.
     public var recordedWrites: DescriptorWrite[]? => resources.withLock { $0.recordedWrites }
 
+    /// Everything the host wrote into buffers, in order, when the device
+    /// records; none otherwise.
+    public var recordedBufferWrites: RecordedBufferWrite[]? => resources.withLock { $0.recordedBufferWrites }
+
     public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
         requireAlive()
         try description.validate()
@@ -654,8 +658,11 @@ public final class NullDevice: GraphicsDevice {
             throw .Invalid("Writing \(data.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
         }
 
-        // And then nothing: there is no memory behind it. The bounds are
-        // still checked, so an overrun is caught without a driver.
+        // There is no memory behind it: a device that records keeps what was
+        // written, and another drops it.
+        if recorder != none {
+            resources.withLock { $0.recordedBufferWrites?.append(RecordedBufferWrite(buffer: buffer, offset: offset, data: data.toArray())) }
+        }
     }
 
     public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
@@ -684,6 +691,18 @@ public final class NullDevice: GraphicsDevice {
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
         requireAlive()
         return NullCommandList(kind, name: name, device: self)
+    }
+
+    /// What has been recorded into a list of a Null device that records,
+    /// before it is submitted; `recorder` has it from then on.
+    public static fn calls(of list: any CommandList) -> RecordedCommand[] {
+        guard let typed = list as? NullCommandList else {
+            fatalError("The calls of another backend's command list were asked for.")
+        }
+
+        precondition(typed.device.recorder != none, "The calls of command list '\(typed.name)' were asked for, and its device keeps none: make it with NullDeviceOptions(record: true).")
+        precondition(!typed.submitted, "The calls of command list '\(typed.name)' were asked for after it was submitted. The device's recorder has them.")
+        return typed.calls
     }
 
     public fn beginFrame() {
@@ -810,20 +829,24 @@ public final class NullDevice: GraphicsDevice {
     // Marks the queries a submitted list reset and wrote, in the order it
     // did.
     fn noteQueries(_ calls: RecordedCommand[]) {
-        for call in calls where call.kind == .ResetQueries || call.kind == .WriteTimestamp {
-            resources.withLock { (r: inout NullResources) in
-                let slot = QueryPoolHandle(index: call.a & 0xFFFFFFFF, generation: call.a >> 32).slot(of: QueryPoolRecord.self)
-                if !r.queryPools.contains(slot) {
-                    return
-                }
+        for command in calls {
+            match command.call {
+                case .WriteTimestamp(let pool, let index)          => note(pool, index..<(index + 1), written: true)
+                case .ResetQueries(let pool, let first, let count) => note(pool, first..<(first + count), written: none)
+                case _                                             => { }
+            }
+        }
+    }
 
-                if call.kind == .WriteTimestamp {
-                    r.queryPools[slot].written[call.b] = true
-                } else {
-                    for index in call.b..<call.b + call.c {
-                        r.queryPools[slot].written[index] = none
-                    }
-                }
+    fn note(_ pool: QueryPoolHandle, _ queries: Range<Int>, written: Bool?) {
+        resources.withLock { (r: inout NullResources) in
+            let slot = pool.slot(of: QueryPoolRecord.self)
+            if !r.queryPools.contains(slot) {
+                return
+            }
+
+            for index in queries {
+                r.queryPools[slot].written[index] = written
             }
         }
     }
@@ -1041,10 +1064,12 @@ struct NullResources: Sendable {
     var structures = SlabPool<AccelerationStructureDescription>()
     var descriptorWrites: Int = 0
     var recordedWrites: DescriptorWrite[]?
+    var recordedBufferWrites: RecordedBufferWrite[]?
     var refuseAfter: Int? = none
 
     init(recordsWrites: Bool) {
         recordedWrites = recordsWrites ? [] : none
+        recordedBufferWrites = recordsWrites ? [] : none
     }
 
     var liveCount: Int => buffers.count + textures.count + views.count + samplers.count + shaders.count + pipelines.count + pipelineLayouts.count + setLayouts.count + sets.count + queryPools.count + structures.count
