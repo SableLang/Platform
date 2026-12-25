@@ -808,15 +808,16 @@ extension GlDevice {
     fn copyBufferToTexture(_ source: BufferHandle, _ sourceOffset: Int, _ destination: TextureRegion, _ size: Int3) {
         let buffer = live(source)
         let texture = live(destination.texture)
-        precondition(!texture.description.format.isCompressed, "Uploading compressed texture '\(texture.description.name)' needs glCompressedTexSubImage, which this backend does not route. Compressed content reaches GL through the content build's own upload path.")
         GlDevice.checkCopyable(texture)
         let format = trapping { () throws(GraphicsError) in
             return try GlFormats.of(texture.description.format, profile)
         }
 
         let slices = GlDevice.slices(of: texture, destination, size, "An upload")
+        let isCompressed = texture.description.format.isCompressed
         let layout = texture.description.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: slices.count)
-        GlDevice.checkRange(buffer, sourceOffset, GlDevice.needed(layout, size.x as Int), "An upload")
+        let columns = (size.x as Int + texture.description.format.blockExtent.width - 1) / texture.description.format.blockExtent.width
+        GlDevice.checkRange(buffer, sourceOffset, GlDevice.needed(layout, columns), "An upload")
         storeRows(layout, unpack: true)
         state.bindBuffer(GL_PIXEL_UNPACK_BUFFER as U32, buffer.name)
         // The active unit is said too: a texture already bound to unit 0 is not
@@ -824,7 +825,9 @@ extension GlDevice {
         state.activeTexture(0)
         state.bindTexture(0, target: texture.target, texture: texture.name)
         let origin = destination.origin
-        if texture.target == GL_TEXTURE_CUBE_MAP as U32 {
+        if isCompressed {
+            uploadBlocks(to: texture, destination, size, slices, layout, format.sized, sourceOffset)
+        } else if texture.target == GL_TEXTURE_CUBE_MAP as U32 {
             // A cube is written a face at a time, each by its own target:
             // glTexSubImage3D takes no cube but a cube array.
             for i in 0..<slices.count {
@@ -845,6 +848,49 @@ extension GlDevice {
         // means, and a stale one turns a pointer into an offset, silently.
         state.bindBuffer(GL_PIXEL_UNPACK_BUFFER as U32, 0)
         unitTaken()
+    }
+
+    // The blocks of an upload to a compressed texture, whose unpack buffer and
+    // unit are bound. Desktop GL is told how the rows are padded, and takes
+    // them in one call (one a face, of a cube). GLES has no such parameters
+    // and reads blocks with nothing between them, so there it is a call a row
+    // of blocks, but where the rows are not padded.
+    fn uploadBlocks(to texture: GlTexture, _ place: TextureRegion, _ size: Int3, _ slices: (first: Int, count: Int), _ layout: TextureCopyLayout, _ format: U32, _ offset: Int) {
+        let description = texture.description
+        let block = description.format.blockExtent
+        let x = place.origin.x as Int
+        let y = place.origin.y as Int
+        // A level that ends within a block is as long as it is to GL, where
+        // the interface counts the whole block too.
+        let width = (size.x as Int).min(other: (description.width >> place.mipLevel).max(other: 1) - x)
+        let height = (size.y as Int).min(other: (description.height >> place.mipLevel).max(other: 1) - y)
+        let rowBytes = (width + block.width - 1) / block.width * layout.blockSize
+        var rows = height
+        if !profile.isEmbedded {
+            gl.pixelStore(GL_UNPACK_COMPRESSED_BLOCK_WIDTH as U32, block.width)
+            gl.pixelStore(GL_UNPACK_COMPRESSED_BLOCK_HEIGHT as U32, block.height)
+            gl.pixelStore(GL_UNPACK_COMPRESSED_BLOCK_DEPTH as U32, 1)
+            gl.pixelStore(GL_UNPACK_COMPRESSED_BLOCK_SIZE as U32, layout.blockSize)
+        } else if rowBytes != layout.rowPitch {
+            rows = block.height
+        }
+
+        let isCube = texture.target == GL_TEXTURE_CUBE_MAP as U32
+        let isWhole = rows == height && !isCube
+        for i in 0..<(isWhole ? 1 : slices.count) {
+            let depth = isWhole ? slices.count : 1
+            for row in 0..<((height + rows - 1) / rows) {
+                let top = row * rows
+                let tall = rows.min(other: height - top)
+                let bytes = (tall + block.height - 1) / block.height * rowBytes * depth
+                let from = offset + i * layout.imagePitch + row * layout.rowPitch
+                if GlEnums.isLayered(texture.target) {
+                    gl.compressedTexSubImage3D(texture.target, level: place.mipLevel, x: x, y: y + top, z: slices.first + i, width: width, height: tall, depth: depth, format: format, size: bytes, bufferOffset: from)
+                } else {
+                    gl.compressedTexSubImage2D(isCube ? GlEnums.cubeFace(slices.first + i) : texture.target, level: place.mipLevel, x: x, y: y + top, width: width, height: tall, format: format, size: bytes, bufferOffset: from)
+                }
+            }
+        }
     }
 
     // Unit 0 is some set's too, whose texture a copy or a mip chain has
