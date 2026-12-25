@@ -98,6 +98,7 @@ export function imports(program) {
             stopFrameLoop: () => platform.stopFrameLoop(),
             wakeSoon: () => platform.wakeSoon(() => program.exports.platformWebWoken()),
             refreshRate: () => platform.refreshRate(),
+            hasClipboardText: () => platform.hasClipboardText(),
             clipboardText: () => hold(platform.clipboardText()),
             setClipboardText: (address, count) => platform.setClipboardText(text(address, count)),
             clipboardImageWidth: () => platform.clipboardImageWidth(),

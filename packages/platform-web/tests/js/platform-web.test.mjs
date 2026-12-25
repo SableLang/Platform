@@ -299,6 +299,7 @@ const calls = {
     waker: ["wakeSoon"],
     whenWoken: [],
     refreshRate: ["refreshRate"],
+    hasClipboardText: ["hasClipboardText"],
     clipboardText: ["clipboardText"],
     setClipboardText: ["setClipboardText"],
     clipboardImageSize: ["clipboardImageWidth", "clipboardImageHeight"],
@@ -885,6 +886,7 @@ fire(globalThis.document, "paste", {
 await new Promise(resolve => setImmediate(resolve));
 
 equal(platform.clipboardText(), "pasted", "the paste carried its text");
+check(platform.hasClipboardText(), "…and says that it has one");
 equal(platform.clipboardData("text/html"), "<b>pasted</b>", "…and its other formats");
 equal(platform.clipboardData("image/svg+xml"), null, "…and none it did not carry");
 equal(platform.clipboardImageWidth(), 2, "…and decoded the image it carried");
@@ -938,6 +940,7 @@ delete navigator.clipboard;
 
 platform.clearClipboard();
 equal(platform.clipboardText(), "", "clearing forgets the paste");
+check(!platform.hasClipboardText(), "…and says so");
 
 // ── Leaving the page, for good or not ────────────────────────────────────────────────────────
 
@@ -1204,14 +1207,14 @@ for (const code of ["F5", "F11", "F12", "KeyA"]) {
     check(!prevents(canvasElement, "keydown", { code }), `${code} is the browser's`);
 }
 check(prevents(canvasElement, "keydown", { code: "Numpad3", key: "PageDown" }), "the number pad's PageDown is one too");
-queued();
-
-// AltGr, which Windows says is Control and Alt.
 for (const [code, key] of [["Slash", "/"], ["Digit7", "/"], ["NumpadDivide", "/"], ["Quote", "'"]]) {
     check(prevents(canvasElement, "keydown", { code, key }), `${key} typed with ${code} opens no quick find`);
     check(!prevents(canvasElement, "keydown", { code, key, ctrlKey: true }), `…and Ctrl+${key} is the browser's`);
 }
 check(!prevents(canvasElement, "keydown", { code: "Slash", key: "-" }), "a key in the slash's place that types another is not one");
+queued();
+
+// AltGr, which Windows says is Control and Alt.
 const press = (element, event) => fire(element, "keydown", { timeStamp: 1, getModifierState: () => false, ...event });
 press(canvasElement, { code: "KeyQ", key: "@", ctrlKey: true, altKey: true, getModifierState: altGraph });
 let [typed] = queued();
@@ -1241,10 +1244,10 @@ for (const code of ["Tab", "F3"]) {
 for (const code of ["Space", "Backspace", "ArrowLeft", "Home", "F5"]) {
     check(!prevents(editor, "keydown", { code, key: code }), `…and ${code} is left to it`);
 }
+check(!prevents(editor, "keydown", { code: "Slash", key: "/" }), "…and so is a slash");
 queued();
 
 // A paste: the key, and the clipboard, and no text.
-check(!prevents(editor, "keydown", { code: "Slash", key: "/" }), "…and so is a slash");
 const insert = (value, event = {}) => { editor.value = value; fire(editor, "input", { data: value, ...event }); };
 press(editor, { code: "KeyV", key: "v", ctrlKey: true });
 const paste = { clipboardData: { types: ["text/plain"], getData: () => "pasted", items: [] } };

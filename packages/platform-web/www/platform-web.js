@@ -1569,6 +1569,8 @@ async function decodeClipboardImage(file) {
     }
 }
 
+export function hasClipboardText() { return state.clipboardText !== ""; }
+
 export function clipboardText() { return state.clipboardText; }
 
 export function setClipboardText(text) {
