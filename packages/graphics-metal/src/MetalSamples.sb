@@ -1,0 +1,140 @@
+module Platform.Graphics.Metal
+
+import Metal
+import Sable.Concurrency
+
+// The samples of the GPU's clock a device's lists take, in Metal's sample
+// buffers, for every query pool of it.
+//
+// They are the device's and not a pool's since a render pass writes into one
+// sample buffer: a pass may be given four, and on Apple's GPUs all but the
+// last read zero. So a pass takes one pair out of one buffer, whatever number
+// of pools its timestamps are written to, and the queries of all of them read
+// it.
+//
+// A sample is taken again only once no query reads it, and all that could
+// write it is done. `uses` counts who has it: the queries, and the list that
+// took it until that is submitted. The device's lock and a pool's, where one
+// is held, are taken before this one.
+final class MetalSamples {
+    // A sample buffer is at most 32 KiB: 4,096 timestamps of eight bytes.
+    static let perBuffer: Int = 4096
+
+    let state: Mutex<MetalSamplesState> = Mutex(MetalSamplesState())
+
+    // Every buffer, for the device to let go of.
+    var buffers: MTLCounterSampleBuffer[] => state.withLock { $0.buffers }
+
+    fn buffer(of sample: Int) -> MTLCounterSampleBuffer => state.withLock { $0.buffers[sample / MetalSamples.perBuffer] }
+
+    fn index(of sample: Int) -> Int => sample % MetalSamples.perBuffer
+
+    // Counts the samples a pool of so many queries may need, or needs no more:
+    // twice as many, those they read and those a list that writes them all
+    // again is being recorded with. How many buffers are then to be added.
+    fn promise(_ queries: Int) -> Int {
+        return state.withLock { (s: inout MetalSamplesState) in
+            s.promised += queries * 2
+            let wanted = (s.promised + MetalSamples.perBuffer - 1) / MetalSamples.perBuffer
+            return (wanted - s.buffers.count).max(other: 0)
+        }
+    }
+
+    // Takes a buffer, the first samples of which are taken first.
+    fn add(_ buffer: MTLCounterSampleBuffer) {
+        state.withLock { (s: inout MetalSamplesState) in
+            let first = s.buffers.count * MetalSamples.perBuffer
+            s.buffers.append(buffer)
+            for index in 0..<MetalSamples.perBuffer {
+                s.uses.append(0)
+                s.free.append(first + MetalSamples.perBuffer - 1 - index)
+            }
+        }
+    }
+
+    // Two samples of one buffer that nobody has, for a list to write, where
+    // every submission up to the serial is done; none where there are none.
+    fn takePair(completed: U64) -> (Int, Int)? {
+        return state.withLock { (s: inout MetalSamplesState) in
+            if let pair = s.pair() {
+                return pair
+            }
+
+            s.recover(completed)
+            return s.pair()
+        }
+    }
+
+    // Takes a sample back from a list that was never submitted.
+    fn giveBack(_ sample: Int) {
+        state.withLock { (s: inout MetalSamplesState) in
+            s.uses[sample] = 0
+            s.free.append(sample)
+        }
+    }
+
+    // A query reads it, from now on.
+    fn use(_ sample: Int) {
+        state.withLock { $0.uses[sample] += 1 }
+    }
+
+    // A query reads it no more, or the list that took it is submitted: whoever
+    // writes it is done with the serial.
+    fn release(_ sample: Int, serial: U64) {
+        state.withLock { (s: inout MetalSamplesState) in
+            s.uses[sample] -= 1
+            if s.uses[sample] == 0 {
+                s.leaving.append((sample, serial))
+            }
+        }
+    }
+}
+
+// What is known of each sample.
+struct MetalSamplesState {
+    // Metal's sample buffers. A sample's number says which it is in and
+    // where (`MetalSamples.buffer`, `index`).
+    var buffers: MTLCounterSampleBuffer[] = []
+    var uses: Int[] = []
+    var promised: Int = 0
+
+    // The samples nobody has, and those nobody reads any more, with the
+    // serial after which nothing writes them: in its order, or nearly.
+    var free: Int[] = []
+    var leaving: (Int, U64)[] = []
+
+    mutating fn pair() -> (Int, Int)? {
+        // Mostly the last two. A buffer with one free is passed over.
+        var at = free.count - 1
+        while at > 0 {
+            let first = free[at]
+            for other in 1...at {
+                if free[at - other] / MetalSamples.perBuffer == first / MetalSamples.perBuffer {
+                    let second = free[at - other]
+                    free.remove(at: at)
+                    free.remove(at: at - other)
+                    uses[first] = 1
+                    uses[second] = 1
+                    return (first, second)
+                }
+            }
+
+            at -= 1
+        }
+
+        return none
+    }
+
+    mutating fn recover(_ completed: U64) {
+        var rest: (Int, U64)[] = []
+        for (sample, serial) in leaving {
+            if serial <= completed {
+                free.append(sample)
+            } else {
+                rest.append((sample, serial))
+            }
+        }
+
+        leaving = rest
+    }
+}

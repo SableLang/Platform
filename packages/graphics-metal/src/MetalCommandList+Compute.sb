@@ -281,6 +281,8 @@ extension MetalCommandList {
     /// recorded before is done. A GPU of Apple's reads its clock only as an
     /// encoder begins or ends: in a render pass, one written before anything
     /// is drawn is the pass's start, and any other its end.
+    /// That is one time for every query of the pass's start, and one for every
+    /// query of its end, of however many pools.
     public fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
         refuseRecorded()
         let resolved = bounds(pool, index, 1)
@@ -289,15 +291,15 @@ extension MetalCommandList {
             return
         }
 
-        let sample = takeSample(resolved)
+        let sample = spareSample()
         device.call { () in
             endEncoder()
             unsafe {
                 let info = MTLBlitPassDescriptor.blitPassDescriptor()
                 let attachment = info.sampleBufferAttachments().objectAtIndexedSubscript(0)
-                attachment.setSampleBuffer(resolved.buffer(of: sample))
+                attachment.setSampleBuffer(device.samples.buffer(of: sample))
                 attachment.setStartOfEncoderSampleIndex(MetalCommandList.noSample)
-                attachment.setEndOfEncoderSampleIndex(CUnsignedLong(resolved.index(of: sample)))
+                attachment.setEndOfEncoderSampleIndex(CUnsignedLong(device.samples.index(of: sample)))
                 guard let made = buffer.blitCommandEncoderWithDescriptor(info) else {
                     fatalError("Metal would not make an encoder for a timestamp of '\(name)'.")
                 }
@@ -319,30 +321,44 @@ extension MetalCommandList {
         queryChanges.append(MetalQueryChange(pool: resolved, first: index, count: 1, sample: sample))
     }
 
-    // A sample of the pool's that no query reads and no list writes, the
-    // list's until it is submitted or let go. Where there is none, the pool
-    // is given more.
-    fn takeSample(_ pool: MetalQueryPool) -> Int {
-        var found = pool.take(completed: device.completedSerial)
+    // One sample: the second of a pair taken before, or of a new one.
+    fn spareSample() -> Int {
+        if let sample = spare {
+            spare = none
+            return sample
+        }
+
+        let (first, second) = takeSamples()
+        spare = second
+        return first
+    }
+
+    // Two samples of one buffer that no query reads and no list writes, the
+    // list's until it is submitted or let go. Where there are none, the device
+    // takes more.
+    fn takeSamples() -> (start: Int, end: Int) {
+        var found = device.samples.takePair(completed: device.completedSerial)
         if found == none {
             device.call { () in
                 device.state.withLock { device.reap(&$0) }
             }
 
-            found = pool.take(completed: device.completedSerial)
+            found = device.samples.takePair(completed: device.completedSerial)
         }
 
         while found == none {
             let more = device.call { () in
-                trapping { () throws(GraphicsError) in try device.makeSamples(MetalQueryPool.perBuffer, pool.name) }
+                trapping { () throws(GraphicsError) in try device.makeSamples() }
             }
 
-            pool.add(more, MetalQueryPool.perBuffer)
-            found = pool.take(completed: device.completedSerial)
+            device.samples.add(more)
+            found = device.samples.takePair(completed: device.completedSerial)
         }
 
-        samples.append(PassSample(pool: pool, sample: found!))
-        return found!
+        let (start, end) = found!
+        samples.append(start)
+        samples.append(end)
+        return (start, end)
     }
 
     fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int) -> MetalQueryPool {

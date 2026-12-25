@@ -12,107 +12,57 @@ import Sable.Interop
 // start, and every other its end: one sample, which the queries share.
 //
 // So a query has no sample of its own: a list takes one for each time it has
-// the clock read, and `samples` says which a query reads. A sample is taken
-// again only once no query reads it, and all that could write it is done, so
-// that writing one query again changes no other. `uses` counts who has it:
-// the queries, and the list that took it until that is submitted.
+// the clock read (`MetalSamples`), and `samples` says which a query reads.
+// Writing one query again changes no other.
 //
 // A query is readable once the submission that wrote it is done: `serials` has
 // that submission's serial, or zero where the query was reset and not written
 // since. All of it changes as a list is submitted, in the order it recorded
 // it. The device's lock, where both are held, is taken before a pool's.
 final class MetalQueryPool {
-    // A sample buffer is at most 32 KiB: 4,096 timestamps of eight bytes.
-    static let perBuffer: Int = 4096
-
     let count: Int
-    let name: String
+    let samples: MetalSamples
     let state: Mutex<MetalQueryState>
 
-    init(_ count: Int, _ name: String) {
+    init(_ count: Int, _ samples: MetalSamples) {
         self.count = count
-        self.name = name
+        self.samples = samples
         state = Mutex(MetalQueryState(count))
     }
 
-    var buffers: MTLCounterSampleBuffer[] => state.withLock { $0.buffers }
-
-    fn buffer(of sample: Int) -> MTLCounterSampleBuffer => state.withLock { $0.buffers[sample / MetalQueryPool.perBuffer] }
-
-    fn index(of sample: Int) -> Int => sample % MetalQueryPool.perBuffer
-
-    // Takes a buffer of so many samples, the first of which are taken first.
-    fn add(_ buffer: MTLCounterSampleBuffer, _ size: Int) {
+    // Lets go of what its queries read, the last submission having the serial:
+    // a list submitted after it writes none of them.
+    fn close(serial: U64) {
         state.withLock { (s: inout MetalQueryState) in
-            let first = s.buffers.count * MetalQueryPool.perBuffer
-            s.buffers.append(buffer)
-            while s.uses.count < first + size {
-                s.uses.append(0)
-            }
-
-            for index in 0..<size {
-                s.free.append(first + size - 1 - index)
-            }
-        }
-    }
-
-    // A sample nobody has, for a list to write, where every submission up to
-    // the serial is done; none where there is none.
-    fn take(completed: U64) -> Int? {
-        return state.withLock { (s: inout MetalQueryState) in
-            if s.free.isEmpty {
-                var done = 0
-                while done < s.leaving.count && s.leaving[done].1 <= completed {
-                    s.free.append(s.leaving[done].0)
-                    done += 1
+            s.isClosed = true
+            for query in 0..<count {
+                if let sample = s.samples[query] {
+                    samples.release(sample, serial: serial)
                 }
 
-                if done > 0 {
-                    var rest: (Int, U64)[] = []
-                    for index in done..<s.leaving.count {
-                        rest.append(s.leaving[index])
-                    }
-
-                    s.leaving = rest
-                }
+                s.samples[query] = none
+                s.serials[query] = 0
             }
-
-            if s.free.isEmpty {
-                return none
-            }
-
-            let sample = s.free.removeLast()
-            s.uses[sample] = 1
-            return sample
         }
-    }
-
-    // Takes a sample back from a list that was never submitted.
-    fn giveBack(_ sample: Int) {
-        state.withLock { (s: inout MetalQueryState) in
-            s.uses[sample] = 0
-            s.free.append(sample)
-        }
-    }
-
-    // Ends a list's hold of a sample, as it is submitted with the serial.
-    fn letGo(_ sample: Int, serial: U64) {
-        state.withLock { $0.release(sample, serial) }
     }
 
     // Makes what a list recorded so, its submission having the serial.
     fn apply(_ change: MetalQueryChange, serial: U64) {
         state.withLock { (s: inout MetalQueryState) in
+            if s.isClosed {
+                return
+            }
+
             for query in change.first..<(change.first + change.count) {
                 let before = s.samples[query]
                 s.serials[query] = change.sample == none ? 0 : serial
                 s.samples[query] = change.sample
                 if let sample = change.sample {
-                    s.uses[sample] += 1
+                    samples.use(sample)
                 }
 
                 if let sample = before {
-                    s.release(sample, serial)
+                    samples.release(sample, serial: serial)
                 }
             }
         }
@@ -142,7 +92,7 @@ final class MetalQueryPool {
         }
 
         unsafe {
-            guard let data = buffer(of: sample).resolveCounterRange(_NSRange(location: CUnsignedLong(index(of: sample)), length: 1)) else {
+            guard let data = samples.buffer(of: sample).resolveCounterRange(_NSRange(location: CUnsignedLong(samples.index(of: sample)), length: 1)) else {
                 return 0
             }
 
@@ -151,32 +101,16 @@ final class MetalQueryPool {
     }
 }
 
-// What is known of each query, and of each sample.
+// What is known of each query.
 struct MetalQueryState {
     var serials: U64[] = []
     var samples: Int?[] = []
-
-    // Metal's sample buffers. A sample's number says which it is in and
-    // where (`MetalQueryPool.buffer`, `index`).
-    var buffers: MTLCounterSampleBuffer[] = []
-    var uses: Int[] = []
-
-    // The samples nobody has, and those nobody reads any more, with the
-    // serial after which nothing writes them: in its order.
-    var free: Int[] = []
-    var leaving: (Int, U64)[] = []
+    var isClosed: Bool = false
 
     init(_ count: Int) {
         for _ in 0..<count {
             serials.append(0)
             samples.append(none)
-        }
-    }
-
-    mutating fn release(_ sample: Int, _ serial: U64) {
-        uses[sample] -= 1
-        if uses[sample] == 0 {
-            leaving.append((sample, serial))
         }
     }
 }
