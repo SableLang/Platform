@@ -119,6 +119,11 @@ const state = {
     pointerLockCanvas: 0,
     // The element a lock was asked for on and is not yet answered.
     pointerLockAsked: null,
+
+    // Whether the program wants the display awake, the browser's lock on it, and whether one is asked for.
+    staysAwake: false,
+    wakeLock: null,
+    wakeLockAsked: false,
     fullscreenCanvas: 0,
     textInput: null,
     textInputCanvas: 0,
@@ -1596,6 +1601,46 @@ export function setAsksBeforeLeaving(asks) {
     }
 }
 
+/**
+ * Asks for the browser's wake lock, or lets go of it. The browser takes it back when the page is
+ * hidden, so it is asked for again when the page is seen.
+ */
+export function setDisplayAwake(awake) {
+    state.staysAwake = !!awake;
+
+    if (awake) {
+        askForWakeLock();
+    } else {
+        state.wakeLock?.release().catch(() => { });
+        state.wakeLock = null;
+    }
+}
+
+/** Whether the browser keeps the display awake now. */
+export function isDisplayAwake() {
+    return !!state.wakeLock && !state.wakeLock.released;
+}
+
+function askForWakeLock() {
+    if (!navigator.wakeLock || state.wakeLockAsked || isDisplayAwake() || isPageHidden()) {
+        return;
+    }
+
+    state.wakeLockAsked = true;
+    navigator.wakeLock.request("screen").then(lock => {
+        state.wakeLockAsked = false;
+
+        if (state.staysAwake) {
+            state.wakeLock = lock;
+        } else {
+            lock.release().catch(() => { });
+        }
+    }, () => {
+        // Refused: the battery is low, or a policy of the page's says no.
+        state.wakeLockAsked = false;
+    });
+}
+
 /** Listens for the page, until shutDown. */
 function onPage(target, type, listener, options) {
     target.addEventListener(type, listener, options);
@@ -1603,6 +1648,10 @@ function onPage(target, type, listener, options) {
 }
 
 function attachDocumentListeners() {
+    onPage(document, "visibilitychange", () => {
+        if (state.staysAwake) askForWakeLock();
+    });
+
     onPage(document, "visibilitychange", () => {
         push(isPageHidden() ? Kind.pageHidden : Kind.pageVisible,
             0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
@@ -2519,6 +2568,7 @@ export function shutDown() {
     }
 
     setAsksBeforeLeaving(false);
+    setDisplayAwake(false);
     stopFrameLoop();
     state.textInput?.remove();
     state.textInput = null;

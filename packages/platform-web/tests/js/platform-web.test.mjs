@@ -340,6 +340,8 @@ const calls = {
     batteryLevel: ["batteryLevel"],
     isBatteryCharging: ["batteryCharging"],
     batteryDischargingTime: ["batteryDischargingTime"],
+    isDisplayAwake: ["isDisplayAwake"],
+    setDisplayAwake: ["setDisplayAwake"],
     openUrl: ["openUrl"],
     notificationPermission: ["notificationPermission"],
     requestNotificationPermission: ["requestNotificationPermission"],
@@ -1580,6 +1582,49 @@ equal(platform.screenAvailLeft(), 0, "a browser that does not say where the work
 Object.assign(screen, { availLeft: 1990, availTop: 25, left: 1920 });
 equal(platform.screenAvailLeft(), 70, "the work area is where it is on its screen");
 equal(platform.screenAvailTop(), 25, "…below a menu bar");
+
+// ── The display kept awake ───────────────────────────────────────────────────────────────────
+
+platform.setDisplayAwake(true);
+check(!platform.isDisplayAwake(), "a browser with no wake lock keeps nothing awake");
+platform.setDisplayAwake(false);
+
+const locks = [];
+let grantsLock = true;
+navigator.wakeLock = {
+    request: () => {
+        if (!grantsLock) return Promise.reject(new Error("low battery"));
+        const lock = { released: false, release() { this.released = true; return Promise.resolve(); } };
+        locks.push(lock);
+        return Promise.resolve(lock);
+    }
+};
+platform.setDisplayAwake(true);
+platform.setDisplayAwake(true);
+check(!platform.isDisplayAwake(), "it is not awake before the browser has agreed");
+await turn();
+check(platform.isDisplayAwake() && locks.length === 1, "one lock is asked for, and held");
+document.visibilityState = "hidden";
+locks[0].released = true;
+fire(document, "visibilitychange", {});
+await turn();
+check(!platform.isDisplayAwake() && locks.length === 1, "a hidden page has none");
+document.visibilityState = "visible";
+fire(document, "visibilitychange", {});
+await turn();
+check(platform.isDisplayAwake() && locks.length === 2, "one that is seen again asks again");
+platform.setDisplayAwake(false);
+check(!platform.isDisplayAwake() && locks[1].released, "it is let go of");
+platform.setDisplayAwake(true);
+platform.setDisplayAwake(false);
+await turn();
+check(locks[2].released && !platform.isDisplayAwake(), "one granted too late is given back");
+grantsLock = false;
+platform.setDisplayAwake(true);
+await turn();
+check(!platform.isDisplayAwake(), "a refusal is no lock");
+platform.setDisplayAwake(false);
+platform.drainEvents(buffer);
 
 // ── A frame that threw is the last ───────────────────────────────────────────────────────────
 

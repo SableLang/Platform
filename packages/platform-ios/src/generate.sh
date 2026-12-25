@@ -38,7 +38,7 @@ messages="$messages,+[NSFileManager defaultManager],-[NSFileManager URLsForDirec
 
 # The clipboard and URLs.
 messages="$messages,+[UIPasteboard generalPasteboard],-[UIPasteboard hasStrings],-[UIPasteboard string],-[UIPasteboard setString:],-[UIPasteboard setItems:]"
-messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication canOpenURL:]"
+messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication isIdleTimerDisabled],-[UIApplication setIdleTimerDisabled:],-[UIApplication canOpenURL:]"
 messages="$messages,+[NSDictionary dictionary],+[NSArray array],+[NSData dataWithBytes:length:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"
 
 # The scene, the window and the view.

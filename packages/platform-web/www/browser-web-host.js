@@ -133,6 +133,8 @@ export function imports(program) {
             batteryLevel: () => platform.batteryLevel(),
             batteryCharging: () => platform.batteryCharging(),
             batteryDischargingTime: () => platform.batteryDischargingTime(),
+            isDisplayAwake: () => platform.isDisplayAwake(),
+            setDisplayAwake: awake => platform.setDisplayAwake(awake),
             openUrl: (address, count) => platform.openUrl(text(address, count)),
             notificationPermission: () => platform.notificationPermission(),
             requestNotificationPermission: () => platform.requestNotificationPermission(),
