@@ -81,6 +81,8 @@ messages="$messages,+[UNNotificationRequest requestWithIdentifier:content:trigge
 messages="$messages,-[UNNotificationResponse notification],-[UNNotificationResponse actionIdentifier]"
 messages="$messages,-[UNNotification request],-[UNUserNotificationCenter removePendingNotificationRequestsWithIdentifiers:]"
 messages="$messages,-[UNUserNotificationCenter removeDeliveredNotificationsWithIdentifiers:]"
+messages="$messages,+[UNNotificationSound defaultSound]"
+messages="$messages,-[UNMutableNotificationContent setSound:]"
 
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
