@@ -97,3 +97,109 @@ fn aTriangleIsBuiltIntoABottomLevel() throws {
 fn aScratchAddressIsRoundedUpToTheDevicesAlignment(_ address: U64, _ alignment: Int, _ expected: U64) {
     expect(VulkanDevice.alignScratch(address, alignment) == expected)
 }
+
+// A structure of one triangle, and one of an instance of it, built and then
+// traced by a vertex shader in the same list: what the build orders its
+// readers after, which synchronisation validation checks.
+@test
+fn aVertexShaderTracesWhatWasJustBuilt() throws {
+    var options = VulkanDeviceOptions()
+    options.validateSynchronization = true
+    try VulkanTestDevice.run(options) { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let made = Traced(device)
+        defer {
+            made.destroyAll()
+        }
+
+        let usage: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
+        var corners = U8[](repeating: 0, count: 36)
+        corners.writeF32(1, at: 12, endian: .Little)
+        corners.writeF32(1, at: 28, endian: .Little)
+        let triangle = try made.build(.BottomLevel, AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: try made.buffer(corners, usage), vertexCount: 3, vertexStride: 12)))
+        // Its record: the identity's three rows, the mask, and the address.
+        var record = U8[](repeating: 0, count: 64)
+        for at in [0, 20, 40] {
+            record.writeF32(1, at: at, endian: .Little)
+        }
+
+        record.writeU32(AccelerationStructureInstance.identity(0).indexAndMask, at: 48, endian: .Little)
+        record.writeU64(try device.accelerationStructureAddress(triangle.structure), at: 56, endian: .Little)
+        let scene = try made.build(.TopLevel, AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(buffer: try made.buffer(record, usage), count: 1)))
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .AccelerationStructure, stages: .Vertex)], name: "scene"))
+        let descriptors = try device.createDescriptorSet(setLayout, name: "scene")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.accelerationStructure(0, scene.structure)])
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "scene"))
+        let vertex = try device.createShader(.Vertex, TestShaders.tracingVertex, name: "trace")
+        let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "white")
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colourTargets: [ColourTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "trace"))
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColourTarget, .CopySource], name: "target"))
+        let view = try device.createTextureView(target)
+        let readback = try device.createBuffer(BufferDescription(size: 64 * 64 * 4, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "trace")
+        list.buildAccelerationStructure(triangle.structure, triangle.input, scratch: triangle.scratch)
+        list.buildAccelerationStructure(scene.structure, scene.input, scratch: scene.scratch)
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColourTarget)]))
+        list.beginRenderPass(RenderPassDescription(colourAttachments: [ColourAttachment(view: view, clearColour: Vector4(0, 0, 0, 1))], name: "trace"))
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.draw(3)
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColourTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(64, 64, 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var pixels = U8[](repeating: 0, count: 64 * 64 * 4)
+        try device.read(readback, offset: 0, into: &pixels)
+        expect(pixels[0] == 255 && pixels[64 * 64 * 4 - 2] == 255, "the ray met nothing")
+        device.destroy(readback)
+        device.destroy(view)
+        device.destroy(target)
+        device.destroy(pipeline)
+        device.destroy(fragment)
+        device.destroy(vertex)
+        device.destroy(layout)
+        device.destroy(descriptors)
+        device.destroy(setLayout)
+    }
+}
+
+// The buffers and structures of a scene, each with what builds it.
+final class Traced {
+    let device: VulkanDevice
+    var buffers: BufferHandle[] = []
+    var structures: AccelerationStructureHandle[] = []
+
+    init(_ device: VulkanDevice) {
+        self.device = device
+    }
+
+    fn buffer(_ bytes: U8[], _ usage: BufferUsage) throws(GraphicsError) -> BufferHandle {
+        let buffer = try device.createBuffer(BufferDescription(size: bytes.count, usage: usage, access: .HostUpload, name: "scene"))
+        buffers.append(buffer)
+        try device.write(buffer, offset: 0, bytes)
+        return buffer
+    }
+
+    fn build(_ kind: AccelerationStructureKind, _ input: AccelerationStructureBuildInput) throws(GraphicsError) -> (structure: AccelerationStructureHandle, input: AccelerationStructureBuildInput, scratch: BufferHandle) {
+        let sizes = try device.accelerationStructureSizes(input)
+        let structure = try device.createAccelerationStructure(AccelerationStructureDescription(kind: kind, size: sizes.structure, name: "scene"))
+        structures.append(structure)
+        let scratch = try device.createBuffer(BufferDescription(size: sizes.scratch, usage: [.Storage, .ShaderDeviceAddress], name: "scratch"))
+        buffers.append(scratch)
+        return (structure: structure, input: input, scratch: scratch)
+    }
+
+    fn destroyAll() {
+        for structure in structures {
+            device.destroy(structure)
+        }
+
+        for buffer in buffers {
+            device.destroy(buffer)
+        }
+    }
+}
