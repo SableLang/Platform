@@ -4,16 +4,20 @@ import Sable.Concurrency
 import Sable.IO
 import Platform
 
-/// The dialogs: a message box, which is a `UIAlertController`. No file
-/// dialog, as Vixen had none: every one of them answers nothing chosen, and
-/// the platform has no pickers.
+/// The dialogs: a message box, which is a `UIAlertController`, and the file
+/// dialogs, each a `UIDocumentPickerViewController`, which Vixen had not.
+///
+/// **What is picked is outside the application's container**, and may be used
+/// because the person picked it: until the platform is disposed, and not by
+/// the next start of the application, however its path is kept.
 ///
 /// UIKit shows one on the main thread alone, and a task awaiting one is
 /// usually on another: so one is shown at the platform's next pump, and one
 /// asked for while another is up, once that is answered. One whose task is
 /// cancelled is answered `None` at once: it is not shown, or where it is up,
 /// goes at the next pump. One asked for after the platform is disposed, or up
-/// or still waiting then, is answered `None` too.
+/// or still waiting then, is answered `None` too. A file dialog waits with
+/// them, and its nothing chosen is their `None`.
 ///
 /// ```sable
 /// async fn confirm(on platform: IosPlatform) -> Bool {
@@ -26,28 +30,53 @@ public final class IosDialogs: NativeDialogs {
 
     init() { }
 
-    /// How many message boxes wait to be shown, one that is up not among
+    /// How many dialogs wait to be shown, one that is up not among
     /// them.
     package var waiting: Int => queue.withLock { $0.requests.count }
 
-    /// None.
+    /// Asks for one file, of the types of all the filters together: a picker
+    /// has one list. It has no title.
     public async fn openFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return none
+        return await picked(IosFilePick(.File, options)).first
     }
 
-    /// None.
+    /// Asks for one file or more, as `openFile` does.
     public async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> FilePath[] {
-        return []
+        return await picked(IosFilePick(.Files, options))
     }
 
-    /// None.
+    /// Asks where a file goes and under what name, `suggestedFileName` until
+    /// the person gives another. **An empty file is there when this answers**,
+    /// as iOS moves one and makes none: write over it.
     public async fn saveFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return none
+        return await picked(IosFilePick(.Save, options)).first
     }
 
-    /// None.
+    /// Asks for a folder.
     public async fn openFolder(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return none
+        return await picked(IosFilePick(.Folder, options)).first
+    }
+
+    async fn picked(_ pick: IosFilePick) -> FilePath[] {
+        let answer = Promise<FilePath[], Never>()
+        guard let id = ask(.Files(pick, answer)) else { return [] }
+        return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: {
+            self.cancel(id)
+            answer.succeed([])
+        })
+    }
+
+    // Has it wait to be shown; none where nothing is shown any more.
+    fn ask(_ question: IosDialogQuestion) -> Int? {
+        return queue.withLock { (waiting: inout IosDialogQueue) in
+            if !waiting.isOpen {
+                return none
+            }
+
+            waiting.lastId += 1
+            waiting.requests.append(IosDialogRequest(id: waiting.lastId, question: question))
+            return waiting.lastId
+        }
     }
 
     /// Shows a message over the window, and answers once a button is touched;
@@ -56,17 +85,7 @@ public final class IosDialogs: NativeDialogs {
     /// `None`. iOS draws no severity.
     public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
         let answer = Promise<MessageBoxResult, Never>()
-        let asked = queue.withLock { (waiting: inout IosDialogQueue) -> Int? in
-            if !waiting.isOpen {
-                return none
-            }
-
-            waiting.lastId += 1
-            waiting.requests.append(IosDialogRequest(id: waiting.lastId, options: options, answer: answer))
-            return waiting.lastId
-        }
-
-        guard let id = asked else { return .None }
+        guard let id = ask(.Message(options, answer)) else { return .None }
         return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: {
             self.cancel(id)
             answer.succeed(.None)
@@ -100,7 +119,7 @@ public final class IosDialogs: NativeDialogs {
 
         if isStale {
             // The next one is the next pump's: UIKit shows none while one goes.
-            host.dismissAlert()
+            host.dismissDialog()
             return
         }
 
@@ -115,25 +134,36 @@ public final class IosDialogs: NativeDialogs {
         }
 
         guard let request = next else { return }
-        let results = request.options.buttons.results
-        let shown = host.showAlert(request.options.title, request.options.message, IosDialogs.buttons(for: request.options)) { index in
-            self.finish(request, index >= 0 && index < results.count ? results[index] : .None)
+        var shown = false
+        match request.question {
+            case .Message(let options, let answer) => {
+                let results = options.buttons.results
+                shown = host.showAlert(options.title, options.message, IosDialogs.buttons(for: options)) { index in
+                    self.finish(request)
+                    answer.succeed(index >= 0 && index < results.count ? results[index] : .None)
+                }
+            }
+            case .Files(let pick, let answer) => {
+                shown = host.showPicker(pick) { paths in
+                    self.finish(request)
+                    answer.succeed(paths.map { FilePath($0) })
+                }
+            }
         }
 
         if !shown {
-            finish(request, .None)
+            finish(request)
+            request.question.refuse()
         }
     }
 
-    fn finish(_ request: IosDialogRequest, _ result: MessageBoxResult) {
+    fn finish(_ request: IosDialogRequest) {
         queue.withLock { (waiting: inout IosDialogQueue) in
             if waiting.shown?.id == request.id {
                 waiting.shown = none
                 waiting.isShownCancelled = false
             }
         }
-
-        request.answer.succeed(result)
     }
 
     // As the platform is disposed: takes away the one that is up, and refuses
@@ -148,13 +178,15 @@ public final class IosDialogs: NativeDialogs {
 
         var abandoned = waiting
         if let request = up {
-            host.dismissAlert()
+            host.dismissDialog()
             abandoned.append(request)
         }
 
         for request in abandoned {
-            request.answer.succeed(.None)
+            request.question.refuse()
         }
+
+        host.releaseFiles()
     }
 
     // The last of several is the one that changes nothing.
@@ -164,7 +196,7 @@ public final class IosDialogs: NativeDialogs {
     }
 }
 
-// The message boxes waiting to be shown.
+// The dialogs waiting to be shown.
 struct IosDialogQueue {
     var requests: IosDialogRequest[] = []
 
@@ -175,9 +207,22 @@ struct IosDialogQueue {
     var isOpen: Bool = true
 }
 
-// One of them, and who waits for its answer.
+// One of them.
 struct IosDialogRequest {
     let id: Int
-    let options: MessageBoxOptions
-    let answer: Promise<MessageBoxResult, Never>
+    let question: IosDialogQuestion
+}
+
+// What it asks, and who waits for its answer.
+union IosDialogQuestion {
+    Message(MessageBoxOptions, Promise<MessageBoxResult, Never>)
+    Files(IosFilePick, Promise<FilePath[], Never>)
+
+    // Answers that nothing was chosen.
+    fn refuse() {
+        match self {
+            case .Message(_, let answer) => { answer.succeed(.None) }
+            case .Files(_, let answer)   => { answer.succeed([]) }
+        }
+    }
 }

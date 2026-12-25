@@ -79,6 +79,12 @@ messages="$messages,-[UIScreen nativeScale]"
 messages="$messages,-[UIApplication preferredContentSizeCategory]"
 messages="$messages,-[UIEvent coalescedTouchesForTouch:]"
 
+# Files the person picks.
+messages="$messages,-[UIDocumentPickerViewController initForOpeningContentTypes:asCopy:],-[UIDocumentPickerViewController initForExportingURLs:asCopy:]"
+messages="$messages,-[UIDocumentPickerViewController setDelegate:],-[UIDocumentPickerViewController setAllowsMultipleSelection:],-[UIDocumentPickerViewController setDirectoryURL:]"
+messages="$messages,+[UTType typeWithFilenameExtension:],+[UTType typeWithIdentifier:],-[NSArray arrayByAddingObject:]"
+messages="$messages,+[NSURL fileURLWithPath:isDirectory:],-[NSURL startAccessingSecurityScopedResource],-[NSURL stopAccessingSecurityScopedResource]"
+
 # A mouse or a trackpad.
 messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:]"
 messages="$messages,-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
@@ -88,6 +94,7 @@ messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferr
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/UIKit.framework/Headers/UIKit.h" \
     "$frameworks/QuartzCore.framework/Headers/QuartzCore.h" \
+    "$frameworks/UniformTypeIdentifiers.framework/Headers/UniformTypeIdentifiers.h" \
     --bind "$messages" --internal --module Platform.iOS -o "$here/UIKitBinding.sb" \
     -- "$target" -isysroot "$sdk"
 "$sable" bindgen "$frameworks/CoreGraphics.framework/Headers/CGColorSpace.h" \
