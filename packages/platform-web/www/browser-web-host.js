@@ -68,6 +68,7 @@ export function imports(program) {
             now: () => platform.now(),
             colorScheme: () => platform.colorScheme(),
             accessibility: () => platform.accessibility(),
+            pointers: () => platform.pointers(),
             isCrossOriginIsolated: () => platform.isCrossOriginIsolated(),
             isApple: () => platform.isApple(),
             modifiers: () => platform.modifiers(),

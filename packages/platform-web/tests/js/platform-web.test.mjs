@@ -272,6 +272,7 @@ const calls = {
     now: ["now"],
     colorScheme: ["colorScheme"],
     accessibility: ["accessibility"],
+    pointers: ["pointers"],
     isCrossOriginIsolated: ["isCrossOriginIsolated"],
     isApple: ["isApple"],
     modifiers: ["modifiers"],
@@ -778,6 +779,11 @@ equal(platform.accessibility(), 15, "…or that both are");
 mediaMatches.clear();
 mediaMatches.add("(forced-colors: active)");
 equal(platform.accessibility(), 12, "…forced colours are high contrast");
+mediaMatches.clear();
+
+equal(platform.pointers(), 0, "a machine with no pointer has none");
+mediaMatches.add("(pointer: coarse)").add("(any-pointer: coarse)").add("(any-pointer: fine)");
+equal(platform.pointers(), 13, "a tablet with a mouse is a finger first");
 mediaMatches.clear();
 
 // ── Gamepads ─────────────────────────────────────────────────────────────────────────────────

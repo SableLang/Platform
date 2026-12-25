@@ -290,6 +290,20 @@ export function accessibility() {
     return said;
 }
 
+/**
+ * Which pointing devices there are, in bits: 1 the main one is coarse, 2 it is fine, 4 one of them is
+ * coarse, 8 one is fine.
+ */
+export function pointers() {
+    if (!globalThis.matchMedia) {
+        return 10;
+    }
+
+    const holds = query => globalThis.matchMedia(query).matches;
+    return (holds("(pointer: coarse)") ? 1 : 0) | (holds("(pointer: fine)") ? 2 : 0) |
+        (holds("(any-pointer: coarse)") ? 4 : 0) | (holds("(any-pointer: fine)") ? 8 : 0);
+}
+
 function holdString(text) {
     const handle = state.nextString++;
     state.strings.set(handle, text);
