@@ -54,6 +54,7 @@ globalThis.AudioContext = class {
     createMediaStreamSource() { return { connect() { }, disconnect() { } }; }
     createScriptProcessor() { return this.processor = { connect() { }, disconnect() { } }; }
     resume() { }
+    suspend() { }
     close() { }
 };
 Object.defineProperty(globalThis, "navigator", {
