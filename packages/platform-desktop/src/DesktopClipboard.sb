@@ -1,5 +1,6 @@
 module Platform.Desktop
 
+import Sable.Concurrency
 import Sable.Text
 import Platform
 import Sable.Drawing
@@ -29,9 +30,8 @@ import Sable.Math.Geometry
 public final class DesktopClipboard: Clipboard {
     let sdl: Sdl
 
-    // Read by nothing: held because SDL asks it for its bytes.
-    // sable:allow unused_internal
-    var offer: ClipboardOffer? = none
+    // Held because SDL asks it for its bytes.
+    package var offer: ClipboardOffer? = none
 
     /// The MIME types an image is offered and looked for as, in order:
     /// PNG and BMP, and on macOS TIFF after them.
@@ -107,7 +107,9 @@ public final class DesktopClipboard: Clipboard {
     }
 
     /// Puts an image on the clipboard, as PNG and as BMP, and on macOS as
-    /// TIFF. Traps where the pixels are not the size's worth of RGBA8.
+    /// TIFF. Each is encoded as something first pastes it so, and not before:
+    /// a picture of a whole screen takes a while. Traps where it has no
+    /// pixels, or they are not the size's worth of RGBA8.
     @discardable
     public fn setImage(_ image: ClipboardImage) -> Bool => setContents(ClipboardContents(image: image))
 
@@ -122,22 +124,21 @@ public final class DesktopClipboard: Clipboard {
             return true
         }
 
-        var formats: (String, U8[])[] = []
+        var formats: (String, ClipboardSource)[] = []
         var taken: String[] = []
         if let text = contents.text, !text.isEmpty {
             let bytes = Sdl.shown(text).utf8Bytes() as U8[]
             for type in DesktopClipboard.textTypes {
-                formats.append((type, bytes))
+                formats.append((type, .Bytes(bytes)))
                 taken.append(type)
             }
         }
 
         if let image = contents.image {
+            DesktopClipboard.requirePixels(image)
             for type in DesktopClipboard.imageTypes {
-                if let bytes = DesktopClipboard.encoded(image, as: type) {
-                    formats.append((type, bytes))
-                    taken.append(type)
-                }
+                formats.append((type, .Picture(image)))
+                taken.append(type)
             }
         }
 
@@ -147,7 +148,7 @@ public final class DesktopClipboard: Clipboard {
             }
 
             if !taken.contains(type) {
-                formats.append((type, bytes))
+                formats.append((type, .Bytes(bytes)))
             }
         }
 
@@ -174,13 +175,15 @@ public final class DesktopClipboard: Clipboard {
                     }
 
                     let bytes = found.cast(to: U8.self)
-                    var copied: U8[] = []
-                    for index in 0..<count.load() as Int {
-                        copied.append(bytes.load(at: index))
+                    var copied = U8[](repeating: 0, count: count.load() as Int)
+                    copied.withMutablePointer { place in
+                        unsafe {
+                            place.moveInitialize(from: bytes, count: count.load() as Int)
+                        }
                     }
 
                     sdl.api.SDL_free(found)
-                    return copied as U8[]
+                    return copied
                 }
             }
         }
@@ -195,12 +198,7 @@ public final class DesktopClipboard: Clipboard {
             return false
         }
 
-        var bytes: U8[] = []
-        for byte in data {
-            bytes.append(byte)
-        }
-
-        return put([(format, bytes)])
+        return put([(format, .Bytes(data.toArray()))])
     }
 
     /// Empties the clipboard.
@@ -216,7 +214,8 @@ public final class DesktopClipboard: Clipboard {
     /// `image/bmp`, `image/tiff`); none for another format.
     /// Traps where it has no pixels.
     public static fn encoded(_ image: ClipboardImage, as type: String) -> U8[]? {
-        guard let decoded = image.decoded else { fatalError("an image of \(image.size.x)x\(image.size.y) has no pixels to encode") }
+        DesktopClipboard.requirePixels(image)
+        let decoded = image.decoded!
         return match type {
             case "image/png"  => Png.encode(decoded)
             case "image/bmp"  => Bmp.encode(decoded)
@@ -241,6 +240,10 @@ public final class DesktopClipboard: Clipboard {
         return image.map { ClipboardImage($0) }
     }
 
+    static fn requirePixels(_ image: ClipboardImage) {
+        precondition(image.size.x > 0 && image.size.y > 0, "an image of \(image.size.x)x\(image.size.y) has no pixels to encode")
+    }
+
     fn has(_ type: String) -> Bool {
         if type.contains("\0") {
             return false
@@ -254,7 +257,7 @@ public final class DesktopClipboard: Clipboard {
     }
 
     // Offers the formats to SDL, which asks for each as something pastes it.
-    fn put(_ formats: (String, U8[])[:]) -> Bool {
+    fn put(_ formats: (String, ClipboardSource)[:]) -> Bool {
         let made = ClipboardOffer(formats)
         var types: CString[] = []
         for (type, _) in formats {
@@ -280,63 +283,88 @@ public final class DesktopClipboard: Clipboard {
     }
 }
 
+// What one format is made of: its bytes, or a picture to encode as it.
+union ClipboardSource: Sendable {
+    Bytes(U8[])
+    Picture(ClipboardImage)
+}
+
 // What was put on the clipboard, kept until something else is: SDL asks for
 // a format's bytes when something pastes it, and they must stay where they
-// were given until the clipboard is replaced. The bytes are in memory of
-// their own, as C holds them. SDL hands its one userdata to the data
-// function and to the clean-up function alike, so there is no clean-up
-// function (SDL takes none): a CCallback's context is its own closure's.
-final class ClipboardOffer {
-    let stored: ClipboardBytes[]
+// were given until the clipboard is replaced. So they are made then, in
+// memory of their own, as C holds them, and kept for the next time. SDL hands
+// its one userdata to the data function and to the clean-up function alike, so
+// there is no clean-up function (SDL takes none): a CCallback's context is its
+// own closure's.
+package final class ClipboardOffer {
+    let stored: Mutex<ClipboardFormat[]>
     let data: CCallback<(RawPtr<Opaque>, RawPtr<CChar>, RawPtr<CSize>) -> RawPtr<Opaque>>
 
-    init(_ formats: (String, U8[])[:]) {
-        var stored: ClipboardBytes[] = []
-        for (type, bytes) in formats {
-            unsafe {
-                let place = RawPtr<U8>.allocate(count: bytes.isEmpty ? 1 : bytes.count)
-                for index in 0..<bytes.count {
-                    place.initialize(to: bytes[index], at: index)
-                }
-
-                stored.append(ClipboardBytes(type: type, address: place.address, count: bytes.count))
-            }
-        }
-
-        self.stored = stored
-        let offered = stored
+    init(_ formats: (String, ClipboardSource)[:]) {
+        let offered = Mutex(formats.map { ClipboardFormat(type: $0.0, source: $0.1) })
+        stored = offered
         data = CCallback(context: .First) { _, type, size in
             let asked = Sdl.string(type)
-            for bytes in offered {
-                if bytes.type == asked {
-                    unsafe {
-                        size.store(bytes.count as CSize)
-                    }
-
-                    return RawPtr(address: bytes.address)
+            let (address, count) = offered.withLock { (formats: inout ClipboardFormat[]) in
+                for index in 0..<formats.count where formats[index].type == asked {
+                    formats[index].make()
+                    return (formats[index].address, formats[index].count)
                 }
+
+                return (0, 0)
             }
 
             unsafe {
-                size.store(0)
+                size.store(count as CSize)
             }
 
-            return .null
+            return RawPtr(address: address)
         }
     }
 
+    // How many formats' bytes were made.
+    package var made: Int => stored.withLock { (formats: inout ClipboardFormat[]) in
+        formats.filter { $0.address != 0 }.count
+    }
+
     deinit {
-        for bytes in stored {
-            unsafe {
-                RawPtr<U8>(address: bytes.address).deallocate()
+        stored.withLock { (formats: inout ClipboardFormat[]) in
+            for format in formats where format.address != 0 {
+                unsafe {
+                    RawPtr<U8>(address: format.address).deallocate()
+                }
             }
         }
     }
 }
 
-// One format's bytes, where they are.
-struct ClipboardBytes: Sendable {
+// One format, and its bytes where they are, once it was asked for.
+struct ClipboardFormat: Sendable {
     let type: String
-    let address: Int
-    let count: Int
+    let source: ClipboardSource
+    var address: Int = 0
+    var count: Int = 0
+
+    mutating fn make() {
+        if address != 0 {
+            return
+        }
+
+        let bytes = match source {
+            case .Bytes(let bytes)   => bytes
+            case .Picture(let image) => DesktopClipboard.encoded(image, as: type) ?? []
+        }
+
+        count = bytes.count
+        unsafe {
+            let place = RawPtr<U8>.allocate(count: bytes.isEmpty ? 1 : bytes.count)
+            bytes.withPointer { from in
+                unsafe {
+                    place.moveInitialize(from: from, count: bytes.count)
+                }
+            }
+
+            address = place.address
+        }
+    }
 }
