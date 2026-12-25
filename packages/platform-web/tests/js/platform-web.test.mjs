@@ -1000,10 +1000,19 @@ const decodes = [];
 globalThis.createImageBitmap = () => new Promise(resolve => decodes.push(width => resolve({ width, height: 2, close() { } })));
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
+const changes = () => {
+    const count = platform.drainEvents(buffer);
+    return [...Array(count).keys()].filter(index => buffer[index * RECORD] === Kind.clipboardChanged).length;
+};
+changes();
 pasteImage();
+equal(changes(), 1, "a paste is told of");
+await turn();
+equal(changes(), 0, "…and nothing more while its image is decoded");
 decodes.shift()(2);
 await turn();
 equal(platform.clipboardImageWidth(), 2, "an image is there once decoded");
+equal(changes(), 1, "…which is told of too");
 pasteImage();
 equal(platform.clipboardImageWidth(), 0, "a second one forgets the first at once");
 pasteImage();
@@ -1355,10 +1364,11 @@ const paste = { clipboardData: { types: ["text/plain"], getData: () => "pasted",
 check(prevents(document, "paste", { ...paste, target: editor }), "the browser is kept from pasting into the field");
 insert("pasted", { inputType: "insertFromPaste" });
 let records = queued();
-equal(records.map(record => record.kind).join(" "), "keyDown", "a paste is its key, and no text");
+equal(records.map(record => record.kind).join(" "), "keyDown clipboardChanged", "a paste is its key and that the clipboard is another, and no text");
 equal(platform.clipboardText(), "pasted", "…and the clipboard's content");
 equal(editor.value, "", "…and leaves nothing in the field");
 check(!prevents(document, "paste", { ...paste, target: body }), "a paste into the page's own is the page's");
+queued();
 insert("typed", { inputType: "insertText" });
 records = queued();
 equal(records.map(record => platform.takeString(record.value)).join(), "typed", "text typed is text");

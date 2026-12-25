@@ -66,6 +66,7 @@ const Kind = {
     touchMoved: 41,
     touchUp: 42,
     displaysChanged: 60,
+    clipboardChanged: 63,
     dropFile: 80,
     dropText: 81,
     dropBegin: 82,
@@ -1670,6 +1671,8 @@ function attachDocumentListeners() {
             }
         }
 
+        clipboardChanged();
+
         for (const item of data.items ?? []) {
             if (item.type?.startsWith("image/")) {
                 decodeClipboardImage(item.getAsFile());
@@ -1677,6 +1680,11 @@ function attachDocumentListeners() {
             }
         }
     });
+}
+
+/** Says that a paste brought something: its text and data at once, and its image once that is decoded. */
+function clipboardChanged() {
+    push(Kind.clipboardChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
 }
 
 function forgetClipboardImage() {
@@ -1707,6 +1715,7 @@ async function decodeClipboardImage(file) {
         const image = context.getImageData(0, 0, bitmap.width, bitmap.height);
         state.clipboardImage = { width: bitmap.width, height: bitmap.height, pixels: image.data };
         bitmap.close();
+        clipboardChanged();
     } catch {
         // An image this browser cannot decode: none, as it is since the paste.
     }
