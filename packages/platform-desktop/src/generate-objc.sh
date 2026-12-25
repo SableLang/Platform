@@ -63,6 +63,10 @@ messages="$messages,+[NSDocumentController sharedDocumentController],-[NSDocumen
 messages="$messages,-[NSDocumentController clearRecentDocuments:],-[NSDocumentController recentDocumentURLs]"
 messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSArray count],-[NSArray objectAtIndex:]"
 
+# What was copied, left on the pasteboard as the program quits (MacOSPasteboard).
+messages="$messages,+[NSPasteboard generalPasteboard],-[NSPasteboard changeCount],-[NSPasteboard types]"
+messages="$messages,-[NSPasteboard dataForType:],-[NSPasteboard clearContents],-[NSPasteboard setData:forType:]"
+
 # A window's own appearance (DesktopWindow.colorScheme).
 messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"
 
