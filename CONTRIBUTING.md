@@ -14,6 +14,7 @@
 | `tools/skips.sh` | fails a CI job on a test skipped for a reason it does not allow |
 | `tools/spelling.sh` | finds British spellings (`tools/spelling.txt`), but for the names from outside in `tools/spelling-exceptions.txt`; `--fix` writes the US ones |
 | `tools/pins.sh` | fails if a git dependency is pinned to two commits across `packages/` and `examples/` |
+| `tools/ui-shaders.sh` | compiles `platform-ui`'s shaders for each backend, after a change to one |
 | `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
 
 A module's directory is the part of its name after the package's root

@@ -71,7 +71,7 @@ sable test --doc --affected origin/master
   and of every unit depending on them; `--list` says which and why. A pull
   request's CI runs the same selection; master's CI runs everything after
   the push. While developing, a filter (`sable test <TestClass>`) is enough.
-- A change to a `package.sb`, `sable.lock` or `sable-toolchain` selects
+- A change to a `package.sb` or to `sable-toolchain` selects
   every test: the one case where everything runs locally, and it does so
   through `--affected` too.
 - A changed file `--affected` lists as unmapped (a data file, a script)
@@ -82,7 +82,9 @@ sable test --doc --affected origin/master
   own directory.
 - On macOS, graphics-vulkan's tests need
   `export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)"` to load Homebrew's
-  validation layer.
+  validation layer, and
+  `export VK_LAYER_MESSAGE_ID_FILTER=WARNING-CreateDevice-extension-not-found`
+  with a layer of 1.4.370 or later (CONTRIBUTING.md).
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
 - Before calling a change done, run `fmt --check`, `check`, and the tests
