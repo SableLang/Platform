@@ -1,0 +1,35 @@
+#!/bin/sh
+# Regenerates UserNotificationsBinding.sb, beside it, the binding of the
+# messages the package sends to UserNotifications and Foundation, with `sable
+# bindgen --objc`.
+#
+#     packages/user-notifications/src/generate.sh
+#
+# Runs on macOS with Xcode, over the SDK `xcrun` names; SABLE names the sable
+# to run. iOS has the same messages. The two that take a completion block are
+# not bound (Sable has no blocks): ObjCBlock makes the block, and
+# UserNotificationCenter sends them by hand. --internal keeps the declarations
+# the module's own. `sable fix` takes out the types it writes and inference
+# gives.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+sable=${SABLE:-sable}
+frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
+
+messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSMutableArray addObject:]"
+messages="$messages,-[NSError code],-[NSError localizedDescription]"
+messages="$messages,+[NSBundle mainBundle],-[NSBundle bundleIdentifier],-[NSBundle bundlePath]"
+messages="$messages,+[UNUserNotificationCenter currentNotificationCenter],-[UNUserNotificationCenter delegate]"
+messages="$messages,-[UNUserNotificationCenter setDelegate:],-[UNMutableNotificationContent setTitle:]"
+messages="$messages,-[UNMutableNotificationContent setBody:]"
+messages="$messages,+[UNNotificationRequest requestWithIdentifier:content:trigger:],-[UNNotificationRequest identifier]"
+messages="$messages,-[UNNotificationResponse notification],-[UNNotificationResponse actionIdentifier]"
+messages="$messages,-[UNNotification request],-[UNUserNotificationCenter removePendingNotificationRequestsWithIdentifiers:]"
+messages="$messages,-[UNUserNotificationCenter removeDeliveredNotificationsWithIdentifiers:]"
+messages="$messages,+[UNNotificationSound defaultSound]"
+messages="$messages,-[UNMutableNotificationContent setSound:]"
+
+"$sable" bindgen --objc "$frameworks/UserNotifications.framework/Headers/UserNotifications.h" \
+    --bind "$messages" --internal --module UserNotifications -o "$here/UserNotificationsBinding.sb"
+"$sable" fix "$here/UserNotificationsBinding.sb"
+exec "$sable" fmt "$here/UserNotificationsBinding.sb"

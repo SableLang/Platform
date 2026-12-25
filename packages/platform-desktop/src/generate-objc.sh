@@ -77,23 +77,8 @@ messages="$messages,-[NSWindow registerForDraggedTypes:],-[NSWindow unregisterDr
 messages="$messages,-[NSApplication effectiveAppearance],-[NSApplication setAppearance:]"
 messages="$messages,+[NSAppearance currentAppearance],+[NSAppearance setCurrentAppearance:]"
 
-# MacOSNotificationCenter's. The two messages that take a completion block are
-# not bound (Sable has no blocks): MacOSBlock makes the block, and they are sent
-# by hand.
-messages="$messages,+[NSBundle mainBundle],-[NSBundle bundleIdentifier],-[NSBundle bundlePath]"
-messages="$messages,+[UNUserNotificationCenter currentNotificationCenter],-[UNUserNotificationCenter delegate]"
-messages="$messages,-[UNUserNotificationCenter setDelegate:],-[UNMutableNotificationContent setTitle:]"
-messages="$messages,-[UNMutableNotificationContent setBody:]"
-messages="$messages,+[UNNotificationRequest requestWithIdentifier:content:trigger:],-[UNNotificationRequest identifier]"
-messages="$messages,-[UNNotificationResponse notification],-[UNNotificationResponse actionIdentifier]"
-messages="$messages,-[UNNotification request],-[UNUserNotificationCenter removePendingNotificationRequestsWithIdentifiers:]"
-messages="$messages,-[UNUserNotificationCenter removeDeliveredNotificationsWithIdentifiers:]"
-messages="$messages,+[UNNotificationSound defaultSound]"
-messages="$messages,-[UNMutableNotificationContent setSound:]"
-
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
-    "$frameworks/UserNotifications.framework/Headers/UserNotifications.h" \
     --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb"
 "$sable" fix "$here/MacOSBinding.sb"
 exec "$sable" fmt "$here/MacOSBinding.sb"

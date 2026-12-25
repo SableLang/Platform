@@ -1,0 +1,274 @@
+module UserNotifications
+
+import Platform
+import Platform.Native
+import Sable.Concurrency
+import Sable.Interop
+
+/// macOS's and iOS's notification center (`UNUserNotificationCenter`), for a
+/// program in an application bundle: what `platform-desktop` and
+/// `platform-ios` hand to `Platform.Notifications`.
+///
+/// The center belongs to a bundle, by its identifier, and asking for it from
+/// any other program throws an Objective-C exception, which would end the
+/// process: so the bundle is looked for first, and a program with none is
+/// answered `Unavailable`. macOS also refuses an application that is not
+/// signed, which is answered `Refused`.
+///
+/// ```sable
+/// let center = UserNotificationCenter()
+/// // Not in a bundle, or not on an Apple system.
+/// center.post(Notification(id: 1, title: "Built")) { error in assert(error != none) }
+/// ```
+public final class UserNotificationCenter: NotificationCenter {
+    // UNAuthorizationOptionSound and Alert.
+    static let options: CUnsignedLong = 2 | 4
+
+    // UNErrorCodeNotificationsNotAllowed, of UNErrorDomain.
+    static let notAllowed: Int = 1
+
+    // The types of the two completion handlers, as clang encodes them:
+    // (BOOL, NSError *) and (NSError *).
+    static let decided: String = "v20@?0B8@\"NSError\"12"
+    static let added: String = "v16@?0@\"NSError\"8"
+
+    // Who waits for the system, by the number their block holds. The handlers are
+    // called on a thread of the system's own, and once each.
+    static let waiting: Mutex<UserNotificationRequests> = Mutex(UserNotificationRequests())
+
+    /// The process's center, whatever was posted before. The waker is rung as
+    /// a notification is pressed, for a platform whose next pump may be long in
+    /// coming: the last center made has its own rung.
+    public init(waker: PlatformWaker = .nothing) {
+        UserNotificationDelegate.wake(with: waker)
+    }
+
+    /// Has the system tell this package of the notifications pressed. To be
+    /// called before the application has finished launching, since that is when
+    /// it tells of the press that started it: `takePressed` then gives that one
+    /// too. Nothing where the program has no center; and an application's own
+    /// delegate is left to, and hears the presses in its place.
+    ///
+    /// ```sable
+    /// UserNotificationCenter.hearPresses()
+    /// ```
+    public static fn hearPresses() {
+        UserNotificationDelegate.install()
+    }
+
+    // Why this program has no center, or none where it has one.
+    static let unavailable: String? = UserNotificationCenter.missing()
+
+    static fn missing() -> String? {
+        guard let system = UserNotificationFrameworks.shared else {
+            return "this is neither macOS nor iOS"
+        }
+
+        var bundled = false
+        system.objc.withAutoreleasePool {
+            unsafe {
+                let bundle = NSBundle.mainBundle()
+                bundled = bundle.bundleIdentifier() != none && UserNotificationCenter.isApplication(UserNotificationFrameworks.text(bundle.bundlePath()))
+            }
+        }
+
+        if !bundled {
+            return "the system takes notifications only from a program in an application bundle (an .app with a bundle identifier)"
+        }
+
+        return UserNotificationCenter.framework == none ? "UserNotifications.framework could not be opened" : none
+    }
+
+    // A program outside a bundle has its directory for one.
+    package static fn isApplication(_ path: String) -> Bool => path.hasSuffix(".app")
+
+    // Held so that the framework stays open for its classes.
+    static let framework: DynamicLibrary? = UserNotificationCenter.open()
+
+    static fn open() -> DynamicLibrary? {
+        unsafe {
+            return try? .open("/System/Library/Frameworks/UserNotifications.framework/UserNotifications")
+        }
+    }
+
+    /// Asks the user, the first time; after that the system answers for them.
+    public fn requestPermission(_ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        ask(UserNotificationRequest(notification: none, answer: answer))
+    }
+
+    /// Posts it once the user has let the application, asking the first time.
+    public fn post(_ notification: Notification, _ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        ask(UserNotificationRequest(notification: notification, answer: answer))
+    }
+
+    /// Takes it off the screen and out of Notification Center. A post of it
+    /// that the system has not answered yet is answered as if it had been shown.
+    public fn remove(_ id: Int) {
+        UserNotificationCenter.waiting.withLock { (kept: inout UserNotificationRequests) in kept.remove(id) }
+        if UserNotificationCenter.unavailable == none {
+            UserNotificationCenter.withdraw(id)
+        }
+    }
+
+    // From what is shown and what is about to be, on any thread.
+    static fn withdraw(_ id: Int) {
+        let system = UserNotificationFrameworks.shared!
+        system.objc.withAutoreleasePool {
+            unsafe {
+                let ids = NSMutableArray(raw: system.autoreleased(system.made("NSMutableArray")).raw)
+                ids.addObject(system.string("\(id)").raw)
+                let center = UNUserNotificationCenter.currentNotificationCenter()
+                center.removePendingNotificationRequestsWithIdentifiers(ids.raw)
+                center.removeDeliveredNotificationsWithIdentifiers(ids.raw)
+            }
+        }
+    }
+
+    /// Those pressed since the last time, by what the system told the delegate.
+    public fn takePressed() -> Int[] => UserNotificationDelegate.take()
+
+    /// Nothing: the center and its delegate are the process's.
+    public fn dispose() { }
+
+    // Asks the system whether the application may, which asks the user once.
+    fn ask(_ request: UserNotificationRequest) {
+        if let reason = UserNotificationCenter.unavailable {
+            request.answer(.Unavailable(reason: reason))
+            return
+        }
+
+        let system = UserNotificationFrameworks.shared!
+        let token = UserNotificationCenter.keep(request)
+        let sent = ObjCBlock.with(cFunction(platformPermissionDecided).pointer, signature: UserNotificationCenter.decided, token: token) { block in
+            system.objc.withAutoreleasePool {
+                unsafe {
+                    let send: (ObjCObject, ObjCSelector, CUnsignedLong, RawPtr<Opaque>) -> () = system.objc.messageSender()
+                    send(ObjCObject(raw: UNUserNotificationCenter.currentNotificationCenter().raw), system.objc.selector("requestAuthorizationWithOptions:completionHandler:"), UserNotificationCenter.options, block)
+                }
+            }
+        }
+
+        if !sent {
+            UserNotificationCenter.taken(token)?.answer?(.Unavailable(reason: "the system's blocks were not found"))
+        }
+    }
+
+    // Hands one to the system, on whichever thread it said the application may.
+    static fn add(_ notification: Notification, _ request: UserNotificationRequest) {
+        let system = UserNotificationFrameworks.shared!
+        let token = UserNotificationCenter.keep(request)
+        let sent = ObjCBlock.with(cFunction(platformNotificationAdded).pointer, signature: UserNotificationCenter.added, token: token) { block in
+            system.objc.withAutoreleasePool {
+                unsafe {
+                    let content = UNMutableNotificationContent(raw: system.autoreleased(system.made("UNMutableNotificationContent")).raw)
+                    content.setTitle(NSString(raw: system.string(notification.title).raw))
+                    content.setBody(NSString(raw: system.string(notification.body).raw))
+                    content.setSound(.defaultSound())
+                    // No trigger is at once.
+                    let made = UNNotificationRequest.requestWithIdentifier(NSString(raw: system.string("\(notification.id)").raw), content: content.raw, trigger: .null)
+                    let send: (ObjCObject, ObjCSelector, RawPtr<Opaque>, RawPtr<Opaque>) -> () = system.objc.messageSender()
+                    send(ObjCObject(raw: UNUserNotificationCenter.currentNotificationCenter().raw), system.objc.selector("addNotificationRequest:withCompletionHandler:"), made.raw, block)
+                }
+            }
+        }
+
+        if !sent {
+            UserNotificationCenter.taken(token)?.answer?(.Unavailable(reason: "the system's blocks were not found"))
+        }
+    }
+
+    /// What waits for the system's word whether the application may, for a test to
+    /// give it: the block the system would be handed, good inside `body`.
+    package static fn awaitingPermission(toPost notification: Notification? = none, _ answer: @escaping @Sendable (NotificationError?) -> (), _ body: (RawPtr<Opaque>) -> ()) -> Bool {
+        let token = keep(UserNotificationRequest(notification: notification, answer: answer))
+        return ObjCBlock.with(cFunction(platformPermissionDecided).pointer, signature: decided, token: token, body)
+    }
+
+    /// The same, of the system's word that it has taken a notification.
+    package static fn awaitingPost(_ answer: @escaping @Sendable (NotificationError?) -> (), _ body: (RawPtr<Opaque>) -> ()) -> Bool {
+        let token = keep(UserNotificationRequest(notification: none, answer: answer))
+        return ObjCBlock.with(cFunction(platformNotificationAdded).pointer, signature: added, token: token, body)
+    }
+
+    static fn keep(_ request: UserNotificationRequest) -> Int {
+        return UserNotificationCenter.waiting.withLock { (kept: inout UserNotificationRequests) in
+            kept.last += 1
+            kept.byToken[kept.last] = request
+            return kept.last
+        }
+    }
+
+    static fn taken(_ token: Int) -> UserNotificationRequest? {
+        return UserNotificationCenter.waiting.withLock { (kept: inout UserNotificationRequests) in kept.byToken.remove(token) }
+    }
+
+    // What an NSError of the center's is to who posted; none for nil.
+    static fn error(_ raw: RawPtr<Opaque>) -> NotificationError? {
+        if raw.isNull {
+            return none
+        }
+
+        var said = NotificationError.Refused
+        UserNotificationFrameworks.shared?.objc.withAutoreleasePool {
+            unsafe {
+                let error = NSError(raw: raw)
+                if Int(error.code()) != UserNotificationCenter.notAllowed {
+                    said = .Failed(reason: UserNotificationFrameworks.text(error.localizedDescription()))
+                }
+            }
+        }
+
+        return said
+    }
+}
+
+// A notification, or none for permission alone, and who waits for it.
+struct UserNotificationRequest {
+    let notification: Notification?
+    let answer: @Sendable (NotificationError?) -> ()
+
+    // Whether it was taken back before the system answered.
+    var isRemoved: Bool = false
+}
+
+struct UserNotificationRequests {
+    var last: Int = 0
+    var byToken: [Int: UserNotificationRequest] = [:]
+
+    mutating fn remove(_ id: Int) {
+        for (token, request) in byToken where request.notification?.id == id {
+            var removed = request
+            removed.isRemoved = true
+            byToken[token] = removed
+        }
+    }
+}
+
+// void (^)(BOOL granted, NSError *error)
+fn platformPermissionDecided(_ block: RawPtr<Opaque>, _ granted: Bool, _ error: RawPtr<Opaque>) {
+    guard let request = UserNotificationCenter.taken(ObjCBlock.token(of: block)) else {
+        return
+    }
+
+    if !granted {
+        request.answer(UserNotificationCenter.error(error) ?? .Refused)
+    } else if let notification = request.notification, !request.isRemoved {
+        UserNotificationCenter.add(notification, request)
+    } else {
+        request.answer(none)
+    }
+}
+
+// void (^)(NSError *error)
+fn platformNotificationAdded(_ block: RawPtr<Opaque>, _ error: RawPtr<Opaque>) {
+    guard let request = UserNotificationCenter.taken(ObjCBlock.token(of: block)) else {
+        return
+    }
+
+    // Again, for one taken back as the system was given it.
+    if let id = request.notification?.id, request.isRemoved {
+        UserNotificationCenter.withdraw(id)
+    }
+
+    request.answer(UserNotificationCenter.error(error))
+}
