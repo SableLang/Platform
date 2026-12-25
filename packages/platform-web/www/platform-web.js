@@ -140,6 +140,9 @@ const state = {
     notifications: new Map(),
     waking: false,
     droppedFiles: [],
+    // The files being read, by number: the bytes once there, or that there will be none.
+    fileReads: new Map(),
+    nextFileRead: 1,
     // The pad seen in each slot at the last poll: its id, and the number it was given.
     pads: new Map(),
     nextPad: 1,
@@ -1235,8 +1238,8 @@ function attach(canvas) {
     // A dropped file is not a path: the browser gives a File object and no location on disk, and
     // there is nothing honest to put in PlatformEvent.Text's "native path". So the *name* is what
     // the event reports, and the File itself is parked in droppedFiles in the same order the
-    // events were queued, for the program to read the bytes out of — which is the only form in which a
-    // browser will ever hand them over.
+    // events were queued, for the program to read the bytes out of (readDroppedFile) — which is the only form
+    // in which a browser will ever hand them over.
 
     //
     // A canvas that takes no drops says so while something is dragged over it, and the browser then
@@ -2435,6 +2438,45 @@ export function clearDroppedFiles(count) {
     }
 }
 
+/** Begins reading a parked File, which is kept until it is read, whatever clearDroppedFiles lets go of. Its number, or 0. */
+export function readDroppedFile(index) {
+    const file = state.droppedFiles[index];
+
+    if (!file) {
+        return 0;
+    }
+
+    const id = state.nextFileRead++;
+    const read = { bytes: null, failed: false };
+    state.fileReads.set(id, read);
+    file.arrayBuffer().then(buffer => {
+        read.bytes = new Uint8Array(buffer);
+    }, () => {
+        // Moved or deleted since it was dropped, or not to be read.
+        read.failed = true;
+    });
+    return id;
+}
+
+/** How many bytes a read brought; -1 while it goes on, and -2 where it failed. */
+export function droppedFileSize(id) {
+    const read = state.fileReads.get(id);
+    return !read || read.failed ? -2 : read.bytes?.length ?? -1;
+}
+
+/** Copies what a read brought and forgets it, or only forgets it where the view has no room. */
+export function takeDroppedFile(id, view) {
+    const bytes = state.fileReads.get(id)?.bytes;
+    state.fileReads.delete(id);
+
+    if (!bytes || view.length < bytes.length) {
+        return false;
+    }
+
+    view.set(bytes);
+    return true;
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────────────────────────
 
 let started = false;
@@ -2481,6 +2523,7 @@ export function shutDown() {
     state.lastPress = null;
     state.strings.clear();
     state.droppedFiles.length = 0;
+    state.fileReads.clear();
     state.modifiers = 0;
     state.pointerLockAsked = null;
 }

@@ -141,6 +141,9 @@ export function imports(program) {
             closeNotification: (tag, count) => platform.closeNotification(text(tag, count)),
             droppedFileCount: () => platform.droppedFileCount(),
             droppedFileName: index => hold(platform.droppedFileName(index)),
+            readDroppedFile: index => platform.readDroppedFile(index),
+            droppedFileSize: id => platform.droppedFileSize(id),
+            takeDroppedFile: (id, address, count) => platform.takeDroppedFile(id, bytes(address, count)),
             clearDroppedFiles: count => platform.clearDroppedFiles(count),
 
             // Not an export of platform-web.js: the held string, to where the program made room.

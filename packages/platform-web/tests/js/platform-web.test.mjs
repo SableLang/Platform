@@ -339,6 +339,9 @@ const calls = {
     closeNotification: ["closeNotification"],
     droppedFileCount: ["droppedFileCount"],
     droppedFileName: ["droppedFileName"],
+    readDroppedFile: ["readDroppedFile"],
+    droppedFileSize: ["droppedFileSize"],
+    takeDroppedFile: ["takeDroppedFile"],
     clearDroppedFiles: ["clearDroppedFiles"]
 };
 
@@ -752,6 +755,26 @@ equal(platform.droppedFileCount(), 1, "the File itself is held, because a browse
 equal(platform.droppedFileName(0), "level.vxb", "…under the same index as the event's order");
 platform.clearDroppedFiles(1);
 equal(platform.droppedFileCount(), 0, "and let go when the program has taken it");
+
+fire(canvasElement, "drop", {
+    dataTransfer: { files: [
+        { name: "a", arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) },
+        { name: "b", arrayBuffer: () => Promise.reject(new Error("NotFoundError")) }
+    ], getData: () => "" },
+    offsetX: 1, offsetY: 2, timeStamp: 5
+});
+platform.drainEvents(buffer);
+const [readA, readB] = [platform.readDroppedFile(0), platform.readDroppedFile(1)];
+equal(platform.readDroppedFile(2), 0, "a file that is not there is not read");
+platform.clearDroppedFiles(2);
+equal(platform.droppedFileSize(readA), -1, "a file is not read at once, and is kept past its frame");
+await new Promise(resolve => setImmediate(resolve));
+equal(platform.droppedFileSize(readA), 3, "…and says its size once it is");
+const contents = new Uint8Array(3);
+check(platform.takeDroppedFile(readA, contents), "…and is copied");
+equal(contents.join(), "1,2,3", "…whole");
+equal(platform.droppedFileSize(readA), -2, "…and forgotten");
+equal(platform.droppedFileSize(readB), -2, "one that cannot be read says so");
 
 // ── A drain smaller than the queue keeps the rest, in order ──────────────────────────────────
 
