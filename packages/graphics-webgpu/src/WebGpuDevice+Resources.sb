@@ -186,8 +186,9 @@ extension WebGpuDevice {
     /// `GraphicsError.Unsupported`, as nothing here moves the block: WebGPU has
     /// no push constants, and what a list pushes is in a uniform buffer. A
     /// shader for this backend declares it as one, in either language, at
-    /// binding 0 of the group after its pipeline layout's sets
-    /// (`layout(set = n, binding = 0) uniform` for `n` sets).
+    /// binding 0 of the first group its pipeline layout's sets leave free
+    /// (`layout(set = n, binding = 0) uniform` for sets at the first `n`
+    /// slots).
     public fn createShader(_ stage: ShaderStage, _ bytecode: U8[:], name: String) throws(GraphicsError) -> ShaderHandle {
         checkOpen()
         if bytecode.isEmpty {
@@ -232,7 +233,8 @@ extension WebGpuDevice {
     }
 
     /// Makes a pipeline layout. Where it declares push constants, they are
-    /// one more bind group, after the caller's own (`PushConstantRing`), so
+    /// one more bind group, the first the caller's own leave free
+    /// (`PushConstantRing`), so
     /// a layout that uses every bind group the device has and wants push
     /// constants too is refused, as is a block larger than the 128 bytes the
     /// emulation holds.
@@ -246,33 +248,69 @@ extension WebGpuDevice {
             throw .Unsupported("Pipeline layout '\(description.name)' declares \(declared) bytes of push constants. WebGPU has none at all; the backend emulates \(WebGpuCapabilities.pushConstantSize) bytes through a uniform buffer, which is what features.maxPushConstantSize reports.")
         }
 
-        if wantsPushConstants && sets.count >= limits.maxBindGroups {
-            throw .Unsupported("Pipeline layout '\(description.name)' uses all \(sets.count) of this device's bind groups and also declares push constants. WebGPU has no push constants, so they are one more bind group, and there is none left. Fold the per-draw constants into the per-draw set, through a dynamic uniform offset.")
-        }
-
-        let groups = try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
-            var groups: WebGpuObject[] = []
+        let (given, slots) = try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
+            var given: WebGpuObject[] = []
+            var slots: DescriptorSetSlot[] = []
             for index in 0..<sets.count {
                 let slot = sets[index].slot(of: WebGpuDescriptorSetLayout.self)
                 if !s.setLayouts.contains(slot) {
                     throw .Invalid("Set layout \(index) of '\(description.name)' does not exist, or has been destroyed.")
                 }
 
-                groups.append(s.setLayouts[slot].handle)
+                given.append(s.setLayouts[slot].handle)
+                slots.append(s.setLayouts[slot].description.slot)
             }
 
-            // Under the lock: the ring is made once, and the first layout to
-            // want it is as likely to come from a loading thread as from
-            // the main one.
-            if wantsPushConstants {
-                groups.append(try pushConstantRing(&s).layout)
-            }
+            return (given, slots)
+        }
 
-            return groups
+        // The block goes in the first group the sets leave free.
+        var places = try description.places(slots)
+        var pushed = -1
+        if wantsPushConstants {
+            pushed = places.firstIndex(of: -1) ?? places.count
+            if pushed == places.count {
+                places.append(-1)
+            }
+        }
+
+        if wantsPushConstants && places.count > limits.maxBindGroups && pushed == places.count - 1 {
+            throw .Unsupported("Pipeline layout '\(description.name)' uses all \(places.count - 1) of this device's bind groups and also declares push constants. WebGPU has no push constants, so they are one more bind group, and there is none left. Fold the per-draw constants into the per-draw set, through a dynamic uniform offset.")
+        }
+
+        if places.count > limits.maxBindGroups {
+            throw .Unsupported("Pipeline layout '\(description.name)' has \(places.count) sets, past this device's \(limits.maxBindGroups) bind groups.")
+        }
+
+        var groups: WebGpuObject[] = []
+        var mask = 0
+        var empty = WebGpuObject.null
+        for index in 0..<places.count {
+            if places[index] >= 0 {
+                groups.append(given[places[index]])
+                mask |= 1 << index
+            } else if index == pushed {
+                // Under the lock: the ring is made once, and the first layout to
+                // want it is as likely to come from a loading thread as from
+                // the main one.
+                groups.append(try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in try pushConstantRing(&s).layout })
+            } else {
+                if !empty.isValid {
+                    empty = try binding.createBindGroupLayout(WgpuBindGroupLayoutDescriptor(entries: [], label: "Nothing"))
+                }
+
+                groups.append(empty)
+            }
+        }
+
+        defer {
+            if empty.isValid {
+                binding.release(.BindGroupLayout, empty)
+            }
         }
 
         let handle = try binding.createPipelineLayout(WgpuPipelineLayoutDescriptor(bindGroupLayouts: groups as WebGpuObject[], label: description.name))
-        let record = WebGpuPipelineLayout(handle: handle, pushConstantGroup: wantsPushConstants ? sets.count : -1, setCount: sets.count)
+        let record = WebGpuPipelineLayout(handle: handle, pushConstantGroup: pushed, sets: mask)
         return state.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(record)) }
     }
 
