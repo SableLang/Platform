@@ -8,7 +8,7 @@ bind NSDictionary count objectForKey:
 bind NSProcessInfo +processInfo operatingSystemVersionString
 bind NSData bytes length +dataWithBytes:length:
 
-bind MTLDevice name registryID hasUnifiedMemory isLowPower isRemovable supportsFamily: supportsRaytracing \
+bind MTLDevice name registryID hasUnifiedMemory isLowPower isRemovable supportsFamily: supportsRaytracing supports32BitFloatFiltering \
     argumentBuffersSupport readWriteTextureSupport supportsBCTextureCompression isDepth24Stencil8PixelFormatSupported maxBufferLength \
     recommendedMaxWorkingSetSize currentAllocatedSize maxThreadsPerThreadgroup maxThreadgroupMemoryLength \
     supportsTextureSampleCount: supportsCounterSampling: counterSets sampleTimestamps:gpuTimestamp: \
