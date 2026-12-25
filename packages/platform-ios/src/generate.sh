@@ -62,6 +62,7 @@ messages="$messages,-[UIPress key],-[UIPress timestamp],-[NSProcessInfo systemUp
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
 # A message box.
+messages="$messages,-[CADisplayLink setPreferredFramesPerSecond:]"
 messages="$messages,-[UIPasteboard hasImages]"
 messages="$messages,-[UIPasteboard image]"
 messages="$messages,-[UIPasteboard dataForPasteboardType:]"
