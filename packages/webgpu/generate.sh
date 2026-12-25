@@ -18,6 +18,7 @@ set -eu
 cd "$(dirname "$0")"
 
 version=v29.0.1.1
+sha256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 sable=${SABLE:-sable}
 release=${WGPU_NATIVE_DIR:-}
 fetched=""
@@ -26,6 +27,12 @@ if [ -z "$release" ]; then
     fetched=$(mktemp -d)
     trap 'rm -rf "$fetched"' EXIT
     curl -sSfL -o "$fetched/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-linux-x86_64-release.zip"
+    found=$(shasum -a 256 "$fetched/wgpu.zip" | cut -d ' ' -f 1)
+    if [ "$found" != "$sha256" ]; then
+        echo "the archive of wgpu-native $version has the SHA-256 $found, not the pinned $sha256" >&2
+        exit 1
+    fi
+
     unzip -q "$fetched/wgpu.zip" -d "$fetched/release"
     release="$fetched/release"
 fi
