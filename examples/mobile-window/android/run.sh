@@ -65,6 +65,34 @@ fi
 "$adb" uninstall "$package" >/dev/null 2>&1 || true
 "$adb" install "$out/mobile-window.apk" >/dev/null
 "$adb" logcat -c
+
+# What the system has to be told for a check, and is told back after it. An
+# emulator has a hardware keyboard, beside which the one on the screen stays
+# away unless the first says otherwise. And the first time an application hides
+# the bars, Android puts a window over it that says how to get them back, which
+# has the focus until somebody dismisses it: the second says somebody did.
+settings="show_ime_with_hard_keyboard immersive_mode_confirmations"
+if [ "$mode" = --check ]; then
+    was=()
+    for setting in $settings; do
+        was+=("$("$adb" shell settings get secure "$setting" | tr -d '\r')")
+    done
+    restore() {
+        local index=0
+        for setting in $settings; do
+            if [ "${was[$index]}" = null ]; then
+                "$adb" shell settings delete secure "$setting" >/dev/null
+            else
+                "$adb" shell settings put secure "$setting" "${was[$index]}"
+            fi
+            index=$((index + 1))
+        done
+    }
+    trap restore EXIT
+    "$adb" shell settings put secure show_ime_with_hard_keyboard 1
+    "$adb" shell settings put secure immersive_mode_confirmations confirmed
+fi
+
 "$adb" shell am start -W -n "$package/android.app.NativeActivity" >/dev/null
 if [ "$mode" != --check ]; then
     # logcat goes on whatever the application does, so it is stopped here once
@@ -79,20 +107,6 @@ if [ "$mode" != --check ]; then
     sleep 1
     exit 0
 fi
-
-# An emulator has a hardware keyboard, beside which the one on the screen
-# stays away unless this says otherwise.
-setting=show_ime_with_hard_keyboard
-before=$("$adb" shell settings get secure $setting | tr -d '\r')
-"$adb" shell settings put secure $setting 1
-restore() {
-    if [ "$before" = null ]; then
-        "$adb" shell settings delete secure $setting >/dev/null
-    else
-        "$adb" shell settings put secure $setting "$before"
-    fi
-}
-trap restore EXIT
 
 said() {
     "$adb" logcat -d -v raw -s "$tag:I"
