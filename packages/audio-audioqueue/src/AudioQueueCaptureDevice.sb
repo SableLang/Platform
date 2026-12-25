@@ -1,0 +1,159 @@
+module Platform.Audio.AudioQueue
+
+import Platform.Audio
+
+/// A microphone, on an audio queue: the system fills its buffers, 10 ms each,
+/// and what is in them goes to a ring on the system's thread, where a reader
+/// takes it.
+///
+/// The system asks the person as the first microphone starts. Until they
+/// answer it gives silence, `isRunning` is false and `failure` is none; where
+/// they refuse, or had, `failure` says so.
+///
+/// ```sable
+/// fn listen(_ backend: AudioQueueBackend) throws(AudioError) -> AudioQueueCaptureDevice {
+///     let microphone = try backend.openAudioQueueCaptureDevice()
+///     try microphone.start()
+///     return microphone
+/// }
+/// ```
+public final class AudioQueueCaptureDevice: AudioCaptureDevice {
+    let host: any AudioQueueHost
+    let deviceId: String?
+    let ring: AudioRingBuffer
+    let started: Atomic<Bool> = Atomic(false)
+    let lost: Atomic<Int> = Atomic(0)
+    let gone: Atomic<Bool> = Atomic(false)
+    var stream: (any AudioQueueStream)? = none
+    var refused: AudioError? = none
+    var closed: Bool = false
+
+    init(_ host: any AudioQueueHost, info: AudioDeviceInfo, deviceId: String?, format: AudioFormat, bufferedFrames: Int) {
+        self.host = host
+        self.info = info
+        self.deviceId = deviceId
+        self.format = format
+        self.bufferedFrames = bufferedFrames.max(other: AudioQueueCaptureDevice.blockFrames(at: format.sampleRate))
+        ring = AudioRingBuffer(capacity: self.bufferedFrames * format.channels)
+    }
+
+    // 10 ms of frames: what the system hands over at a time.
+    static fn blockFrames(at sampleRate: Int) -> Int => (sampleRate / 100).max(other: 1)
+
+    static let refusal: AudioError = .Refused("The person does not let this program hear the microphone. They can in the system's settings, under Privacy.")
+
+    /// Which device this is: the default as it was when it was opened.
+    public let info: AudioDeviceInfo
+
+    /// The format it was opened in, which the system converts to.
+    public let format: AudioFormat
+
+    /// How many frames it holds for a reader: a block at least.
+    public let bufferedFrames: Int
+
+    /// Whether it is capturing: not while the person is asked, nor once the
+    /// microphone was unplugged.
+    public var isRunning: Bool => started.load() && isConnected && host.microphoneAccess() == .Granted
+
+    /// Whether the microphone is still there. True, always, of the default.
+    public var isConnected: Bool {
+        get {
+            if let id = deviceId, !gone.load() && !host.isConnected(id) {
+                gone.store(true)
+            }
+
+            return !gone.load()
+        }
+    }
+
+    /// Why it is not capturing: the person refused, the microphone went away,
+    /// or the system did not start it.
+    public var failure: AudioError? {
+        get {
+            if !started.load() {
+                return refused
+            }
+
+            if !isConnected {
+                return .Unavailable("The microphone \(info.name) is no longer connected.")
+            }
+
+            return host.microphoneAccess() == .Refused ? AudioQueueCaptureDevice.refusal : none
+        }
+    }
+
+    /// How many frames are waiting to be read.
+    public var available: Int => closed ? 0 : ring.count / format.channels
+
+    /// How many frames were thrown away because the ring was full.
+    public var overruns: Int => lost.load()
+
+    /// Starts capturing, and has the person asked where they were not yet;
+    /// nothing, where it is started already. Throws `AudioError.Refused` where
+    /// they refused, and where the system does not start the microphone.
+    public fn start() throws(AudioError) {
+        if closed {
+            throw .Refused("The audio queue's microphone was disposed.")
+        }
+
+        if started.load() && isConnected {
+            return
+        }
+
+        stop()
+        refused = none
+        do {
+            if !isConnected {
+                throw .Refused("The microphone \(info.name) is no longer connected.")
+            }
+
+            if host.microphoneAccess() == .Refused {
+                throw AudioQueueCaptureDevice.refusal
+            }
+
+            let queue = try host.openInput(deviceId, format, bufferFrames: AudioQueueCaptureDevice.blockFrames(at: format.sampleRate), bufferCount: 4) { self.take($0) }
+            stream = queue
+            try queue.start()
+            started.store(true)
+        } catch {
+            stop()
+            refused = error
+            throw error
+        }
+    }
+
+    /// Stops capturing. What was captured stays to be read.
+    public fn stop() {
+        started.store(false)
+        stream?.stop()
+        stream = none
+    }
+
+    /// Takes up to `frameCount` frames of what was captured.
+    public fn read(_ destination: inout F32[:], frameCount: Int) -> Int {
+        let channels = format.channels
+        let wanted = frameCount.min(other: destination.count / channels) * channels
+        if closed || wanted <= 0 {
+            return 0
+        }
+
+        return ring.read(&destination[0..<wanted]) / channels
+    }
+
+    /// Stops, and lets go of the microphone and what it captured.
+    public fn dispose() {
+        stop()
+        closed = true
+    }
+
+    // What the microphone heard, on the system's thread: whole frames, so what
+    // is left out is too.
+    fn take(_ samples: F32[:]) {
+        let channels = format.channels
+        let kept = samples.count.min(other: ring.free) / channels * channels
+        ring.write(samples[0..<kept])
+        if kept < samples.count {
+            lost.add((samples.count - kept) / channels)
+        }
+    }
+}

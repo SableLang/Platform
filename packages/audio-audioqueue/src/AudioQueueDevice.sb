@@ -1,0 +1,218 @@
+module Platform.Audio.AudioQueue
+
+import Platform.Audio
+import Sable.Concurrency
+
+/// An output, on an audio queue: the system plays its buffers in turn, and
+/// asks for each again, on a thread of its own, once it was played.
+///
+/// `start` has every buffer rendered before it returns, so what is heard
+/// begins with no gap. `render` is called with nothing locked and nothing
+/// allocated.
+///
+/// One opened by an id is on that device alone: once it is unplugged,
+/// `isConnected` and `isRunning` are false. The default is followed to the
+/// next, and is always connected.
+///
+/// ```sable
+/// class Hum: AudioRenderSource {
+///     fn prepare(_ format: AudioFormat, maxFrames: Int) { }
+///     fn render(_ destination: inout F32[:], frameCount: Int) {
+///         for i in 0..<destination.count {
+///             destination[i] = 0.25
+///         }
+///     }
+/// }
+///
+/// fn hum(_ backend: AudioQueueBackend) throws(AudioError) -> AudioQueueDevice {
+///     let device = try backend.openAudioQueueDevice()
+///     try device.start(Hum())
+///     return device
+/// }
+/// ```
+public final class AudioQueueDevice: AudioDevice {
+    let host: any AudioQueueHost
+    let deviceId: String?
+    let playing: Atomic<Bool> = Atomic(false)
+    let disposed: Atomic<Bool> = Atomic(false)
+    let gone: Atomic<Bool> = Atomic(false)
+    let rendered: Atomic<Int> = Atomic(0)
+
+    // The gaps of the streams there were before this one.
+    let earlierGaps: Atomic<Int> = Atomic(0)
+
+    // The thread that is in the source's render, which cannot wait for it to
+    // return; -1 while none is.
+    let renderer: Atomic<Int> = Atomic(-1)
+
+    // The stream and its source, between a start and the end of the stop that
+    // undoes it. A stop is ended by the thread that asked, or where that was
+    // the source's, by one of its own, and by both at most in turn.
+    let ending: Mutex<Bool> = Mutex(false)
+    var stream: (any AudioQueueStream)? = none
+    var source: (any AudioRenderSource)? = none
+    var starting: Bool = false
+    var ender: JoinHandle<(), Never>? = none
+
+    init(_ host: any AudioQueueHost, info: AudioDeviceInfo, deviceId: String?, format: AudioFormat, bufferFrames: Int, bufferCount: Int) {
+        self.host = host
+        self.info = info
+        self.deviceId = deviceId
+        self.format = format
+        self.bufferFrames = bufferFrames
+        self.bufferCount = bufferCount
+    }
+
+    /// Which device this is: the default as it was when it was opened.
+    public let info: AudioDeviceInfo
+
+    /// The format it was opened in: mono or stereo.
+    public let format: AudioFormat
+
+    /// How many frames it asks its source for at a time.
+    public let bufferFrames: Int
+
+    /// How many buffers are queued ahead of the speaker.
+    public let bufferCount: Int
+
+    /// Whether it is pulling: no longer, once the device has gone away.
+    public var isRunning: Bool => playing.load() && isConnected
+
+    /// Whether the device is still there. True, always, of the default.
+    public var isConnected: Bool {
+        get {
+            if let id = deviceId, !gone.load() && !host.isConnected(id) {
+                gone.store(true)
+            }
+
+            return !gone.load()
+        }
+    }
+
+    /// How many buffers were not there when their turn came, each an audible
+    /// gap.
+    public var underruns: Int => earlierGaps.load() + (playing.load() ? stream?.gaps ?? 0 : 0)
+
+    /// How many frames it has asked its source for since it was opened.
+    public var renderedFrames: Int => rendered.load()
+
+    /// Starts pulling: prepares the source, has every buffer rendered, and
+    /// starts the queue.
+    public fn start(_ renderSource: any AudioRenderSource) throws(AudioError) {
+        if isRendering {
+            throw .Refused("A source cannot start its device from its own render.")
+        }
+
+        if disposed.load() {
+            throw .Refused("The audio queue's device was disposed.")
+        }
+
+        if isRunning {
+            throw .Refused("The device is already running.")
+        }
+
+        // One that went away while it ran, or that its source stopped.
+        stop()
+        if !isConnected {
+            throw .Refused("The audio queue's device is no longer connected.")
+        }
+
+        renderSource.prepare(format, maxFrames: bufferFrames)
+        source = renderSource
+        let queue = try opened()
+        stream = queue
+        starting = true
+        playing.store(true)
+        defer {
+            starting = false
+        }
+
+        do {
+            try queue.start()
+        } catch {
+            // Refused by the system, or by a source that stopped the device in
+            // its first render, which is no failure.
+            let asked = playing.load()
+            stop()
+            if asked {
+                throw error
+            }
+        }
+
+        if !playing.load() {
+            stop()
+        }
+    }
+
+    fn opened() throws(AudioError) -> any AudioQueueStream {
+        do {
+            return try host.openOutput(deviceId, format, bufferFrames: bufferFrames, bufferCount: bufferCount) { self.fill(&$0) }
+        } catch {
+            source = none
+            throw error
+        }
+    }
+
+    /// Stops pulling, and lets go of the queue and the source. From the
+    /// source's own `render` it returns at once, and the rest is done once that
+    /// has.
+    public fn stop() {
+        playing.store(false)
+        if isRendering {
+            return
+        }
+
+        end()
+        if let thread = ender {
+            thread.join()
+            ender = none
+        }
+    }
+
+    /// Stops, for good.
+    public fn dispose() {
+        disposed.store(true)
+        stop()
+    }
+
+    var isRendering: Bool => renderer.load() == Thread.current.id
+
+    // Ends the stream there is: nothing where another thread has.
+    fn end() {
+        ending.withLock { _ in
+            if let queue = stream {
+                queue.stop()
+                earlierGaps.add(queue.gaps)
+                stream = none
+                source = none
+            }
+        }
+    }
+
+    // A buffer's worth, on the queue's thread, or on the one that starts it.
+    fn fill(_ buffer: inout F32[:]) -> Bool {
+        guard let current = source, playing.load() else {
+            return false
+        }
+
+        renderer.store(Thread.current.id)
+        current.render(&buffer, frameCount: bufferFrames)
+        renderer.store(-1)
+        rendered.add(bufferFrames)
+        if playing.load() {
+            return true
+        }
+
+        // Stopped, and if by the source, by one that could not wait for this
+        // thread: another ends the queue, as soon as this has returned.
+        if !starting && ender == none {
+            unsafe {
+                ender = Thread.spawn(name: "AudioQueue end") {
+                    self.end()
+                }
+            }
+        }
+
+        return false
+    }
+}

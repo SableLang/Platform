@@ -1,0 +1,154 @@
+module AudioQueueDeviceTests
+
+// AudioQueueDevice (Platform.Audio.AudioQueue) over a queue a test turns:
+// what it pulls, how it stops, a source that stops it from its own render
+// included, and a device that is unplugged.
+
+import Sable.Concurrency
+import Sable.Testing
+import Platform.Audio
+import Platform.Audio.AudioQueue
+import Platform.Audio.AudioQueue.Testing
+
+// Counts up, a sample at a time, and does what it was told in its nth render.
+class Counter: AudioRenderSource {
+    var next: F32 = 0
+    var renders: Int = 0
+    var prepared: (AudioFormat, Int)? = none
+    var at: Int = 0
+    var act: () -> Void = { }
+
+    fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        prepared = (format, maxFrames)
+    }
+
+    fn render(_ destination: inout F32[:], frameCount: Int) {
+        renders += 1
+        for i in 0..<destination.count {
+            destination[i] = next
+            next += 1
+        }
+
+        if renders == at {
+            act()
+        }
+    }
+}
+
+let small = AudioDeviceOptions(format: .mono48k, bufferFrames: 2, bufferCount: 3)
+
+@test
+fn itPullsAsTheQueuePlays() throws {
+    let host = FakeAudioQueueHost()
+    let device = try AudioQueueBackend(host).openAudioQueueDevice(small)
+    expect(!device.isRunning && host.streams.isEmpty)
+    let source = Counter()
+    try device.start(source)
+    let queue = host.streams[0]
+    expect(source.prepared!.0 == .mono48k && source.prepared!.1 == 2)
+    expect(device.isRunning && queue.isStarted && queue.deviceId == none)
+    expect(queue.played == [0, 1, 2, 3, 4, 5], "every buffer before it returns")
+    queue.play()
+    expect(queue.played.count == 8 && device.renderedFrames == 8)
+    queue.gaps = 2
+    expect(device.underruns == 2)
+    device.stop()
+    expect(!device.isRunning && queue.isStopped && device.underruns == 2)
+    device.stop()
+}
+
+@test
+fn itStartsAgainOnAnotherQueue() throws {
+    let host = FakeAudioQueueHost()
+    let device = try AudioQueueBackend(host).openAudioQueueDevice(AudioDeviceOptions(deviceId: "headphones", format: .mono48k, bufferFrames: 2))
+    try device.start(Counter())
+    host.streams[0].gaps = 1
+    device.stop()
+    try device.start(Counter())
+    host.streams[1].gaps = 1
+    expect(host.streams.count == 2 && host.streams[1].isStarted && host.streams[1].deviceId == "headphones")
+    expect(device.underruns == 2)
+    device.dispose()
+}
+
+@test
+fn aSecondStartIsRefused() throws {
+    let device = try AudioQueueBackend(FakeAudioQueueHost()).openAudioQueueDevice(small)
+    try device.start(Counter())
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) }!.message.contains("already running"))
+    device.dispose()
+    device.dispose()
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) }!.message.contains("disposed"))
+}
+
+@test
+fn whatTheSystemRefusesIsSaidAndItStartsAfter() throws {
+    let host = FakeAudioQueueHost()
+    let device = try AudioQueueBackend(host).openAudioQueueDevice(small)
+    host.openFailure = .Refused("no queue")
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) } == .Refused("no queue"))
+    host.startFailure = .Refused("no start")
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) } == .Refused("no start"))
+    expect(host.streams[0].isStopped && !device.isRunning)
+    try device.start(Counter())
+    expect(device.isRunning)
+}
+
+// From its own render a stop returns at once, and what that render wrote is
+// not played; a thread of its own ends the queue, which the next call from
+// another waits for.
+@test
+fn aSourceMayStopItsDevice() throws {
+    let host = FakeAudioQueueHost()
+    let device = try AudioQueueBackend(host).openAudioQueueDevice(small)
+    let source = Counter()
+    source.at = 4
+    var refused = ""
+    source.act = {
+        device.stop()
+        do {
+            try device.start(source)
+        } catch {
+            refused = error.message
+        }
+    }
+
+    try device.start(source)
+    let queue = host.streams[0]
+    expect(!queue.play())
+    expect(refused.contains("from its own render"))
+    expect(queue.played.count == 6 && !device.isRunning)
+    device.stop()
+    expect(queue.isStopped)
+    source.at = 0
+    try device.start(source)
+    expect(device.isRunning && host.streams.count == 2)
+    device.dispose()
+}
+
+@test
+fn aSourceMayDisposeOfItAsItStarts() throws {
+    let host = FakeAudioQueueHost()
+    let device = try AudioQueueBackend(host).openAudioQueueDevice(small)
+    let source = Counter()
+    source.at = 2
+    source.act = { device.dispose() }
+    try device.start(source)
+    expect(!device.isRunning && host.streams[0].isStopped && host.streams[0].played.count == 2)
+    expect(expectThrows(AudioError.self) { try device.start(source) }!.message.contains("disposed"))
+}
+
+@test
+fn anUnpluggedDeviceIsGoneForGood() throws {
+    let host = FakeAudioQueueHost()
+    let device = try AudioQueueBackend(host).openAudioQueueDevice(AudioDeviceOptions(deviceId: "headphones"))
+    let usual = try AudioQueueBackend(host).openAudioQueueDevice()
+    try device.start(Counter())
+    host.unplugged = ["headphones", "speakers"]
+    expect(!device.isRunning && !device.isConnected)
+    expect(usual.isConnected, "the default is followed")
+    host.unplugged = []
+    expect(!device.isConnected)
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) }!.message.contains("no longer connected"))
+    expect(host.streams[0].isStopped)
+}

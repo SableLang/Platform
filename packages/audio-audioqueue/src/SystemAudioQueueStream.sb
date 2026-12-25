@@ -1,0 +1,236 @@
+module Platform.Audio.AudioQueue
+
+import Platform.Audio
+import Platform.Native
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Time
+
+// An audio queue of the system's, and its buffers: an output's, which it hands
+// back once played and `fill` writes again, or an input's, which it hands over
+// full and `take` reads.
+//
+// The queue calls on one thread of its own, one buffer at a time. A stop waits
+// for the call that is under way, and no other follows.
+final class SystemAudioQueueStream: AudioQueueStream {
+    let calls: AudioFunctions
+    let format: AudioFormat
+    let bufferCount: Int
+    let fill: ((inout F32[:]) -> Bool)?
+    let take: ((F32[:]) -> Void)?
+    let late: Atomic<Int> = Atomic(0)
+
+    // Whether a stop has begun, and whether a call of the queue's is under way.
+    let stopping: Atomic<Bool> = Atomic(false)
+    let called: Atomic<Bool> = Atomic(false)
+    var queue: AudioQueueRef = .null
+    var block: F32[]
+
+    // How long the queue has had nothing to play, in frames.
+    var silent: F64 = 0
+
+    // What the queue is given to call, held until it is gone.
+    // sable:allow unused_internal
+    var playedOne: CCallback<(RawPtr<Opaque>, AudioQueueRef, RawPtr<AudioQueueBuffer>) -> ()>? = none
+
+    // sable:allow unused_internal
+    var heardOne: CCallback<(RawPtr<Opaque>, AudioQueueRef, RawPtr<AudioQueueBuffer>, RawPtr<AudioTimeStamp>, CUnsignedInt, RawPtr<AudioStreamPacketDescription>) -> ()>? = none
+
+    init(_ calls: AudioFunctions, _ format: AudioFormat, bufferFrames: Int, bufferCount: Int, fill: ((inout F32[:]) -> Bool)?, take: ((F32[:]) -> Void)?) {
+        self.calls = calls
+        self.format = format
+        self.bufferCount = bufferCount
+        self.fill = fill
+        self.take = take
+        block = F32[](repeating: 0, count: bufferFrames * format.channels)
+    }
+
+    // Makes the queue, on the device of an id where there is one.
+    fn open(_ frameworks: AudioFrameworks, _ deviceId: String?) throws(AudioError) {
+        let frame = CUnsignedInt(format.channels * 4)
+        let arena = CArena()
+        var status: CInt = 0
+        unsafe {
+            let description = arena.put(AudioStreamBasicDescription(mSampleRate: F64(format.sampleRate), mFormatID: AudioFormatID(kAudioFormatLinearPCM), mFormatFlags: AudioFormatFlags(kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked),
+                mBytesPerPacket: frame, mFramesPerPacket: 1, mBytesPerFrame: frame, mChannelsPerFrame: CUnsignedInt(format.channels), mBitsPerChannel: 32))
+            let made = arena.put(AudioQueueRef.null)
+            // The queue's thread is the only one that calls, and a stop waits
+            // for it before this is let go of.
+            if fill != none {
+                let callback = CCallback(context: .First) { (_: RawPtr<Opaque>, _: AudioQueueRef, buffer: RawPtr<AudioQueueBuffer>) in
+                    self.next(buffer)
+                }
+
+                playedOne = callback
+                status = calls.AudioQueueNewOutput(description, callback.function, callback.context, .null, .null, 0, made)
+            } else {
+                let callback = CCallback(context: .First) { (_: RawPtr<Opaque>, _: AudioQueueRef, buffer: RawPtr<AudioQueueBuffer>, _: RawPtr<AudioTimeStamp>, _: CUnsignedInt, _: RawPtr<AudioStreamPacketDescription>) in
+                    self.next(buffer)
+                }
+
+                heardOne = callback
+                status = calls.AudioQueueNewInput(description, callback.function, callback.context, .null, .null, 0, made)
+            }
+
+            queue = made.load()
+        }
+
+        try check(status, "make an audio queue")
+        if let id = deviceId {
+            let set = frameworks.objc.withAutoreleasePool {
+                unsafe {
+                    let name = arena.put(AudioFrameworks.string(id).raw)
+                    return calls.AudioQueueSetProperty(queue, AudioQueuePropertyID(kAudioQueueProperty_CurrentDevice), name.cast(to: Opaque.self), 8)
+                }
+            }
+
+            try check(set, "open the device '\(id)'")
+        }
+    }
+
+    // Throws, with the queue let go of, where a call failed.
+    fn check(_ status: CInt, _ what: String) throws(AudioError) {
+        if status != 0 {
+            stop()
+            throw .Refused("The system did not \(what): \(AudioFrameworks.reason(status)).")
+        }
+    }
+
+    fn start() throws(AudioError) {
+        let arena = CArena()
+        for _ in 0..<bufferCount {
+            var buffer = RawPtr<AudioQueueBuffer>.null
+            var status: CInt = 0
+            unsafe {
+                let made = arena.put(buffer)
+                status = calls.AudioQueueAllocateBuffer(queue, CUnsignedInt(block.count * 4), made)
+                buffer = made.load()
+            }
+
+            try check(status, "make an audio queue's buffer")
+            if fill == none {
+                status = enqueue(buffer)
+            } else if !write(buffer) {
+                stop()
+                throw .Refused("The first buffer was not filled.")
+            }
+
+            try check(status, "take an audio queue's buffer")
+        }
+
+        unsafe {
+            try check(calls.AudioQueueStart(queue, .null), "start the audio queue")
+        }
+    }
+
+    fn stop() {
+        stopping.store(true)
+        if queue.isNull {
+            return
+        }
+
+        unsafe {
+            _ = calls.AudioQueueStop(queue, 1)
+        }
+
+        while called.load() {
+            Thread.sleep(.milliseconds(1))
+        }
+
+        unsafe {
+            _ = calls.AudioQueueDispose(queue, 1)
+        }
+
+        queue = .null
+        playedOne = none
+        heardOne = none
+    }
+
+    var gaps: Int => late.load()
+
+    // A buffer the queue is done with, on its thread. What a microphone heard
+    // is taken while a stop is under way too.
+    fn next(_ buffer: RawPtr<AudioQueueBuffer>) {
+        called.store(true)
+        if let heard = take {
+            read(buffer, heard)
+            if !stopping.load() {
+                _ = enqueue(buffer)
+            }
+        } else if !stopping.load() {
+            _ = write(buffer)
+        }
+
+        called.store(false)
+    }
+
+    // Has the buffer filled, and queues it; says whether it was.
+    fn write(_ buffer: RawPtr<AudioQueueBuffer>) -> Bool {
+        if !fill!(&block) {
+            return false
+        }
+
+        unsafe {
+            var record = buffer.load()
+            block.withPointer { samples in
+                unsafe {
+                    record.mAudioData.cast(to: F32.self).moveInitialize(from: samples, count: block.count)
+                }
+            }
+
+            record.mAudioDataByteSize = CUnsignedInt(block.count * 4)
+            buffer.store(record)
+        }
+
+        return play(buffer) == 0
+    }
+
+    // Queues a filled buffer, and learns whether it was late. The queue says
+    // where it begins, counting what it was given to play alone, and what time
+    // it is, which goes on where it has nothing to: once that is past, all
+    // before the buffer was played, and it was silent since.
+    fn play(_ buffer: RawPtr<AudioQueueBuffer>) -> CInt {
+        var begins = AudioTimeStamp()
+        let status = Memory.withPointer(to: &begins) { place in
+            unsafe {
+                return calls.AudioQueueEnqueueBufferWithParameters(queue, buffer, 0, .null, 0, 0, 0, .null, .null, place)
+            }
+        }
+
+        var now = AudioTimeStamp()
+        let known = Memory.withPointer(to: &now) { place in
+            unsafe {
+                return calls.AudioQueueGetCurrentTime(queue, .null, place, .null)
+            }
+        }
+
+        let valid = AudioTimeStampFlags(kAudioTimeStampSampleTimeValid)
+        if status == 0 && known == 0 && (begins.mFlags & now.mFlags & valid) != 0 {
+            let past = now.mSampleTime - begins.mSampleTime - silent
+            if past > 0 {
+                late.add(1)
+                silent += past
+            }
+        }
+
+        return status
+    }
+
+    fn enqueue(_ buffer: RawPtr<AudioQueueBuffer>) -> CInt {
+        return unsafe { calls.AudioQueueEnqueueBuffer(queue, buffer, 0, .null) }
+    }
+
+    fn read(_ buffer: RawPtr<AudioQueueBuffer>, _ heard: (F32[:]) -> Void) {
+        unsafe {
+            let record = buffer.load()
+            let count = (Int(record.mAudioDataByteSize) / 4).min(other: block.count)
+            block.withMutablePointer { samples in
+                unsafe {
+                    samples.moveInitialize(from: record.mAudioData.cast(to: F32.self), count: count)
+                }
+            }
+
+            heard(block[0..<count])
+        }
+    }
+}
