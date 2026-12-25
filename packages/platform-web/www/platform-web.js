@@ -53,6 +53,7 @@ const Kind = {
     windowDpiChanged: 11,
     windowMouseEntered: 12,
     windowMouseLeft: 13,
+    windowModeChanged: 14,
     keyDown: 20,
     keyUp: 21,
     textInput: 22,
@@ -399,6 +400,7 @@ export function createCanvas(selector) {
         cursor: "default",
         opacity: 1,
         acceptsDrops: false,
+        fillsScreen: false,
         hidden: false
     };
 
@@ -1169,7 +1171,21 @@ function attach(canvas) {
     // because the query names the ratio it was created with.
     watchScale(canvas);
 
-    on(canvas, document, "fullscreenchange", () => measure(canvas, false));
+    // Said once, however it was entered or left (Escape is the browser's own), and for the canvas
+    // it is about: the document's event says only that some element's changed. Safari before 16.4
+    // has the prefixed one alone.
+    const fullscreenChanged = event => {
+        measure(canvas, false);
+        const fills = isFullscreen(canvas.handle);
+
+        if (fills !== canvas.fillsScreen) {
+            canvas.fillsScreen = fills;
+            push(Kind.windowModeChanged, canvas.handle, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        }
+    };
+
+    on(canvas, document, "fullscreenchange", fullscreenChanged);
+    on(canvas, document, "webkitfullscreenchange", fullscreenChanged);
 }
 
 function watchScale(canvas) {

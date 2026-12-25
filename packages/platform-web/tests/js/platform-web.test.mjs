@@ -1376,7 +1376,16 @@ equal(document.fullscreenElement, null, "so is a full screen granted after it wa
 document.fullscreenElement = body;
 platform.exitFullscreen();
 equal(document.fullscreenElement, body, "an element of the page's own stays in full screen");
+queued();
+fire(document, "fullscreenchange", {});
+equal(queued().length, 0, "…and says nothing of the canvas");
+document.fullscreenElement = canvasElement;
+fire(document, "fullscreenchange", {});
+fire(document, "webkitfullscreenchange", {});
+equal(queued().map(record => record.kind).join(" "), "windowModeChanged", "a canvas that fills the screen says so once");
 document.fullscreenElement = null;
+fire(document, "fullscreenchange", {});
+equal(queued().map(record => record.kind).join(" "), "windowModeChanged", "…and once more as the user leaves it");
 
 // ── Gamepads: forbidden, gone, and swapped ───────────────────────────────────────────────────
 
