@@ -1,0 +1,386 @@
+module Platform.Graphics.OpenGL
+
+import Platform.Graphics
+import Sable.Text
+
+// The conditionals of a source that have a declaration to rewrite in them,
+// worked out before it is read: a branch the preprocessor drops becomes blank
+// lines. What a condition says is known from the source's own macros and the
+// profile's; an extension's macro only the driver knows, and a declaration
+// under one is refused. Conditionals with no such declaration in them are left
+// as they are.
+struct GlslConditionals {
+    // Whether a line is compiled: `Maybe` under a condition only the driver
+    // can tell.
+    enum Presence {
+        No,
+        Maybe,
+        Yes
+    }
+
+    // One `#if` that is open.
+    struct Group {
+        // What the lines around it are.
+        let around: Presence
+
+        // What the lines of the branch being read are, of the group alone.
+        var branch: Presence = .No
+
+        // Whether an earlier branch was taken.
+        var taken: Presence = .No
+
+        // Its directives' lines.
+        var directives: Int[] = []
+
+        var isDecided: Bool = true
+
+        init(around: Presence) {
+            self.around = around
+        }
+    }
+
+    let profile: GlProfile
+    var macros: [String: String] = [:]
+
+    // Macros defined, or not, under a condition that is not known.
+    var unsure: [String: Bool] = [:]
+
+    init(_ profile: GlProfile) {
+        self.profile = profile
+    }
+
+    static fn resolved(_ source: String, _ profile: GlProfile) throws(GraphicsError) -> String {
+        var conditionals = GlslConditionals(profile)
+        return try conditionals.resolve(source)
+    }
+
+    mutating fn resolve(_ source: String) throws(GraphicsError) -> String {
+        var lines: String[] = []
+        for line in source.split(separator: '\n') {
+            lines.append("\(line)")
+        }
+
+        let declares = GlslTranslator.pattern(profile.hasExplicitBindings ? #"\blayout\s*\([^;{]*\b(?:binding|set)\s*="# : #"\blayout\s*\([^;{]*\b(?:binding|set|location)\s*="#)
+        var groups: Group[] = []
+        var blank: Int[] = []
+        var dropped = Bool[](repeating: false, count: lines.count)
+        var start = 0
+        var at = 0
+        while at < lines.count {
+            // A directive goes on over the lines a backslash joins to it.
+            var end = at
+            var text = lines[at].trimmed().toString()
+            if text.hasPrefix("#") {
+                while text.hasSuffix("\\") && end + 1 < lines.count {
+                    end += 1
+                    text = "\(text.dropLast(1)) \(lines[end].trimmed())"
+                }
+            }
+
+            let here = groups.isEmpty ? Presence.Yes : GlslConditionals.both(groups[groups.count - 1].around, groups[groups.count - 1].branch)
+            if let directive = GlslTranslator.pattern(#"^#\s*(?<word>[a-z]+)\b\s*(?<rest>[\s\S]*)$"#).captures(in: text) {
+                let word = "\(directive["word"]!)"
+                let rest = "\(directive["rest"]!)"
+                match word {
+                    case "if", "ifdef", "ifndef" => {
+                        if groups.isEmpty {
+                            start = at
+                            blank = []
+                        }
+
+                        var group = Group(around: here)
+                        enter(&group, here == .No ? 0 : word == "if" ? value(rest, 0) : isDefined(rest.trimmed().toString()).map { ($0 == (word == "ifdef")) ? 1 : 0 })
+                        group.directives.append(contentsOf: at...end)
+                        groups.append(group)
+                    }
+                    case "elif", "else", "endif" => {
+                        guard var group = groups.popLast() else {
+                            return source
+                        }
+
+                        group.directives.append(contentsOf: at...end)
+                        if word != "endif" {
+                            enter(&group, group.around == .No ? 0 : word == "else" ? 1 : value(rest, 0))
+                            groups.append(group)
+                        } else {
+                            if group.isDecided {
+                                blank.append(contentsOf: group.directives)
+                            }
+
+                            if groups.isEmpty && declares.isMatch(lines[start...end].joined(separator: "\n")) {
+                                for line in blank {
+                                    dropped[line] = true
+                                }
+                            }
+                        }
+                    }
+                    case _ => {
+                        if word == "define" || word == "undef" {
+                            define(rest, word == "define", here)
+                        }
+
+                        if here == .No {
+                            blank.append(contentsOf: at...end)
+                        }
+                    }
+                }
+            } else if here == .No {
+                blank.append(at)
+            }
+
+            at = end + 1
+        }
+
+        // One that never ends is for the compiler to refuse.
+        if !groups.isEmpty {
+            return source
+        }
+
+        var kept: String[] = []
+        for index in 0..<lines.count {
+            kept.append(dropped[index] ? "" : lines[index])
+        }
+
+        try refuseUnsure(kept, declares)
+        return kept.joined(separator: "\n")
+    }
+
+    // Refuses a declaration left under a conditional: only one whose condition
+    // is not known is left with a declaration in it.
+    fn refuseUnsure(_ lines: String[], _ declares: Regex) throws(GraphicsError) {
+        var open: String[] = []
+        var inside = ""
+        for line in lines {
+            let text = line.trimmed().toString()
+            if GlslTranslator.pattern(#"^#\s*if"#).isMatch(text) {
+                open.append(text)
+            } else if GlslTranslator.pattern(#"^#\s*endif\b"#).isMatch(text) {
+                if declares.isMatch(inside) {
+                    throw .Unsupported("A declaration with a layout(...) is under '\(open[0])', and whether that holds only the driver knows: a binding has to be known before the shader is compiled. Put the condition inside main, or compile the shader once for each case.")
+                }
+
+                _ = open.popLast()
+                inside = open.isEmpty ? "" : inside
+            }
+
+            if !open.isEmpty {
+                inside += "\n" + line
+            }
+        }
+    }
+
+    static fn both(_ left: Presence, _ right: Presence) -> Presence {
+        if left == .No || right == .No {
+            return .No
+        }
+
+        return left == .Yes && right == .Yes ? .Yes : .Maybe
+    }
+
+    // The next branch of a group, whose condition is a value or not known.
+    fn enter(_ group: inout Group, _ condition: Int?) {
+        if group.taken == .Yes {
+            group.branch = .No
+            return
+        }
+
+        guard let value = condition else {
+            group.isDecided = false
+            group.branch = .Maybe
+            group.taken = .Maybe
+            return
+        }
+
+        if value == 0 {
+            group.branch = .No
+            return
+        }
+
+        group.branch = group.taken == .Maybe ? .Maybe : .Yes
+        group.taken = .Yes
+    }
+
+    mutating fn define(_ rest: String, _ defines: Bool, _ here: Presence) {
+        if here == .No {
+            return
+        }
+
+        guard let parts = GlslTranslator.pattern(#"^(?<name>\w+)(?<value>[\s\S]*)$"#).captures(in: rest) else {
+            return
+        }
+
+        let name = "\(parts["name"]!)"
+        unsure[name] = here == .Maybe ? true : none
+        macros[name] = defines ? "\(parts["value"]!)" : none
+        if !defines && here == .Yes {
+            // One the profile or a driver has is gone too.
+            unsure[name] = false
+        }
+    }
+
+    // Whether a name is a macro, or none where only the driver knows.
+    fn isDefined(_ name: String) -> Bool? {
+        if let known = unsure[name] {
+            return known ? none : false
+        }
+
+        if macros[name] != none {
+            return true
+        }
+
+        match name {
+            case "GL_ES"           => { return !profile.atLeast(.Core45) }
+            case "GL_core_profile" => { return profile.atLeast(.Core45) }
+            case "__VERSION__"     => { return true }
+            case _                 => { return name.hasPrefix("GL_") || name.hasPrefix("__") ? none : false }
+        }
+    }
+
+    // What a condition comes to, or none where only the driver knows or it is
+    // not one. A name that is no macro is 0. `depth` ends a macro that names
+    // itself.
+    fn value(_ text: String, _ depth: Int) -> Int? {
+        var tokens: String[] = []
+        for token in GlslTranslator.pattern(#"\w+|\|\||&&|<<|>>|[<>=!]=|\S"#).allCaptures(in: text) {
+            tokens.append("\(token.text)")
+        }
+
+        var at = 0
+        let result = binary(tokens, &at, 0, depth)
+        return at == tokens.count ? result : none
+    }
+
+    static fn precedence(_ operation: String) -> Int {
+        return match operation {
+            case "||"                 => 1
+            case "&&"                 => 2
+            case "|"                  => 3
+            case "^"                  => 4
+            case "&"                  => 5
+            case "==", "!="           => 6
+            case "<", ">", "<=", ">=" => 7
+            case "<<", ">>"           => 8
+            case "+", "-"             => 9
+            case "*", "/", "%"        => 10
+            case _                    => 0
+        }
+    }
+
+    fn binary(_ tokens: String[], _ at: inout Int, _ least: Int, _ depth: Int) -> Int? {
+        var left = unary(tokens, &at, depth)
+        while at < tokens.count {
+            let operation = tokens[at]
+            let precedence = GlslConditionals.precedence(operation)
+            if precedence <= least {
+                break
+            }
+
+            at += 1
+            left = GlslConditionals.apply(operation, left, binary(tokens, &at, precedence, depth))
+        }
+
+        return left
+    }
+
+    static fn apply(_ operation: String, _ left: Int?, _ right: Int?) -> Int? {
+        // Either side may settle these alone.
+        if operation == "&&" && (left == 0 || right == 0) {
+            return 0
+        }
+
+        if operation == "||" && ((left ?? 0) != 0 || (right ?? 0) != 0) {
+            return 1
+        }
+
+        guard let a = left, let b = right else {
+            return none
+        }
+
+        return match operation {
+            case "||" => 0
+            case "&&" => 1
+            case "|"  => a | b
+            case "^"  => a ^ b
+            case "&"  => a & b
+            case "==" => a == b ? 1 : 0
+            case "!=" => a != b ? 1 : 0
+            case "<"  => a < b ? 1 : 0
+            case ">"  => a > b ? 1 : 0
+            case "<=" => a <= b ? 1 : 0
+            case ">=" => a >= b ? 1 : 0
+            case "<<" => b >= 0 && b < 32 ? a << b : none
+            case ">>" => b >= 0 && b < 32 ? a >> b : none
+            case "+"  => a &+ b
+            case "-"  => a &- b
+            case "*"  => a &* b
+            case "/"  => b > 0 ? a / b : none
+            case "%"  => b > 0 ? a % b : none
+            case _    => none
+        }
+    }
+
+    fn unary(_ tokens: String[], _ at: inout Int, _ depth: Int) -> Int? {
+        if at >= tokens.count {
+            return none
+        }
+
+        let token = tokens[at]
+        at += 1
+        match token {
+            case "!" => {
+                return unary(tokens, &at, depth).map { $0 == 0 ? 1 : 0 }
+            }
+            case "-" => {
+                return unary(tokens, &at, depth).map { 0 &- $0 }
+            }
+            case "+" => { return unary(tokens, &at, depth) }
+            case "~" => {
+                return unary(tokens, &at, depth).map { ~$0 }
+            }
+            case "(" => {
+                let inner = binary(tokens, &at, 0, depth)
+                if at < tokens.count && tokens[at] == ")" {
+                    at += 1
+                    return inner
+                }
+
+                return none
+            }
+            case "defined" => {
+                let wrapped = at < tokens.count && tokens[at] == "("
+                at += wrapped ? 1 : 0
+                if at >= tokens.count {
+                    return none
+                }
+
+                let name = tokens[at]
+                at += wrapped ? 2 : 1
+                return isDefined(name).map { $0 ? 1 : 0 }
+            }
+            case _ => { return named(token, depth) }
+        }
+    }
+
+    // A number, or a macro's value.
+    fn named(_ token: String, _ depth: Int) -> Int? {
+        if let number = GlslTranslator.pattern(#"^(?<digits>0[xX][0-9a-fA-F]+|[0-9]+)[uU]?$"#).captures(in: token) {
+            let digits = "\(number["digits"]!)"
+            return digits.hasPrefix("0x") || digits.hasPrefix("0X") ? try? Int.parse(digits.dropFirst(2).toString(), radix: 16) : try? Int.parse(digits)
+        }
+
+        if let value = macros[token] {
+            // One with parameters begins at its name, and is not worked out.
+            if unsure[token] == true || depth >= 16 || value.hasPrefix("(") {
+                return none
+            }
+
+            return self.value(value, depth + 1)
+        }
+
+        return match token {
+            case "GL_ES", "GL_core_profile" => isDefined(token).map { $0 ? 1 : 0 }
+            case "__VERSION__"              => profile.atLeast(.Core45) ? 450 : profile.atLeast(.Es32) ? 320 : 300
+            case _                          => isDefined(token) == false ? 0 : none
+        }
+    }
+}
