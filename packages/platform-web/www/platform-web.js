@@ -1121,6 +1121,9 @@ function attach(canvas) {
     // pointerdown's preventDefault does not cancel. While the canvas's text input is open that
     // would take the focus from the field, break the composition, and have the field reopened
     // the next frame: so the press is kept from moving it.
+    //
+    // The other buttons are the program's: Back would leave the page, on its press in some browsers
+    // and its release in others, and the middle one starts to scroll. They still focus the canvas.
     on(canvas, element, "mousedown", event => {
         countClicks(event);
 
@@ -1128,6 +1131,14 @@ function attach(canvas) {
             event.preventDefault();
         }
     });
+
+    for (const type of ["mouseup", "auxclick"]) {
+        on(canvas, element, type, event => {
+            if (event.button === 1 || event.button > 2) {
+                event.preventDefault();
+            }
+        });
+    }
 
     // ── Wheel ────────────────────────────────────────────────────────────────────────────────
 

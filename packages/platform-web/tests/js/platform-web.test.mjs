@@ -1374,6 +1374,15 @@ for (const code of ["Tab", "F1", "F3", "Space", "Backspace", "ArrowUp", "PageUp"
     check(!prevents(canvasElement, "keydown", { code, ctrlKey: true }), `…nor Ctrl+${code}`);
 }
 
+// The mouse's other buttons are the program's: Back would leave the page.
+for (const type of ["mousedown", "mouseup", "auxclick"]) {
+    equal([0, 1, 2, 3, 4].filter(button => prevents(canvasElement, type, { button })).join(), "1,3,4", `${type} of the middle, back and forward buttons is not the browser's`);
+}
+
+document.activeElement = body;
+prevents(canvasElement, "mousedown", { button: 3 });
+equal(document.activeElement, canvasElement, "…and they focus the canvas, as the first does by itself");
+
 // A chord the program handles is kept from the browser too, in the canvas and in the text field.
 platform.ownChord(22, 1 << 2);
 platform.ownChord(9, 1 << 3 | 1 << 1);
