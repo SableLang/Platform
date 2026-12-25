@@ -1426,6 +1426,19 @@ equal(kinds(), "windowHidden", "hiding it is one, once");
 platform.setVisible(view, true);
 equal(kinds(), "windowShown", "and showing it again");
 
+// FakeWebHostTests has these of the fake: a layout that is as it was, a hidden tab, a focus asked for.
+observe(canvasElement);
+equal(kinds(), "", "a size that is what it was is no event");
+document.visibilityState = "hidden";
+check(!platform.isVisible(view), "a canvas is not visible in a hidden tab");
+document.visibilityState = "visible";
+check(platform.isVisible(view), "…and is again in one looked at");
+const quietFocus = canvasElement.focus;
+canvasElement.focus = function () { quietFocus.call(this); fire(this, "focus", {}); };
+platform.focus(view);
+canvasElement.focus = quietFocus;
+equal(kinds(), "windowFocusGained", "a focus asked for is queued, as the browser's event for it is");
+
 // The focus is the page's as well as the canvas's.
 platform.focus(view);
 check(platform.isFocused(view), "the canvas has the focus");
@@ -1544,6 +1557,7 @@ insert("pasted", { inputType: "insertFromPaste" });
 let records = queued();
 equal(records.map(record => record.kind).join(" "), "keyDown clipboardChanged", "a paste is its key and that the clipboard is another, and no text");
 equal(platform.clipboardText(), "pasted", "…and the clipboard's content");
+equal(platform.clipboardData("text/plain"), "pasted", "…which has its format");
 equal(editor.value, "", "…and leaves nothing in the field");
 check(!prevents(document, "paste", { ...paste, target: body }), "a paste into the page's own is the page's");
 queued();
