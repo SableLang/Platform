@@ -324,20 +324,29 @@ export function modifiers() {
 
 /**
  * Adopts a canvas. `selector` may be null, in which case one is created and appended to the body.
- * Returns the handle, or 0 if the selector matched nothing or matched something that is not a
- * canvas.
+ * Returns the handle, or 0 if the selector matched nothing, matched something that is not a canvas
+ * or is no selector, and if there is no body to append one to.
  */
 export function createCanvas(selector) {
     let element;
-    const created = !selector;
+    const created = selector === null || selector === undefined;
 
-    if (selector) {
-        element = document.querySelector(selector);
+    if (!created) {
+        try {
+            element = document.querySelector(selector);
+        } catch {
+            // What is no selector names no canvas, the empty string among it.
+            return 0;
+        }
 
         if (!element || element.tagName !== "CANVAS") {
             return 0;
         }
     } else {
+        if (!document.body) {
+            return 0;
+        }
+
         element = document.createElement("canvas");
         element.style.width = "100%";
         element.style.height = "100%";

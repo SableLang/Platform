@@ -1067,6 +1067,15 @@ check(madeElement !== canvasElement && madeElement !== bareElement && !madeEleme
 platform.destroyCanvas(made);
 check(madeElement.removed, "…and destroying it takes it out of the page");
 
+const askedBefore = document.querySelector;
+document.querySelector = () => { throw new DOMException("not a valid selector", "SyntaxError"); };
+equal(platform.createCanvas(""), 0, "an empty selector is refused, and makes no canvas");
+equal(platform.createCanvas("#2d"), 0, "a malformed one is refused, and throws nothing");
+document.querySelector = askedBefore;
+document.body = null;
+equal(platform.createCanvas(null), 0, "a page with no body is refused");
+document.body = body;
+
 // ── Notifications: the permission, the question, and a press ─────────────────────────────────
 
 equal(platform.notificationPermission(), -2, "a browser with no Notification says so");
