@@ -1,5 +1,6 @@
 module Platform.iOS
 
+import Sable.Concurrency
 import Sable.Drawing
 import Sable.IO
 import Sable.Interop
@@ -29,7 +30,7 @@ public final class UIKitHost: IosHost {
     var hidesBars: Bool = true
     var deferredEdges: IosScreenEdges = .None
     var orientations: IosOrientations = .All
-    var pixels: CALayer? = none
+    var pixels: CALayer[] = []
     var frame: (() -> Void)? = none
 
     // Who waits for the document picker, and the NSURLs picked, kept while
@@ -265,21 +266,18 @@ public final class UIKitHost: IosHost {
         }
     }
 
-    /// Draws the image as a layer over the Metal one, made the first time.
-    public fn present(_ image: Image<Rgba8>) -> Bool {
+    /// Shows the image in a layer over the Metal one and over those of the
+    /// images it is shown over, each made the first time. Its pixels are not
+    /// copied: the system reads the image's own, which is held until it is
+    /// done with them.
+    public fn present(_ image: Image<Rgba8>, over kept: Int) -> Bool {
         if image.width <= 0 || image.height <= 0 {
             return true
         }
 
         unsafe {
             let graphics = uiKit.graphics
-            let data = image.pixels.withPointer { bytes in
-                unsafe {
-                    return NSData.dataWithBytes(RawPtr(address: bytes.address), length: (image.stride * image.height * 4) as CUnsignedLong)
-                }
-            }
-
-            let provider = graphics.CGDataProviderCreateWithCFData(RawPtr(address: data.raw.address))
+            let provider = UIKitHost.provider(image, graphics)
             let colors = graphics.CGColorSpaceCreateDeviceRGB()
             let drawn = graphics.CGImageCreate(image.width as CSize, image.height as CSize, 8, 32, (image.stride * 4) as CSize, colors, kCGImageAlphaLast as CGBitmapInfo, provider, .null, false, kCGRenderingIntentDefault)
             defer {
@@ -297,37 +295,51 @@ public final class UIKitHost: IosHost {
             // With no animation from the image before.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            let layer = pixelLayer()
+            while pixels.count <= kept {
+                let made = CALayer(raw: uiKit.made("CALayer"))
+                view.layer().addSublayer(made)
+                pixels.append(made)
+            }
+
+            let layer = pixels[kept]
             let points = F64(scale)
             layer.setFrame(CGRect(origin: CGPoint(), size: CGSize(width: F64(image.width) / points, height: F64(image.height) / points)))
             layer.setContents(RawPtr(address: drawn.raw.address))
+            for index in 0..<pixels.count where index > kept {
+                pixels[index].setContents(.null)
+            }
+
             CATransaction.commit()
             return true
         }
     }
 
-    /// Empties the layer, which is then seen through.
+    /// Empties the layers, which are then seen through.
     public fn removePicture() {
-        if let layer = pixels {
-            unsafe {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
+        unsafe {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for layer in pixels {
                 layer.setContents(.null)
-                CATransaction.commit()
             }
+
+            CATransaction.commit()
         }
     }
 
-    unsafe fn pixelLayer() -> CALayer {
-        if let layer = pixels {
-            return layer
-        }
+    // What gives the system an image's pixels where they are, holding them
+    // until it is let go of.
+    unsafe static fn provider(_ image: Image<Rgba8>, _ graphics: CoreGraphicsLibrary) -> CGDataProviderRef {
+        let number = heldPixels.withLock { (held: inout HeldPixels) in held.hold(image.pixels) }
+        return image.pixels.withPointer { bytes in
+            unsafe {
+                let made = graphics.CGDataProviderCreateWithData(RawPtr(address: number), RawPtr(address: bytes.address), (image.stride * image.height * 4) as CSize, cFunction(pixelsReleased))
+                if made.isNull {
+                    pixelsReleased(RawPtr(address: number), .null, 0)
+                }
 
-        unsafe {
-            let made = CALayer(raw: uiKit.made("CALayer"))
-            view.layer().addSublayer(made)
-            pixels = made
-            return made
+                return made
+            }
         }
     }
 
@@ -892,5 +904,27 @@ public final class UIKitHost: IosHost {
         if let current = frame {
             current()
         }
+    }
+}
+
+// Pixels the system reads where they are, by the number it gives back when it
+// is done with them, on whatever thread that is.
+struct HeldPixels {
+    var last: Int = 0
+    var all: [Int: Rgba8[]] = [:]
+
+    mutating fn hold(_ pixels: Rgba8[]) -> Int {
+        last += 1
+        all[last] = pixels
+        return last
+    }
+}
+
+let heldPixels: Mutex<HeldPixels> = Mutex(HeldPixels())
+
+// The provider's own function: void (*)(void *info, const void *data, size_t).
+fn pixelsReleased(_ number: RawPtr<Opaque>, _ _data: RawPtr<Opaque>, _ _size: CSize) {
+    heldPixels.withLock { (held: inout HeldPixels) in
+        held.all[number.address] = none
     }
 }
