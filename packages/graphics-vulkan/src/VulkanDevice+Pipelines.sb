@@ -386,6 +386,17 @@ extension VulkanDevice {
     public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
         checkOpen()
         try description.validate()
+        let layout = try hold(description.layout)
+        do {
+            return try makeGraphicsPipeline(description, layout.handle)
+        } catch {
+            letGo(layout.handle)
+            throw error
+        }
+    }
+
+    // A pipeline of a layout that is held for it.
+    fn makeGraphicsPipeline(_ description: GraphicsPipelineDescription, _ layout: VkPipelineLayout) throws(GraphicsError) -> PipelineHandle {
         let limits = vulkanAdapter.properties.limits
         if !VulkanFormats.supports(description.sampleCount, limits.framebufferColorSampleCounts | limits.framebufferDepthSampleCounts) {
             throw .Unsupported("Pipeline '\(description.name)' asked for \(description.sampleCount) samples, which this device renders with for no format. Ask features.supportsSampleCount first.")
@@ -413,7 +424,6 @@ extension VulkanDevice {
             throw .Unsupported("Pipeline '\(description.name)' blends a color target of \(target.format), which this device draws to and does not blend. An integer format is never blended.")
         }
 
-        let layout = try resolve(description.layout)
         let vertex = try shader(description.vertex, as: .Vertex, of: description.name)
         let arena = CArena()
         var stages = [VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_VERTEX_BIT], module_: vertex.handle, pName: arena.text(vertex.entryPoint))]
@@ -472,7 +482,7 @@ extension VulkanDevice {
         let dynamic = VkPipelineDynamicStateCreateInfo(dynamicStateCount: U32(dynamicStates.count), pDynamicStates: arena.array(dynamicStates))
         var info = VkGraphicsPipelineCreateInfo(stageCount: U32(stages.count), pStages: arena.array(stages), pVertexInputState: arena.put(vertexInput), pInputAssemblyState: arena.put(assembly),
             pViewportState: arena.put(viewport), pRasterizationState: arena.put(rasterizer), pMultisampleState: arena.put(multisample), pDepthStencilState: arena.put(depthStencil),
-            pColorBlendState: arena.put(blend), pDynamicState: arena.put(dynamic), layout: layout.handle)
+            pColorBlendState: arena.put(blend), pDynamicState: arena.put(dynamic), layout: layout)
         if usesDynamicRendering {
             let depthFormat = VulkanFormats.toVulkan(description.depthFormat)
             info.chain(arena.put(VkPipelineRenderingCreateInfo(colorAttachmentCount: U32(formats.count), pColorAttachmentFormats: arena.array(formats), depthAttachmentFormat: depthFormat,
@@ -489,7 +499,7 @@ extension VulkanDevice {
         }
 
         name(.VK_OBJECT_TYPE_PIPELINE, U64(pipeline.raw.address), description.name)
-        let record = VulkanPipeline(handle: pipeline, layout: layout.handle, bindPoint: .VK_PIPELINE_BIND_POINT_GRAPHICS)
+        let record = VulkanPipeline(handle: pipeline, layout: layout, bindPoint: .VK_PIPELINE_BIND_POINT_GRAPHICS)
         return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
     }
 
@@ -498,11 +508,21 @@ extension VulkanDevice {
     public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
         checkOpen()
         try description.validate()
-        let layout = try resolve(description.layout)
+        let layout = try hold(description.layout)
+        do {
+            return try makeComputePipeline(description, layout.handle)
+        } catch {
+            letGo(layout.handle)
+            throw error
+        }
+    }
+
+    // As the graphics one.
+    fn makeComputePipeline(_ description: ComputePipelineDescription, _ layout: VkPipelineLayout) throws(GraphicsError) -> PipelineHandle {
         let shader = try shader(description.compute, as: .Compute, of: description.name)
         let arena = CArena()
         let info = VkComputePipelineCreateInfo(flags: description.dispatchBase ? [.VK_PIPELINE_CREATE_DISPATCH_BASE_BIT] : [],
-            stage: VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_COMPUTE_BIT], module_: shader.handle, pName: arena.text(shader.entryPoint)), layout: layout.handle)
+            stage: VkPipelineShaderStageCreateInfo(stage: [.VK_SHADER_STAGE_COMPUTE_BIT], module_: shader.handle, pName: arena.text(shader.entryPoint)), layout: layout)
         let written = arena.put(VkPipeline.null)
         var pipeline = VkPipeline.null
         unsafe {
@@ -511,7 +531,7 @@ extension VulkanDevice {
         }
 
         name(.VK_OBJECT_TYPE_PIPELINE, U64(pipeline.raw.address), description.name)
-        let record = VulkanPipeline(handle: pipeline, layout: layout.handle, bindPoint: .VK_PIPELINE_BIND_POINT_COMPUTE)
+        let record = VulkanPipeline(handle: pipeline, layout: layout, bindPoint: .VK_PIPELINE_BIND_POINT_COMPUTE)
         return state.withLock { PipelineHandle($0.pipelines.insert(record)) }
     }
 
@@ -532,12 +552,60 @@ extension VulkanDevice {
     public fn destroy(_ handle: PipelineHandle) {
         if let pipeline = state.withLock({ $0.pipelines.remove(handle.slot(of: VulkanPipeline.self)) }) {
             retire(.Pipeline(pipeline.handle))
+            letGo(pipeline.layout)
         }
     }
 
     public fn destroy(_ handle: PipelineLayoutHandle) {
-        if let layout = state.withLock({ $0.pipelineLayouts.remove(handle.slot(of: VulkanPipelineLayout.self)) }) {
-            retire(.PipelineLayout(layout.handle))
+        let gone = state.withLock { (s: inout DeviceState) -> VkPipelineLayout? in
+            guard let layout = s.pipelineLayouts.remove(handle.slot(of: VulkanPipelineLayout.self)) else {
+                return none
+            }
+
+            if (s.layoutUses[layout.handle.raw.address] ?? 0) == 0 {
+                return layout.handle
+            }
+
+            s.goneLayouts[layout.handle.raw.address] = layout.handle
+            return none
+        }
+
+        if let layout = gone {
+            retire(.PipelineLayout(layout))
+        }
+    }
+
+    // A layout that stays until a pipeline made of it is gone, though its
+    // handle is destroyed before.
+    fn hold(_ handle: PipelineLayoutHandle) throws(GraphicsError) -> VulkanPipelineLayout {
+        return try state.withLock { (s: inout DeviceState) throws(GraphicsError) in
+            let slot = handle.slot(of: VulkanPipelineLayout.self)
+            if !s.pipelineLayouts.contains(slot) {
+                throw .Invalid("The pipeline layout does not exist, or has been destroyed.")
+            }
+
+            let layout = s.pipelineLayouts[slot]
+            s.layoutUses[layout.handle.raw.address] = (s.layoutUses[layout.handle.raw.address] ?? 0) + 1
+            return layout
+        }
+    }
+
+    fn letGo(_ layout: VkPipelineLayout) {
+        let gone = state.withLock { (s: inout DeviceState) -> VkPipelineLayout? in
+            let address = layout.raw.address
+            let uses = (s.layoutUses[address] ?? 1) - 1
+            s.layoutUses[address] = uses > 0 ? uses : none
+            if uses > 0 {
+                return none
+            }
+
+            let destroyed = s.goneLayouts[address]
+            s.goneLayouts[address] = none
+            return destroyed
+        }
+
+        if let last = gone {
+            retire(.PipelineLayout(last))
         }
     }
 
