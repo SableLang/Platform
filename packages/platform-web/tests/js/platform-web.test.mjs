@@ -1207,6 +1207,11 @@ check(prevents(canvasElement, "keydown", { code: "Numpad3", key: "PageDown" }), 
 queued();
 
 // AltGr, which Windows says is Control and Alt.
+for (const [code, key] of [["Slash", "/"], ["Digit7", "/"], ["NumpadDivide", "/"], ["Quote", "'"]]) {
+    check(prevents(canvasElement, "keydown", { code, key }), `${key} typed with ${code} opens no quick find`);
+    check(!prevents(canvasElement, "keydown", { code, key, ctrlKey: true }), `…and Ctrl+${key} is the browser's`);
+}
+check(!prevents(canvasElement, "keydown", { code: "Slash", key: "-" }), "a key in the slash's place that types another is not one");
 const press = (element, event) => fire(element, "keydown", { timeStamp: 1, getModifierState: () => false, ...event });
 press(canvasElement, { code: "KeyQ", key: "@", ctrlKey: true, altKey: true, getModifierState: altGraph });
 let [typed] = queued();
@@ -1239,6 +1244,7 @@ for (const code of ["Space", "Backspace", "ArrowLeft", "Home", "F5"]) {
 queued();
 
 // A paste: the key, and the clipboard, and no text.
+check(!prevents(editor, "keydown", { code: "Slash", key: "/" }), "…and so is a slash");
 const insert = (value, event = {}) => { editor.value = value; fire(editor, "input", { data: value, ...event }); };
 press(editor, { code: "KeyV", key: "v", ctrlKey: true });
 const paste = { clipboardData: { types: ["text/plain"], getData: () => "pasted", items: [] } };

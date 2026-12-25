@@ -1067,7 +1067,7 @@ function attach(canvas) {
         // Suppressed while the canvas has focus, except for the ones a user needs to keep: reload,
         // devtools, and the whole set once Ctrl, Alt or Meta is held, because Ctrl+W closing the tab
         // and Alt+Left going back are not ours to take.
-        if (opensBrowserUi(event) || scrollsPage(event)) {
+        if (opensBrowserUi(event) || scrollsPage(event) || opensQuickFind(event)) {
             event.preventDefault();
         }
     });
@@ -1238,6 +1238,14 @@ const ScrollKeys = new Set([
  */
 function scrollsPage(event) {
     return !isBrowserChord(event) && (ScrollKeys.has(nameOf(event)) || ScrollKeys.has(event.key));
+}
+
+/**
+ * The characters Firefox opens its quick find for. By what is typed and not by the place, as Firefox
+ * goes, and not in the text field, where they are text.
+ */
+function opensQuickFind(event) {
+    return !isBrowserChord(event) && (event.key === "/" || event.key === "'");
 }
 
 // ── Keyboard.code → USB HID usage ────────────────────────────────────────────────────────────
