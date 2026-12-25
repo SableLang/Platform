@@ -38,6 +38,10 @@ commands; this file is what to hold to while changing things.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
 - **One spelling for each thing.** Before adding API, look for what exists
   (here, in Anbu, and in Sable's library); extend it rather than add a rival.
+- **US spelling,** in names, messages, comments and text: `color`, `center`,
+  `initialize`, `canceled`. `tools/spelling.sh` finds the British ones, and CI
+  runs it. A name from outside keeps its own, listed in
+  `tools/spelling-exceptions.txt`.
 - **One public type per file, named after it.** A private type that exists
   only to serve the public one in the same file may stay with it; the moment
   it is used elsewhere it gets its own file.
@@ -100,7 +104,7 @@ sable test --doc --affected origin/master
 ## Porting from Vixen
 
 - Read the C# before writing the Sable, and its tests: they say what the
-  behaviour is meant to be.
+  behavior is meant to be.
 - Keep the names where they still fit, so a file can be read beside its
   original. Drop the `Vixen.` prefix for `Platform.`: `Vixen.Graphics.Vulkan`
   is `Platform.Graphics.Vulkan`, `Vixen.Platform.Headless` is

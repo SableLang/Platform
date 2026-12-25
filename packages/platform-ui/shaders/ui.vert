@@ -7,7 +7,7 @@
 // is level.
 
 layout(location = 0) in vec4 in_quad;
-layout(location = 1) in vec4 in_colour;
+layout(location = 1) in vec4 in_color;
 layout(location = 2) in vec4 in_params;
 layout(location = 3) in vec4 in_outer;
 layout(location = 4) in vec4 in_outer_radii;
@@ -27,7 +27,7 @@ layout(push_constant) uniform Push {
 } push;
 
 layout(location = 0) out vec2 pixel;
-layout(location = 1) flat out vec4 colour;
+layout(location = 1) flat out vec4 color;
 layout(location = 2) flat out vec4 params;
 layout(location = 3) flat out vec4 outer;
 layout(location = 4) flat out vec4 outer_radii;
@@ -44,7 +44,7 @@ void main() {
     int at = gl_VertexIndex < 3 ? gl_VertexIndex : (gl_VertexIndex == 3 ? 2 : (gl_VertexIndex == 4 ? 1 : 3));
     vec2 corner = vec2(float(at & 1), float(at >> 1));
     pixel = mix(in_quad.xy, in_quad.zw, corner);
-    colour = in_colour;
+    color = in_color;
     params = in_params;
     outer = in_outer;
     outer_radii = in_outer_radii;

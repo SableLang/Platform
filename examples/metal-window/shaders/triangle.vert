@@ -7,10 +7,10 @@ layout(push_constant) uniform Push {
     float aspect;
 } push;
 
-layout(location = 0) out vec3 colour;
+layout(location = 0) out vec3 color;
 
 void main() {
     float turn = push.angle + float(gl_VertexIndex) * 2.0943951;
     gl_Position = vec4(sin(turn) * 0.8 / push.aspect, cos(turn) * 0.8, 0.0, 1.0);
-    colour = vec3(gl_VertexIndex == 0, gl_VertexIndex == 1, gl_VertexIndex == 2);
+    color = vec3(gl_VertexIndex == 0, gl_VertexIndex == 1, gl_VertexIndex == 2);
 }

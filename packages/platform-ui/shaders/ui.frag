@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 
-// A quad's pixels. Colours are premultiplied and sRGB-encoded, as the
+// A quad's pixels. Colors are premultiplied and sRGB-encoded, as the
 // software canvas composes them. Rectangles are (left, top, right, bottom),
 // radii (top left, top right, bottom right, bottom left), all in the
 // window's pixels.
@@ -13,7 +13,7 @@
 //      inner.zw; params.y is 1 for bilinear, 2 for bicubic and 0 for the
 //      nearest
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
-//      inner.xy; params.y is 1 to give linear colour, for a target that
+//      inner.xy; params.y is 1 to give linear color, for a target that
 //      encodes what it is given, and params.z 1 to cover it with the atlas
 //      at the pixel plus inner.zw; params.w is 1 to cover it with the alpha
 //      of the second image, at the pixel plus inner_radii.xy, and 2 with its
@@ -25,10 +25,10 @@
 //      params.y is its sigma, params.w how far its kernel reaches and
 //      inner.z what its weights add up to; the image is read at the pixel
 //      plus inner.xy, and nothing past outer but its edge pixels again
-//   6  a colour matrix on the image's straight colour at the pixel plus
+//   6  a color matrix on the image's straight color at the pixel plus
 //      params.yz, its rows outer, outer_radii, inner and inner_radii and its
-//      offsets colour, each channel clamped
-//   7  a gradient, its colours the image's first row (its ramp) read at
+//      offsets color, each channel clamped
+//   7  a gradient, its colors the image's first row (its ramp) read at
 //      its parameter, the second row saying where it gives way at once.
 //      The pixel in the gradient's own space is q = (inner.x x + inner.z y
 //      + inner_radii.x, inner.y x + inner.w y + inner_radii.y). params.y
@@ -37,12 +37,12 @@
 //      and not by outer (with outer_radii): 1 linear, its parameter q.x;
 //      2, 3 and 4 radial, the focus at the origin, the circles' radii
 //      growing by 1, -1 and 0 from the focal one's, params.w,
-//      inner_radii.zw the centre less the focus and params.z the
+//      inner_radii.zw the center less the focus and params.z the
 //      quadratic's a; 5 conic, from the angle inner_radii.z over a sweep
 //      of inner_radii.w
 //   8  a layer put on what is under it by a blend mode, params.y
 //      (GpuEncoder.number): the layer the image at the pixel plus inner.xy,
-//      times colour, what is under it the second image at the pixel plus
+//      times color, what is under it the second image at the pixel plus
 //      inner_radii.xy, covered with the atlas as 3 is. What it gives takes
 //      the place of what is there
 //
@@ -52,7 +52,7 @@
 // down is lean.x further across (GpuTurn).
 
 layout(location = 0) in vec2 pixel;
-layout(location = 1) flat in vec4 colour;
+layout(location = 1) flat in vec4 color;
 layout(location = 2) flat in vec4 params;
 layout(location = 3) flat in vec4 outer;
 layout(location = 4) flat in vec4 outer_radii;
@@ -81,12 +81,12 @@ float area(vec2 p, vec4 r) {
 // of the corner's square is in the pixel and not in the circle, summed over
 // eight strips across, each exact down its middle. The edge of so small a
 // circle is not straight across a pixel, as `corner` takes it.
-float small_corner(vec2 p, vec2 centre, vec2 out_, float radius) {
+float small_corner(vec2 p, vec2 center, vec2 out_, float radius) {
     if (radius <= 0.0 || radius > 1.0) {
         return 0.0;
     }
 
-    vec2 d = (p - centre) * out_;
+    vec2 d = (p - center) * out_;
     vec2 from = clamp(d - 0.5, 0.0, radius);
     vec2 to = clamp(d + 0.5, 0.0, radius);
     float wide = (to.x - from.x) / 8.0;
@@ -104,9 +104,9 @@ float small_corner(vec2 p, vec2 centre, vec2 out_, float radius) {
 }
 
 // The coverage of a rounded corner whose circle is of this radius and
-// centre, for a pixel in the corner's square; out points to the corner.
-float corner(float covered, vec2 p, vec2 centre, vec2 out_, float radius) {
-    vec2 d = (p - centre) * out_;
+// center, for a pixel in the corner's square; out points to the corner.
+float corner(float covered, vec2 p, vec2 center, vec2 out_, float radius) {
+    vec2 d = (p - center) * out_;
     if (radius > 1.0 && d.x > 0.0 && d.y > 0.0) {
         return min(covered, clamp(radius - length(d) + 0.5, 0.0, 1.0));
     }
@@ -131,7 +131,7 @@ float cover(vec2 p, vec4 r, vec4 radii) {
     return max(c, 0.0);
 }
 
-// How much of a pixel is on the inner side of an edge its centre is this far
+// How much of a pixel is on the inner side of an edge its center is this far
 // inside of, n how far the edge's normal goes across and down: exact, as the
 // software canvas's area is.
 float side(float d, vec2 n) {
@@ -153,8 +153,8 @@ float side(float d, vec2 n) {
 
 // A corner's coverage, as `corner` gives it, where the shape leans: the
 // distance to the circle over how fast it changes from pixel to pixel.
-float leaning_corner(float covered, vec2 p, vec2 centre, vec2 out_, float radius, float k) {
-    vec2 d = (p - centre) * out_;
+float leaning_corner(float covered, vec2 p, vec2 center, vec2 out_, float radius, float k) {
+    vec2 d = (p - center) * out_;
     if (radius > 0.0 && d.x > 0.0 && d.y > 0.0) {
         float far = length(d);
         vec2 g = d / far * out_;
@@ -299,8 +299,8 @@ vec4 blur(vec2 p, vec4 r, vec2 offset, float sigma, bool down, int reach, float 
     return sum / total;
 }
 
-// A colour matrix on a premultiplied colour, as the software back end puts
-// a filter's colour function: on the straight colour, clamped, and
+// A color matrix on a premultiplied color, as the software back end puts
+// a filter's color function: on the straight color, clamped, and
 // premultiplied again.
 vec4 matrixed(vec4 c, vec4 red, vec4 green, vec4 blue, vec4 alpha, vec4 offsets) {
     if (c.a <= 0.0 && offsets.a <= 0.0) {
@@ -388,7 +388,7 @@ vec2 parameter(vec2 q, int kind) {
     return vec2(low, r0 + low * dr >= 0.0 ? 1.0 : 0.0);
 }
 
-// A gradient's colour at the pixel, premultiplied, from its ramp.
+// A gradient's color at the pixel, premultiplied, from its ramp.
 vec4 gradient(vec2 p, int kind, int spread) {
     vec2 q = vec2(inner.x * p.x + inner.z * p.y + inner_radii.x, inner.y * p.x + inner.w * p.y + inner_radii.y);
     vec2 found = parameter(q, kind);
@@ -418,7 +418,7 @@ vec4 gradient(vec2 p, int kind, int spread) {
     return textureLod(sampler2D(image, smooth_sampler), vec2((at + 0.5) / float(wide), 0.25), 0.0);
 }
 
-// A colour rounded to eight bits a channel, as the software canvas keeps it.
+// A color rounded to eight bits a channel, as the software canvas keeps it.
 vec4 eighth(vec4 c) {
     return floor(c * 255.0 + 0.5) / 255.0;
 }
@@ -468,7 +468,7 @@ float saturation(vec3 c) {
     return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
 }
 
-// The colour with this luminosity, brought back within 0 to 1.
+// The color with this luminosity, brought back within 0 to 1.
 vec3 with_luminosity(vec3 c, float l) {
     vec3 moved = c + (l - luminosity(c));
     float lum = luminosity(moved);
@@ -558,7 +558,7 @@ vec3 linear(vec3 c) {
 void main() {
     float inside = area(pixel, clip) * cover(pixel, round_clip, round_radii);
     int kind = int(params.x + 0.5);
-    vec4 made = colour;
+    vec4 made = color;
     vec2 p = lean.y > 0.5 ? turned(pixel, turn, lean.x) : pixel;
     if (kind == 8) {
         float c = inside;
@@ -567,7 +567,7 @@ void main() {
         }
 
         vec4 under = texelFetch(second, ivec2(floor(pixel + inner_radii.xy)), 0);
-        vec4 over = eighth(texelFetch(image, ivec2(floor(pixel + inner.xy)), 0) * colour);
+        vec4 over = eighth(texelFetch(image, ivec2(floor(pixel + inner.xy)), 0) * color);
         target = mix(under, composite(over, under, int(params.y + 0.5)), c);
         return;
     }
@@ -602,7 +602,7 @@ void main() {
     } else if (kind == 5) {
         made = blur(floor(pixel), outer, inner.xy, params.y, params.z > 0.5, int(params.w + 0.5), inner.z);
     } else if (kind == 6) {
-        made = matrixed(fetched(pixel + params.yz), outer, outer_radii, inner, inner_radii, colour);
+        made = matrixed(fetched(pixel + params.yz), outer, outer_radii, inner, inner_radii, color);
     } else if (kind == 7) {
         int how = int(params.y + 0.5);
         made *= gradient(pixel, how & 7, (how >> 3) & 3);

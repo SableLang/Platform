@@ -236,8 +236,8 @@ const platformKinds = enumValues(sable("../platform/src/PlatformEventKind.sb"));
 const webKinds = enumValues(sable("src/WebEventKind.sb"));
 
 for (const [name, value] of Object.entries(Kind)) {
-    const capitalised = name[0].toUpperCase() + name.slice(1);
-    const expected = platformKinds.get(capitalised) ?? webKinds.get(capitalised);
+    const capitalized = name[0].toUpperCase() + name.slice(1);
+    const expected = platformKinds.get(capitalized) ?? webKinds.get(capitalized);
     equal(value, expected, `the script's Kind.${name} is the Sable kind's value`);
 }
 
@@ -272,7 +272,7 @@ for (const [code, usage] of Object.entries(Keys)) {
 // size) names both; one with no call of its own (the clipboard image's size) names what it reads.
 
 const calls = {
-    initialise: ["initialise"],
+    initialize: ["initialize"],
     shutDown: ["shutDown"],
     isPageHidden: ["isPageHidden"],
     drainEvents: ["drainEvents"],
@@ -773,7 +773,7 @@ equal(platform.drainEvents(buffer), 3, "a drag begins, moves where it moved, and
 equal(buffer[0], Kind.dropBegin, "it begins where it came in");
 equal(buffer[RECORD + 0], Kind.dropMoved, "…says where it went");
 equal(buffer[RECORD + 4] > buffer[4], true, "…which is further right");
-equal(buffer[2 * RECORD + 0], Kind.dropCancelled, "…and that it is gone with nothing dropped");
+equal(buffer[2 * RECORD + 0], Kind.dropCanceled, "…and that it is gone with nothing dropped");
 fire(canvasElement, "dragleave", { timeStamp: 6 });
 equal(platform.drainEvents(buffer), 0, "a drag that is not there does not leave");
 
@@ -876,10 +876,10 @@ mediaMatches.add("(prefers-reduced-motion: reduce)").add("(prefers-contrast: mor
 equal(platform.accessibility(), 15, "…or that both are");
 mediaMatches.clear();
 mediaMatches.add("(forced-colors: active)");
-equal(platform.accessibility(), 12, "…forced colours are high contrast");
+equal(platform.accessibility(), 12, "…forced colors are high contrast");
 mediaMatches.clear();
 mediaMatches.add("(prefers-reduced-transparency: no-preference)").add("(inverted-colors: none)");
-equal(platform.accessibility(), 80, "…neither less transparency nor inverted colours");
+equal(platform.accessibility(), 80, "…neither less transparency nor inverted colors");
 mediaMatches.clear();
 mediaMatches.add("(prefers-reduced-transparency: reduce)").add("(inverted-colors: inverted)");
 equal(platform.accessibility(), 240, "…or both");
@@ -1024,7 +1024,7 @@ globalThis.OffscreenCanvas = class {
     }
 };
 
-platform.initialise();
+platform.initialize();
 
 fire(globalThis.document, "paste", {
     clipboardData: {
@@ -1891,8 +1891,8 @@ equal(kinds(), "", "what the first queued is gone, and the page is listened to n
 equal(platform.droppedFileCount(), 0, "…nor is a file held");
 equal(platform.modifiers(), 0, "…nor a modifier");
 check(lastField.removed, "…and the text field is out of the page");
-platform.initialise();
-platform.initialise();
+platform.initialize();
+platform.initialize();
 fire(document, "visibilitychange", {});
 equal(kinds(), "pageVisible", "a second platform hears the page, once");
 

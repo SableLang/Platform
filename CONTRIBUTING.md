@@ -12,6 +12,7 @@
 | `packages/<package>/src/<Module>/<Type>.sb` | one file per type, named after it |
 | `packages/<package>/tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/skips.sh` | fails a CI job on a test skipped for a reason it does not allow |
+| `tools/spelling.sh` | finds British spellings (`tools/spelling.txt`), but for the names from outside in `tools/spelling-exceptions.txt`; `--fix` writes the US ones |
 | `tools/pins.sh` | fails if a git dependency is pinned to two commits across `packages/` and `examples/` |
 | `tools/vulkan-layer-path.sh` | a `VK_LAYER_PATH` under which Homebrew's validation layer loads, on macOS |
 
@@ -67,6 +68,8 @@ tests fail on any warning.
 
 ## Before opening a pull request
 
+- Names, messages, comments and text are in US spelling, and
+  `tools/spelling.sh` finds nothing.
 - `sable fmt --check` and `sable check` pass, and so do
   `sable test --doc --affected origin/master`, which runs the tests and the
   doc examples.

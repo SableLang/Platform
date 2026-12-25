@@ -71,7 +71,7 @@ const Kind = {
     dropBegin: 82,
     dropComplete: 83,
     dropMoved: 85,
-    dropCancelled: 86,
+    dropCanceled: 86,
     notificationPressed: 91,
 
     // Internal.
@@ -288,7 +288,7 @@ export function now() {
 }
 
 /**
- * What the browser says the user's colour-scheme preference is: 2 for dark, 1 for light, 0 for no
+ * What the browser says the user's color-scheme preference is: 2 for dark, 1 for light, 0 for no
  * preference.
  *
  * ⚠ Both queries are asked, and "neither matched" is a third answer rather than light. A browser
@@ -310,7 +310,7 @@ export function colorScheme() {
 /**
  * What the browser says of the user's accessibility settings, in bits: 1 it answers for reduced
  * motion, 2 it is wanted, 4 it answers for contrast, 8 more is wanted, 16 it answers for
- * transparency, 32 less is wanted, 64 it answers for inverted colours, 128 they are inverted.
+ * transparency, 32 less is wanted, 64 it answers for inverted colors, 128 they are inverted.
  *
  * A browser that does not know a feature matches none of its values, so one that matches some value
  * is one that answers. High contrast is `prefers-contrast: more`, or `forced-colors: active`, which
@@ -773,7 +773,7 @@ export function setAcceptsDrops(handle, accepts) {
 
 /**
  * The canvas's CSS opacity, over whatever the page has behind it: the nearest thing a page has to a
- * translucent window, and one the browser always honours, so what was set is what it is.
+ * translucent window, and one the browser always honors, so what was set is what it is.
  */
 export function setOpacity(handle, opacity) {
     const canvas = state.canvases.get(handle);
@@ -1083,7 +1083,7 @@ function attach(canvas) {
     });
 
     // The browser takes the pointer over (a pen's scroll, a palm) and sends no pointerup, so what it
-    // held is let go here, as a cancelled finger is below. The event's own position and modifiers
+    // held is let go here, as a canceled finger is below. The event's own position and modifiers
     // may be zeros, so the last known are said.
     on(canvas, element, "pointercancel", event => {
         if (event.pointerType === "touch") {
@@ -1233,7 +1233,7 @@ function attach(canvas) {
     // for the life of a finger. The program's TouchTracker turns that into the small dense id the event
     // stream promises.
 
-    const touch = (kind, event, cancelled = 0) => {
+    const touch = (kind, event, canceled = 0) => {
         const rect = element.getBoundingClientRect();
 
         for (const point of event.changedTouches) {
@@ -1247,7 +1247,7 @@ function attach(canvas) {
             const pressure = point.force || (kind === Kind.touchUp ? 0 : 1);
             push(kind, canvas.handle, event.timeStamp, state.modifiers,
                 point.clientX - rect.left, point.clientY - rect.top,
-                0, 0, pressure, cancelled, point.identifier);
+                0, 0, pressure, canceled, point.identifier);
         }
 
         event.preventDefault();
@@ -1352,7 +1352,7 @@ function attach(canvas) {
             const [x, y] = canvas.dragged;
 
             canvas.dragged = null;
-            push(Kind.dropCancelled, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+            push(Kind.dropCanceled, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
         }
     });
 
@@ -1385,7 +1385,7 @@ function attach(canvas) {
         }
 
         const isEmpty = !text && !(event.dataTransfer?.files?.length > 0);
-        push(isEmpty ? Kind.dropCancelled : Kind.dropComplete, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+        push(isEmpty ? Kind.dropCanceled : Kind.dropComplete, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
     });
 
     // ── Resize and scale ─────────────────────────────────────────────────────────────────────
@@ -1531,7 +1531,7 @@ function opensQuickFind(event) {
 //
 // Both vocabularies name the *physical position*, which is why this is a table and not a guess:
 // KeyboardEvent.code is defined by UI Events in terms of the same US-QWERTY legends the HID
-// keyboard page uses, so "KeyQ" is HID 20 on an AZERTY keyboard even though it is labelled A.
+// keyboard page uses, so "KeyQ" is HID 20 on an AZERTY keyboard even though it is labeled A.
 
 const Keys = {
     KeyA: 4, KeyB: 5, KeyC: 6, KeyD: 7, KeyE: 8, KeyF: 9, KeyG: 10, KeyH: 11, KeyI: 12,
@@ -2579,7 +2579,7 @@ function describeScreen() {
 
 // Queues DisplaysChanged where the screen is another than it was: the page was moved to a second one, or
 // its size, work area or scale changed. Looked at as the window is resized and once a pump, since most
-// browsers have no event for a move. Before `initialise` and after `shutDown` nothing is looked at.
+// browsers have no event for a move. Before `initialize` and after `shutDown` nothing is looked at.
 function lookAtScreen() {
     if (state.screen === null) {
         return;
@@ -2593,7 +2593,7 @@ function lookAtScreen() {
     }
 }
 
-// Not exported: `initialise` is the only caller and it is in this file. An `export` here would
+// Not exported: `initialize` is the only caller and it is in this file. An `export` here would
 // claim a WebHost call that does not exist, which tests/js/platform-web.test.mjs refuses.
 function startBatteryWatch() {
     // getBattery() is gone from Firefox and Safari, on purpose: it is a fingerprinting surface.
@@ -2762,7 +2762,7 @@ export function takeDroppedFile(id, view) {
 let started = false;
 
 /** Attaches the document-wide listeners. Called by WebPlatform's constructor; nothing until shutDown after that. */
-export function initialise() {
+export function initialize() {
     if (started) {
         return;
     }
@@ -2773,7 +2773,7 @@ export function initialise() {
 }
 
 /**
- * Undoes `initialise`, for WebPlatform's dispose, once its canvas is destroyed: listens to the page no more,
+ * Undoes `initialize`, for WebPlatform's dispose, once its canvas is destroyed: listens to the page no more,
  * and forgets what was queued and held, so that another platform on the page starts with none of it.
  */
 export function shutDown() {

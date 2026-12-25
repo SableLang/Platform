@@ -45,8 +45,8 @@ fi
 # on the screen stays away from then on unless this simulator says otherwise,
 # which it does while the script runs: what it said before is put back.
 keyboard=com.apple.keyboard.preferences
-minimising=AutomaticMinimizationEnabled
-before=$(xcrun simctl spawn "$simulator" defaults read "$keyboard" "$minimising" 2>/dev/null | tr -d '\r') || before=
+minimizing=AutomaticMinimizationEnabled
+before=$(xcrun simctl spawn "$simulator" defaults read "$keyboard" "$minimizing" 2>/dev/null | tr -d '\r') || before=
 launched=
 cleanUp() {
     xcrun simctl terminate "$simulator" "$bundle" >/dev/null 2>&1 || true
@@ -55,13 +55,13 @@ cleanUp() {
     fi
 
     case "$before" in
-        "") xcrun simctl spawn "$simulator" defaults delete "$keyboard" "$minimising" >/dev/null 2>&1 || true ;;
-        0)  xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimising" -bool false || true ;;
-        *)  xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimising" -bool true || true ;;
+        "") xcrun simctl spawn "$simulator" defaults delete "$keyboard" "$minimizing" >/dev/null 2>&1 || true ;;
+        0)  xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimizing" -bool false || true ;;
+        *)  xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimizing" -bool true || true ;;
     esac
 }
 trap cleanUp EXIT
-xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimising" -bool false
+xcrun simctl spawn "$simulator" defaults write "$keyboard" "$minimizing" -bool false
 
 log=$out/said.txt
 xcrun simctl launch --console-pty "$simulator" "$bundle" > "$log" 2>&1 &

@@ -16,7 +16,7 @@ using namespace metal;
 // order.
 struct Quad {
     float4 quad [[attribute(0)]];
-    float4 colour [[attribute(1)]];
+    float4 color [[attribute(1)]];
     float4 params [[attribute(2)]];
     float4 outer [[attribute(3)]];
     float4 outer_radii [[attribute(4)]];
@@ -39,7 +39,7 @@ struct Push {
 struct Covered {
     float4 position [[position]];
     float2 pixel;
-    float4 colour [[flat]];
+    float4 color [[flat]];
     float4 params [[flat]];
     float4 outer [[flat]];
     float4 outer_radii [[flat]];
@@ -68,7 +68,7 @@ vertex Covered ui_vertex(Quad in [[stage_in]], constant Push& push [[buffer(8)]]
     float2 corner = float2(float(at & 1), float(at >> 1));
     Covered out;
     out.pixel = mix(in.quad.xy, in.quad.zw, corner);
-    out.colour = in.colour;
+    out.color = in.color;
     out.params = in.params;
     out.outer = in.outer;
     out.outer_radii = in.outer_radii;
@@ -100,12 +100,12 @@ static float area(float2 p, float4 r) {
 // of the corner's square is in the pixel and not in the circle, summed over
 // eight strips across, each exact down its middle. The edge of so small a
 // circle is not straight across a pixel, as `corner` takes it.
-static float small_corner(float2 p, float2 centre, float2 out_, float radius) {
+static float small_corner(float2 p, float2 center, float2 out_, float radius) {
     if (radius <= 0.0 || radius > 1.0) {
         return 0.0;
     }
 
-    float2 d = (p - centre) * out_;
+    float2 d = (p - center) * out_;
     float2 from = clamp(d - 0.5, 0.0, radius);
     float2 to = clamp(d + 0.5, 0.0, radius);
     float wide = (to.x - from.x) / 8.0;
@@ -123,9 +123,9 @@ static float small_corner(float2 p, float2 centre, float2 out_, float radius) {
 }
 
 // The coverage of a rounded corner whose circle is of this radius and
-// centre, for a pixel in the corner's square; out points to the corner.
-static float corner(float covered, float2 p, float2 centre, float2 out_, float radius) {
-    float2 d = (p - centre) * out_;
+// center, for a pixel in the corner's square; out points to the corner.
+static float corner(float covered, float2 p, float2 center, float2 out_, float radius) {
+    float2 d = (p - center) * out_;
     if (radius > 1.0 && d.x > 0.0 && d.y > 0.0) {
         return min(covered, clamp(radius - length(d) + 0.5, 0.0, 1.0));
     }
@@ -150,7 +150,7 @@ static float cover(float2 p, float4 r, float4 radii) {
     return max(c, 0.0);
 }
 
-// How much of a pixel is on the inner side of an edge its centre is this far
+// How much of a pixel is on the inner side of an edge its center is this far
 // inside of, n how far the edge's normal goes across and down: exact, as the
 // software canvas's area is.
 static float side(float d, float2 n) {
@@ -172,8 +172,8 @@ static float side(float d, float2 n) {
 
 // A corner's coverage, as `corner` gives it, where the shape leans: the
 // distance to the circle over how fast it changes from pixel to pixel.
-static float leaning_corner(float covered, float2 p, float2 centre, float2 out_, float radius, float k) {
-    float2 d = (p - centre) * out_;
+static float leaning_corner(float covered, float2 p, float2 center, float2 out_, float radius, float k) {
+    float2 d = (p - center) * out_;
     if (radius > 0.0 && d.x > 0.0 && d.y > 0.0) {
         float far = length(d);
         float2 g = d / far * out_;
@@ -284,7 +284,7 @@ static float blurred(float2 p, float4 r, float4 radii, float2 sigma, float4 turn
     return sum;
 }
 
-// A colour rounded to eight bits a channel, as the software canvas keeps it.
+// A color rounded to eight bits a channel, as the software canvas keeps it.
 static float4 eighth(float4 c) {
     return floor(c * 255.0 + 0.5) / 255.0;
 }
@@ -334,7 +334,7 @@ static float saturation(float3 c) {
     return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
 }
 
-// The colour with this luminosity, brought back within 0 to 1.
+// The color with this luminosity, brought back within 0 to 1.
 static float3 with_luminosity(float3 c, float l) {
     float3 moved = c + (l - luminosity(c));
     float lum = luminosity(moved);
@@ -454,8 +454,8 @@ static float4 blur(texture2d<float> from, float2 p, float4 r, float2 offset, flo
     return sum / total;
 }
 
-// A colour matrix on a premultiplied colour, as the software back end puts
-// a filter's colour function: on the straight colour, clamped, and
+// A color matrix on a premultiplied color, as the software back end puts
+// a filter's color function: on the straight color, clamped, and
 // premultiplied again.
 static float4 matrixed(float4 c, float4 red, float4 green, float4 blue, float4 alpha, float4 offsets) {
     if (c.a <= 0.0 && offsets.a <= 0.0) {
@@ -543,7 +543,7 @@ static float2 parameter(float2 q, int kind, float4 params, float4 inner_radii) {
     return float2(low, r0 + low * dr >= 0.0 ? 1.0 : 0.0);
 }
 
-// A gradient's colour at the pixel, premultiplied, from its ramp.
+// A gradient's color at the pixel, premultiplied, from its ramp.
 static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind, int spread, float4 params, float4 inner, float4 inner_radii) {
     float2 q = float2(inner.x * p.x + inner.z * p.y + inner_radii.x, inner.y * p.x + inner.w * p.y + inner_radii.y);
     float2 found = parameter(q, kind, params, inner_radii);
@@ -573,7 +573,7 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
     return ramp.sample(smooth, float2((at + 0.5) / float(wide), 0.25), level(0.0));
 }
 
-// A quad's pixels. Colours are premultiplied and sRGB-encoded, as the
+// A quad's pixels. Colors are premultiplied and sRGB-encoded, as the
 // software canvas composes them. Rectangles are (left, top, right, bottom),
 // radii (top left, top right, bottom right, bottom left), all in the
 // window's pixels.
@@ -585,7 +585,7 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //      inner.zw; params.y is 1 for bilinear, 2 for bicubic and 0 for the
 //      nearest
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
-//      inner.xy; params.y is 1 to give linear colour, for a target that
+//      inner.xy; params.y is 1 to give linear color, for a target that
 //      encodes what it is given, and params.z 1 to cover it with the atlas
 //      at the pixel plus inner.zw; params.w is 1 to cover it with the alpha
 //      of the second image, at the pixel plus inner_radii.xy, and 2 with its
@@ -597,10 +597,10 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //      params.y is its sigma, params.w how far its kernel reaches and
 //      inner.z what its weights add up to; the image is read at the pixel
 //      plus inner.xy, and nothing past outer but its edge pixels again
-//   6  a colour matrix on the image's straight colour at the pixel plus
+//   6  a color matrix on the image's straight color at the pixel plus
 //      params.yz, its rows outer, outer_radii, inner and inner_radii and its
-//      offsets colour, each channel clamped
-//   7  a gradient, its colours the image's first row (its ramp) read at
+//      offsets color, each channel clamped
+//   7  a gradient, its colors the image's first row (its ramp) read at
 //      its parameter, the second row saying where it gives way at once.
 //      The pixel in the gradient's own space is q = (inner.x x + inner.z y
 //      + inner_radii.x, inner.y x + inner.w y + inner_radii.y). params.y
@@ -609,12 +609,12 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //      and not by outer (with outer_radii): 1 linear, its parameter q.x;
 //      2, 3 and 4 radial, the focus at the origin, the circles' radii
 //      growing by 1, -1 and 0 from the focal one's, params.w,
-//      inner_radii.zw the centre less the focus and params.z the
+//      inner_radii.zw the center less the focus and params.z the
 //      quadratic's a; 5 conic, from the angle inner_radii.z over a sweep
 //      of inner_radii.w
 //   8  a layer put on what is under it by a blend mode, params.y
 //      (GpuEncoder.number): the layer the image at the pixel plus inner.xy,
-//      times colour, what is under it the second image at the pixel plus
+//      times color, what is under it the second image at the pixel plus
 //      inner_radii.xy, covered with the atlas as 3 is. What it gives takes
 //      the place of what is there
 //
@@ -627,7 +627,7 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
     float2 pixel = in.pixel;
     float inside = area(pixel, in.clip) * cover(pixel, in.round_clip, in.round_radii);
     int kind = int(in.params.x + 0.5);
-    float4 made = in.colour;
+    float4 made = in.color;
     float2 p = in.lean.y > 0.5 ? turned(pixel, in.turn, in.lean.x) : pixel;
     if (kind == 8) {
         float c = inside;
@@ -636,7 +636,7 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
         }
 
         float4 under = texel(second.image, floor(pixel + in.inner_radii.xy));
-        float4 over = eighth(texel(images.image, floor(pixel + in.inner.xy)) * in.colour);
+        float4 over = eighth(texel(images.image, floor(pixel + in.inner.xy)) * in.color);
         return mix(under, composite(over, under, int(in.params.y + 0.5)), c);
     }
 
@@ -670,7 +670,7 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
     } else if (kind == 5) {
         made = blur(images.image, floor(pixel), in.outer, in.inner.xy, in.params.y, in.params.z > 0.5, int(in.params.w + 0.5), in.inner.z);
     } else if (kind == 6) {
-        made = matrixed(texel(images.image, floor(pixel + in.params.yz)), in.outer, in.outer_radii, in.inner, in.inner_radii, in.colour);
+        made = matrixed(texel(images.image, floor(pixel + in.params.yz)), in.outer, in.outer_radii, in.inner, in.inner_radii, in.color);
     } else if (kind == 7) {
         int how = int(in.params.y + 0.5);
         made *= gradient(images.image, images.smooth_sampler, pixel, how & 7, (how >> 3) & 3, in.params, in.inner, in.inner_radii);

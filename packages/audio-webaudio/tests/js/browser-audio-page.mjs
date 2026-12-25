@@ -261,7 +261,7 @@ function check(condition, what) {
 
 /** Run in the page. `refusesRates`: an AudioContext takes no rate but its own, 44.1 kHz. */
 function tapAudio(refusesRates) {
-    const tap = window.tap = { contexts: [], blocks: [], tracks: [], analysers: new Map() };
+    const tap = window.tap = { contexts: [], blocks: [], tracks: [], analyzers: new Map() };
     const connect = AudioNode.prototype.connect;
     const start = AudioBufferSourceNode.prototype.start;
 
@@ -274,21 +274,21 @@ function tapAudio(refusesRates) {
             super(refusesRates ? { sampleRate: 44100 } : options);
             tap.contexts.push(this);
 
-            // A channel each, as an analyser mixes what it is given to one.
+            // A channel each, as an analyzer mixes what it is given to one.
             const splitter = this.createChannelSplitter(2);
             const channels = [0, 1].map(channel => {
-                const analyser = this.createAnalyser();
-                analyser.fftSize = 2048;
-                connect.call(splitter, analyser, channel);
-                return analyser;
+                const analyzer = this.createAnalyser();
+                analyzer.fftSize = 2048;
+                connect.call(splitter, analyzer, channel);
+                return analyzer;
             });
-            tap.analysers.set(this, { splitter, channels });
+            tap.analyzers.set(this, { splitter, channels });
         }
     };
 
     AudioNode.prototype.connect = function (target, ...rest) {
         if (target instanceof AudioDestinationNode) {
-            connect.call(this, tap.analysers.get(target.context).splitter);
+            connect.call(this, tap.analyzers.get(target.context).splitter);
         }
 
         return connect.call(this, target, ...rest);
@@ -320,7 +320,7 @@ function tapAudio(refusesRates) {
     tap.heard = (channel, hertz) => {
         const [context] = tap.contexts;
         const samples = new Float32Array(2048);
-        tap.analysers.get(context).channels[channel].getFloatTimeDomainData(samples);
+        tap.analyzers.get(context).channels[channel].getFloatTimeDomainData(samples);
         const turn = index => (2 * Math.PI * hertz * index) / context.sampleRate;
 
         // Least squares: the window is no whole number of periods.

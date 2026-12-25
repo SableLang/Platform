@@ -60,7 +60,7 @@ export function imports(program) {
 
     return {
         platformWeb: {
-            initialise: () => platform.initialise(),
+            initialize: () => platform.initialize(),
             shutDown: () => platform.shutDown(),
             isPageHidden: () => platform.isPageHidden(),
             setAsksBeforeLeaving: asks => platform.setAsksBeforeLeaving(asks),

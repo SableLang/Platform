@@ -236,13 +236,13 @@ function check(condition, what) {
     console.log(`ok: ${what}`);
 }
 
-const centre = `(() => {
+const center = `(() => {
     const canvas = document.getElementById("canvas");
     const pixel = canvas.getContext("2d").getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data;
     return [...pixel];
 })()`;
 
-const colour = (expected) => value => Array.isArray(value) && expected.every((channel, index) => value[index] === channel);
+const color = (expected) => value => Array.isArray(value) && expected.every((channel, index) => value[index] === channel);
 
 // ── The run ──────────────────────────────────────────────────────────────────────────────────
 
@@ -281,7 +281,7 @@ check(canvas.width === Math.round(320 * canvas.dpr) && canvas.height === Math.ro
 check(await evaluate("document.title") === "web-canvas", "the window's title is the document's");
 check((await evaluate(output())).includes(`canvas 1, 320x240 CSS pixels`), "the program read the canvas's size through the host");
 
-await until(centre, colour([0x20, 0x40, 0xC0, 255]), "the canvas was painted blue");
+await until(center, color([0x20, 0x40, 0xC0, 255]), "the canvas was painted blue");
 check(true, "the canvas was drawn from the program's memory");
 
 // The page's own count of animation frames, beside the program's loop: input is pumped a frame at
@@ -298,7 +298,7 @@ for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
 
 await until(output(), text => text.includes("MouseButtonDown Primary"), "the click reached the program");
 check(true, "the click reached the program as a MouseButtonDown of the primary button");
-await until(centre, colour([0xC0, 0x20, 0x20, 255]), "the program painted the canvas red for the click");
+await until(center, color([0xC0, 0x20, 0x20, 255]), "the program painted the canvas red for the click");
 check(true, "the program painted the canvas red for the click");
 
 // A key, to the canvas the click focused.
@@ -308,7 +308,7 @@ await page("Input.dispatchKeyEvent", { type: "keyUp", code: "KeyA", key: "a", wi
 
 await until(output(), text => text.includes("KeyDown"), "the key reached the program");
 check(true, "the key reached the program as a KeyDown");
-await until(centre, colour([0x20, 0xA0, 0x40, 255]), "the program painted the canvas green for the key");
+await until(center, color([0x20, 0xA0, 0x40, 255]), "the program painted the canvas green for the key");
 check(true, "the program painted the canvas green for the key");
 
 // A press where the hidden text field lies, with text input on and off. The module the page loaded is
