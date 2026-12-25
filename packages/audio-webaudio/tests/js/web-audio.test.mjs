@@ -725,3 +725,104 @@ test("nothing is thrown away while a rested context wakes", () => {
     tick();
     assert.equal(asked, 1, "one that does not wake is a browser that allows no sound");
 });
+
+// ── The microphone through a worklet ─────────────────────────────────────────────────────────
+
+/** The audio thread: the script it was given, run with the little of its scope the script names. */
+class AudioThread {
+    constructor() { this.processors = {}; }
+
+    async addModule(url) {
+        if (this.refuses) {
+            throw new Error("AbortError");
+        }
+
+        const source = await (await fetch(url)).text();
+        new Function("registerProcessor", "AudioWorkletProcessor", source)(
+            (name, processor) => { this.processors[name] = processor; },
+            class { constructor() { this.port = { postMessage: (block, given) => { this.said.push({ block, given }); } }; this.said = []; } });
+    }
+}
+
+/** A microphone whose context has a worklet, once its script is loaded. */
+async function hearing({ channels = 1, buffered = 4096, refuses = false } = {}) {
+    globalThis.AudioWorkletNode = class extends Node {
+        constructor(context, name, options) {
+            super("worklet");
+            this.options = options;
+            this.port = { onmessage: null };
+            this.thread = new context.audioWorklet.processors[name](options);
+            context.processor = this;
+        }
+
+        /** The browser hears blocks of 128 frames, and the page gets the messages when it is free. */
+        hear(blocks, first = 1) {
+            for (let block = 0; block < blocks; block++) {
+                const planes = Array.from({ length: this.options.channelCount }, (_, channel) =>
+                    Float32Array.from({ length: 128 }, (_, frame) => (channel ? -1 : 1) * (first + block * 128 + frame)));
+                assert.equal(this.thread.process([planes]), true);
+            }
+
+            const waiting = this.thread.said.splice(0);
+            return () => waiting.forEach(({ block }) => this.port.onmessage?.({ data: block }));
+        }
+    };
+
+    const handle = audio.captureCreate(48000, channels, buffered);
+    const context = contexts.at(-1);
+    context.audioWorklet = Object.assign(new AudioThread(), { refuses });
+    audio.captureStart(handle);
+    const allowed = stream();
+    questions.at(-1).allow(allowed);
+
+    for (let turn = 0; turn < 20 && !context.processor; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+    }
+
+    return { handle, context, track: allowed.track };
+}
+
+test("what is heard while the page is busy comes when it is free", async () => {
+    const { handle, context } = await hearing();
+    assert.equal(audio.captureIsRunning(handle), true);
+
+    // 200 ms: 75 blocks, of which the last three make no whole message yet.
+    const free = context.processor.hear(75);
+    assert.equal(audio.captureAvailable(handle), 0);
+    free();
+    assert.equal(audio.captureOverruns(handle), 9216 - 4096, "what the ring has no room for is counted");
+    const samples = new Float32Array(4096);
+    assert.equal(audio.captureRead(handle, samples), 4096);
+    assert.deepEqual([samples[0], samples[4095]], [1, 4096]);
+    context.processor.hear(1, 9601)();
+    assert.deepEqual([audio.captureRead(handle, samples), samples[0], samples[511]], [512, 9217, 9728], "…and none of a block is lost between messages");
+    audio.captureClose(handle);
+});
+
+test("two channels are interleaved on the way, and their blocks given and not copied", async () => {
+    const { handle, context } = await hearing({ channels: 2 });
+    const { thread } = context.processor;
+    const free = context.processor.hear(4);
+    free();
+    const samples = new Float32Array(4);
+    audio.captureRead(handle, samples);
+    assert.deepEqual([...samples], [1, -1, 2, -2]);
+    thread.process([[new Float32Array(512), new Float32Array(512)]]);
+    assert.equal(thread.said[0].given[0], thread.said[0].block.buffer);
+    assert.equal(thread.process([[]]), true, "nothing plugged in is heard as nothing");
+    const late = context.processor.hear(4);
+    audio.captureStop(handle);
+    const kept = audio.captureAvailable(handle);
+    late();
+    assert.equal(audio.captureAvailable(handle), kept, "what comes after a stop is not kept");
+    audio.captureClose(handle);
+});
+
+test("a page that may not load the worklet's script has the old node", async () => {
+    const { handle, context } = await hearing({ refuses: true });
+    assert.equal(context.processor.kind ?? "processor", "processor");
+    deliver(context, 4);
+    assert.equal(audio.captureAvailable(handle), 4);
+    audio.captureClose(handle);
+    delete globalThis.AudioWorkletNode;
+});

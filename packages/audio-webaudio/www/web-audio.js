@@ -12,7 +12,8 @@
 // every browser without SharedArrayBuffer, without cross-origin isolation
 // headers and without threads. An AudioWorklet would be lower latency and
 // would need all three, because the worklet runs on the audio thread and
-// cannot call into a single-threaded program.
+// cannot call into a single-threaded program to ask for the next block. The
+// microphone, which only hands over what it heard, has one.
 //
 // The cost is latency: a block cannot be scheduled later than "now", so the
 // queue has to run ahead. Four blocks of 480 frames at 48 kHz is 40 ms.
@@ -312,9 +313,13 @@ export function close(handle) {
 // says whether it did. A caller that treats "no audio yet" as a failure will
 // be wrong on exactly the platform where the delay is longest.
 //
-// A ScriptProcessorNode and not an AudioWorklet, for the reason the output side
-// schedules AudioBufferSourceNodes. ScriptProcessorNode is deprecated and works
-// everywhere, which for now beats correct and unavailable.
+// An AudioWorklet copies what is heard and posts it to the page, a block at a
+// time: messages wait while the page is busy, so a slow frame delays sound and
+// loses none. It shares no memory and calls nothing, so it needs neither
+// isolation headers nor threads. A browser that has none, or a page whose
+// policy (CSP) runs no script from a blob, is read by a ScriptProcessorNode,
+// which is deprecated and may drop what it cannot deliver while the page is busy,
+// uncounted.
 
 const captures = new Map();
 let nextCapture = 1;
@@ -323,6 +328,40 @@ let nextCapture = 1;
 // Smaller buffers are permitted, and are where a ScriptProcessorNode starts
 // glitching on a busy page's thread.
 const captureFrames = 2048;
+
+// How many the worklet posts at a time: 11 ms at 48 kHz, four of the blocks the
+// browser gives it.
+const workletFrames = 512;
+
+// The worklet's own script, on the audio thread. It says nothing to the
+// speakers: its output is left as it comes, silent.
+const workletSource = `registerProcessor("platform-capture", class extends AudioWorkletProcessor {
+    constructor(options) {
+        super();
+        this.channels = options.processorOptions.channels;
+        this.size = options.processorOptions.frames * this.channels;
+        this.block = new Float32Array(this.size);
+        this.filled = 0;
+    }
+
+    process([input]) {
+        const frames = input[0]?.length ?? 0;
+
+        for (let frame = 0; frame < frames; frame++) {
+            for (let channel = 0; channel < this.channels; channel++) {
+                this.block[this.filled++] = input[channel][frame];
+            }
+
+            if (this.filled === this.size) {
+                this.port.postMessage(this.block, [this.block.buffer]);
+                this.block = new Float32Array(this.size);
+                this.filled = 0;
+            }
+        }
+
+        return true;
+    }
+});`;
 
 /** Whether this browser lets this page ask for a microphone: a secure page's alone. */
 export function captureIsAvailable() {
@@ -354,7 +393,9 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
         failure: "",
         stream: null,
         source: null,
-        processor: null
+        processor: null,
+        // Whether the context has the worklet's script: a promise, once asked.
+        worklet: null
     });
 
     return handle;
@@ -425,13 +466,36 @@ export function captureStart(handle) {
         state.request = null;
         state.stream = stream;
 
-        try {
-            connectCapture(handle, state);
-        } catch (error) {
-            // Firefox connects no microphone to a context of another rate. Let
-            // go of it, or the browser shows it in use with nobody listening.
+        const failed = error => {
             captureStop(handle);
             state.failure = error?.name || "Error";
+        };
+
+        for (const track of stream.getTracks()) {
+            // Unplugged, or the permission withdrawn. A track we stop says nothing.
+            track.onended = () => failed({ name: "Ended" });
+        }
+
+        const connect = hasWorklet => {
+            // Stopped, or started again, while the script was loaded.
+            if (state.stream !== stream) {
+                return;
+            }
+
+            try {
+                connectCapture(state, hasWorklet);
+            } catch (error) {
+                // Firefox connects no microphone to a context of another rate. Let
+                // go of it, or the browser shows it in use with nobody listening.
+                failed(error);
+            }
+        };
+
+        if (state.context.audioWorklet && globalThis.AudioWorkletNode) {
+            state.worklet ??= addWorklet(state.context);
+            state.worklet.then(connect);
+        } else {
+            connect(false);
         }
     }, error => {
         // Refused, or no microphone: captureIsRunning stays false,
@@ -443,39 +507,57 @@ export function captureStart(handle) {
     });
 }
 
-function connectCapture(handle, state) {
-    const { context, channels, ring } = state;
+/** Gives a context the worklet's script, and says whether it took it. */
+function addWorklet(context) {
+    const url = URL.createObjectURL(new Blob([workletSource], { type: "text/javascript" }));
+    const given = () => URL.revokeObjectURL(url);
 
-    for (const track of state.stream.getTracks()) {
-        // Unplugged, or the permission withdrawn. A track we stop says nothing.
-        track.onended = () => {
-            captureStop(handle);
-            state.failure = "Ended";
-        };
+    return context.audioWorklet.addModule(url).then(() => { given(); return true; }, () => { given(); return false; });
+}
+
+/** Puts frames of a block in the ring, what it has room for; `sample` gives a frame's channel. */
+function hear(state, frames, sample) {
+    const { ring, channels } = state;
+    const room = (ring.length - (state.written - state.read)) / channels;
+    const taking = Math.min(frames, room);
+    state.overruns += frames - taking;
+
+    for (let frame = 0; frame < taking; frame++) {
+        for (let channel = 0; channel < channels; channel++) {
+            ring[(state.written + frame * channels + channel) % ring.length] = sample(frame, channel);
+        }
     }
 
+    state.written += taking * channels;
+}
+
+function connectCapture(state, hasWorklet) {
+    const { context, channels } = state;
     state.source = context.createMediaStreamSource(state.stream);
+
+    if (hasWorklet) {
+        state.processor = new AudioWorkletNode(context, "platform-capture", {
+            channelCount: channels,
+            channelCountMode: "explicit",
+            processorOptions: { channels, frames: workletFrames }
+        });
+
+        state.processor.port.onmessage = ({ data }) =>
+            hear(state, data.length / channels, (frame, channel) => data[frame * channels + channel]);
+        state.source.connect(state.processor);
+        state.processor.connect(context.destination);
+        return;
+    }
+
     state.processor = context.createScriptProcessor(captureFrames, channels, channels);
 
     state.processor.onaudioprocess = event => {
         const input = event.inputBuffer;
-        const frames = input.length;
-        const room = (ring.length - (state.written - state.read)) / channels;
-        const taking = Math.min(frames, room);
-        state.overruns += frames - taking;
-
-        for (let channel = 0; channel < channels; channel++) {
-            const heard = input.getChannelData(channel);
-
-            for (let frame = 0; frame < taking; frame++) {
-                ring[(state.written + frame * channels + channel) % ring.length] = heard[frame];
-            }
-        }
-
-        state.written += taking * channels;
+        const heard = Array.from({ length: channels }, (_, channel) => input.getChannelData(channel));
+        hear(state, input.length, (frame, channel) => heard[channel][frame]);
     };
 
-    // Connected to the destination because a ScriptProcessorNode with no
+    // Connected to the destination, as the worklet is, because one with no
     // consumer is not pulled by some browsers. It writes nothing to its output,
     // so what reaches the speakers is silence: this is not monitoring.
     state.source.connect(state.processor);
@@ -516,6 +598,11 @@ export function captureStop(handle) {
 
     if (state.processor) {
         state.processor.onaudioprocess = null;
+
+        if (state.processor.port) {
+            state.processor.port.onmessage = null;
+        }
+
         state.processor.disconnect();
         state.processor = null;
     }
