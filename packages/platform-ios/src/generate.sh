@@ -64,7 +64,7 @@ messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch for
 messages="$messages,-[UIPress key],-[UIPress timestamp],-[NSProcessInfo systemUptime],-[UIKey keyCode],-[UIKey modifierFlags],-[UIKey characters]"
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
-messages="$messages,-[UIResponder reloadInputViews]"
+messages="$messages,-[UIResponder reloadInputViews],-[UIResponder isFirstResponder],-[UIViewController presentedViewController]"
 
 # A message box.
 messages="$messages,-[CADisplayLink setPreferredFramesPerSecond:]"
