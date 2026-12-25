@@ -26,11 +26,12 @@ import Platform.Graphics
 /// push constants, so a renderer that uses none pays nothing. Each frame in
 /// flight has a slice of its own, which `beginFrame` empties once the frame
 /// that last used it is done, and `WebGpuDevice.waitIdle` empties the one in
-/// use (`empty`).
+/// use (`empty`). A frame that pushes more than its slice holds goes on in
+/// another buffer as large, which it keeps for the next time.
 ///
 /// ```sable
 /// // Two pushes in a frame, each in a slot of its own.
-/// fn pushTwice(through binding: any WebGpuBinding) -> (first: U32, second: U32) {
+/// fn pushTwice(through binding: any WebGpuBinding) -> (first: PushConstantSlot, second: PushConstantSlot) {
 ///     let ring = try! PushConstantRing(binding, slotsPerFrame: 16, framesInFlight: 2)
 ///     ring.beginFrame(0)
 ///     let block = U8[](repeating: 0, count: WebGpuCapabilities.pushConstantSize)
@@ -42,9 +43,19 @@ import Platform.Graphics
 /// }
 /// ```
 public final class PushConstantRing {
+    // A buffer a frame took for the pushes past its slice, and its group.
+    struct Page {
+        let buffer: WebGpuObject
+        let bindGroup: WebGpuObject
+    }
+
     let binding: any WebGpuBinding
     var cursor: Int = 0
-    var frameBase: Int = 0
+    var frame: Int = 0
+
+    // The pages of each frame in flight, and how many of this one's are used.
+    var pages: Page[][] = []
+    var usedPages: Int = 0
 
     // What was pushed and is not written yet, one slot after another, and
     // where in the buffer the first of them is.
@@ -55,7 +66,7 @@ public final class PushConstantRing {
     /// uniform-buffer offset alignment.
     public let slotSize: Int
 
-    /// How many pushes one frame may make.
+    /// How many pushes a frame's slice holds, and each buffer past it.
     public let slotsPerFrame: Int
 
     /// How many frames have a slice of their own.
@@ -65,10 +76,10 @@ public final class PushConstantRing {
     /// with.
     public let layout: WebGpuObject
 
-    /// The bind group a push is bound through.
+    /// The bind group over the slices.
     public let bindGroup: WebGpuObject
 
-    /// The buffer behind it.
+    /// The buffer of the slices.
     public let buffer: WebGpuObject
 
     /// A ring on a binding: a uniform buffer of `slotsPerFrame` slots for
@@ -103,13 +114,14 @@ public final class PushConstantRing {
 
         buffer = madeBuffer
         layout = madeLayout
+        pages = Page[][](repeating: [], count: self.framesInFlight)
     }
 
     /// Points the ring at a frame's slice and empties it. Called as the frame
     /// begins, once the frame that last used the slice is done, so no
     /// submitted work still reads the slots handed out again.
     public fn beginFrame(_ frameSlot: Int) {
-        frameBase = frameSlot % framesInFlight * slotsPerFrame * slotSize
+        frame = frameSlot % framesInFlight
         empty()
     }
 
@@ -117,16 +129,18 @@ public final class PushConstantRing {
     /// device that waited does, so that a program that waits and never begins
     /// a frame does not run out.
     public fn empty() {
-        cursor = frameBase
+        usedPages = 0
+        cursor = frame * slotsPerFrame * slotSize
         staged.removeAll()
     }
 
-    /// Takes a slot for a block, which `flush` writes there, and gives the
-    /// offset to bind it with. Traps when the frame's slice is full, saying what to raise.
-    public fn allocate(_ block: U8[:]) -> U32 {
-        let end = frameBase + slotsPerFrame * slotSize
+    /// Takes a slot for a block, which `flush` writes there, and says what to
+    /// bind it with. Where the frame's slice and its other buffers are full,
+    /// it makes another, and throws what the binding refuses that with.
+    public fn allocate(_ block: U8[:]) throws(GraphicsError) -> PushConstantSlot {
+        let end = usedPages == 0 ? (frame + 1) * slotsPerFrame * slotSize : slotsPerFrame * slotSize
         if cursor + slotSize > end {
-            fatalError("More than \(slotsPerFrame) push-constant writes in one frame. WebGPU has no push constants, so each takes a slot of an aligned ring buffer, sized when the device is made, since growing it mid-frame means allocating while the GPU is busy. Raise WebGpuDeviceOptions.pushConstantSlotsPerFrame.")
+            try turnPage()
         }
 
         let offset = cursor
@@ -141,7 +155,25 @@ public final class PushConstantRing {
         }
 
         staged.append(contentsOf: block)
-        return U32(offset)
+        return PushConstantSlot(bindGroup: usedPages == 0 ? bindGroup : pages[frame][usedPages - 1].bindGroup, offset: U32(offset))
+    }
+
+    // Goes on in the frame's next buffer, made the first time it is needed.
+    fn turnPage() throws(GraphicsError) {
+        flush()
+        if usedPages == pages[frame].count {
+            let made = try binding.createBuffer(WgpuBufferDescriptor(size: slotSize * slotsPerFrame, usage: [.Uniform, .CopyDst], label: "PushConstants"))
+            do {
+                let group = try binding.createBindGroup(WgpuBindGroupDescriptor(layout: layout, entries: [WgpuBindGroupEntry(binding: 0, buffer: made, offset: 0, size: WebGpuCapabilities.pushConstantSize)], label: "PushConstants"))
+                pages[frame].append(Page(buffer: made, bindGroup: group))
+            } catch {
+                binding.release(.Buffer, made)
+                throw error
+            }
+        }
+
+        usedPages += 1
+        cursor = 0
     }
 
     /// Writes what was pushed since the last time to the buffer, at once.
@@ -151,13 +183,18 @@ public final class PushConstantRing {
             return
         }
 
-        binding.writeBuffer(buffer, offset: stagedAt, staged)
+        binding.writeBuffer(usedPages == 0 ? buffer : pages[frame][usedPages - 1].buffer, offset: stagedAt, staged)
         // Its room is kept for the next.
         staged.removeAll(keepingCapacity: true)
     }
 
-    /// Releases the bind group, its layout and the buffer.
+    /// Releases the bind groups, their layout and the buffers.
     public fn dispose() {
+        for page in pages.flatMap({ $0 }) {
+            binding.release(.BindGroup, page.bindGroup)
+            binding.release(.Buffer, page.buffer)
+        }
+
         binding.release(.BindGroup, bindGroup)
         binding.release(.BindGroupLayout, layout)
         binding.release(.Buffer, buffer)
