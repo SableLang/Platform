@@ -9,8 +9,12 @@ import Platform.Graphics
 /// matches it (same shape and sharing, a usage that covers it) or makes one. Within a
 /// frame scheduled on one queue the graph gives an entry back as soon as
 /// its last pass has run, so a later resource of the same shape reuses the
-/// memory: transient aliasing. Across frames, the same frame lends the same
-/// entries, and nothing is made after the first. An entry no frame has been
+/// memory: transient aliasing. A buffer the host writes or reads is not: it
+/// is lent again once the device is done with the frame that used it
+/// (`framesInFlight` later), since the host's bytes are in no order with the
+/// GPU's. Read one back in the frame that is so. Across frames, the same frame lends the same
+/// entries, and nothing is made after the first (of a host's buffer, after
+/// `framesInFlight`). An entry no frame has been
 /// lent for a while (`patience`) is destroyed, so that a window being
 /// resized does not leave a set of targets behind for every size it had.
 ///
@@ -37,6 +41,9 @@ public final class TransientResourcePool {
     var groups: PoolGroup[] = []
     var groupsOf: [PoolShape: Int[]] = [:]
     var empty: SlotHeap = SlotHeap()
+
+    // The host's buffers given back, whose frames may not be done.
+    var waiting: Int[] = []
 
     // How many places it has looked in, for a graph's `stepCount`.
     var looked: Int = 0
@@ -113,7 +120,7 @@ public final class TransientResourcePool {
         }
 
         let buffer = try device.createBuffer(description)
-        return keep(PoolEntry(isTexture: false, bufferDescription: description, buffer: buffer, group: group(shape, usage: description.usage as Int), lent: frame))
+        return keep(PoolEntry(isTexture: false, bufferDescription: description, buffer: buffer, group: group(shape, usage: description.usage as Int), lent: frame, lentIn: deviceFrame))
     }
 
     /// Gives a slot back, to be lent again. A slot it does not have is
@@ -121,7 +128,12 @@ public final class TransientResourcePool {
     public fn release(_ slot: Int) {
         if slot >= 0 && slot < entries.count && entries[slot].borrowed {
             entries[slot].borrowed = false
-            groups[entries[slot].group].free.push(slot)
+            if entries[slot].isHosts {
+                entries[slot].isWaiting = true
+                waiting.append(slot)
+            } else {
+                groups[entries[slot].group].free.push(slot)
+            }
         }
     }
 
@@ -246,11 +258,39 @@ public final class TransientResourcePool {
         entries[slot].uses = kept
     }
 
+    // The device's frame what is recorded now is submitted in: the open one,
+    // or the next.
+    var deviceFrame: Int => device.isFrameOpen ? device.frameCount : device.frameCount + 1
+
+    // Frees the host's buffers of the frames that are done.
+    fn reclaim() {
+        if waiting.isEmpty {
+            return
+        }
+
+        var still: Int[] = []
+        for slot in waiting {
+            looked += 1
+            if device.frameCount - entries[slot].lentIn >= device.framesInFlight {
+                entries[slot].isWaiting = false
+                groups[entries[slot].group].free.push(slot)
+            } else {
+                still.append(slot)
+            }
+        }
+
+        waiting = still
+    }
+
     // Takes the first free slot whose entry may stand in for what is wanted:
     // the same shape, and every usage wanted. The first, so that a frame like
     // the one before is lent what that was.
     fn takeFree(_ shape: PoolShape, usage: Int) -> Int? {
         looked += 1
+        if !shape.isTexture && shape.buffer.access != .DeviceLocal {
+            reclaim()
+        }
+
         var found = -1
         for index in groupsOf[shape] ?? [] where (groups[index].usage & usage) == usage {
             looked += 1
@@ -266,6 +306,7 @@ public final class TransientResourcePool {
         let slot = groups[found].free.takeFirst()
         entries[slot].borrowed = true
         entries[slot].lent = frame
+        entries[slot].lentIn = deviceFrame
         reuses += 1
         return slot
     }
@@ -289,6 +330,7 @@ public final class TransientResourcePool {
         groups = []
         groupsOf = [:]
         empty = SlotHeap()
+        waiting = []
         for slot in 0..<entries.count {
             let entry = entries[slot]
             if !entry.isHeld {
@@ -298,7 +340,9 @@ public final class TransientResourcePool {
 
             let index = entry.isTexture ? group(PoolShape(entry.textureDescription), usage: entry.textureDescription.usage as Int) : group(PoolShape(entry.bufferDescription), usage: entry.bufferDescription.usage as Int)
             entries[slot].group = index
-            if !entry.borrowed {
+            if entry.isWaiting {
+                waiting.append(slot)
+            } else if !entry.borrowed {
                 groups[index].free.push(slot)
             }
         }
@@ -409,7 +453,15 @@ struct PoolEntry: Sendable {
     var borrowed: Bool = true
     var group: Int = -1
     var lent: Int = 0
+
+    // The device's frame it was last lent in, and whether it was given back
+    // and waits for that to be done.
+    var lentIn: Int = 0
+    var isWaiting: Bool = false
     var uses: TimelinePoint[] = []
 
     var isFree: Bool => isHeld && !borrowed
+
+    // Whether the host writes or reads it.
+    var isHosts: Bool => !isTexture && bufferDescription.access != .DeviceLocal
 }
