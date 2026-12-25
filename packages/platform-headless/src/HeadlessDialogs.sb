@@ -15,6 +15,9 @@ import Platform
 /// One that the dialog asking could not give, a message box's to a picker or
 /// two files to one that picks one, is a mistake in the test, and traps.
 ///
+/// With `holds` a dialog stays open, as a real one does for many frames: a
+/// test finds it in `openRequests` and ends it with `answer`.
+///
 /// ```sable
 /// async fn example() {
 ///     let dialogs = HeadlessDialogs()
@@ -43,6 +46,32 @@ public final class HeadlessDialogs: NativeDialogs {
     /// What was asked, oldest first.
     public var requests: HeadlessDialogRequest[] => script.withLock { $0.requests }
 
+    /// Whether a dialog waits for `answer` instead of being answered at once.
+    /// False at first. What `answerNext` said is not used while it is true,
+    /// and one that is open when it turns false stays open.
+    ///
+    /// ```sable
+    /// let dialogs = HeadlessDialogs()
+    /// dialogs.holds = true
+    /// let task = Task.detached { await dialogs.showMessage(MessageBoxOptions(title: "Quit?", buttons: .YesNo), owner: none) }
+    /// while dialogs.openRequests.isEmpty {
+    ///     Thread.yield()
+    /// }
+    ///
+    /// dialogs.answer(.No)
+    /// assert(Thread.blockOn { await task.value } == .No)
+    /// ```
+    public var holds: Bool {
+        get => script.withLock { $0.holds }
+        set {
+            script.withLock { $0.holds = newValue }
+        }
+    }
+
+    /// The dialogs that are open, oldest first. One whose task was cancelled
+    /// is not.
+    public var openRequests: HeadlessDialogRequest[] => script.withLock { $0.open.map { $0.request } }
+
     /// How many answers said were not asked for yet.
     public var remainingAnswers: Int => script.withLock { $0.answers.count }
 
@@ -57,54 +86,120 @@ public final class HeadlessDialogs: NativeDialogs {
         script.withLock { $0.answers.append(.Message(result)) }
     }
 
+    /// Ends the oldest open dialog, a picker, with what the user picked:
+    /// nothing for one who cancels. Traps where none is open; one the dialog
+    /// could not give traps where the dialog waits.
+    public fn answer(files: FilePath[]) {
+        end(.Files(files))
+    }
+
+    /// Ends the oldest open dialog, a message box, with an answer. Traps
+    /// where none is open.
+    public fn answer(_ result: MessageBoxResult) {
+        end(.Message(result))
+    }
+
+    fn end(_ answer: HeadlessDialogAnswer) {
+        let first = script.withLock { (script: inout HeadlessDialogScript) in script.open.isEmpty ? none : script.open.remove(at: 0) }
+        guard let ended = first else {
+            fatalError("a dialog was answered, and none is open")
+        }
+
+        ended.answer.succeed(answer)
+    }
+
+    // As the platform is disposed: what is open ends with nothing chosen, and
+    // so does all that is asked for from now on.
+    fn close() {
+        let left = script.withLock { (script: inout HeadlessDialogScript) in
+            script.isClosed = true
+            let open = script.open
+            script.open = []
+            return open
+        }
+
+        for dialog in left {
+            dialog.answer.succeed(none)
+        }
+    }
+
+    // On whichever thread cancels.
+    fn cancel(_ id: Int) {
+        let found = script.withLock { (script: inout HeadlessDialogScript) in
+            let found = script.open.first { $0.id == id }
+            script.open = script.open.filter { $0.id != id }
+            return found
+        }
+
+        found?.answer.succeed(none)
+    }
+
     /// The file said, or none.
     public async fn openFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return pickOne(.OpenFile(options, owner: owner))
+        return await pickOne(.OpenFile(options, owner: owner))
     }
 
     /// The files said, or none of them.
     public async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> FilePath[] {
-        return pick(.OpenFiles(options, owner: owner))
+        return await pick(.OpenFiles(options, owner: owner))
     }
 
     /// The place said, or none.
     public async fn saveFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return pickOne(.SaveFile(options, owner: owner))
+        return await pickOne(.SaveFile(options, owner: owner))
     }
 
     /// The folder said, or none.
     public async fn openFolder(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return pickOne(.OpenFolder(options, owner: owner))
+        return await pickOne(.OpenFolder(options, owner: owner))
     }
 
     /// The answer said, or `None`: the box could not be shown.
     public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
-        match next(.Message(options, owner: owner)) {
+        match await next(.Message(options, owner: owner)) {
             case none                        => return .None
             case .Some(.Message(let result)) => return result
             case .Some(.Files(_))            => fatalError("a message box was asked for, and the next answer said is a picker's")
         }
     }
 
-    fn pickOne(_ request: HeadlessDialogRequest) -> FilePath? {
-        let files = pick(request)
+    async fn pickOne(_ request: HeadlessDialogRequest) -> FilePath? {
+        let files = await pick(request)
         precondition(files.count <= 1, "a dialog that picks one was asked for, and the next answer said is \(files.count) files")
         return files.first
     }
 
-    fn pick(_ request: HeadlessDialogRequest) -> FilePath[] {
-        match next(request) {
+    async fn pick(_ request: HeadlessDialogRequest) -> FilePath[] {
+        match await next(request) {
             case none                     => return []
             case .Some(.Files(let files)) => return files
             case .Some(.Message(_))       => fatalError("a picker was asked for, and the next answer said is a message box's")
         }
     }
 
-    fn next(_ request: HeadlessDialogRequest) -> HeadlessDialogAnswer? {
-        return script.withLock { (script: inout HeadlessDialogScript) in
+    async fn next(_ request: HeadlessDialogRequest) -> HeadlessDialogAnswer? {
+        let answer = Promise<HeadlessDialogAnswer?, Never>()
+        let opened = script.withLock { (script: inout HeadlessDialogScript) -> Int? in
             script.requests.append(request)
-            return script.answers.isEmpty ? none : script.answers.remove(at: 0)
+            if script.isClosed {
+                answer.succeed(none)
+                return none
+            }
+
+            if !script.holds {
+                answer.succeed(script.answers.isEmpty ? none : script.answers.remove(at: 0))
+                return none
+            }
+
+            script.open.append(HeadlessOpenDialog(id: script.requests.count, request: request, answer: answer))
+            return script.requests.count
         }
+
+        guard let id = opened else {
+            return await answer.value()
+        }
+
+        return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: { self.cancel(id) })
     }
 }
 
@@ -112,6 +207,16 @@ public final class HeadlessDialogs: NativeDialogs {
 struct HeadlessDialogScript: Sendable {
     var answers: HeadlessDialogAnswer[] = []
     var requests: HeadlessDialogRequest[] = []
+    var open: HeadlessOpenDialog[] = []
+    var holds: Bool = false
+    var isClosed: Bool = false
+}
+
+// One that is open, and who waits for its answer.
+struct HeadlessOpenDialog: Sendable {
+    let id: Int
+    let request: HeadlessDialogRequest
+    let answer: Promise<HeadlessDialogAnswer?, Never>
 }
 
 union HeadlessDialogAnswer: Sendable {
