@@ -560,6 +560,7 @@ export function destroyCanvas(handle) {
 
         if (state.textInput) {
             state.textInput.blur();
+            offerTextInput(state.textInput, false);
             state.textInput.value = "";
         }
     }
@@ -2054,6 +2055,18 @@ export function clearClipboard() {
 // parked off-screen makes the candidate window appear in the corner — which is the bug this exists
 // to avoid. It takes no pointer: a press where it lies is the canvas's.
 
+// The field while text input is on, and out of everybody's way while it is off: nothing can focus it
+// then, and what cannot be focused may be hidden from a screen reader.
+function offerTextInput(input, on) {
+    input.disabled = !on;
+
+    if (on) {
+        input.removeAttribute("aria-hidden");
+    } else {
+        input.setAttribute("aria-hidden", "true");
+    }
+}
+
 function ensureTextInput() {
     if (state.textInput) {
         return state.textInput;
@@ -2064,7 +2077,9 @@ function ensureTextInput() {
     input.autocapitalize = "off";
     input.autocomplete = "off";
     input.spellcheck = false;
-    input.setAttribute("aria-hidden", "true");
+    // The program's to focus, never the user's with Tab.
+    input.tabIndex = -1;
+    offerTextInput(input, false);
 
     Object.assign(input.style, {
         position: "fixed",
@@ -2139,6 +2154,10 @@ function ensureTextInput() {
     // Keys still have to reach the game while a text field is open — Escape closes the chat box,
     // Enter sends it — and the canvas is not focused, so they are forwarded from here.
     input.addEventListener("keydown", event => {
+        if (state.textInputCanvas === 0) {
+            return;
+        }
+
         const key = keyOf(event);
         const modifiers = modifiersOf(event);
 
@@ -2167,7 +2186,7 @@ function ensureTextInput() {
             : event.inputType === "insertLineBreak" || event.inputType === "insertParagraph" ? Keys.Enter
             : 0;
 
-        if (key === 0 || state.fieldKeyHeard || state.composing || event.isComposing) {
+        if (key === 0 || state.textInputCanvas === 0 || state.fieldKeyHeard || state.composing || event.isComposing) {
             return;
         }
 
@@ -2177,6 +2196,10 @@ function ensureTextInput() {
     });
 
     input.addEventListener("keyup", event => {
+        if (state.textInputCanvas === 0) {
+            return;
+        }
+
         // Its press was the input method's.
         if (state.composedKeys.delete(keyOf(event))) {
             modifiersOf(event);
@@ -2224,6 +2247,7 @@ export function activateTextInput(handle, purpose = 0) {
     const input = ensureTextInput();
     [input.type, input.inputMode] = purposes[purpose] ?? purposes[0];
     input.value = "";
+    offerTextInput(input, true);
     input.focus({ preventScroll: true });
     return true;
 }
@@ -2260,6 +2284,7 @@ export function deactivateTextInput() {
     state.closingTextInput = false;
 
     if (input) {
+        offerTextInput(input, false);
         input.value = "";
     }
 

@@ -731,8 +731,19 @@ equal(buffer[1], handle, "…the field's canvas's");
 fire(field, "focus", { relatedTarget: null });
 platform.drainEvents(buffer);
 equal(buffer[0], Kind.windowFocusGained, "…and coming back to the field is the window's too");
+check(field.tabIndex === -1 && !field.disabled && !field.hasAttribute("aria-hidden"), "Tab does not go to the field, and what has the focus is not hidden");
 
 platform.deactivateTextInput();
+check(field.disabled && field.hasAttribute("aria-hidden"), "with text input off nothing can focus the field");
+platform.drainEvents(buffer);
+prevented = false;
+
+for (const type of ["keydown", "beforeinput", "keyup"]) {
+    fire(field, type, { code: "Tab", key: "Tab", inputType: "deleteContentBackward", timeStamp: 6, preventDefault() { prevented = true; } });
+}
+
+equal(platform.drainEvents(buffer), 0, "…and a key it hears all the same is nobody's");
+check(!prevented, "…and the browser's to act on");
 equal(document.activeElement, canvasElement, "closing the text input gives the focus back to the canvas");
 fire(field, "blur", { relatedTarget: canvasElement });
 fire(canvasElement, "focus", { relatedTarget: field });
