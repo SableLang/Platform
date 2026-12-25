@@ -745,7 +745,7 @@ check(!prevented, "…and a press focuses the canvas again as it should");
 
 // A canvas takes no drops until it is told to: the browser hears that over it, and a drop that
 // comes all the same is held nowhere.
-const over = { dataTransfer: { dropEffect: "copy" } };
+const over = { dataTransfer: { dropEffect: "copy" }, offsetX: 1, offsetY: 2, timeStamp: 5 };
 fire(canvasElement, "dragover", over);
 equal(over.dataTransfer.dropEffect, "none", "a canvas that takes no drops refuses what is dragged over it");
 fire(canvasElement, "drop", { dataTransfer: { files: [{ name: "no.txt" }], getData: () => "no" }, offsetX: 1, offsetY: 2, timeStamp: 5 });
@@ -755,6 +755,16 @@ platform.setAcceptsDrops(handle, true);
 over.dataTransfer.dropEffect = "copy";
 fire(canvasElement, "dragover", over);
 equal(over.dataTransfer.dropEffect, "copy", "one that takes them leaves the effect be");
+fire(canvasElement, "dragover", over);
+fire(canvasElement, "dragover", { ...over, offsetX: 3 });
+fire(canvasElement, "dragleave", { timeStamp: 6 });
+equal(platform.drainEvents(buffer), 3, "a drag begins, moves where it moved, and leaves");
+equal(buffer[0], Kind.dropBegin, "it begins where it came in");
+equal(buffer[RECORD + 0], Kind.dropMoved, "…says where it went");
+equal(buffer[RECORD + 4] > buffer[4], true, "…which is further right");
+equal(buffer[2 * RECORD + 0], Kind.dropCancelled, "…and that it is gone with nothing dropped");
+fire(canvasElement, "dragleave", { timeStamp: 6 });
+equal(platform.drainEvents(buffer), 0, "a drag that is not there does not leave");
 
 fire(canvasElement, "drop", {
     dataTransfer: { files: [{ name: "level.vxb", size: 12 }], getData: () => "hello" },
@@ -771,9 +781,9 @@ equal(buffer[4], buffer[RECORD + 4], "…carrying the same position as the file,
 equal(buffer[RECORD + 0], Kind.dropFile, "then the file");
 equal(platform.takeString(buffer[RECORD + 8]), "level.vxb", "the file's name, by handle");
 equal(platform.takeString(buffer[RECORD + 8]), "", "…and the handle is released once taken");
-equal(buffer[2 * RECORD + 0], Kind.dropComplete, "then the bracket closes");
-equal(buffer[3 * RECORD + 0], Kind.dropText, "then the text, which is not part of the file group");
-equal(platform.takeString(buffer[3 * RECORD + 8]), "hello", "the dropped text");
+equal(buffer[2 * RECORD + 0], Kind.dropText, "then the text, which came with them");
+equal(platform.takeString(buffer[2 * RECORD + 8]), "hello", "the dropped text");
+equal(buffer[3 * RECORD + 0], Kind.dropComplete, "then the bracket closes");
 
 equal(platform.droppedFileCount(), 1, "the File itself is held, because a browser gives no path");
 equal(platform.droppedFileName(0), "level.vxb", "…under the same index as the event's order");

@@ -70,6 +70,8 @@ const Kind = {
     dropText: 81,
     dropBegin: 82,
     dropComplete: 83,
+    dropMoved: 85,
+    dropCancelled: 86,
     notificationPressed: 91,
 
     // Internal.
@@ -523,6 +525,9 @@ export function createCanvas(selector) {
         cursor: "default",
         opacity: 1,
         acceptsDrops: false,
+
+        // Where what is dragged over it was last, while something is.
+        dragged: null,
         fillsScreen: false,
         hidden: false
     };
@@ -1326,6 +1331,28 @@ function attach(canvas) {
         if (!canvas.acceptsDrops && event.dataTransfer) {
             event.dataTransfer.dropEffect = "none";
         }
+
+        if (!canvas.acceptsDrops) {
+            return;
+        }
+
+        // Fired every few hundred milliseconds of a drag held still, too.
+        const [x, y] = pointInCanvas(event);
+        const last = canvas.dragged;
+
+        if (last === null || last[0] !== x || last[1] !== y) {
+            canvas.dragged = [x, y];
+            push(last === null ? Kind.dropBegin : Kind.dropMoved, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+        }
+    });
+
+    on(canvas, element, "dragleave", event => {
+        if (canvas.dragged !== null) {
+            const [x, y] = canvas.dragged;
+
+            canvas.dragged = null;
+            push(Kind.dropCancelled, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+        }
     });
 
     on(canvas, element, "drop", event => {
@@ -1337,11 +1364,11 @@ function attach(canvas) {
 
         const [x, y] = pointInCanvas(event);
 
-        // The browser has the whole list in one event and this used to flatten it into one event
-        // per name, which threw the grouping away that the desktop backend gets from
-        // SDL's brackets. Bracketing here is cheap and puts both backends on the same wire, so
-        // a five-file drop is one group on the web too.
-        push(Kind.dropBegin, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+        if (canvas.dragged === null) {
+            push(Kind.dropBegin, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+        }
+
+        canvas.dragged = null;
 
         for (const file of event.dataTransfer?.files ?? []) {
             // Held only where its event was taken: a file no event names is one nobody asks for.
@@ -1350,13 +1377,14 @@ function attach(canvas) {
             }
         }
 
-        push(Kind.dropComplete, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
-
         const text = event.dataTransfer?.getData("text/plain");
 
         if (text) {
             pushText(Kind.dropText, canvas.handle, event.timeStamp, state.modifiers, x, y, text, 0);
         }
+
+        const isEmpty = !text && !(event.dataTransfer?.files?.length > 0);
+        push(isEmpty ? Kind.dropCancelled : Kind.dropComplete, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
     });
 
     // ── Resize and scale ─────────────────────────────────────────────────────────────────────
