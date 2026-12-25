@@ -366,11 +366,6 @@ public final class MetalDevice: GraphicsDevice {
         free(freed)
     }
 
-    // Waits for every submission so far.
-    fn waitForQueues() {
-        waitUntilComplete(submittedSerial)
-    }
-
     /// Begins a command list for a queue. A list may be recorded on any
     /// thread, one thread at a time. A queue has room for
     /// `MetalQueue.maxOpenLists` begun and neither submitted nor disposed,
@@ -694,7 +689,7 @@ public final class MetalDevice: GraphicsDevice {
                     }
                 }
 
-                issue(&s, buffers, transients)
+                issue(&s, to: queue, buffers, after: foreign, transients)
                 return TimelinePoint(queue: queue.kind, value: reached)
             }
 
@@ -716,9 +711,9 @@ public final class MetalDevice: GraphicsDevice {
 
     // Counts committed command buffers as the next submission. The caller
     // holds the lock.
-    fn issue(_ s: inout MetalDeviceState, _ buffers: MTLCommandBuffer[], _ transients: TransientBlock[]) {
+    fn issue(_ s: inout MetalDeviceState, to queue: MetalQueue, _ buffers: MTLCommandBuffer[], after waits: TimelinePoint[] = [], _ transients: TransientBlock[] = []) {
         s.issued += 1
-        s.inFlight.append(InFlightSubmission(serial: s.issued, buffers: buffers, transients: transients))
+        s.inFlight.append(InFlightSubmission(serial: s.issued, done: TimelinePoint(queue: queue.kind, value: queue.issued), waits: waits, buffers: buffers, transients: transients))
         s.slotSerials[s.slot] = s.issued
     }
 
@@ -767,12 +762,10 @@ public final class MetalDevice: GraphicsDevice {
         }
     }
 
-    // What became of a command buffer: work the GPU gave up on loses the
-    // device, whose timelines then reach all they were asked to, as no signal
-    // may come that what another queue was given waits for; and what Metal's
-    // shader validation found, where it is on, is recorded as its
-    // validation's errors are.
-    fn hearResult(_ s: inout MetalDeviceState, _ buffer: MTLCommandBuffer) {
+    // Whether a command buffer's work was done: work the GPU gave up on loses
+    // the device, whose timelines then reach all they were asked to, as no
+    // signal may come that what another queue was given waits for.
+    fn hearLoss(_ s: inout MetalDeviceState, _ buffer: MTLCommandBuffer) {
         unsafe {
             if s.lost == none {
                 if let error = buffer.error() {
@@ -787,7 +780,15 @@ public final class MetalDevice: GraphicsDevice {
                     }
                 }
             }
+        }
+    }
 
+    // What became of a command buffer: that, and what Metal's shader
+    // validation found, where it is on, which is recorded as its validation's
+    // errors are.
+    fn hearResult(_ s: inout MetalDeviceState, _ buffer: MTLCommandBuffer) {
+        hearLoss(&s, buffer)
+        unsafe {
             if validationEnabled && MetalDevice.validatesShaders {
                 let logs = buffer.logs()
                 if !logs.isNull {
@@ -802,17 +803,26 @@ public final class MetalDevice: GraphicsDevice {
 
     static let validatesShaders: Bool = (Environment.variable("MTL_SHADER_VALIDATION") ?? "0") != "0"
 
-    // Waits until every submission up to the serial is done. Other threads
-    // go on recording and submitting meanwhile.
-    fn waitUntilComplete(_ serial: U64) {
+    // Waits until every submission up to the serial is done, or those of one
+    // queue and what they wait for. Other threads go on recording and
+    // submitting meanwhile.
+    fn waitUntilComplete(_ serial: U64, of queue: MetalQueue? = none) {
         call { () in
             var waiting: MTLCommandBuffer[] = []
             state.withLock { (s: inout MetalDeviceState) in
                 reap(&s)
-                for submission in s.inFlight where submission.serial <= serial {
-                    let last = submission.buffers[submission.buffers.count - 1]
-                    frameworks.keep(last.raw)
-                    waiting.append(last)
+                // Newest first, as a submission waits for older ones only.
+                var points = [graphics, compute, transfer].filter { queue == none || $0 === queue! }.map { TimelinePoint(queue: $0.kind, value: .max) }
+                for submission in s.inFlight.reversed() where submission.serial <= serial {
+                    if !points.contains(where: { $0.queue == submission.done.queue && submission.done.value <= $0.value }) {
+                        continue
+                    }
+
+                    points.append(contentsOf: submission.waits)
+                    for buffer in submission.buffers.reversed() {
+                        frameworks.keep(buffer.raw)
+                        waiting.append(buffer)
+                    }
                 }
             }
 
@@ -823,10 +833,16 @@ public final class MetalDevice: GraphicsDevice {
             unsafe {
                 // Looked at one by one, oldest first: where one was given up
                 // on, it is hearing of it that lets those after it go on.
-                for buffer in waiting {
+                for buffer in waiting.reversed() {
                     buffer.waitUntilCompleted()
+                    state.withLock { (s: inout MetalDeviceState) in
+                        // Here, as an older one of another queue may be at
+                        // work, and `reap` goes no further than that.
+                        hearLoss(&s, buffer)
+                        reap(&s)
+                    }
+
                     frameworks.release(buffer.raw)
-                    state.withLock { reap(&$0) }
                 }
             }
         }
