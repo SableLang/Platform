@@ -2,9 +2,9 @@
 
 bind NSString +stringWithUTF8String: UTF8String
 bind NSURL +fileURLWithPath:
-bind NSError localizedDescription code domain
+bind NSError localizedDescription code domain userInfo
 bind NSArray count objectAtIndex: +arrayWithObjects:count:
-bind NSDictionary count
+bind NSDictionary count objectForKey:
 bind NSProcessInfo +processInfo operatingSystemVersionString
 bind NSData bytes length +dataWithBytes:length:
 
@@ -136,10 +136,11 @@ bind MTLAccelerationStructureCommandEncoder \
 bind MTLDrawable drawableID
 bind MTLCommandBufferDescriptor
 each MTLCommandBufferDescriptor retainedReferences errorOptions
-bind MTLCommandBuffer commit waitUntilCompleted status error logs setLabel: GPUStartTime GPUEndTime \
+bind MTLCommandBuffer label commit waitUntilCompleted status error logs setLabel: GPUStartTime GPUEndTime \
     pushDebugGroup: popDebugGroup presentDrawable: encodeWaitForEvent:value: encodeSignalEvent:value: \
     blitCommandEncoder blitCommandEncoderWithDescriptor: computeCommandEncoderWithDescriptor: \
     renderCommandEncoderWithDescriptor: accelerationStructureCommandEncoder
+bind MTLCommandBufferEncoderInfo label errorState
 bind MTLCommandQueue commandBufferWithDescriptor: setLabel: addResidencySet: removeResidencySet:
 bind MTLFunctionLog type debugLocation
 
