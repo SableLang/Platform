@@ -623,6 +623,25 @@ fire(canvasElement, "touchstart", {
 });
 equal(platform.drainEvents(buffer), 0, "a pencil iPadOS also sends as a touch is not a finger as well");
 
+// Chrome on Android sends a stylus as a pen's pointer and as a touch that does not say what it is.
+const stylus = [{ identifier: 0, clientX: 7, clientY: 8, force: 0.5 }];
+const pen = { pointerType: "pen", button: 0, buttons: 1, offsetX: 7, offsetY: 8, clientX: 7, clientY: 8, timeStamp: 4, pointerId: 3 };
+fire(canvasElement, "pointerdown", pen);
+fire(canvasElement, "touchstart", { changedTouches: stylus, timeStamp: 4 });
+fire(canvasElement, "touchmove", { changedTouches: [{ ...stylus[0], clientX: 9 }], timeStamp: 4 });
+fire(canvasElement, "pointerup", { ...pen, buttons: 0 });
+fire(canvasElement, "touchend", { changedTouches: stylus, timeStamp: 4 });
+taken = platform.drainEvents(buffer);
+equal([...Array(taken).keys()].map(index => buffer[index * RECORD]).join(" "), `${Kind.mouseButtonDown} ${Kind.mouseButtonUp}`, "a stylus Android sends as both is one press");
+fire(canvasElement, "touchstart", { changedTouches: stylus, timeStamp: 5 });
+fire(canvasElement, "touchend", { changedTouches: stylus, timeStamp: 5 });
+equal(platform.drainEvents(buffer), 2, "…and a finger at the same place after it is a finger");
+fire(canvasElement, "pointerdown", pen);
+fire(canvasElement, "touchstart", { changedTouches: [{ identifier: 1, clientX: 70, clientY: 80, force: 0.5 }], timeStamp: 5 });
+fire(canvasElement, "touchend", { changedTouches: [{ identifier: 1, clientX: 70, clientY: 80 }], timeStamp: 5 });
+fire(canvasElement, "pointerup", { ...pen, buttons: 0 });
+equal(platform.drainEvents(buffer), 4, "…as is one beside the pen");
+
 // ── Touch: the browser's identifier and its pressure ─────────────────────────────────────────
 
 fire(canvasElement, "touchstart", {

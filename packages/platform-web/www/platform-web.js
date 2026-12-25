@@ -466,6 +466,9 @@ export function createCanvas(selector) {
         scaleWatch: null,
         // The buttons each pointer holds, by its id: a map from MouseButton to the press's clicks.
         held: new Map(),
+        // Where each pen came down, until a touch is seen to be the same one, and those touches.
+        pens: new Map(),
+        penTouches: new Set(),
         lastPointer: null,
         clientSize: [0, 0],
         pixelSize: [0, 0],
@@ -917,6 +920,29 @@ function countClicks(event) {
     }
 }
 
+/**
+ * Whether a touch is a pen's, which its pointer events have reported: a browser on Android sends both
+ * for a stylus, and says nothing on the touch. The pointerdown comes first and is at the same place, so
+ * a touch that begins where a pen has just come down is its; and so it is until it ends.
+ */
+function isPenTouch(canvas, kind, point) {
+    if (kind === Kind.touchDown) {
+        for (const [pointer, [x, y]] of canvas.pens) {
+            if (Math.abs(point.clientX - x) < 1 && Math.abs(point.clientY - y) < 1) {
+                canvas.pens.delete(pointer);
+                canvas.penTouches.add(point.identifier);
+                return true;
+            }
+        }
+
+        // The browser uses an identifier again once its touch is over.
+        canvas.penTouches.delete(point.identifier);
+        return false;
+    }
+
+    return kind === Kind.touchUp ? canvas.penTouches.delete(point.identifier) : canvas.penTouches.has(point.identifier);
+}
+
 function attach(canvas) {
     const element = canvas.element;
 
@@ -926,7 +952,8 @@ function attach(canvas) {
     // finger twice — once as a pointer and once as a touch. Touch pointers are ignored here and
     // handled by the touch listeners below, which is the pair that carries pressure and a stable
     // identifier. A pen is a mouse: a desktop browser sends no touch events for one, so a pen left
-    // to the touch listeners would arrive as nothing.
+    // to the touch listeners would arrive as nothing. Where a browser sends both, the touches are
+    // left out (isPenTouch).
 
     on(canvas, element, "pointerdown", event => {
         if (event.pointerType === "touch") {
@@ -949,6 +976,10 @@ function attach(canvas) {
 
         const [x, y] = pointInCanvas(event);
         canvas.lastPointer = [x, y];
+
+        if (event.pointerType === "pen") {
+            canvas.pens.set(event.pointerId, [event.clientX, event.clientY]);
+        }
 
         press(canvas, event, x, y);
     });
@@ -978,6 +1009,7 @@ function attach(canvas) {
         }
 
         canvas.held.delete(event.pointerId);
+        canvas.pens.delete(event.pointerId);
     });
 
     // The browser takes the pointer over (a pen's scroll, a palm) and sends no pointerup, so what it
@@ -995,6 +1027,7 @@ function attach(canvas) {
         }
 
         canvas.held.delete(event.pointerId);
+        canvas.pens.delete(event.pointerId);
     });
 
     on(canvas, element, "pointermove", event => {
@@ -1121,7 +1154,7 @@ function attach(canvas) {
 
         for (const point of event.changedTouches) {
             // An Apple Pencil comes as a touch too on iPadOS, and as the pen pointer above.
-            if (point.touchType === "stylus") {
+            if (point.touchType === "stylus" || isPenTouch(canvas, kind, point)) {
                 continue;
             }
 
