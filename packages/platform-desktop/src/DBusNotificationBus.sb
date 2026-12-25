@@ -1,63 +1,30 @@
 module Platform.Desktop
 
-import Platform.Native
 import Sable.Interop
-import Sable.IO
 
 /// `NotificationBus` on the session's D-Bus, through libdbus, opened as the
 /// program runs: every desktop has it, and nothing here links with it.
 ///
-/// A connection of its own, served by hand: what has come is taken in each
-/// pump, and no call waits for its answer. Joining the bus alone does, as the
-/// connection is made.
-///
-/// ```sable
-/// assert(DBusNotificationBus.address(session: "unix:path=/run/bus", runtime: none) == "unix:path=/run/bus")
-/// assert(DBusNotificationBus.address(session: none, runtime: none) == none)
-/// ```
+/// What has come is taken in each pump, and no call waits for its answer.
+/// Joining the bus alone does (`SessionBus`).
 package final class DBusNotificationBus: NotificationBus {
     static let service: String = "org.freedesktop.Notifications"
     static let path: String = "/org/freedesktop/Notifications"
     static let daemon: String = "org.freedesktop.DBus"
 
-    // Read by nothing: held so that the library stays open for `api`.
-    // sable:allow unused_internal
-    let library: DynamicLibrary
-
-    let api: DBusFunctions
-    var connection: RawPtr<DBusConnection>
+    let bus: SessionBus
     var isLost: Bool = false
 
-    init(library: DynamicLibrary, api: DBusFunctions, connection: RawPtr<DBusConnection>) {
-        self.library = library
-        self.api = api
-        self.connection = connection
-    }
+    var api: DBusFunctions => bus.api
 
-    /// Where the session's bus is: what it says, else its place in the user's
-    /// runtime directory where there is one there. libdbus would start a bus
-    /// of its own for a session with none, which nobody would be on.
-    package static fn address(session: String?, runtime: String?) -> String? {
-        if let said = session {
-            if !said.trimmed().isEmpty {
-                return said
-            }
-        }
-
-        if let directory = runtime {
-            let place = FilePath(directory).appending("bus")
-            if File.exists(place) {
-                return "unix:path=\(place)"
-            }
-        }
-
-        return none
+    init(_ bus: SessionBus) {
+        self.bus = bus
     }
 
     /// Joins the session's bus, or says why it cannot.
     package static fn open() -> (bus: (any NotificationBus)?, reason: String) {
-        guard let address = address(session: ExternalTool.variable("DBUS_SESSION_BUS_ADDRESS"), runtime: ExternalTool.variable("XDG_RUNTIME_DIR")) else {
-            return (bus: none, reason: "the session has no D-Bus")
+        guard let address = SessionBus.address else {
+            return (bus: none, reason: SessionBus.noAddress)
         }
 
         return join(address)
@@ -65,142 +32,50 @@ package final class DBusNotificationBus: NotificationBus {
 
     /// Joins the bus of an address.
     package static fn join(_ address: String) -> (bus: (any NotificationBus)?, reason: String) {
-        unsafe {
-            let library: DynamicLibrary
-            do {
-                library = try NativeLibraries.open(.dbus())
-            } catch {
-                return (bus: none, reason: "\(error)")
-            }
-
-            let api = DBusFunctions(library)
-            let error = RawPtr<DBusError>.allocate(count: 1)
-            error.initialize(to: DBusError())
-            api.dbus_error_init(error)
-            defer {
-                api.dbus_error_free(error)
-                error.deallocate()
-            }
-
-            _ = api.dbus_threads_init_default()
-            let connection = Sdl.shown(address).withCString { text in
-                unsafe {
-                    return api.dbus_connection_open_private(text.pointer, error)
-                }
-            }
-
-            if connection.isNull {
-                return (bus: none, reason: "the session's D-Bus could not be reached: \(Sdl.string(error.load().message))")
-            }
-
-            // It would end the program where the bus goes away.
-            api.dbus_connection_set_exit_on_disconnect(connection, 0)
-            if api.dbus_bus_register(connection, error) == 0 {
-                let reason = "the session's D-Bus did not let the program join: \(Sdl.string(error.load().message))"
-                api.dbus_connection_close(connection)
-                api.dbus_connection_unref(connection)
-                return (bus: none, reason: reason)
-            }
-
-            // With no error to fill it does not wait for the bus's answer.
-            "type='signal',sender='\(service)',path='\(path)',interface='\(service)'".withCString { rule in
-                unsafe {
-                    api.dbus_bus_add_match(connection, rule.pointer, .null)
-                }
-            }
-
-            "type='signal',sender='\(daemon)',interface='\(daemon)',member='NameOwnerChanged',arg0='\(service)'".withCString { rule in
-                unsafe {
-                    api.dbus_bus_add_match(connection, rule.pointer, .null)
-                }
-            }
-
-            return (bus: DBusNotificationBus(library: library, api: api, connection: connection), reason: "")
+        let joined = SessionBus.join(address, hearing: [
+            "type='signal',sender='\(service)',path='\(path)',interface='\(service)'",
+            "type='signal',sender='\(daemon)',interface='\(daemon)',member='NameOwnerChanged',arg0='\(service)'",
+        ])
+        guard let bus = joined.bus else {
+            return (bus: none, reason: joined.reason)
         }
+
+        return (bus: DBusNotificationBus(bus), reason: "")
     }
 
-    package fn askCapabilities() -> U32 => send(DBusNotificationBus.call(api, "GetCapabilities"))
+    package fn askCapabilities() -> U32 => bus.send(DBusNotificationBus.call(api, "GetCapabilities"))
 
     package fn notify(title: String, body: String, application: String, identifier: String?, replacing: U32) -> U32 {
-        return send(DBusNotificationBus.notifyCall(api, title: title, body: body, application: application, identifier: identifier, replacing: replacing))
+        return bus.send(DBusNotificationBus.notifyCall(api, title: title, body: body, application: application, identifier: identifier, replacing: replacing))
     }
 
     package fn withdraw(_ number: U32) {
-        _ = send(DBusNotificationBus.withdrawCall(api, number))
-    }
-
-    // Queues a call for the bus and lets it go; its number, 0 for one that
-    // could not be made or sent.
-    fn send(_ message: RawPtr<DBusMessage>) -> U32 {
-        if message.isNull {
-            return 0
-        }
-
-        unsafe {
-            defer {
-                api.dbus_message_unref(message)
-            }
-
-            if connection.isNull || api.dbus_connection_get_is_connected(connection) == 0 {
-                return 0
-            }
-
-            var serial: CUnsignedInt = 0
-            let queued = Memory.withPointer(to: &serial) { place in
-                unsafe {
-                    return api.dbus_connection_send(connection, message, place)
-                }
-            }
-
-            return queued == 0 ? 0 : serial
-        }
+        _ = bus.send(DBusNotificationBus.withdrawCall(api, number))
     }
 
     package fn next() -> NotificationBusMessage? {
-        if connection.isNull || isLost {
+        if isLost {
             return none
         }
 
-        unsafe {
-            while true {
-                var message = api.dbus_connection_pop_message(connection)
-                if message.isNull {
-                    // Reads and writes what it can without waiting.
-                    if api.dbus_connection_read_write(connection, 0) == 0 {
-                        message = api.dbus_connection_pop_message(connection)
-                        if message.isNull {
-                            isLost = true
-                            return .Lost
-                        }
-                    } else {
-                        message = api.dbus_connection_pop_message(connection)
-                        if message.isNull {
-                            return none
-                        }
-                    }
-                }
-
-                let read = DBusNotificationBus.read(api, message)
+        while let message = bus.take() {
+            let read = DBusNotificationBus.read(api, message)
+            unsafe {
                 api.dbus_message_unref(message)
-                if let known = read {
-                    isLost = known == .Lost
-                    return known
-                }
+            }
+
+            if let known = read {
+                isLost = known == .Lost
+                return known
             }
         }
+
+        isLost = bus.isLost
+        return isLost ? .Lost : none
     }
 
     package fn close() {
-        if connection.isNull {
-            return
-        }
-
-        unsafe {
-            api.dbus_connection_close(connection)
-            api.dbus_connection_unref(connection)
-        }
-
-        connection = .null
+        bus.close()
     }
 
     // The messages, made and read without a bus.

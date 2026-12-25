@@ -1,0 +1,269 @@
+module Platform.Desktop
+
+import Sable.Interop
+
+/// `SettingsBus` on the session's D-Bus: the desktop portal's
+/// `org.freedesktop.portal.Settings`.
+package final class DBusSettingsBus: SettingsBus {
+    static let service: String = "org.freedesktop.portal.Desktop"
+    static let path: String = "/org/freedesktop/portal/desktop"
+    static let interface: String = "org.freedesktop.portal.Settings"
+
+    // How long one `wait` is, in milliseconds.
+    static let moment: Int = 50
+
+    let bus: SessionBus
+    var isLost: Bool = false
+
+    init(_ bus: SessionBus) {
+        self.bus = bus
+    }
+
+    /// Joins the session's bus; none where it cannot.
+    package static fn open() -> (any SettingsBus)? {
+        guard let address = SessionBus.address else {
+            return none
+        }
+
+        guard let bus = SessionBus.join(address, hearing: ["type='signal',sender='\(service)',path='\(path)',interface='\(interface)',member='SettingChanged'"]).bus else {
+            return none
+        }
+
+        return DBusSettingsBus(bus)
+    }
+
+    package fn askAll() -> Bool => bus.send(DBusSettingsBus.askCall(bus.api)) != 0
+
+    package fn wait() {
+        bus.wait(milliseconds: DBusSettingsBus.moment)
+    }
+
+    package fn next() -> SettingsBusMessage? {
+        if isLost {
+            return none
+        }
+
+        while let message = bus.take() {
+            let read = DBusSettingsBus.read(bus.api, message)
+            unsafe {
+                bus.api.dbus_message_unref(message)
+            }
+
+            if let known = read {
+                isLost = known == .Lost
+                return known
+            }
+        }
+
+        isLost = bus.isLost
+        return isLost ? .Lost : none
+    }
+
+    package fn close() {
+        bus.close()
+    }
+
+    // The messages, made and read without a bus.
+
+    // ReadAll(namespaces as) -> a{sa{sv}}
+    static fn askCall(_ api: DBusFunctions) -> RawPtr<DBusMessage> {
+        let message = service.withCString { name in
+            return path.withCString { place in
+                return interface.withCString { settings in
+                    return "ReadAll".withCString { member in
+                        unsafe {
+                            return api.dbus_message_new_method_call(name.pointer, place.pointer, settings.pointer, member.pointer)
+                        }
+                    }
+                }
+            }
+        }
+
+        if message.isNull {
+            return message
+        }
+
+        unsafe {
+            let at = RawPtr<DBusMessageIter>.allocate(count: 1)
+            let inner = RawPtr<DBusMessageIter>.allocate(count: 1)
+            at.initialize(to: DBusMessageIter())
+            inner.initialize(to: DBusMessageIter())
+            api.dbus_message_iter_init_append(message, at)
+            DBusNotificationBus.container(api, at, inner, of: "s") {
+                for namespace in LinuxSettings.namespaces {
+                    DBusNotificationBus.append(api, inner, namespace)
+                }
+            }
+
+            at.deallocate()
+            inner.deallocate()
+        }
+
+        return message
+    }
+
+    // What a message is to the settings; none for one that is nothing to them
+    // (NameAcquired).
+    static fn read(_ api: DBusFunctions, _ message: RawPtr<DBusMessage>) -> SettingsBusMessage? {
+        unsafe {
+            let type = api.dbus_message_get_type(message) as Int
+            if type == DBUS_MESSAGE_TYPE_ERROR {
+                return .Refused
+            }
+
+            var settings: PortalSetting[] = []
+            if type == DBUS_MESSAGE_TYPE_METHOD_RETURN {
+                eachIn(api, message) { namespaces in
+                    inside(api, namespaces) { namespace in
+                        entry(api, namespace) { name, keys in
+                            inside(api, keys) { key in
+                                entry(api, key) { setting, held in
+                                    if let value = value(api, held) {
+                                        settings.append(PortalSetting(name, setting, value))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return .Values(settings)
+            }
+
+            if type != DBUS_MESSAGE_TYPE_SIGNAL {
+                return none
+            }
+
+            let from = Sdl.string(api.dbus_message_get_interface(message))
+            let member = Sdl.string(api.dbus_message_get_member(message))
+            if from == "org.freedesktop.DBus.Local" && member == "Disconnected" {
+                return .Lost
+            }
+
+            if from != interface || member != "SettingChanged" {
+                return none
+            }
+
+            var names: String[] = []
+            eachIn(api, message) { at in
+                if let name = text(api, at) {
+                    names.append(name)
+                } else if names.count == 2, let value = value(api, at) {
+                    settings.append(PortalSetting(names[0], names[1], value))
+                }
+            }
+
+            return settings.first.map { .Changed($0) }
+        }
+    }
+
+    // The arguments of a message, one after another.
+    static fn eachIn(_ api: DBusFunctions, _ message: RawPtr<DBusMessage>, _ body: (RawPtr<DBusMessageIter>) -> ()) {
+        unsafe {
+            let at = RawPtr<DBusMessageIter>.allocate(count: 1)
+            at.initialize(to: DBusMessageIter())
+            if api.dbus_message_iter_init(message, at) != 0 {
+                each(api, at, body)
+            }
+
+            at.deallocate()
+        }
+    }
+
+    // What is in a container, one after another; nothing in what is none.
+    static fn inside(_ api: DBusFunctions, _ at: RawPtr<DBusMessageIter>, _ body: (RawPtr<DBusMessageIter>) -> ()) {
+        unsafe {
+            let type = api.dbus_message_iter_get_arg_type(at) as Int
+            if type != DBUS_TYPE_ARRAY && type != DBUS_TYPE_DICT_ENTRY && type != DBUS_TYPE_VARIANT && type != DBUS_TYPE_STRUCT {
+                return
+            }
+
+            let inner = RawPtr<DBusMessageIter>.allocate(count: 1)
+            inner.initialize(to: DBusMessageIter())
+            api.dbus_message_iter_recurse(at, inner)
+            each(api, inner, body)
+            inner.deallocate()
+        }
+    }
+
+    static fn each(_ api: DBusFunctions, _ at: RawPtr<DBusMessageIter>, _ body: (RawPtr<DBusMessageIter>) -> ()) {
+        unsafe {
+            while api.dbus_message_iter_get_arg_type(at) as Int != DBUS_TYPE_INVALID {
+                body(at)
+                _ = api.dbus_message_iter_next(at)
+            }
+        }
+    }
+
+    // A table's entry: its name, and where what it names is.
+    static fn entry(_ api: DBusFunctions, _ at: RawPtr<DBusMessageIter>, _ body: (String, RawPtr<DBusMessageIter>) -> ()) {
+        var name: String? = none
+        inside(api, at) { part in
+            if let known = name {
+                body(known, part)
+            } else {
+                name = text(api, part)
+            }
+        }
+    }
+
+    static fn text(_ api: DBusFunctions, _ at: RawPtr<DBusMessageIter>) -> String? {
+        unsafe {
+            if api.dbus_message_iter_get_arg_type(at) as Int != DBUS_TYPE_STRING {
+                return none
+            }
+
+            var text = RawPtr<CChar>.null
+            Memory.withPointer(to: &text) { place in
+                unsafe {
+                    api.dbus_message_iter_get_basic(at, RawPtr(address: place.address))
+                }
+            }
+
+            return Sdl.string(text)
+        }
+    }
+
+    // Eight bytes, which is what the widest basic value takes.
+    static fn bits(_ api: DBusFunctions, _ at: RawPtr<DBusMessageIter>) -> U64 {
+        var bits: U64 = 0
+        Memory.withPointer(to: &bits) { place in
+            unsafe {
+                api.dbus_message_iter_get_basic(at, RawPtr(address: place.address))
+            }
+        }
+
+        return bits
+    }
+
+    // A value, out of the variant it is in, or the two some portals put it in.
+    static fn value(_ api: DBusFunctions, _ at: RawPtr<DBusMessageIter>) -> PortalValue? {
+        unsafe {
+            let type = api.dbus_message_iter_get_arg_type(at) as Int
+            if type == DBUS_TYPE_VARIANT {
+                var held: PortalValue? = none
+                inside(api, at) { held = value(api, $0) }
+                return held
+            }
+
+            if type == DBUS_TYPE_STRUCT {
+                var reals: F64[] = []
+                inside(api, at) { part in
+                    if case .Some(.Real(let real)) = value(api, part) {
+                        reals.append(real)
+                    }
+                }
+
+                return reals.count == 3 ? .Triple(reals[0], reals[1], reals[2]) : none
+            }
+
+            return match type {
+                case _ where type == DBUS_TYPE_STRING  => text(api, at).map { .Text($0) }
+                case _ where type == DBUS_TYPE_BOOLEAN => .Flag(U32.truncating(bits(api, at)) != 0)
+                case _ where type == DBUS_TYPE_UINT32  => .Number(.truncating(bits(api, at)))
+                case _ where type == DBUS_TYPE_DOUBLE  => .Real(.fromBits(bits(api, at)))
+                case _                                 => none
+            }
+        }
+    }
+}
