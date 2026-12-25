@@ -130,16 +130,57 @@ fn buffer(_ device: MetalDevice, _ values: F32[:], _ usage: BufferUsage) throws 
     return made
 }
 
+// A dispatch that takes its time over writing what a build then reads.
+struct LateWriter {
+    let device: MetalDevice
+    let layout: DescriptorSetLayoutHandle
+    let pipeline: PipelineHandle
+
+    init(_ device: MetalDevice) throws {
+        self.device = device
+        layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute)], name: "late"))
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            struct Set0 { device const uint* from [[id(0)]]; device uint* to [[id(1)]]; };
+
+            kernel void late(constant Set0& set [[buffer(0)]], uint i [[thread_position_in_grid]])
+            {
+                float spent = float(i);
+                for (uint n = 0; n < 2000000; n++) { spent = fract(sin(spent) * 43758.5453); }
+                set.to[i] = spent > 2 ? 0 : set.from[i];
+            }
+            """), name: "late")
+        pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout], name: "late")), name: "late", workgroupSize: Int3(1, 1, 1)))
+    }
+
+    fn target(_ size: Int) throws -> BufferHandle {
+        return try device.createBuffer(BufferDescription(size: size, usage: [.AccelerationStructureInput, .ShaderDeviceAddress, .Storage, .CopyDestination], name: "late"))
+    }
+
+    fn write(_ list: any CommandList, _ source: BufferHandle, to target: BufferHandle, _ size: Int) throws {
+        let set = try device.createDescriptorSet(layout, name: "late")
+        try device.updateDescriptorSet(set, [DescriptorWrite.storage(0, source), DescriptorWrite.storage(1, target)])
+        list.clearBuffer(target, offset: 0, size: size)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: target, before: .CopyDestination, after: .ShaderWrite)]))
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, set)
+        list.dispatch(size / 4)
+    }
+}
+
 // Both levels built in one list, each read by the next with the barrier the
-// interface asks for, and rays cast in it too.
-@test(arguments: [false, true])
-fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool) throws {
+// interface asks for, and rays cast in it too. What a build reads may be
+// written by a dispatch right before it, after a copy and a barrier, with none
+// between the two: the build waits by itself (#582).
+@test(arguments: [(false, ""), (true, ""), (true, "vertices"), (true, "instances")])
+fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool, _ late: String) throws {
     var options = MetalDeviceOptions()
     options.preferResidencySets = residencySets
     try MetalTestDevice.run(options) { device in
         try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
         let usage: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
-        let vertices = try buffer(device, [-1, -1, 0, 1, -1, 0, 0, 1, 0], usage)
+        let corners = try buffer(device, [-1, -1, 0, 1, -1, 0, 0, 1, 0], [usage, .Storage])
+        let writer = try LateWriter(device)
+        let vertices = late == "vertices" ? try writer.target(36) : corners
         let indices = try device.createBuffer(BufferDescription(size: 12, usage: usage, access: .HostUpload, name: "indices"))
         try device.write(indices, offset: 0, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0])
         let bottomInput = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3))
@@ -151,7 +192,8 @@ fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool) throws {
             try AccelerationStructureInstance.fromRows(address, [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 5], index: 7),
             try AccelerationStructureInstance.fromRows(address, [1, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1, 10], index: 0xABCDE),
         ]
-        let instances = try device.createBuffer(BufferDescription(size: 64 * 3, usage: usage, access: .HostUpload, name: "instances"))
+        let filled = try device.createBuffer(BufferDescription(size: 64 * 3, usage: [usage, .Storage], access: .HostUpload, name: "instances"))
+        let instances = late == "instances" ? try writer.target(64 * 3) : filled
         var bytes = U8[](repeating: 0, count: 128)
         for i in 0..<2 {
             let one = placed[i]
@@ -165,7 +207,7 @@ fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool) throws {
             bytes.writeU64(one.bottomLevel, at: i * 64 + 56, endian: .Little)
         }
 
-        try device.write(instances, offset: 64, bytes)
+        try device.write(filled, offset: 64, bytes)
         let topInput = AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(buffer: instances, offset: 64, count: 2))
         let topSizes = try device.accelerationStructureSizes(topInput)
         let top = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .TopLevel, size: topSizes.structure, name: "top"))
@@ -194,8 +236,16 @@ fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool) throws {
         let descriptors = try device.createDescriptorSet(layout, name: "scene")
         try device.updateDescriptorSet(descriptors, [DescriptorWrite.accelerationStructure(0, top), DescriptorWrite.storage(1, output)])
         let list = device.beginCommandList(.Compute, name: "rays")
+        if late == "vertices" {
+            try writer.write(list, corners, to: vertices, 36)
+        }
+
         list.buildAccelerationStructure(bottom, bottomInput, scratch: scratch)
         list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: scratch, before: .ShaderWrite, after: .ShaderWrite)]))
+        if late == "instances" {
+            try writer.write(list, filled, to: instances, 64 * 3)
+        }
+
         list.buildAccelerationStructure(top, topInput, scratch: scratch)
         list.bindPipeline(pipeline)
         list.bindDescriptorSet(.PerFrame, descriptors)
