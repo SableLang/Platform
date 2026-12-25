@@ -52,7 +52,8 @@ each() {
 
 "$sable" bindgen --objc "$frameworks/Metal.framework/Headers/Metal.h" \
     "$frameworks/QuartzCore.framework/Headers/CAMetalLayer.h" "$frameworks/Foundation.framework/Headers/Foundation.h" \
-    "$frameworks/Foundation.framework/Headers/NSRange.h" "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
+    "$frameworks/Foundation.framework/Headers/NSRange.h" "$frameworks/Foundation.framework/Headers/NSProcessInfo.h" \
+    "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/CoreGraphics.framework/Headers/CGColorSpace.h" \
     --bind-from "$frameworks/Metal.framework/Headers" \
     --dynamic MetalFunctions --bind "${messages#,}" --module Metal -o src/Metal.sb

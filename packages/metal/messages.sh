@@ -5,7 +5,7 @@ bind NSURL +fileURLWithPath:
 bind NSError localizedDescription code domain userInfo
 bind NSArray count objectAtIndex: +arrayWithObjects:count:
 bind NSDictionary count objectForKey:
-bind NSProcessInfo +processInfo operatingSystemVersionString
+bind NSProcessInfo +processInfo operatingSystemVersion
 bind NSData bytes length +dataWithBytes:length:
 
 bind MTLDevice name registryID hasUnifiedMemory isLowPower isRemovable supportsFamily: supportsRaytracing supports32BitFloatFiltering \
