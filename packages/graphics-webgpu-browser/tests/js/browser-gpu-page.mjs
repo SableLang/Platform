@@ -43,8 +43,15 @@ function finish(status) {
     process.exit(status);
 }
 
+// What Chromium writes to its error stream, which says why there is no GPU.
+let complaints = "";
+
 function fail(what) {
     console.error(`FAILED: ${what}`);
+    if (complaints) {
+        console.error(`Chromium said:\n${complaints.split("\n").slice(-40).join("\n")}`);
+    }
+
     finish(1);
 }
 
@@ -131,15 +138,14 @@ browser = spawn(chrome(), [
     "--window-size=800,600",
     // Ubuntu 24.04 keeps unprivileged user namespaces from Chrome's sandbox; the page is our own.
     // A runner has no GPU: SwiftShader, which Chrome brings, is the adapter.
-    ...(process.platform === "linux" ? ["--no-sandbox", "--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader"] : []),
+    ...(process.platform === "linux" ? ["--no-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader"] : []),
     "about:blank"
 ], { stdio: ["ignore", "ignore", "pipe"] });
 
 const socketUrl = await new Promise((found, failed) => {
-    let said = "";
     browser.stderr.on("data", chunk => {
-        said += chunk;
-        const match = said.match(/DevTools listening on (ws:\/\/\S+)/);
+        complaints += chunk;
+        const match = complaints.match(/DevTools listening on (ws:\/\/\S+)/);
         if (match) {
             found(match[1]);
         }
