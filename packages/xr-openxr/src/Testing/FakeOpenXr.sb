@@ -19,9 +19,13 @@ import Vulkan
 /// `OpenXrBackend(functions:)`.
 ///
 /// It keeps a runtime's rules where a backend could break them: a session
-/// is begun once and ended once, an exit is asked of a running session
-/// only, a second image is not acquired before the first is released, and
-/// a frame is waited for only in a running session. Session states come
+/// is begun once it was told that it is ready and ended once it was told that
+/// it is stopping, an exit is asked of a running session only, a second image
+/// is not acquired before the first is released, and one is released only
+/// once waited for. A frame is waited for, begun and ended in that order in a
+/// running session, and shows only swapchains that had an image released. A
+/// session's action sets are attached once, two living sets have not one
+/// name, and an enumeration has room for all of it. Session states come
 /// from `queue`, and from what a runtime does by itself: the first frame
 /// ended in a begun session moves it on through synchronised and visible
 /// to focused, an exit asked for is answered with stopping, and ending the
@@ -60,6 +64,12 @@ public final class FakeOpenXr {
 
     // Those of them waited for, which a release needs.
     var waited: Int[] = []
+
+    // The swapchains that had an image released, which a layer needs.
+    var released: Int[] = []
+
+    // The living action sets' names, by handle.
+    var setNames: [Int: (name: String, localised: String)] = [:]
     var instanceDestroyed: Bool = false
     var sessionsMade: FakeSession[] = []
 
@@ -220,22 +230,17 @@ public final class FakeOpenXr {
                 return failed
             }
 
-            let names = self.extensions
-            unsafe {
-                count.store(U32(names.count))
-                if capacity > 0 {
-                    for index in 0..<names.count {
-                        var property = C.XrExtensionProperties(extensionVersion: 1)
-                        for (at, byte) in FakeOpenXr.bytes(names[index]).enumerated() {
-                            property.extensionName[at] = byte
-                        }
-
-                        properties.store(property, at: index)
-                    }
+            var offered: C.XrExtensionProperties[] = []
+            for name in self.extensions {
+                var property = C.XrExtensionProperties(extensionVersion: 1)
+                for (at, byte) in FakeOpenXr.bytes(name).enumerated() {
+                    property.extensionName[at] = byte
                 }
+
+                offered.append(property)
             }
 
-            return .XR_SUCCESS
+            return FakeOpenXr.enumerate(offered, capacity, count, properties)
         }
 
         api.PFN_xrCreateInstance = { info, made in
@@ -260,6 +265,7 @@ public final class FakeOpenXr {
             self.destroy(made.raw)
             self.destroyedWithInstance = self.handles.count
             self.handles.removeAll()
+            self.setNames = [:]
             self.instanceDestroyed = true
             return .XR_SUCCESS
         }
@@ -300,16 +306,7 @@ public final class FakeOpenXr {
                 return failed
             }
 
-            unsafe {
-                count.store(U32(self.viewConfigurations.count))
-                if capacity > 0 {
-                    for (index, configuration) in self.viewConfigurations.enumerated() {
-                        configurations.store(configuration, at: index)
-                    }
-                }
-            }
-
-            return .XR_SUCCESS
+            return FakeOpenXr.enumerate(self.viewConfigurations, capacity, count, configurations)
         }
 
         api.PFN_xrEnumerateViewConfigurationViews = { _, _, configuration, capacity, count, views in
@@ -321,17 +318,8 @@ public final class FakeOpenXr {
                 return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
             }
 
-            let offered = FakeOpenXr.viewCount(configuration)
-            unsafe {
-                count.store(U32(offered))
-                if capacity > 0 {
-                    for index in 0..<offered {
-                        views.store(C.XrViewConfigurationView(recommendedImageRectWidth: 1024, maxImageRectWidth: 2048, recommendedImageRectHeight: 1024, maxImageRectHeight: 2048, recommendedSwapchainSampleCount: 1, maxSwapchainSampleCount: 4), at: index)
-                    }
-                }
-            }
-
-            return .XR_SUCCESS
+            let view = C.XrViewConfigurationView(recommendedImageRectWidth: 1024, maxImageRectWidth: 2048, recommendedImageRectHeight: 1024, maxImageRectHeight: 2048, recommendedSwapchainSampleCount: 1, maxSwapchainSampleCount: 4)
+            return FakeOpenXr.enumerate(C.XrViewConfigurationView[](repeating: view, count: FakeOpenXr.viewCount(configuration)), capacity, count, views)
         }
 
         api.PFN_xrEnumerateEnvironmentBlendModes = { _, _, configuration, capacity, count, modes in
@@ -343,16 +331,7 @@ public final class FakeOpenXr {
                 return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
             }
 
-            unsafe {
-                count.store(U32(self.blendModes.count))
-                if capacity > 0 {
-                    for (index, mode) in self.blendModes.enumerated() {
-                        modes.store(mode, at: index)
-                    }
-                }
-            }
-
-            return .XR_SUCCESS
+            return FakeOpenXr.enumerate(self.blendModes, capacity, count, modes)
         }
 
         api.PFN_xrStringToPath = { _, text, path in
@@ -445,6 +424,7 @@ public final class FakeOpenXr {
             }
 
             let event = self.events.remove(at: 0)
+            self.session(event.session)?.state = event.state
             unsafe {
                 buffer.cast(to: C.XrEventDataSessionStateChanged.self).store(C.XrEventDataSessionStateChanged(session: event.session, state: event.state, time: self.time))
             }
@@ -489,6 +469,10 @@ public final class FakeOpenXr {
                 return .XR_ERROR_SESSION_RUNNING
             }
 
+            if session.state != .XR_SESSION_STATE_READY {
+                return .XR_ERROR_SESSION_NOT_READY
+            }
+
             unsafe {
                 if !self.viewConfigurations.contains(info.load().primaryViewConfigurationType) {
                     return .XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED
@@ -497,6 +481,8 @@ public final class FakeOpenXr {
 
             session.running = true
             session.framed = false
+            session.isFrameWaited = false
+            session.isFrameBegun = false
             return .XR_SUCCESS
         }
 
@@ -507,6 +493,10 @@ public final class FakeOpenXr {
 
             guard let session = self.session(handle), session.running else {
                 return .XR_ERROR_SESSION_NOT_RUNNING
+            }
+
+            if session.state != .XR_SESSION_STATE_STOPPING {
+                return .XR_ERROR_SESSION_NOT_STOPPING
             }
 
             session.running = false
@@ -562,6 +552,7 @@ public final class FakeOpenXr {
                 return .XR_ERROR_SESSION_NOT_RUNNING
             }
 
+            session.isFrameWaited = true
             unsafe {
                 frame.store(C.XrFrameState(predictedDisplayTime: CLongLong(self.framesEnded + 1) * 11_111_111, predictedDisplayPeriod: 11_111_111, shouldRender: 1))
             }
@@ -569,8 +560,23 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrBeginFrame = { _, _ in
-            return self.enter("xrBeginFrame") ?? C.XrResult.XR_SUCCESS
+        api.PFN_xrBeginFrame = { handle, _ in
+            if let failed = self.enter("xrBeginFrame") {
+                return failed
+            }
+
+            guard let session = self.session(handle), session.running else {
+                return .XR_ERROR_SESSION_NOT_RUNNING
+            }
+
+            if !session.isFrameWaited {
+                return .XR_ERROR_CALL_ORDER_INVALID
+            }
+
+            let isDiscarded = session.isFrameBegun
+            session.isFrameWaited = false
+            session.isFrameBegun = true
+            return isDiscarded ? .XR_FRAME_DISCARDED : .XR_SUCCESS
         }
 
         api.PFN_xrEndFrame = { handle, info in
@@ -578,6 +584,19 @@ public final class FakeOpenXr {
                 return failed
             }
 
+            guard let session = self.session(handle), session.running else {
+                return .XR_ERROR_SESSION_NOT_RUNNING
+            }
+
+            if !session.isFrameBegun {
+                return .XR_ERROR_CALL_ORDER_INVALID
+            }
+
+            if let refused = self.refusal(of: info) {
+                return refused
+            }
+
+            session.isFrameBegun = false
             var flags: C.XrCompositionLayerFlags[] = []
             var types: C.XrStructureType[] = []
             var quads: C.XrCompositionLayerQuad[] = []
@@ -611,7 +630,7 @@ public final class FakeOpenXr {
             self.framesEnded += 1
 
             // A runtime synchronises a session once it has seen a frame.
-            if let session = self.session(handle), !session.framed {
+            if !session.framed {
                 session.framed = true
                 self.queue(.XR_SESSION_STATE_SYNCHRONIZED, of: session)
                 self.queue(.XR_SESSION_STATE_VISIBLE, of: session)
@@ -638,15 +657,9 @@ public final class FakeOpenXr {
                 let known = self.viewFlags.contains(.XR_VIEW_STATE_POSITION_VALID_BIT)
                 let shown = FakeOpenXr.viewCount(configuration)
                 state.store(C.XrViewState(viewStateFlags: self.viewFlags))
-                count.store(U32(shown))
-                if capacity > 0 {
-                    for index in 0..<shown.min(other: Int(capacity)) {
-                        views.store(C.XrView(pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1), position: C.XrVector3f(x: known ? 0 : 99, y: 0, z: 0)), fov: C.XrFovf(angleLeft: -0.785, angleRight: 0.785, angleUp: 0.785, angleDown: -0.785)), at: index)
-                    }
-                }
+                let view = C.XrView(pose: C.XrPosef(orientation: C.XrQuaternionf(x: 0, y: 0, z: 0, w: 1), position: C.XrVector3f(x: known ? 0 : 99, y: 0, z: 0)), fov: C.XrFovf(angleLeft: -0.785, angleRight: 0.785, angleUp: 0.785, angleDown: -0.785))
+                return FakeOpenXr.enumerate(C.XrView[](repeating: view, count: shown), capacity, count, views)
             }
-
-            return .XR_SUCCESS
         }
 
         api.PFN_xrEnumerateSwapchainFormats = { _, capacity, count, formats in
@@ -654,16 +667,7 @@ public final class FakeOpenXr {
                 return failed
             }
 
-            unsafe {
-                count.store(U32(self.swapchainFormats.count))
-                if capacity > 0 {
-                    for (index, format) in self.swapchainFormats.enumerated() {
-                        formats.store(format, at: index)
-                    }
-                }
-            }
-
-            return .XR_SUCCESS
+            return FakeOpenXr.enumerate(self.swapchainFormats, capacity, count, formats)
         }
 
         api.PFN_xrCreateSwapchain = { _, _, made in
@@ -685,6 +689,8 @@ public final class FakeOpenXr {
 
             self.destroy(made.raw)
             self.acquired = self.acquired.filter { address in address != made.raw.address }
+            self.waited = self.waited.filter { address in address != made.raw.address }
+            self.released = self.released.filter { address in address != made.raw.address }
             return .XR_SUCCESS
         }
 
@@ -693,17 +699,14 @@ public final class FakeOpenXr {
                 return failed
             }
 
+            var made: C.XrSwapchainImageVulkanKHR[] = []
             unsafe {
-                count.store(3)
-                if capacity > 0 {
-                    let vulkan = images.cast(to: C.XrSwapchainImageVulkanKHR.self)
-                    for index in 0..<3 {
-                        vulkan.store(C.XrSwapchainImageVulkanKHR(image: Vulkan.VkImage(raw: RawPtr(address: 0x5000 + index))), at: index)
-                    }
+                for index in 0..<3 {
+                    made.append(C.XrSwapchainImageVulkanKHR(image: Vulkan.VkImage(raw: RawPtr(address: 0x5000 + index))))
                 }
-            }
 
-            return .XR_SUCCESS
+                return FakeOpenXr.enumerate(made, capacity, count, images.cast(to: C.XrSwapchainImageVulkanKHR.self))
+            }
         }
 
         api.PFN_xrAcquireSwapchainImage = { swapchain, _, index in
@@ -745,6 +748,7 @@ public final class FakeOpenXr {
                 return .XR_ERROR_CALL_ORDER_INVALID
             }
 
+            self.released.append(swapchain.raw.address)
             self.waited = self.waited.filter { address in address != swapchain.raw.address }
             self.acquired = self.acquired.filter { address in address != swapchain.raw.address }
             return .XR_SUCCESS
@@ -756,8 +760,22 @@ public final class FakeOpenXr {
             }
 
             unsafe {
-                self.localisedNames.append(FakeOpenXr.text(info.load().localizedActionSetName))
-                made.store(C.XrActionSet(raw: self.make("actionSet")))
+                let name = FakeOpenXr.text(info.load().actionSetName)
+                let localised = FakeOpenXr.text(info.load().localizedActionSetName)
+                for (_, taken) in self.setNames {
+                    if taken.name == name {
+                        return .XR_ERROR_NAME_DUPLICATED
+                    }
+
+                    if taken.localised == localised {
+                        return .XR_ERROR_LOCALIZED_NAME_DUPLICATED
+                    }
+                }
+
+                self.localisedNames.append(localised)
+                let handle = self.make("actionSet")
+                self.setNames[handle.address] = (name: name, localised: localised)
+                made.store(C.XrActionSet(raw: handle))
             }
 
             return .XR_SUCCESS
@@ -768,6 +786,7 @@ public final class FakeOpenXr {
                 return failed
             }
 
+            self.setNames.remove(made.raw.address)
             self.destroy(made.raw)
             return .XR_SUCCESS
         }
@@ -911,8 +930,21 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrAttachSessionActionSets = { _, _ in
-            return self.enter("xrAttachSessionActionSets") ?? C.XrResult.XR_SUCCESS
+        api.PFN_xrAttachSessionActionSets = { handle, _ in
+            if let failed = self.enter("xrAttachSessionActionSets") {
+                return failed
+            }
+
+            guard let session = self.session(handle) else {
+                return .XR_ERROR_HANDLE_INVALID
+            }
+
+            if session.hasSets {
+                return .XR_ERROR_ACTIONSETS_ALREADY_ATTACHED
+            }
+
+            session.hasSets = true
+            return .XR_SUCCESS
         }
 
         fillVulkan(&api)
@@ -953,6 +985,64 @@ public final class FakeOpenXr {
 
             return .XR_SUCCESS
         }
+    }
+
+    // Why a frame's layers are refused: one names a swapchain there is not,
+    // or one that never had an image released.
+    fn refusal(of info: RawPtr<C.XrFrameEndInfo>) -> C.XrResult? {
+        var shown: Int[] = []
+        unsafe {
+            let ended = info.load()
+            for index in 0..<Int(ended.layerCount) {
+                let layer = ended.layers.load(at: index)
+                if layer.load().type == .XR_TYPE_COMPOSITION_LAYER_QUAD {
+                    shown.append(layer.cast(to: C.XrCompositionLayerQuad.self).load().subImage.swapchain.raw.address)
+                    continue
+                }
+
+                let projection = layer.cast(to: C.XrCompositionLayerProjection.self).load()
+                for eye in 0..<Int(projection.viewCount) {
+                    let view = projection.views.load(at: eye)
+                    shown.append(view.subImage.swapchain.raw.address)
+                    if !view.next.isNull {
+                        shown.append(view.next.cast(to: C.XrCompositionLayerDepthInfoKHR.self).load().subImage.swapchain.raw.address)
+                    }
+                }
+            }
+        }
+
+        for address in shown {
+            if !handles.contains(where: { $0.address == address && $0.kind == "swapchain" }) {
+                return .XR_ERROR_HANDLE_INVALID
+            }
+
+            if !released.contains(address) {
+                return .XR_ERROR_LAYER_INVALID
+            }
+        }
+
+        return none
+    }
+
+    // Values as OpenXR enumerates them: how many there are, and all of them
+    // where there is room for all.
+    static fn enumerate<T>(_ values: T[], _ capacity: U32, _ count: RawPtr<U32>, _ place: RawPtr<T>) -> C.XrResult {
+        unsafe {
+            count.store(U32(values.count))
+            if capacity == 0 {
+                return .XR_SUCCESS
+            }
+
+            if Int(capacity) < values.count {
+                return .XR_ERROR_SIZE_INSUFFICIENT
+            }
+
+            for (index, value) in values.enumerated() {
+                place.store(value, at: index)
+            }
+        }
+
+        return .XR_SUCCESS
     }
 
     // A text as OpenXR gives one: its length with its nul, and the bytes
@@ -1058,6 +1148,14 @@ final class FakeSession {
     var running: Bool = false
     var framed: Bool = false
     var exitRequested: Bool = false
+
+    // The state its last event polled said.
+    var state: C.XrSessionState = .XR_SESSION_STATE_UNKNOWN
+    var isFrameWaited: Bool = false
+    var isFrameBegun: Bool = false
+
+    // Whether its action sets are attached, which is done once.
+    var hasSets: Bool = false
 
     init(_ handle: C.XrSession) {
         self.handle = handle
