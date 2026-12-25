@@ -12,9 +12,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
 frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
 
-messages="+[NSString stringWithUTF8String:],-[NSString UTF8String]"
+messages="+[NSString stringWithUTF8String:],-[NSString dataUsingEncoding:],+[NSData dataWithBytes:length:],-[NSData bytes],-[NSData length]"
 messages="$messages,+[NSPasteboard generalPasteboard],+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally]"
-messages="$messages,-[NSPasteboard clearContents],-[NSPasteboard setString:forType:],-[NSPasteboard stringForType:]"
+messages="$messages,-[NSPasteboard clearContents],-[NSPasteboard setData:forType:],-[NSPasteboard stringForType:]"
 
 "$sable" bindgen --objc "$frameworks/AppKit.framework/Headers/AppKit.h" \
     --bind "$messages" --internal --module Platform.SystemClipboard -o "$here/MacOSBinding.sb"
