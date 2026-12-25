@@ -79,6 +79,7 @@ export function imports(program) {
             setAcceptsDrops: (handle, accepts) => platform.setAcceptsDrops(handle, accepts !== 0),
             clientWidth: handle => platform.clientWidth(handle),
             clientHeight: handle => platform.clientHeight(handle),
+            safeInset: (handle, side) => platform.safeInset(handle, side),
             pixelWidth: handle => platform.pixelWidth(handle),
             pixelHeight: handle => platform.pixelHeight(handle),
             dpiScale: handle => platform.dpiScale(handle),

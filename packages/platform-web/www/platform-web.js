@@ -53,6 +53,7 @@ const Kind = {
     windowMouseEntered: 12,
     windowMouseLeft: 13,
     windowModeChanged: 14,
+    windowSafeAreaChanged: 17,
     keyDown: 20,
     keyUp: 21,
     textInput: 22,
@@ -105,6 +106,9 @@ const state = {
     dropped: 0,
     // The screen as it was last looked at (lookAtScreen), or null while the page is not listened to.
     screen: null,
+    // An element as wide and as high as what the phone covers at each edge of the page, and what it said last.
+    edges: null,
+    covered: [0, 0, 0, 0],
     strings: new Map(),
     nextString: 1,
     canvases: new Map(),
@@ -720,6 +724,63 @@ export function clientWidth(handle) { return sized(handle, 0, "clientSize"); }
 export function clientHeight(handle) { return sized(handle, 1, "clientSize"); }
 export function pixelWidth(handle) { return sized(handle, 0, "pixelSize"); }
 export function pixelHeight(handle) { return sized(handle, 1, "pixelSize"); }
+
+/**
+ * How much of a canvas a phone's housing, corners and bars cover at its left (0), top (1), right (2) or
+ * bottom (3), in CSS pixels. The browser says it of the page, so a canvas away from that edge has less of
+ * it or none. All of it is 0 unless the page's viewport is `viewport-fit=cover`: any other is laid out clear.
+ */
+export function safeInset(handle, side) {
+    const box = state.canvases.get(handle)?.element.getBoundingClientRect();
+    const covered = state.covered[side];
+
+    if (!box || !covered) {
+        return 0;
+    }
+
+    const between = side === 0 ? box.left : side === 1 ? box.top
+        : side === 2 ? globalThis.innerWidth - (box.left + box.width) : globalThis.innerHeight - (box.top + box.height);
+    return Math.max(0, Math.min(covered - between, side % 2 === 0 ? box.width : box.height));
+}
+
+// Reads what is covered, and says so to each canvas where it is another. As the window is resized or
+// turned: the styles are laid out for it, which is too much for every pump.
+function lookAtEdges() {
+    if (!state.edges) {
+        return;
+    }
+
+    const style = globalThis.getComputedStyle(state.edges);
+    const now = [style.paddingLeft, style.paddingTop, style.paddingRight, style.paddingBottom].map(side => parseFloat(side) || 0);
+
+    if (now.every((side, index) => side === state.covered[index])) {
+        return;
+    }
+
+    state.covered = now;
+
+    for (const handle of state.canvases.keys()) {
+        push(Kind.windowSafeAreaChanged, handle, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+function watchEdges() {
+    if (!globalThis.getComputedStyle) {
+        return;
+    }
+
+    const edges = document.createElement("div");
+    edges.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;width:0;height:0;"
+        + "padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)";
+    document.body.appendChild(edges);
+    state.edges = edges;
+    lookAtEdges();
+    onPage(globalThis, "resize", lookAtEdges);
+
+    if (globalThis.screen?.orientation?.addEventListener) {
+        onPage(globalThis.screen.orientation, "change", lookAtEdges);
+    }
+}
 
 export function dpiScale(handle) {
     const canvas = state.canvases.get(handle);
@@ -1830,6 +1891,7 @@ function attachDocumentListeners() {
 
     state.screen = describeScreen();
     onPage(globalThis, "resize", lookAtScreen);
+    watchEdges();
 
     // A lock is granted a while after it was asked for, and the program may have let the pointer go, or
     // its window, meanwhile.
@@ -2779,6 +2841,9 @@ export function initialize() {
 export function shutDown() {
     started = false;
     state.screen = null;
+    state.edges?.remove();
+    state.edges = null;
+    state.covered = [0, 0, 0, 0];
     state.session++;
 
     for (const [target, type, listener, options] of state.pageListeners.splice(0)) {

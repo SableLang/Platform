@@ -107,6 +107,9 @@ globalThis.document = {
 };
 
 globalThis.devicePixelRatio = 2;
+// What a phone covers of the page, as its style sheet has it: left, top, right and bottom.
+let covered = [0, 0, 0, 0];
+globalThis.getComputedStyle = () => ({ paddingLeft: `${covered[0]}px`, paddingTop: `${covered[1]}px`, paddingRight: `${covered[2]}px`, paddingBottom: `${covered[3]}px` });
 globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040 };
 // The `change` listeners the resolution queries hold, so that a test can see one taken off.
 const mediaListeners = new Set();
@@ -288,6 +291,7 @@ const calls = {
     createCanvas: ["createCanvas"],
     destroyCanvas: ["destroyCanvas"],
     clientSize: ["clientWidth", "clientHeight"],
+    safeInsets: ["safeInset"],
     pixelSize: ["pixelWidth", "pixelHeight"],
     dpiScale: ["dpiScale"],
     setAcceptsDrops: ["setAcceptsDrops"],
@@ -1865,6 +1869,32 @@ equal(kinds(), "", "…once");
 globalThis.devicePixelRatio = 1.5;
 fire(globalThis, "resize", {});
 equal(kinds(), "displaysChanged", "another scale is another display");
+
+// ── What a phone covers of a canvas ──────────────────────────────────────────────────────────
+
+{
+    const under = platform.createCanvas("#view");
+    const box = canvasElement.getBoundingClientRect;
+    const [width, height] = [globalThis.innerWidth, globalThis.innerHeight];
+    [globalThis.innerWidth, globalThis.innerHeight] = [900, 600];
+    // 20 from the left and at the top, 80 from the right and 100 from the bottom.
+    canvasElement.getBoundingClientRect = () => ({ left: 20, top: 0, width: 800, height: 500 });
+    kinds();
+    equal(platform.safeInset(under, 0), 0, "nothing is covered");
+    covered = [44, 10, 90, 21];
+    fire(globalThis, "resize", {});
+    equal(kinds(), "windowSafeAreaChanged", "a phone that is turned covers other edges");
+    fire(globalThis, "resize", {});
+    equal(kinds(), "", "…and says so once");
+    equal([0, 1, 2, 3].map(side => platform.safeInset(under, side)).join(" "), "24 10 10 0", "a canvas away from an edge has less of it");
+    equal(platform.safeInset(99, 0), 0, "a canvas that is gone has nothing covered");
+    covered = [0, 0, 0, 0];
+    fire(globalThis, "resize", {});
+    kinds();
+    canvasElement.getBoundingClientRect = box;
+    [globalThis.innerWidth, globalThis.innerHeight] = [width, height];
+    platform.destroyCanvas(under);
+}
 
 // ── A second platform on the page has none of the first one's events ─────────────────────────
 
