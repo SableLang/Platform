@@ -11,8 +11,9 @@
 //   1  coverage from the atlas, at the pixel plus inner.xy
 //   2  an image in outer, its texel at (pixel - outer.xy) * inner.xy +
 //      inner.zw; params.y is 1 for bilinear, 2 for bicubic and 0 for the
-//      nearest. Where params.zw is not 0, no more of the image than that is
-//      read by the bilinear, its edge texels taken again past it
+//      nearest. Where inner_radii.z is not 0, nothing of the image is read
+//      but from inner_radii.xy to inner_radii.zw, its edge texels taken
+//      again past them
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
 //      inner.xy; params.y is 1 to give linear color, for a target that
 //      encodes what it is given, and params.z 1 to cover it with the atlas
@@ -322,11 +323,10 @@ vec4 mitchell(float t) {
     return vec4(outer_.x, inner_.y, inner_.z, outer_.w);
 }
 
-// The image at a place, from the sixteen texels about it, its edge texels
-// taken again past it: each channel clamped to 0 and the alpha, as the
+// The image at a place, from the sixteen texels about it, the edge texels of
+// the part read taken again past it: each channel clamped to 0 and the alpha, as the
 // software back end samples.
-vec4 bicubic(vec2 at) {
-    ivec2 size = textureSize(image, 0);
+vec4 bicubic(vec2 at, vec4 part) {
     vec2 u = at - 0.5;
     vec2 first = floor(u);
     vec4 wx = mitchell(u.x - first.x);
@@ -334,7 +334,7 @@ vec4 bicubic(vec2 at) {
     vec4 sum = vec4(0.0);
     for (int j = 0; j < 4; j++) {
         for (int i = 0; i < 4; i++) {
-            ivec2 p = clamp(ivec2(first) + ivec2(i - 1, j - 1), ivec2(0), size - 1);
+            ivec2 p = clamp(ivec2(first) + ivec2(i - 1, j - 1), ivec2(part.xy), ivec2(part.zw) - 1);
             sum += wx[i] * wy[j] * texelFetch(image, p, 0);
         }
     }
@@ -579,12 +579,13 @@ void main() {
         made *= texelFetch(atlas, ivec2(floor(pixel + inner.xy)), 0).r;
     } else if (kind == 2) {
         vec2 size = vec2(textureSize(image, 0));
+        vec4 part = inner_radii.z > 0.0 ? inner_radii : vec4(0.0, 0.0, size);
         vec2 at = (p - outer.xy) * inner.xy + inner.zw;
         vec4 texel = params.y > 1.5
-            ? bicubic(at)
+            ? bicubic(at, part)
             : params.y > 0.5
-            ? textureLod(sampler2D(image, smooth_sampler), (params.z > 0.0 ? clamp(at, vec2(0.5), params.zw - 0.5) : at) / size, 0.0)
-            : texelFetch(image, ivec2(clamp(floor(at), vec2(0.0), size - 1.0)), 0);
+            ? textureLod(sampler2D(image, smooth_sampler), (inner_radii.z > 0.0 ? clamp(at, part.xy + 0.5, part.zw - 0.5) : at) / size, 0.0)
+            : texelFetch(image, ivec2(clamp(floor(at), part.xy, part.zw - 1.0)), 0);
         made *= texel * covered(p, outer, outer_radii);
     } else if (kind == 3) {
         made *= texelFetch(image, ivec2(floor(pixel + inner.xy)), 0);

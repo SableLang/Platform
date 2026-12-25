@@ -476,11 +476,10 @@ static float4 mitchell(float t) {
     return float4(outer_.x, inner_.y, inner_.z, outer_.w);
 }
 
-// The image at a place, from the sixteen texels about it, its edge texels
-// taken again past it: each channel clamped to 0 and the alpha, as the
+// The image at a place, from the sixteen texels about it, the edge texels of
+// the part read taken again past it: each channel clamped to 0 and the alpha, as the
 // software back end samples.
-static float4 bicubic(texture2d<float> from, float2 at) {
-    int2 size = int2(from.get_width(), from.get_height());
+static float4 bicubic(texture2d<float> from, float2 at, float4 part) {
     float2 u = at - 0.5;
     float2 first = floor(u);
     float4 wx = mitchell(u.x - first.x);
@@ -488,7 +487,7 @@ static float4 bicubic(texture2d<float> from, float2 at) {
     float4 sum = float4(0.0);
     for (int j = 0; j < 4; j++) {
         for (int i = 0; i < 4; i++) {
-            int2 p = clamp(int2(first) + int2(i - 1, j - 1), int2(0), size - 1);
+            int2 p = clamp(int2(first) + int2(i - 1, j - 1), int2(part.xy), int2(part.zw) - 1);
             sum += wx[i] * wy[j] * from.read(uint2(p));
         }
     }
@@ -583,8 +582,9 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //   1  coverage from the atlas, at the pixel plus inner.xy
 //   2  an image in outer, its texel at (pixel - outer.xy) * inner.xy +
 //      inner.zw; params.y is 1 for bilinear, 2 for bicubic and 0 for the
-//      nearest. Where params.zw is not 0, no more of the image than that is
-//      read by the bilinear, its edge texels taken again past it
+//      nearest. Where inner_radii.z is not 0, nothing of the image is read
+//      but from inner_radii.xy to inner_radii.zw, its edge texels taken
+//      again past them
 //   3  a picture drawn elsewhere, texel for pixel, at the pixel plus
 //      inner.xy; params.y is 1 to give linear color, for a target that
 //      encodes what it is given, and params.z 1 to cover it with the atlas
@@ -648,11 +648,12 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
     } else if (kind == 2) {
         float2 size = float2(images.image.get_width(), images.image.get_height());
         float2 at = (p - in.outer.xy) * in.inner.xy + in.inner.zw;
+        float4 part = in.inner_radii.z > 0.0 ? in.inner_radii : float4(0.0, 0.0, size);
         float4 found = in.params.y > 1.5
-            ? bicubic(images.image, at)
+            ? bicubic(images.image, at, part)
             : in.params.y > 0.5
-            ? images.image.sample(images.smooth_sampler, (in.params.z > 0.0 ? clamp(at, float2(0.5), in.params.zw - 0.5) : at) / size, level(0.0))
-            : texel(images.image, clamp(floor(at), float2(0.0), size - 1.0));
+            ? images.image.sample(images.smooth_sampler, (in.inner_radii.z > 0.0 ? clamp(at, part.xy + 0.5, part.zw - 0.5) : at) / size, level(0.0))
+            : texel(images.image, clamp(floor(at), part.xy, part.zw - 1.0));
         made *= found * covered(p, in.outer, in.outer_radii, in.turn, in.lean);
     } else if (kind == 3) {
         made *= texel(images.image, floor(pixel + in.inner.xy));
