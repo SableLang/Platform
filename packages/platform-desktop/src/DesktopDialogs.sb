@@ -23,8 +23,8 @@ import Sable.IO
 /// main thread, where AppKit makes its panels (and aborts the process
 /// anywhere else). Asked for from another thread, as a task awaiting one
 /// usually is, it is shown at the platform's next pump; asked for after the
-/// platform is disposed, or still waiting when it is, the answer is nothing
-/// chosen, and `None` for a message box.
+/// platform is disposed, or still waiting or on screen when it is, the answer
+/// is nothing chosen, and `None` for a message box.
 ///
 /// What a dialog shows (its title, a message, a filter's name and extensions,
 /// the name it suggests) is shown without the NULs in it, if any.
@@ -49,6 +49,18 @@ public final class DesktopDialogs: NativeDialogs {
     /// How many dialogs asked for from another thread wait for the
     /// platform's next pump.
     package var waiting: Int => queue.withLock { $0.requests.count }
+
+    /// How many pickers are on screen.
+    package var onScreen: Int => queue.withLock { $0.shown.count }
+
+    // What the pickers on screen as a platform was disposed were shown with.
+    static let leftOnScreen: Mutex<(() -> ())[]> = Mutex([])
+
+    /// From now on a picker is taken as shown without asking SDL for it: for
+    /// a test, which could not put it away.
+    package fn holdPickers() {
+        queue.withLock { (waiting: inout DialogQueue) in waiting.holdsPickers = true }
+    }
 
     /// Whether a dialog asked for with this owner would be shown over a
     /// window: whether one of that id is open. On the platform's thread.
@@ -262,15 +274,40 @@ public final class DesktopDialogs: NativeDialogs {
             chosen.succeed(paths)
         }
 
+        // SDL reads the filters and calls back whenever the user answers, which
+        // may be after the platform is gone, so whoever ends the picker keeps
+        // them (`close`).
+        let held = { () in
+            _ = callback
+            _ = texts
+        }
+
+        let id = queue.withLock { (waiting: inout DialogQueue) in
+            waiting.lastPicker += 1
+            return waiting.lastPicker
+        }
+
         let function = callback.function
         let context = callback.context
         let list = filters
-        onOwnerThread(show: { self.present(type, options, owner: owner, many: many, filters: list, callback: function, context: context) }, refuse: { _ = chosen.succeed([]) })
+        onOwnerThread(show: {
+            let isHeld = self.queue.withLock { (waiting: inout DialogQueue) in
+                waiting.shown.append(ShownPicker(id: id, refuse: { _ = chosen.succeed([]) }, held: held))
+                return waiting.holdsPickers
+            }
+
+            if !isHeld {
+                self.present(type, options, owner: owner, many: many, filters: list, callback: function, context: context)
+            }
+        }, refuse: { _ = chosen.succeed([]) })
+
         let paths = await chosen.value()
+        queue.withLock { (waiting: inout DialogQueue) in
+            waiting.shown = waiting.shown.filter { $0.id != id }
+        }
+
         // Held until SDL has called back.
-        _ = callback
-        _ = texts
-        _ = filters
+        held()
         return paths
     }
 
@@ -354,13 +391,26 @@ public final class DesktopDialogs: NativeDialogs {
     }
 
     // As the platform is disposed, before SDL stops: refuses what still
-    // waits, and all that is asked for from now on.
+    // waits, what is on screen, and all that is asked for from now on. SDL may
+    // yet call back for a picker on screen, and reads what it was shown with,
+    // so that is kept for good.
     fn close() {
-        let abandoned = queue.withLock { (waiting: inout DialogQueue) in
-            let taken = waiting.requests
+        let (abandoned, pickers) = queue.withLock { (waiting: inout DialogQueue) in
+            let taken = (waiting.requests, waiting.shown)
             waiting.requests = []
+            waiting.shown = []
             waiting.isOpen = false
             return taken
+        }
+
+        if !pickers.isEmpty {
+            DesktopDialogs.leftOnScreen.withLock { (left: inout (() -> ())[]) in
+                left.append(contentsOf: pickers.map { $0.held })
+            }
+        }
+
+        for picker in pickers {
+            picker.refuse()
         }
 
         for request in abandoned {
@@ -412,4 +462,19 @@ struct DialogRequest {
 struct DialogQueue {
     var requests: DialogRequest[] = []
     var isOpen: Bool = true
+
+    // The pickers SDL has and has not called back for.
+    var shown: ShownPicker[] = []
+    var lastPicker: Int = 0
+
+    // Whether a picker is taken as shown and SDL not asked: a test's, which
+    // has no hand to put one away.
+    var holdsPickers: Bool = false
+}
+
+// A picker on screen: what ends it, and what holds the memory SDL reads.
+struct ShownPicker {
+    let id: Int
+    let refuse: () -> ()
+    let held: () -> ()
 }
