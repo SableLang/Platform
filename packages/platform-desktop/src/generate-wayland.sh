@@ -6,7 +6,7 @@
 #
 # WAYLAND_INCLUDE gives the directory of wayland-client-core.h (else pkg-config
 # is asked for it: Debian's is in libwayland-dev); SABLE names the sable to
-# run. The one committed is of Wayland 1.20; every function
+# run. The headers have to be of the version pinned here; every function
 # WaylandActivation.sb calls is in each libwayland-client.so.0 since 1.11.
 #
 # wayland-client-core.h is bound with the two headers of its own it includes,
@@ -17,9 +17,16 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
+version=1.20.0
 include=${WAYLAND_INCLUDE:-$(pkg-config --variable=includedir wayland-client)}
 if [ ! -f "$include/wayland-client-core.h" ]; then
     echo "no wayland-client-core.h found: set WAYLAND_INCLUDE" >&2
+    exit 1
+fi
+
+found=$(sed -n 's/^#define WAYLAND_VERSION "\(.*\)".*/\1/p' "$include/wayland-version.h")
+if [ "$found" != "$version" ]; then
+    echo "$include has Wayland $found, not the pinned $version: set WAYLAND_INCLUDE, or raise the pin" >&2
     exit 1
 fi
 

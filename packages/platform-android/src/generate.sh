@@ -4,9 +4,10 @@
 #
 #     packages/platform-android/src/generate.sh
 #
-# The NDK is ANDROID_NDK_HOME's, or the newest under ANDROID_HOME's ndk/ (else
-# ~/Library/Android/sdk's or ~/Android/Sdk's); r30 (30.0.16248370) when last
-# run. SABLE names the sable to run.
+# The NDK is ANDROID_NDK_HOME's, or the one of the version pinned here under
+# ANDROID_HOME's ndk/ (else ~/Library/Android/sdk's or ~/Android/Sdk's): r30,
+# and no other, so that the binding changes only when the pin does. SABLE names
+# the sable to run.
 #
 # --dynamic makes AndroidLibrary the table of every function, filled from the
 # libandroid the program opens as it runs, so nothing links with the NDK and
@@ -16,17 +17,24 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
+version=30.0.16248370
 ndk=${ANDROID_NDK_HOME:-}
 if [ -z "$ndk" ]; then
     for sdk in "${ANDROID_HOME:-}" "$HOME/Library/Android/sdk" "$HOME/Android/Sdk"; do
-        if [ -n "$sdk" ] && [ -d "$sdk/ndk" ]; then
-            ndk=$sdk/ndk/$(ls "$sdk/ndk" | sort -V | tail -1)
+        if [ -n "$sdk" ] && [ -d "$sdk/ndk/$version" ]; then
+            ndk=$sdk/ndk/$version
             break
         fi
     done
 fi
 if [ -z "$ndk" ]; then
-    echo "no NDK found: set ANDROID_NDK_HOME" >&2
+    echo "no NDK $version found: set ANDROID_NDK_HOME" >&2
+    exit 1
+fi
+
+found=$(sed -n 's/^Pkg.Revision *= *//p' "$ndk/source.properties")
+if [ "$found" != "$version" ]; then
+    echo "$ndk is of $found, not the pinned $version: unset ANDROID_NDK_HOME, or raise the pin" >&2
     exit 1
 fi
 
