@@ -43,7 +43,7 @@ public final class VulkanCommandList: CommandList {
     // was begun: once they differ its buffer is another list's.
     let resets: Atomic<Int>
     let resetsAtBegin: Int
-    var inRenderPass: Bool = false
+    var bindings: ListBindings
 
     // What the open pass has, and whether the pipeline bound was held against
     // it.
@@ -94,12 +94,13 @@ public final class VulkanCommandList: CommandList {
         self.buffer = buffer
         self.kind = kind
         self.name = name
+        bindings = ListBindings(name)
         device.name(.VK_OBJECT_TYPE_COMMAND_BUFFER, U64(buffer.raw.address), name)
 
         // Both are dynamic in every pipeline, and undefined until set.
         if kind.canDraw {
-            setBlendConstant(Vector4(repeating: 0))
-            setStencilReference(0)
+            tellBlendConstant(Vector4(repeating: 0))
+            tellStencilReference(0)
         }
     }
 
@@ -111,7 +112,7 @@ public final class VulkanCommandList: CommandList {
 
         refuseReset()
 
-        if inRenderPass {
+        if bindings.isInPass {
             fatalError("Command list '\(name)' finished with a render pass open. Vulkan needs a pass to end in the list it began in.")
         }
 
@@ -125,7 +126,7 @@ public final class VulkanCommandList: CommandList {
 
     public fn beginRenderPass(_ description: RenderPassDescription) {
         refuseRecorded()
-        if inRenderPass {
+        if bindings.isInPass {
             fatalError("'\(description.name)' began while '\(name)' had a pass open. Passes do not nest.")
         }
 
@@ -173,7 +174,8 @@ public final class VulkanCommandList: CommandList {
         }
 
         formatsAgree = false
-        inRenderPass = true
+        bound = none
+        bindings.beginPass()
         groups.beginPass()
         passArea = area
         setViewport(Viewport(width: F32(extent.width), height: F32(extent.height)))
@@ -182,7 +184,7 @@ public final class VulkanCommandList: CommandList {
 
     public fn endRenderPass() {
         refuseRecorded()
-        if !inRenderPass {
+        if !bindings.isInPass {
             fatalError("'\(name)' ended a render pass it never began.")
         }
 
@@ -195,7 +197,7 @@ public final class VulkanCommandList: CommandList {
             device.endRendering(buffer)
         }
 
-        inRenderPass = false
+        bindings.endPass()
         bound = none
         closeLabel()
     }
@@ -206,12 +208,11 @@ public final class VulkanCommandList: CommandList {
     public fn setViewport(_ viewport: Viewport) {
         refuseRecorded()
         requireDrawing("setViewport")
+        bindings.requirePass("setViewport")
         let isEmpty = viewport.width <= 0 || viewport.height <= 0
         if isEmpty != viewportIsEmpty {
             viewportIsEmpty = isEmpty
-            if inRenderPass {
-                setScissor(scissor)
-            }
+            setScissor(scissor)
         }
 
         if isEmpty {
@@ -226,14 +227,11 @@ public final class VulkanCommandList: CommandList {
 
     /// Limits drawing to a rectangle, held to the open pass's render area: a
     /// part outside it is cut off, and one wholly outside draws nothing. A
-    /// pass begins with all of its area, so outside one this is not recorded.
+    /// pass begins with all of its area.
     public fn setScissor(_ scissor: PixelRect) {
         refuseRecorded()
         requireDrawing("setScissor")
-        if !inRenderPass {
-            return
-        }
-
+        bindings.requirePass("setScissor")
         self.scissor = scissor
         let kept = viewportIsEmpty ? PixelRect(x: 0, y: 0, width: 0, height: 0) : scissor.cut(to: passArea)
         var rect = VkRect2D(offset: VkOffset2D(x: CInt(kept.x), y: CInt(kept.y)), extent: VkExtent2D(width: U32(kept.width), height: U32(kept.height)))
@@ -245,6 +243,11 @@ public final class VulkanCommandList: CommandList {
     public fn setBlendConstant(_ color: Vector4) {
         refuseRecorded()
         requireDrawing("setBlendConstant")
+        bindings.requirePass("setBlendConstant")
+        tellBlendConstant(color)
+    }
+
+    fn tellBlendConstant(_ color: Vector4) {
         var constants = color
         unsafe {
             Memory.withPointer(to: &constants) { api.vkCmdSetBlendConstants(buffer, $0.cast(to: CFloat.self)) }
@@ -254,6 +257,11 @@ public final class VulkanCommandList: CommandList {
     public fn setStencilReference(_ reference: U32) {
         refuseRecorded()
         requireDrawing("setStencilReference")
+        bindings.requirePass("setStencilReference")
+        tellStencilReference(reference)
+    }
+
+    fn tellStencilReference(_ reference: U32) {
         unsafe {
             api.vkCmdSetStencilReference(buffer, [.VK_STENCIL_FACE_FRONT_AND_BACK], reference)
         }
@@ -267,6 +275,7 @@ public final class VulkanCommandList: CommandList {
             fatalError("A graphics pipeline was bound on '\(name)', a \(kind) list, which cannot draw.")
         }
 
+        bindings.bindPipeline(resolved.name, isCompute: resolved.bindPoint == .VK_PIPELINE_BIND_POINT_COMPUTE, vertexSlots: resolved.vertexSlots)
         unsafe {
             api.vkCmdBindPipeline(buffer, resolved.bindPoint, resolved.handle)
         }
@@ -305,6 +314,7 @@ public final class VulkanCommandList: CommandList {
     public fn bindVertexBuffer(_ slot: Int, _ vertices: BufferHandle, offset: Int) {
         refuseRecorded()
         requireDrawing("bindVertexBuffer")
+        bindings.bindVertexBuffer(slot)
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(vertices) }
         var handle = resolved.handle
         unsafe {
@@ -319,6 +329,7 @@ public final class VulkanCommandList: CommandList {
     public fn bindIndexBuffer(_ indices: BufferHandle, format: IndexFormat, offset: Int) {
         refuseRecorded()
         requireDrawing("bindIndexBuffer")
+        bindings.bindIndexBuffer()
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(indices) }
         unsafe {
             api.vkCmdBindIndexBuffer(buffer, resolved.handle, U64(offset), VulkanEnums.toVulkan(format))
@@ -333,7 +344,7 @@ public final class VulkanCommandList: CommandList {
     }
 
     public fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
-        requireDraw("drawIndexed")
+        requireDraw("drawIndexed", isIndexed: true)
         unsafe {
             api.vkCmdDrawIndexed(buffer, U32(indexCount), U32(instanceCount), U32(firstIndex), CInt(vertexOffset), U32(firstInstance))
         }
@@ -355,7 +366,7 @@ public final class VulkanCommandList: CommandList {
     }
 
     public fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
-        requireDraw("drawIndexedIndirect")
+        requireDraw("drawIndexedIndirect", isIndexed: true)
         requireMultiDraw(drawCount)
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
         unsafe {
@@ -364,7 +375,7 @@ public final class VulkanCommandList: CommandList {
     }
 
     public fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
-        requireDraw("drawIndexedIndirectCount")
+        requireDraw("drawIndexedIndirectCount", isIndexed: true)
         if !device.features.hasDrawIndirectCount {
             fatalError("drawIndexedIndirectCount needs GraphicsDeviceFeatures.hasDrawIndirectCount, which this device reports absent. The fallback is drawIndexedIndirect at the run's longest, with the culled arguments zeroed.")
         }
@@ -649,7 +660,7 @@ public final class VulkanCommandList: CommandList {
             return
         }
 
-        if inRenderPass {
+        if bindings.isInPass {
             fatalError("Command list '\(name)' reset queries inside a render pass, which Vulkan does not allow. Reset the range at the top of the list, before the first pass.")
         }
 
@@ -968,23 +979,19 @@ public final class VulkanCommandList: CommandList {
     }
 
     fn requirePipeline(_ call: String) -> VulkanPipeline {
-        guard let pipeline = bound else {
-            fatalError("\(call) on '\(name)' with no pipeline bound. Vulkan does not check this and the result is undefined.")
-        }
-
-        return pipeline
+        bindings.requirePipeline(call)
+        return bound!
     }
 
     fn requireCompute(_ call: String) -> VulkanPipeline {
-        let pipeline = requirePipeline(call)
-        precondition(pipeline.bindPoint == .VK_PIPELINE_BIND_POINT_COMPUTE, "\(call) on '\(name)' with '\(pipeline.name)' bound, a graphics pipeline.")
-        return pipeline
+        bindings.requireDispatch(call)
+        return bound!
     }
 
-    fn requireDraw(_ call: String) {
-        requireRenderPass(call)
-        let pipeline = requirePipeline(call)
-        precondition(pipeline.bindPoint == .VK_PIPELINE_BIND_POINT_GRAPHICS, "\(call) on '\(name)' with '\(pipeline.name)' bound, a compute pipeline.")
+    fn requireDraw(_ call: String, isIndexed: Bool = false) {
+        refuseRecorded()
+        bindings.requireDraw(call, isIndexed: isIndexed)
+        let pipeline = bound!
         if !formatsAgree {
             if let why = passFormats.mismatch(pipeline.formats) {
                 fatalError("\(call) on '\(name)' with pipeline '\(pipeline.name)': \(why).")
@@ -994,15 +1001,8 @@ public final class VulkanCommandList: CommandList {
         }
     }
 
-    fn requireRenderPass(_ call: String) {
-        refuseRecorded()
-        if !inRenderPass {
-            fatalError("\(call) on '\(name)' outside a render pass. Every API needs one, and Vulkan says so with a crash inside the driver.")
-        }
-    }
-
     fn refuseInPass(_ what: String) {
-        if inRenderPass {
+        if bindings.isInPass {
             fatalError("'\(name)' \(what) inside a render pass. End the pass first.")
         }
     }

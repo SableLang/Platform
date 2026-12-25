@@ -45,7 +45,7 @@ import Sable.Math.Geometry
 public final class WebGpuCommandList: CommandList {
     let device: WebGpuDevice
     var pushConstantShadow: U8[] = U8[](repeating: 0, count: WebGpuCapabilities.pushConstantSize)
-    var inRenderPass: Bool = false
+    var bindings: ListBindings
 
     // What the open pass has, and whether the pipeline bound was held against
     // it.
@@ -62,7 +62,6 @@ public final class WebGpuCommandList: CommandList {
     // nothing bound, and the backend gives each compute pass its pipeline.
     var graphicsPipeline: WebGpuPipeline? = none
     var computePipeline: WebGpuPipeline? = none
-    var hasIndices: Bool = false
 
     // What the list was given last, which each pass begins with.
     var blendConstant: Vector4 = Vector4(repeating: 0)
@@ -123,6 +122,7 @@ public final class WebGpuCommandList: CommandList {
         self.device = device
         self.kind = kind
         self.name = name
+        bindings = ListBindings(name)
     }
 
     deinit {
@@ -138,7 +138,7 @@ public final class WebGpuCommandList: CommandList {
             return
         }
 
-        precondition(!inRenderPass, "Command list '\(name)' was finished inside a render pass. Every pass has to be ended before the list is, or the backend has nothing to close it with.")
+        precondition(!bindings.isInPass, "Command list '\(name)' was finished inside a render pass. Every pass has to be ended before the list is, or the backend has nothing to close it with.")
         groups.finish(name)
         isRecorded = true
     }
@@ -150,7 +150,7 @@ public final class WebGpuCommandList: CommandList {
     /// attachment traps. Load it, and draw over the area instead.
     public fn beginRenderPass(_ description: RenderPassDescription) {
         checkRecording()
-        precondition(!inRenderPass, "'\(description.name)' began while '\(name)' already had a pass open. Passes do not nest: no API allows it, and a tiled GPU could not express it at all.")
+        precondition(!bindings.isInPass, "'\(description.name)' began while '\(name)' already had a pass open. Passes do not nest: no API allows it, and a tiled GPU could not express it at all.")
         precondition(kind.canDraw, "'\(description.name)' began on '\(name)', a \(kind) list, which cannot draw.")
         precondition(!description.colorAttachments.isEmpty || description.depthStencil != none, "Render pass '\(description.name)' has no attachments, so it renders to nothing.")
         precondition(description.colorAttachments.count <= device.features.maxColorAttachments, "Render pass '\(description.name)' has \(description.colorAttachments.count) color attachments, past this device's limit of \(device.features.maxColorAttachments).")
@@ -235,9 +235,9 @@ public final class WebGpuCommandList: CommandList {
             return (format: view.format, samples: texture.description.sampleCount)
         }
 
-        inRenderPass = true
+        bindings.beginPass()
         graphicsPipeline = none
-        hasIndices = false
+        computePipeline = none
         groups.beginPass()
         add(WebGpuCommand(kind: .BeginRenderPass, a: first, b: description.colorAttachments.count, c: depthIndex, d: label(description.name)))
         if isPart {
@@ -257,12 +257,13 @@ public final class WebGpuCommandList: CommandList {
 
     public fn endRenderPass() {
         checkRecording()
-        precondition(inRenderPass, "endRenderPass without a matching beginRenderPass.")
+        precondition(bindings.isInPass, "endRenderPass without a matching beginRenderPass.")
         // A debug group may not straddle a pass: WebGPU pushes groups onto
         // the pass encoder while a pass is open and onto the command encoder
         // otherwise, and the two are separate stacks.
         groups.endPass(of: name)
-        inRenderPass = false
+        bindings.endPass()
+        graphicsPipeline = none
         add(WebGpuCommand(kind: .EndRenderPass))
     }
 
@@ -319,8 +320,7 @@ public final class WebGpuCommandList: CommandList {
         checkRecording()
         checkCanDispatch()
         let resolved = trapping { () throws(GraphicsError) in try device.resolvePipeline(pipeline, for: self) }
-        precondition(!(resolved.isCompute && inRenderPass), "Compute pipeline '\(resolved.name)' was bound inside a render pass. WebGPU binds a compute pipeline in a compute pass, and the two do not overlap.")
-        precondition(resolved.isCompute || inRenderPass, "Graphics pipeline '\(resolved.name)' was bound outside a render pass, so there is no pass encoder to bind it to.")
+        bindings.bindPipeline(resolved.name, isCompute: resolved.isCompute, vertexSlots: resolved.vertexSlots)
         if resolved.isCompute {
             computePipeline = resolved
         } else {
@@ -333,6 +333,7 @@ public final class WebGpuCommandList: CommandList {
 
     public fn bindDescriptorSet(_ slot: DescriptorSetSlot, _ descriptors: DescriptorSetHandle, dynamicOffsets offsets: U32[:]) {
         checkRecording()
+        bindings.requirePipeline("bindDescriptorSet")
         let set = trapping { () throws(GraphicsError) in try device.resolveDescriptorSet(descriptors, for: self) }
         precondition(set.handle.isValid, "Descriptor set '\(set.name)' was bound before every one of its \(set.written.count) bindings had a resource. A WebGPU bind group is made whole or not at all, so an incomplete set has nothing to bind: write the rest of it with updateDescriptorSet, and again any whose resource was destroyed.")
         let start = dynamicOffsets.count
@@ -347,9 +348,8 @@ public final class WebGpuCommandList: CommandList {
     public fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
         checkRecording()
         precondition(offset >= 0 && data.count <= pushConstantShadow.count - offset, "Writing \(data.count) push-constant bytes at \(offset) runs past the \(pushConstantShadow.count)-byte block. WebGPU has no push constants at all; the backend emulates a block of exactly that size (PushConstantRing).")
-        guard let bound = inRenderPass ? graphicsPipeline : computePipeline else {
-            fatalError("pushConstants on '\(name)' with no pipeline bound\(inRenderPass ? " in this render pass" : ""). Its layout says where the block goes.")
-        }
+        bindings.requirePipeline("pushConstants")
+        let bound = bindings.isInPass ? graphicsPipeline! : computePipeline!
 
         precondition(bound.pushConstantGroup >= 0, "pushConstants on '\(name)' with '\(bound.name)' bound, whose layout declares no push-constant range.")
         for index in 0..<data.count {
@@ -363,6 +363,7 @@ public final class WebGpuCommandList: CommandList {
 
     public fn bindVertexBuffer(_ slot: Int, _ buffer: BufferHandle, offset: Int) {
         checkInPass("bindVertexBuffer")
+        bindings.bindVertexBuffer(slot)
         precondition(slot >= 0 && slot < device.features.maxVertexBuffers, "A vertex buffer was bound at slot \(slot) on '\(name)', and this device has \(device.features.maxVertexBuffers), counted from 0.")
         let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(buffer, "a vertex buffer", for: self) }
         checkInside(resolved, offset, "a vertex buffer")
@@ -373,7 +374,7 @@ public final class WebGpuCommandList: CommandList {
         checkInPass("bindIndexBuffer")
         let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(buffer, "an index buffer", for: self) }
         checkInside(resolved, offset, "an index buffer")
-        hasIndices = true
+        bindings.bindIndexBuffer()
         add(WebGpuCommand(kind: .BindIndexBuffer, a: Int(WebGpuConversions.toWebGpu(format) as U32), e: offset, f: resolved.allocatedSize - offset, object0: resolved.handle))
     }
 
@@ -436,7 +437,7 @@ public final class WebGpuCommandList: CommandList {
     public fn dispatch(_ groupsX: Int, _ groupsY: Int, _ groupsZ: Int) {
         checkRecording()
         checkCanDispatch()
-        precondition(!inRenderPass, "A dispatch inside a render pass. Compute work belongs between passes: no API allows it inside one, and a tiled GPU would have to resolve the tile to run it.")
+        precondition(!bindings.isInPass, "A dispatch inside a render pass. Compute work belongs between passes: no API allows it inside one, and a tiled GPU would have to resolve the tile to run it.")
         checkComputePipeline("dispatch")
         for groups in [groupsX, groupsY, groupsZ] {
             checkCount("dispatch", "groups", groups)
@@ -448,7 +449,7 @@ public final class WebGpuCommandList: CommandList {
     public fn dispatchIndirect(_ arguments: BufferHandle, offset: Int) {
         checkRecording()
         checkCanDispatch()
-        precondition(!inRenderPass, "An indirect dispatch inside a render pass.")
+        precondition(!bindings.isInPass, "An indirect dispatch inside a render pass.")
         let resolved = trapping { () throws(GraphicsError) in try device.resolveBuffer(arguments, "indirect dispatch arguments", for: self) }
         checkComputePipeline("dispatchIndirect")
         checkArguments(resolved, offset, 12, "dispatchIndirect")
@@ -466,7 +467,7 @@ public final class WebGpuCommandList: CommandList {
     /// where that costs nothing to find.
     public fn barrier(_ barriers: BarrierGroup) {
         checkRecording()
-        precondition(!inRenderPass, "A barrier inside a render pass. The transitions a pass needs are declared by its attachments' load and store actions; a barrier here would split the pass.")
+        precondition(!bindings.isInPass, "A barrier inside a render pass. The transitions a pass needs are declared by its attachments' load and store actions; a barrier here would split the pass.")
     }
 
     /// Copies bytes between buffers, whole words at multiples of four, which
@@ -739,9 +740,8 @@ public final class WebGpuCommandList: CommandList {
     }
 
     fn checkDrawing(_ operation: String, isIndexed: Bool = false) {
-        checkInPass(operation)
-        precondition(graphicsPipeline != none, "\(operation) on '\(name)' with no pipeline bound in this render pass. WebGPU begins each pass with nothing bound.")
-        precondition(!isIndexed || hasIndices, "\(operation) on '\(name)' with no index buffer bound in this render pass. WebGPU begins each pass with nothing bound.")
+        checkRecording()
+        bindings.requireDraw(operation, isIndexed: isIndexed)
         if let pipeline = graphicsPipeline, !formatsAgree {
             if let why = passFormats.mismatch(pipeline.formats) {
                 fatalError("\(operation) on '\(name)' with pipeline '\(pipeline.name)': \(why).")
@@ -752,7 +752,7 @@ public final class WebGpuCommandList: CommandList {
     }
 
     fn checkComputePipeline(_ operation: String) {
-        precondition(computePipeline != none, "\(operation) on '\(name)' with no compute pipeline bound.")
+        bindings.requireDispatch(operation)
     }
 
     fn checkNotDisposed() {
@@ -766,7 +766,7 @@ public final class WebGpuCommandList: CommandList {
 
     fn checkInPass(_ operation: String) {
         checkRecording()
-        precondition(inRenderPass, "\(operation) outside a render pass. WebGPU's viewport, scissor, vertex bindings and draws all belong to a pass encoder, so there is nothing to record it on.")
+        bindings.requirePass(operation)
     }
 
     fn checkCanDispatch() {
@@ -775,7 +775,7 @@ public final class WebGpuCommandList: CommandList {
 
     fn checkCopying() {
         checkRecording()
-        precondition(!inRenderPass, "A copy inside a render pass, which no API allows: a tiled GPU would have to resolve the tile to perform it.")
+        precondition(!bindings.isInPass, "A copy inside a render pass, which no API allows: a tiled GPU would have to resolve the tile to perform it.")
     }
 
     fn trapping<T>(_ body: () throws(GraphicsError) -> T) -> T {

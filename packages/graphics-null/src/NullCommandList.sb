@@ -12,19 +12,17 @@ final class NullCommandList: CommandList {
     let name: String
     let device: NullDevice
     var calls: RecordedCommand[] = []
-    var passDepth: Int = 0
+    var bindings: ListBindings
 
     // What the open pass has, and whether the pipeline bound was held against
     // it.
     var passFormats: PassFormats = PassFormats(colors: [])
     var formatsAgree: Bool = false
 
-    // The pipeline bound last, the index buffer with how many indices it has
-    // from where it was bound, and the slots with a vertex buffer. All hold
-    // from pass to pass, and end with the list.
+    // The pipeline bound last, and the index buffer with how many indices it
+    // has from where it was bound. Both end as `bindings` do, with the pass.
     var pipeline: PipelineRecord? = none
     var indices: (buffer: String, count: Int)? = none
-    var vertexSlots: [Int: Bool] = [:]
 
     // The part of its target the open pass is over, which a scissor is cut
     // to.
@@ -44,6 +42,7 @@ final class NullCommandList: CommandList {
         self.queue = queue
         self.name = name
         self.device = device
+        bindings = ListBindings(name)
         begunIn = device.frameCount
     }
 
@@ -57,14 +56,14 @@ final class NullCommandList: CommandList {
             return
         }
 
-        precondition(passDepth == 0, "Command list '\(name)' was finished inside a render pass. Every pass has to be ended before the list is, or the backend has nothing to close it with.")
+        precondition(!bindings.isInPass, "Command list '\(name)' was finished inside a render pass. Every pass has to be ended before the list is, or the backend has nothing to close it with.")
         groups.finish(name)
         finished = true
     }
 
     fn beginRenderPass(_ description: RenderPassDescription) {
         checkGraphics("beginRenderPass")
-        precondition(passDepth == 0, "Render passes do not nest. End the current one first — no API allows this, and a tiled GPU could not express it at all.")
+        precondition(!bindings.isInPass, "Render passes do not nest. End the current one first — no API allows this, and a tiled GPU could not express it at all.")
         precondition(!description.colorAttachments.isEmpty || description.depthStencil != none, "Render pass '\(description.name)' has no attachments, so it renders to nothing.")
         precondition(description.colorAttachments.count <= device.features.maxColorAttachments, "Render pass '\(description.name)' has \(description.colorAttachments.count) color attachments, past this device's limit of \(device.features.maxColorAttachments).")
         var first: ViewRecord? = none
@@ -105,7 +104,9 @@ final class NullCommandList: CommandList {
         }
 
         formatsAgree = false
-        passDepth += 1
+        bindings.beginPass()
+        pipeline = none
+        indices = none
         groups.beginPass()
         let whole = PixelRect(x: 0, y: 0, width: first!.width, height: first!.height)
         passArea = whole
@@ -139,32 +140,38 @@ final class NullCommandList: CommandList {
 
     fn endRenderPass() {
         checkRecording()
-        precondition(passDepth > 0, "endRenderPass without a matching beginRenderPass.")
+        precondition(bindings.isInPass, "endRenderPass without a matching beginRenderPass.")
         groups.endPass(of: name)
-        passDepth -= 1
+        bindings.endPass()
+        pipeline = none
+        indices = none
         passArea = none
         add(RecordedCommand(kind: .EndRenderPass, sequence: 0))
     }
 
     fn setViewport(_ viewport: Viewport) {
         checkGraphics("setViewport")
+        bindings.requirePass("setViewport")
         precondition(viewport.x.isFinite && viewport.y.isFinite && viewport.width.isFinite && viewport.height.isFinite, "setViewport on '\(name)' was given \(viewport.width)×\(viewport.height) at \(viewport.x),\(viewport.y), which is no rectangle.")
         add(RecordedCommand(kind: .SetViewport, sequence: 0, a: NullCommandList.whole(viewport.width), b: NullCommandList.whole(viewport.height), c: NullCommandList.whole(viewport.x), d: NullCommandList.whole(viewport.y)))
     }
 
     fn setScissor(_ scissor: PixelRect) {
         checkGraphics("setScissor")
+        bindings.requirePass("setScissor")
         let kept = passArea == none ? scissor : scissor.cut(to: passArea!)
         add(RecordedCommand(kind: .SetScissor, sequence: 0, a: kept.width, b: kept.height, c: kept.x, d: kept.y))
     }
 
     fn setBlendConstant(_ color: Vector4) {
         checkGraphics("setBlendConstant")
+        bindings.requirePass("setBlendConstant")
         add(RecordedCommand(kind: .SetBlendConstant, sequence: 0))
     }
 
     fn setStencilReference(_ reference: U32) {
         checkGraphics("setStencilReference")
+        bindings.requirePass("setStencilReference")
         add(RecordedCommand(kind: .SetStencilReference, sequence: 0, a: reference as Int))
     }
 
@@ -176,6 +183,7 @@ final class NullCommandList: CommandList {
         }
 
         precondition(bound.isCompute || queue == .Graphics, "bindPipeline on \(queue) list '\(name)' with graphics pipeline '\(bound.name)', which only a graphics queue draws with.")
+        bindings.bindPipeline(bound.name, isCompute: bound.isCompute, vertexSlots: bound.vertexSlots)
         self.pipeline = bound
         formatsAgree = false
         add(RecordedCommand(kind: .BindPipeline, sequence: 0, a: pipeline.packed))
@@ -220,13 +228,14 @@ final class NullCommandList: CommandList {
         checkGraphics("bindVertexBuffer")
         precondition(slot >= 0 && slot < device.features.maxVertexBuffers, "bindVertexBuffer on '\(name)' of slot \(slot), and this device has \(device.features.maxVertexBuffers).")
         checkRange("bindVertexBuffer", buffer, offset, 0, for: .Vertex)
-        vertexSlots[slot] = true
+        bindings.bindVertexBuffer(slot)
         add(RecordedCommand(kind: .BindVertexBuffer, sequence: 0, a: slot, b: buffer.packed, c: offset))
     }
 
     fn bindIndexBuffer(_ buffer: BufferHandle, format: IndexFormat, offset: Int) {
         checkGraphics("bindIndexBuffer")
         checkRange("bindIndexBuffer", buffer, offset, 0, for: .Index)
+        bindings.bindIndexBuffer()
         let description = held(buffer, "bindIndexBuffer")
         indices = (buffer: description.name, count: (description.size - offset) / (format == .UInt16 ? 2 : 4))
         add(RecordedCommand(kind: .BindIndexBuffer, sequence: 0, a: buffer.packed, b: format as Int, c: offset))
@@ -239,7 +248,7 @@ final class NullCommandList: CommandList {
     }
 
     fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
-        checkDrawing("drawIndexed")
+        checkDrawing("drawIndexed", isIndexed: true)
         checkCounts("drawIndexed", indexCount, instanceCount, firstIndex, firstInstance)
         let bound = checkIndices("drawIndexed")
         precondition(firstIndex <= bound.count && indexCount <= bound.count - firstIndex, "drawIndexed on '\(name)' of \(indexCount) indices from \(firstIndex), and '\(bound.buffer)' has \(bound.count) from where it is bound.")
@@ -254,7 +263,7 @@ final class NullCommandList: CommandList {
     }
 
     fn drawIndexedIndirect(_ arguments: BufferHandle, offset: Int, drawCount: Int, stride: Int) {
-        checkDrawing("drawIndexedIndirect")
+        checkDrawing("drawIndexedIndirect", isIndexed: true)
         checkIndices("drawIndexedIndirect")
         precondition(drawCount <= 1 || device.features.hasMultiDrawIndirect, "drawIndexedIndirect of \(drawCount) draws needs GraphicsDeviceFeatures.hasMultiDrawIndirect. This device reports it absent, and the fallback is a call for each draw.")
         checkDraws("drawIndexedIndirect", arguments, offset, drawCount, stride, of: 20)
@@ -263,7 +272,7 @@ final class NullCommandList: CommandList {
 
     fn drawIndexedIndirectCount(_ arguments: BufferHandle, count: BufferHandle, offset: Int, countOffset: Int, maxDrawCount: Int, stride: Int) {
         precondition(device.features.hasDrawIndirectCount, "drawIndexedIndirectCount needs GraphicsDeviceFeatures.hasDrawIndirectCount. This device reports it absent, and the fallback is drawIndexedIndirect at the run's maximum length with the culled arguments zeroed.")
-        checkDrawing("drawIndexedIndirectCount")
+        checkDrawing("drawIndexedIndirectCount", isIndexed: true)
         checkIndices("drawIndexedIndirectCount")
         checkDraws("drawIndexedIndirectCount", arguments, offset, maxDrawCount, stride, of: 20)
         checkRange("drawIndexedIndirectCount", count, countOffset, 4, for: .Indirect)
@@ -293,7 +302,7 @@ final class NullCommandList: CommandList {
     fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
         checkNotTransfer("buildAccelerationStructure")
         precondition(device.features.hasRayTracing, "buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing. This device reports it absent — ask the capability and take another tracer.")
-        precondition(passDepth == 0, "An acceleration-structure build inside a render pass. A build sits with the dispatches, between passes — no API allows it inside one.")
+        precondition(!bindings.isInPass, "An acceleration-structure build inside a render pass. A build sits with the dispatches, between passes — no API allows it inside one.")
         guard let made = device.description(of: target) else {
             fatalError("buildAccelerationStructure on '\(name)' names an acceleration structure that does not exist, or has been destroyed.")
         }
@@ -322,7 +331,7 @@ final class NullCommandList: CommandList {
 
     fn barrier(_ barriers: BarrierGroup) {
         checkRecording()
-        precondition(passDepth == 0, "A barrier inside a render pass. The transitions a pass needs are declared by its attachments' load and store actions; a barrier here would split the pass.")
+        precondition(!bindings.isInPass, "A barrier inside a render pass. The transitions a pass needs are declared by its attachments' load and store actions; a barrier here would split the pass.")
         if barriers.isEmpty {
             return
         }
@@ -498,11 +507,10 @@ final class NullCommandList: CommandList {
         precondition(!finished, "Command list '\(name)' was recorded into after finish(). A finished list does not change.")
     }
 
-    fn checkDrawing(_ operation: String) {
+    fn checkDrawing(_ operation: String, isIndexed: Bool = false) {
         checkGraphics(operation)
-        precondition(passDepth > 0, "\(operation) outside a render pass. There is no target to draw into, and no API allows it.")
+        bindings.requireDraw(operation, isIndexed: isIndexed)
         let bound = requirePipeline(operation)
-        precondition(!bound.isCompute, "\(operation) on '\(name)' with '\(bound.name)' bound, a compute pipeline.")
         if !formatsAgree {
             if let why = passFormats.mismatch(bound.formats) {
                 fatalError("\(operation) on '\(name)' with pipeline '\(bound.name)': \(why).")
@@ -510,18 +518,11 @@ final class NullCommandList: CommandList {
 
             formatsAgree = true
         }
-
-        for slot in bound.vertexSlots where vertexSlots[slot] == none {
-            fatalError("\(operation) on '\(name)' with '\(bound.name)' bound, which reads a vertex buffer at slot \(slot), and none was bound there.")
-        }
     }
 
     fn requirePipeline(_ operation: String) -> PipelineRecord {
-        guard let pipeline else {
-            fatalError("\(operation) on '\(name)' with no pipeline bound. Bindings begin and end with a list.")
-        }
-
-        return pipeline
+        bindings.requirePipeline(operation)
+        return pipeline!
     }
 
     fn requireCompute(_ operation: String) -> PipelineRecord {
@@ -632,7 +633,7 @@ final class NullCommandList: CommandList {
 
     fn checkDispatching(_ operation: String) {
         checkNotTransfer(operation)
-        precondition(passDepth == 0, "A \(operation) inside a render pass. Compute work belongs between passes — no API allows it inside one, and a tiled GPU would have to resolve the tile to run it.")
+        precondition(!bindings.isInPass, "A \(operation) inside a render pass. Compute work belongs between passes — no API allows it inside one, and a tiled GPU would have to resolve the tile to run it.")
     }
 
     // What the host may read, once the list is done.
@@ -644,7 +645,7 @@ final class NullCommandList: CommandList {
 
     fn checkCopying() {
         checkRecording()
-        precondition(passDepth == 0, "A copy inside a render pass, which no API allows — a tiled GPU would have to resolve the tile to perform it.")
+        precondition(!bindings.isInPass, "A copy inside a render pass, which no API allows — a tiled GPU would have to resolve the tile to perform it.")
     }
 
     // A buffer↔texture copy held against the interface's one layout
