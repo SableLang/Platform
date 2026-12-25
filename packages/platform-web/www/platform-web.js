@@ -162,21 +162,58 @@ const state = {
 
 // ── The ring ─────────────────────────────────────────────────────────────────────────────────
 
-/** How many events the ring may hold before the *newest* are dropped. */
+/**
+ * How many events the ring may hold before moves are folded into the last of them. What is not a move
+ * is taken up to twice as many, and the page's own events always: a release refused is a key stuck
+ * down, and a page told that it is hidden and never that it is seen again stays suspended.
+ */
 const MaxQueuedEvents = 8192;
+
+const isMove = kind => kind === Kind.mouseMoved || kind === Kind.touchMoved;
+
+/** Whether a record of a kind is taken. A move that is not may still be folded (foldMove). */
+function hasRoom(kind) {
+    if (state.count < MaxQueuedEvents || kind >= Kind.pageHidden) {
+        return true;
+    }
+
+    const last = state.queue[(state.count - 1) * RECORD];
+    return state.count < MaxQueuedEvents * 2 && !(isMove(kind) && isMove(last));
+}
+
+/** Makes the last record, a move of the same pointer, end where this one does. False where it is not one. */
+function foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, device) {
+    const at = (state.count - 1) * RECORD;
+    const q = state.queue;
+
+    if (!isMove(kind) || q[at] !== kind || q[at + 1] !== windowId || q[at + 10] !== device) {
+        return false;
+    }
+
+    q[at + 2] = timeStamp;
+    q[at + 3] = modifiers;
+    q[at + 4] = firstX;
+    q[at + 5] = firstY;
+    q[at + 6] += secondX;
+    q[at + 7] += secondY;
+    q[at + 8] = value;
+    return true;
+}
 
 /** Queues a record. False where the ring was full and refused it. */
 function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, code, device) {
-    if (state.count >= MaxQueuedEvents) {
-        // Dropping the newest rather than the oldest, which is the opposite of what a ring
-        // normally does and is right here: the oldest events are the ones with a matching release
-        // still to come, and losing those is how a key gets stuck down. The program reports the count.
+    if (!hasRoom(kind)) {
+        if (foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, device)) {
+            return true;
+        }
+
+        // The program reports the count.
         state.dropped++;
         return false;
     }
 
     if ((state.count + 1) * RECORD > state.queue.length) {
-        const grown = new Float64Array(Math.min(state.queue.length * 2, MaxQueuedEvents * RECORD));
+        const grown = new Float64Array(state.queue.length * 2);
         grown.set(state.queue);
         state.queue = grown;
     }
@@ -203,7 +240,7 @@ function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, sec
 
 /** Queues a record that carries a string: held only where the record is taken, or nobody would let it go. */
 function pushText(kind, windowId, timeStamp, modifiers, x, y, text, code) {
-    const handle = state.count < MaxQueuedEvents ? holdString(text) : 0;
+    const handle = hasRoom(kind) ? holdString(text) : 0;
     return push(kind, windowId, timeStamp, modifiers, x, y, 0, 0, handle, code, 0);
 }
 

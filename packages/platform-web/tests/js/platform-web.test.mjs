@@ -1771,6 +1771,30 @@ equal(strings[1], strings[0] + 1, "and no string was held for the one refused");
 platform.takeString(strings[1]);
 platform.clearDroppedFiles(1);
 
+// Moves alone fill it, and nothing that has to be heard is lost to them.
+{
+    const lost = platform.droppedEvents();
+    queued();
+    fire(canvasElement, "keydown", { code: "KeyW", timeStamp: 1 });
+    for (let i = 1; i <= 9000; i++) {
+        fire(canvasElement, "pointermove", { pointerType: "mouse", offsetX: i, offsetY: 0, clientX: i, clientY: 0, button: -1, buttons: 0, timeStamp: i });
+    }
+    fire(canvasElement, "keyup", { code: "KeyW", timeStamp: 9001 });
+    fire(canvasElement, "pointermove", { pointerType: "mouse", offsetX: 7, offsetY: 0, clientX: 7, clientY: 0, button: -1, buttons: 0, timeStamp: 9002 });
+    document.visibilityState = "hidden";
+    fire(document, "visibilitychange", {});
+    document.visibilityState = "visible";
+    fire(document, "visibilitychange", {});
+    const all = queued();
+    const moves = all.filter(record => record.kind === "mouseMoved");
+    equal(all.filter(record => record.kind !== "mouseMoved").map(record => record.kind).join(" "), "keyDown keyUp pageHidden pageVisible", "a ring full of moves takes a release and the page's own events");
+    equal(all.indexOf(moves[moves.length - 2]), 8191, "…and is no longer for the moves");
+    equal(moves[moves.length - 2].x, 9000, "the last move is where the pointer went");
+    equal(moves.slice(1, -1).reduce((sum, move) => sum + move.dx, 0), 8999, "…with the way of all folded into it");
+    equal(moves[moves.length - 1].x, 7, "a move after a release is one of its own");
+    equal(platform.droppedEvents(), lost, "nothing was refused");
+}
+
 // ── All that the window changed on the page's canvas is put back ─────────────────────────────
 
 platform.setVisible(view, false);
