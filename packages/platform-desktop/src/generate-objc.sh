@@ -66,6 +66,9 @@ messages="$messages,-[NSApplication delegate],-[NSMutableArray addObject:],-[NSA
 # A window's own appearance (DesktopWindow.colorScheme).
 messages="$messages,+[NSAppearance appearanceNamed:],-[NSWindow setAppearance:],-[NSWindow appearance],-[NSAppearance name]"
 
+# A window that takes no drops (MacOSDropTarget).
+messages="$messages,-[NSWindow registerForDraggedTypes:],-[NSWindow unregisterDraggedTypes]"
+
 # The application's, which its colours are read in (MacOSApplicationAppearance).
 messages="$messages,-[NSApplication effectiveAppearance],-[NSApplication setAppearance:]"
 messages="$messages,+[NSAppearance currentAppearance],+[NSAppearance setCurrentAppearance:]"
