@@ -3,7 +3,8 @@
 # dependency in the manifests of packages/ and examples/ is read, over one
 # line or several, and a repository named with more than one `rev:` is
 # reported with where each is. A URL names the same repository with and
-# without `.git` or a slash at its end. A `.git(...)` with no `rev:`, or
+# without `.git` or a slash at its end or `www.` before the host, and in
+# capitals or not, so each is shown in small letters without them. A `.git(...)` with no `rev:`, or
 # written so that it cannot be read here, fails too. How CI keeps
 # examples/ui-window's Anbu the one platform-ui is built against (#94).
 #
@@ -26,7 +27,8 @@ found=$(for manifest in packages/*/package.sb examples/*/package.sb; do
             $0 = substr($0, at)
             if (match($0, /^\.git\( *"[^"]*", *"[^"]*", *rev: *"[^"]*" *,? *\)/)) {
                 split(substr($0, 1, RLENGTH), part, "\"")
-                url = part[4]
+                url = tolower(part[4])
+                sub(/^https?:\/\/(www\.)?/, "https://", url)
                 sub(/\/+$/, "", url)
                 sub(/\.git$/, "", url)
                 print url " " part[6] " " manifest
