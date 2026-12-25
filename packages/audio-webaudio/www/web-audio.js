@@ -65,6 +65,19 @@ function letGo(promise) {
     Promise.resolve(promise).catch(() => { });
 }
 
+/**
+ * Rests a context nothing plays through or listens to: a running one goes on
+ * rendering silence. A start right after may find it not yet at rest, and its
+ * resume may be over first, so one that is wanted again is resumed once it is.
+ */
+function rest(context, isWanted) {
+    Promise.resolve(context.suspend()).then(() => {
+        if (isWanted()) {
+            letGo(context.resume());
+        }
+    }, () => { });
+}
+
 /** Whether this browser has Web Audio at all. */
 export function isAvailable() {
     return !!contextConstructor();
@@ -93,6 +106,10 @@ export function create(sampleRate, channels, blockFrames, blockCount) {
         // While the browser allows no sound: when, by the page's clock, the
         // next silent block begins; null while it does.
         silentFrom: null,
+        // Until when, by the page's clock, a context stop() rested is given to
+        // wake, with nothing rendered to be thrown away meanwhile.
+        wakingUntil: 0,
+        rested: false,
         underruns: 0,
         timer: null,
         scheduled: []
@@ -140,6 +157,8 @@ export function start(handle, pump) {
     state.nextFrame = 0;
     state.primed = false;
     state.silentFrom = performance.now();
+    state.wakingUntil = state.rested ? state.silentFrom + 1000 : 0;
+    state.rested = false;
 
     // Half a block, so the timer fires at least twice inside every block it has
     // to fill. A background tab's is throttled hard, which is when an underrun
@@ -148,6 +167,11 @@ export function start(handle, pump) {
 
     state.timer = setInterval(() => {
         try {
+            if (!isRunning(handle) && performance.now() < state.wakingUntil) {
+                state.silentFrom = null;
+                return;
+            }
+
             const due = isRunning(handle) ? dueToSound(state) : dueInSilence(state);
 
             if (due > 0) {
@@ -203,7 +227,7 @@ function dueInSilence(state) {
     return due;
 }
 
-/** Stops the timer, and what was scheduled. */
+/** Stops the timer, and what was scheduled, and rests the context. */
 export function stop(handle) {
     const state = outputs.get(handle);
 
@@ -214,6 +238,8 @@ export function stop(handle) {
     if (state.timer !== null) {
         clearInterval(state.timer);
         state.timer = null;
+        state.rested = isRunning(handle);
+        rest(state.context, () => state.timer !== null);
     }
 
     for (const node of state.scheduled.splice(0)) {
@@ -485,6 +511,8 @@ export function captureStop(handle) {
         release(state.stream);
         state.stream = null;
     }
+
+    rest(state.context, () => state.request !== null || state.stream !== null);
 }
 
 /** Stops, and closes the context. */

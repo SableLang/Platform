@@ -118,6 +118,22 @@ class AudioContext {
         return Promise.reject(new Error("NotAllowedError"));
     }
 
+    /** At once, or once a test says so (`browser.restsLate`). */
+    suspend() {
+        if (this.state === "closed") {
+            return Promise.reject(new Error("InvalidStateError"));
+        }
+
+        if (!browser.restsLate) {
+            this.state = "suspended";
+            return Promise.resolve();
+        }
+
+        return new Promise(resolve => {
+            this.rest = () => { this.state = "suspended"; resolve(); };
+        });
+    }
+
     close() {
         this.state = "closed";
         return browser.closes ? Promise.resolve() : undefined;
@@ -634,4 +650,54 @@ test("close lets the microphone and its context go, an open question too", async
     assert.equal(audio.captureOverruns(handle), 0);
     assert.equal(audio.captureSampleRate(handle), 0);
     assert.equal(audio.captureRead(handle, new Float32Array(4)), 0);
+});
+
+test("a stop rests the context, and a start wakes it", async () => {
+    const output = started({ frames: 480 });
+    audio.stop(output.handle);
+    assert.equal(output.context.state, "suspended");
+    audio.start(output.handle, () => { });
+    await settled();
+    assert.equal(output.context.state, "running");
+
+    const { handle, context } = await capturing();
+    audio.captureStop(handle);
+    assert.equal(context.state, "suspended");
+    audio.captureStart(handle);
+    assert.equal(context.state, "running");
+    assert.deepEqual(rejections, []);
+});
+
+test("a start right after a stop ends up running, whichever is over first", async () => {
+    browser.restsLate = true;
+    const output = started({ frames: 480 });
+    audio.stop(output.handle);
+    audio.start(output.handle, () => { });
+    output.context.rest();
+    await settled();
+    assert.equal(output.context.state, "running");
+
+    const { handle, context } = await capturing();
+    audio.captureStop(handle);
+    audio.captureStart(handle);
+    context.rest();
+    await settled();
+    assert.equal(context.state, "running");
+    browser.restsLate = false;
+});
+
+test("nothing is thrown away while a rested context wakes", () => {
+    const output = started({ frames: 480 });
+    audio.stop(output.handle);
+    let asked = 0;
+    audio.start(output.handle, count => { asked += count; });
+    output.context.state = "suspended";
+    clock += 100;
+    tick();
+    assert.equal(asked, 0);
+    clock += 1000;
+    tick();
+    clock += 10;
+    tick();
+    assert.equal(asked, 1, "one that does not wake is a browser that allows no sound");
 });
