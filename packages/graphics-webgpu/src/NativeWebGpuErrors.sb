@@ -21,9 +21,8 @@ import WebGPU
 /// Vixen kept one logger for the whole process, since its callback had no
 /// room for a `this`. Here each binding's callback is handed its own record,
 /// through its user-data pointer, so that devices may live at once and each
-/// hears only its own. What a `create...` call provokes is caught by an
-/// error scope around it instead, and thrown (`WebGpuBinding`), so it does
-/// not arrive here. A command list the implementation refuses does: nothing
+/// hears only its own. What a `create...` call provokes is caught for it
+/// instead, and thrown (`WebGpuBinding`), so it is not kept here. A command list the implementation refuses does: nothing
 /// is thrown at a submission, and the list is not submitted
 /// (`WebGpuBinding.finishCommandEncoder`).
 ///
@@ -82,7 +81,7 @@ public final class NativeWebGpuErrors: Sendable {
         state.withLock { (s: inout NativeWebGpuErrorsState) in
             // Not `heard`: the binding remembers how far it has logged by it.
             // Nor what is of a call under way.
-            s = NativeWebGpuErrorsState(captured: s.captured, reasons: s.reasons, releasing: s.releasing, heard: s.heard)
+            s = NativeWebGpuErrorsState(captured: s.captured, catching: s.catching, reasons: s.reasons, releasing: s.releasing, heard: s.heard)
         }
     }
 
@@ -91,6 +90,35 @@ public final class NativeWebGpuErrors: Sendable {
         state.withLock { (s: inout NativeWebGpuErrorsState) in
             s.count += 1
             s.keep(message)
+        }
+    }
+
+    // Runs a call, and gives the first error it raised, where it raised one:
+    // wgpu-native tells of an error on the thread that made the call, before
+    // the call returns, so what this thread is told meanwhile is of the call.
+    // Another thread's errors are its own.
+    package fn catching<T>(_ call: () -> T) -> (value: T, error: String?) {
+        let thread = Thread.current.id
+        state.withLock { $0.catching[thread] = "" }
+        let value = call()
+        let said = state.withLock { $0.catching.remove(thread) } ?? ""
+        return (value: value, error: said.isEmpty ? none : said)
+    }
+
+    // Takes an error for the call this thread is making; false where it is
+    // making none, and the error is one nobody asked about.
+    package fn take(_ message: String) -> Bool {
+        let thread = Thread.current.id
+        return state.withLock { (s: inout NativeWebGpuErrorsState) in
+            guard let before = s.catching[thread] else {
+                return false
+            }
+
+            if before.isEmpty {
+                s.catching[thread] = message
+            }
+
+            return true
         }
     }
 
@@ -160,8 +188,7 @@ public final class NativeWebGpuErrors: Sendable {
         }
     }
 
-    // The scope result a pop's callback wrote, kept until the binding reads
-    // it: the error, where there was one.
+    // What a request's callback was told, kept until the binding reads it.
     fn capture(_ message: String?) {
         state.withLock { $0.captured = message }
     }
@@ -222,6 +249,10 @@ struct NativeWebGpuErrorsState {
     var messages: String[] = []
     var loss: String? = none
     var captured: String? = none
+
+    // What each thread's `create...` call under way has raised, by the
+    // thread; empty while it has raised nothing.
+    var catching: [Int: String] = [:]
     var reasons: [Int: String] = [:]
     var releasing: Bool = false
 
@@ -247,12 +278,14 @@ struct NativeWebGpuErrorsState {
 // Every live binding's record, by the slot its device's callbacks were given.
 let errorRegistry = Mutex<SlabPool<NativeWebGpuErrors>>(SlabPool<NativeWebGpuErrors>())
 
-// What wgpu-native calls when an error escaped every scope: printed, and
-// recorded where the user data says.
+// What wgpu-native calls with an error: given to the call that raised it, or
+// printed, and recorded where the user data says.
 fn reportUncapturedError(_ _device: RawPtr<WGPUDevice>, _ type: WGPUErrorType, _ message: WGPUStringView, _ user: RawPtr<Opaque>, _ _unused: RawPtr<Opaque>) {
     let line = "\(NativeWebGpuErrors.name(of: type)): \(text(of: message))"
     if let errors = NativeWebGpuErrors.find(user) {
-        errors.report(unasked: line)
+        if !errors.take(line) {
+            errors.report(unasked: line)
+        }
     } else {
         Console.writeErrorLine("[webgpu] uncaptured error: \(line)")
     }
@@ -272,24 +305,5 @@ fn reportDeviceLost(_ _device: RawPtr<WGPUDevice>, _ reason: WGPUDeviceLostReaso
         if errors.lose(line) {
             Console.writeErrorLine("[webgpu] \(line)")
         }
-    }
-}
-
-// What a popped error scope calls back with: the error, where there was one,
-// kept where the first user data says, and the second marked done.
-fn reportScope(_ status: WGPUPopErrorScopeStatus, _ type: WGPUErrorType, _ message: WGPUStringView, _ user: RawPtr<Opaque>, _ done: RawPtr<Opaque>) {
-    var captured: String? = none
-    if status != .WGPUPopErrorScopeStatus_Success {
-        captured = "the error scope could not be popped"
-    } else if type != .WGPUErrorType_NoError {
-        captured = "\(NativeWebGpuErrors.name(of: type)): \(text(of: message))"
-    }
-
-    if let errors = NativeWebGpuErrors.find(user) {
-        errors.capture(captured)
-    }
-
-    unsafe {
-        done.cast(to: Bool.self).store(true)
     }
 }
