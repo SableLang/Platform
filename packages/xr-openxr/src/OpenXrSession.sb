@@ -1,5 +1,6 @@
 module Platform.Xr.OpenXR
 
+import Platform.Graphics
 import OpenXR as C
 import Platform.Native
 import Platform.Xr
@@ -351,39 +352,85 @@ public final class OpenXrSession: XrSession {
 
     /// Submits the frame: one projection layer of the views, or no layer
     /// for none, which is not a mistake but what a running session that is
-    /// not visible submits. Traps where no frame was begun. Throws
-    /// `XrError.Invalid`, with the frame still open, for a view of a layer its
-    /// swapchain does not have or of a rectangle past 32 bits.
+    /// not visible submits; and a layer for each quad, over it. Traps where no
+    /// frame was begun. Throws `XrError.Invalid`, with the frame still open,
+    /// for a view, a depth or a quad of a layer its swapchain does not have or
+    /// of a rectangle past 32 bits, and for a quad of no size or in a space
+    /// the runtime does not have.
     ///
     /// Where the compositor blends by alpha, the layer's is its images', whose
     /// colours are taken as premultiplied by it: an image cleared to nothing
-    /// shows the room. Without passthrough their alpha is not looked at.
-    public fn endFrame(_ frame: XrFrameState, _ views: XrCompositionView[:]) throws(XrError) {
+    /// shows the room. Without passthrough their alpha is not looked at. A
+    /// quad's always is.
+    ///
+    /// A view's depth is given to a runtime that has
+    /// XR_KHR_composition_layer_depth, and to no other.
+    public fn endFrame(_ frame: XrFrameState, _ views: XrCompositionView[:], quads: XrQuadLayer[:]) throws(XrError) {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         precondition(frameOpen, "A frame was ended that had not been begun.")
         let arena = CArena()
         var projected: C.XrCompositionLayerProjectionView[] = []
         for view in views {
-            let swapchain = view.swapchain as! OpenXrSwapchain
-            if view.imageArrayIndex < 0 || view.imageArrayIndex >= swapchain.arrayLayers {
-                throw .Invalid("A view names layer \(view.imageArrayIndex) of a swapchain of \(swapchain.arrayLayers).")
+            var part = C.XrCompositionLayerProjectionView(pose: OpenXrSession.posef(view.pose), fov: C.XrFovf(angleLeft: view.fov.angleLeft, angleRight: view.fov.angleRight, angleUp: view.fov.angleUp, angleDown: view.fov.angleDown),
+                subImage: try OpenXrSession.subImage("A view", view.swapchain, view.imageArrayIndex, view.viewport))
+            if let depth = view.depth {
+                let image = try OpenXrSession.subImage("A view's depth", depth.swapchain, depth.imageArrayIndex, depth.viewport)
+                if runtime.hasDepthLayers {
+                    part.chain(arena.put(C.XrCompositionLayerDepthInfoKHR(subImage: image, minDepth: 0, maxDepth: 1, nearZ: depth.near, farZ: depth.far)))
+                }
             }
 
-            for edge in [view.viewport.x, view.viewport.y, view.viewport.width, view.viewport.height] where edge < Int(I32.min) || edge > Int(I32.max) {
-                throw .Invalid("A view's rectangle, \(view.viewport), is past what a runtime counts in.")
+            projected.append(part)
+        }
+
+        var layers: RawPtr<C.XrCompositionLayerBaseHeader>[] = []
+        if !views.isEmpty {
+            let blended = blendMode == .XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
+            layers.append(arena.put(C.XrCompositionLayerProjection(layerFlags: blended ? .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : [], space: space, viewCount: U32(projected.count), views: arena.array(projected))).cast(to: C.XrCompositionLayerBaseHeader.self))
+        }
+
+        for quad in quads {
+            if !(quad.size.x > 0 && quad.size.y > 0) {
+                throw .Invalid("A quad is \(quad.size.x) by \(quad.size.y) metres, which is no size.")
             }
 
-            projected.append(C.XrCompositionLayerProjectionView(pose: OpenXrSession.posef(view.pose), fov: C.XrFovf(angleLeft: view.fov.angleLeft, angleRight: view.fov.angleRight, angleUp: view.fov.angleUp, angleDown: view.fov.angleDown), subImage: C.XrSwapchainSubImage(swapchain: swapchain.handle, imageRect: C.XrRect2Di(offset: C.XrOffset2Di(x: .truncating(view.viewport.x), y: .truncating(view.viewport.y)), extent: C.XrExtent2Di(width: .truncating(view.viewport.width), height: .truncating(view.viewport.height))), imageArrayIndex: U32(view.imageArrayIndex))))
+            let image = try OpenXrSession.subImage("A quad", quad.swapchain, quad.imageArrayIndex, quad.viewport)
+            layers.append(arena.put(C.XrCompositionLayerQuad(layerFlags: .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, space: try spaceOf(quad), eyeVisibility: .XR_EYE_VISIBILITY_BOTH, subImage: image, pose: OpenXrSession.posef(quad.pose),
+                size: C.XrExtent2Df(width: quad.size.x, height: quad.size.y))).cast(to: C.XrCompositionLayerBaseHeader.self))
         }
 
         frameOpen = false
-        let blended = blendMode == .XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
-        let layer = arena.put(C.XrCompositionLayerProjection(layerFlags: blended ? .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : [], space: space, viewCount: U32(projected.count), views: arena.array(projected)))
-        let layers = arena.put(layer.cast(to: C.XrCompositionLayerBaseHeader.self))
-        let info = arena.put(C.XrFrameEndInfo(displayTime: I64(frame.predictedDisplayTime), environmentBlendMode: blendMode, layerCount: views.isEmpty ? 0 : 1, layers: views.isEmpty ? .null : layers))
+        let info = arena.put(C.XrFrameEndInfo(displayTime: I64(frame.predictedDisplayTime), environmentBlendMode: blendMode, layerCount: U32(layers.count), layers: layers.isEmpty ? .null : arena.array(layers)))
         unsafe {
             try check(runtime.api.xrEndFrame(handle, info), "xrEndFrame")
         }
+    }
+
+    // The space a quad's pose is in.
+    fn spaceOf(_ quad: XrQuadLayer) throws(XrError) -> C.XrSpace {
+        guard let wanted = quad.space, wanted != referenceSpace else {
+            return space
+        }
+
+        guard let kept = try keptSpace(wanted) else {
+            throw .Invalid("A quad is in the \(wanted) space, which the runtime does not have.")
+        }
+
+        return kept
+    }
+
+    // A part of a layer of a swapchain's image, which has to be there.
+    static fn subImage(_ what: String, _ images: any XrSwapchain, _ layer: Int, _ part: PixelRect) throws(XrError) -> C.XrSwapchainSubImage {
+        let swapchain = images as! OpenXrSwapchain
+        if layer < 0 || layer >= swapchain.arrayLayers {
+            throw .Invalid("\(what) names layer \(layer) of a swapchain of \(swapchain.arrayLayers).")
+        }
+
+        for edge in [part.x, part.y, part.width, part.height] where edge < Int(I32.min) || edge > Int(I32.max) {
+            throw .Invalid("\(what)'s rectangle, \(part), is past what a runtime counts in.")
+        }
+
+        return C.XrSwapchainSubImage(swapchain: swapchain.handle, imageRect: C.XrRect2Di(offset: C.XrOffset2Di(x: .truncating(part.x), y: .truncating(part.y)), extent: C.XrExtent2Di(width: .truncating(part.width), height: .truncating(part.height))), imageArrayIndex: U32(layer))
     }
 
     /// Makes each set and its actions in the runtime, suggests their
