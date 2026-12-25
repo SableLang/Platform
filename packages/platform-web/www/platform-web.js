@@ -1808,6 +1808,11 @@ function attachDocumentListeners() {
         push(Kind.memoryPressure, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 2, 0, 0);
     });
 
+    // It was not discarded, and runs again.
+    onPage(document, "resume", () => {
+        push(Kind.memoryPressure, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    });
+
     if (globalThis.matchMedia) {
         const range = globalThis.matchMedia("(dynamic-range: high)");
 

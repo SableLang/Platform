@@ -1706,6 +1706,8 @@ queued();
 fire(document, "freeze", {});
 records = queued();
 equal(records.map(record => `${record.kind}:${record.value}`).join(" "), "memoryPressure:2", "a freeze, which is fired at the document, is a memory warning");
+fire(document, "resume", {});
+equal(queued().map(record => `${record.kind}:${record.value}`).join(" "), "memoryPressure:0", "…that is over once the page runs again");
 check(!platform.isPageHidden(), "a page in front is not hidden");
 document.visibilityState = "hidden";
 check(platform.isPageHidden(), "…and one opened in the background is, before anything changed");
