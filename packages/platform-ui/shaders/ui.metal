@@ -96,11 +96,37 @@ static float area(float2 p, float4 r) {
     return d.x * d.y;
 }
 
+// How much of a pixel a corner of a radius of up to a pixel leaves out: what
+// of the corner's square is in the pixel and not in the circle, summed over
+// eight strips across, each exact down its middle. The edge of so small a
+// circle is not straight across a pixel, as `corner` takes it.
+static float small_corner(float2 p, float2 centre, float2 out_, float radius) {
+    if (radius <= 0.0 || radius > 1.0) {
+        return 0.0;
+    }
+
+    float2 d = (p - centre) * out_;
+    float2 from = clamp(d - 0.5, 0.0, radius);
+    float2 to = clamp(d + 0.5, 0.0, radius);
+    float wide = (to.x - from.x) / 8.0;
+    if (wide <= 0.0 || to.y <= from.y) {
+        return 0.0;
+    }
+
+    float missing = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float x = from.x + (float(i) + 0.5) * wide;
+        missing += to.y - clamp(sqrt(max(radius * radius - x * x, 0.0)), from.y, to.y);
+    }
+
+    return missing * wide;
+}
+
 // The coverage of a rounded corner whose circle is of this radius and
 // centre, for a pixel in the corner's square; out points to the corner.
 static float corner(float covered, float2 p, float2 centre, float2 out_, float radius) {
     float2 d = (p - centre) * out_;
-    if (radius > 0.0 && d.x > 0.0 && d.y > 0.0) {
+    if (radius > 1.0 && d.x > 0.0 && d.y > 0.0) {
         return min(covered, clamp(radius - length(d) + 0.5, 0.0, 1.0));
     }
 
@@ -117,7 +143,11 @@ static float cover(float2 p, float4 r, float4 radii) {
     c = corner(c, p, float2(r.z - radii.y, r.y + radii.y), float2(1.0, -1.0), radii.y);
     c = corner(c, p, r.zw - radii.z, float2(1.0, 1.0), radii.z);
     c = corner(c, p, float2(r.x + radii.w, r.w - radii.w), float2(-1.0, 1.0), radii.w);
-    return c;
+    c -= small_corner(p, r.xy + radii.x, float2(-1.0, -1.0), radii.x)
+        + small_corner(p, float2(r.z - radii.y, r.y + radii.y), float2(1.0, -1.0), radii.y)
+        + small_corner(p, r.zw - radii.z, float2(1.0, 1.0), radii.z)
+        + small_corner(p, float2(r.x + radii.w, r.w - radii.w), float2(-1.0, 1.0), radii.w);
+    return max(c, 0.0);
 }
 
 // How much of a pixel is on the inner side of an edge its centre is this far
