@@ -409,7 +409,13 @@ export function captureStart(handle) {
     state.request = request;
     state.failure = "";
 
-    navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
+    // Two channels are asked for without the processing a voice gets, which
+    // the browsers do in one and copy to both.
+    const audio = state.channels > 1
+        ? { channelCount: state.channels, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        : true;
+
+    navigator.mediaDevices.getUserMedia({ audio, video: false }).then(stream => {
         // Stopped or closed while the person was deciding.
         if (state.request !== request) {
             release(stream);

@@ -507,12 +507,20 @@ test("a page that is not secure has no microphone", () => {
     assert.equal(audio.captureIsAvailable(), true);
 });
 
+test("one channel is asked for as a voice", () => {
+    audio.captureStart(audio.captureCreate(48000, 1, 64));
+    assert.deepEqual(questions[0].constraints, { audio: true, video: false });
+});
+
 test("it runs once the person allows it, and not before", async () => {
     const handle = audio.captureCreate(48000, 2, 64);
     audio.captureStart(handle);
     audio.captureStart(handle);
     assert.equal(questions.length, 1, "asked once, while the answer is open");
-    assert.deepEqual(questions[0].constraints, { audio: true, video: false });
+    assert.deepEqual(questions[0].constraints, {
+        audio: { channelCount: 2, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        video: false
+    });
     assert.equal(audio.captureIsRunning(handle), false);
 
     questions[0].allow(stream());
