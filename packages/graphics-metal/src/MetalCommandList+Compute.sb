@@ -182,64 +182,136 @@ extension MetalCommandList {
         }
     }
 
-    public fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
-        refuseRecorded()
-        requireDispatching("buildAccelerationStructure")
-        refuseInPass("built an acceleration structure")
-        if !device.features.hasRayTracing {
-            fatalError("buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing, which this device reports absent.")
+    public fn buildAccelerationStructures(_ builds: AccelerationStructureBuild[:]) {
+        requireTracing("buildAccelerationStructures", "built an acceleration structure")
+        if builds.isEmpty {
+            return
         }
 
-        trapping { () throws(GraphicsError) in try MetalDevice.check(input) }
-        let structure = trapping { () throws(GraphicsError) in try device.resolve(target) }
-        let room = trapping { () throws(GraphicsError) in try device.addressed(scratch, "scratch") }
+        for build in builds {
+            trapping { () throws(GraphicsError) in try MetalDevice.check(build.input) }
+        }
+
         device.call { () in
-            // It waits for what the open epoch wrote, which the fence it would
-            // wait for is not of: a dispatch's vertices and instances.
+            // They wait for what the open epoch wrote, which the fence they
+            // would wait for is not of: a dispatch's vertices and instances.
             endEncoder()
             nextEpoch()
-            var converted: TransientSlice? = none
-            if input.kind == .TopLevel && input.instances.count > 0 {
-                converted = convert(input.instances)
+            var converted: TransientSlice?[] = []
+            var hasTopLevel = false
+            var hasConverted = false
+            for build in builds {
+                let input = build.input
+                let isTopLevel = input.kind == .TopLevel
+                let hasInstances = isTopLevel && input.instances.count > 0
+                converted.append(hasInstances ? convert(input.instances) : none)
+                hasTopLevel = hasTopLevel || isTopLevel
+                hasConverted = hasConverted || hasInstances
+            }
+
+            if hasConverted {
                 endEncoder()
                 nextEpoch()
             }
 
-            let description = trapping { () throws(GraphicsError) in try device.describeBuild(input, instances: converted) }
-            unsafe {
-                guard let made = buffer.accelerationStructureCommandEncoder() else {
-                    fatalError("Metal would not make an encoder to build an acceleration structure in '\(name)'.")
-                }
-
-                for fence in waits {
-                    made.waitForFence(fence)
-                }
-
-                label(made.asMTLCommandEncoder, "acceleration structure")
-                if !device.usesResidencySets && input.kind == .TopLevel {
-                    let all = device.state.withLock { (s: inout MetalDeviceState) in
-                        var found: MTLResource[] = []
-                        for (_, other) in s.structures {
-                            found.append(MTLResource(raw: other.handle.raw))
+            encodeStructures("acceleration structures", readsAll: hasTopLevel) { made in
+                for index in 0..<builds.count {
+                    let build = builds[index]
+                    let structure = trapping { () throws(GraphicsError) in try device.resolve(build.target) }
+                    let scratch = trapping { () throws(GraphicsError) in try device.addressed(build.scratch, "scratch") }
+                    let description = trapping { () throws(GraphicsError) in try device.describeBuild(build.input, instances: converted[index]) }
+                    let offset = CUnsignedLong(build.scratchOffset)
+                    unsafe {
+                        if build.source.isValid {
+                            let source = trapping { () throws(GraphicsError) in try device.resolve(build.source) }
+                            made.refitAccelerationStructure(source.handle, descriptor: description, destination: structure.handle, scratchBuffer: scratch.handle, scratchBufferOffset: offset)
+                        } else {
+                            made.buildAccelerationStructure(structure.handle, descriptor: description, scratchBuffer: scratch.handle, scratchBufferOffset: offset)
                         }
-
-                        return found
                     }
-
-                    let arena = CArena()
-                    made.useResources(arena.array(all), count: CUnsignedLong(all.count), usage: .MTLResourceUsageRead)
                 }
+            }
+        }
+    }
 
-                made.buildAccelerationStructure(structure.handle, descriptor: description, scratchBuffer: room.handle, scratchBufferOffset: CUnsignedLong(scratchOffset))
-                made.updateFence(updates)
-                made.asMTLCommandEncoder.endEncoding()
+    public fn writeCompactedSize(_ structure: AccelerationStructureHandle, _ pool: QueryPoolHandle, _ index: Int) {
+        requireTracing("writeCompactedSize", "asked for a compacted size")
+        let measured = trapping { () throws(GraphicsError) in try device.resolve(structure) }
+        let resolved = bounds(pool, index, 1, of: .CompactedSize)
+        let sizes = trapping { () throws(GraphicsError) in try device.resolve(resolved.sizes) }
+        device.call { () in
+            endEncoder()
+            nextEpoch()
+            encodeStructures("compacted size") { made in
+                unsafe {
+                    made.writeCompactedAccelerationStructureSize(measured.handle, toBuffer: sizes.handle, offset: CUnsignedLong(index * 4))
+                }
+            }
+        }
+
+        queryChanges.append(MetalQueryChange(pool: resolved, first: index, count: 1, sample: none, isWrite: true))
+    }
+
+    public fn compactAccelerationStructure(_ source: AccelerationStructureHandle, into target: AccelerationStructureHandle) {
+        requireTracing("compactAccelerationStructure", "compacted an acceleration structure")
+        let from = trapping { () throws(GraphicsError) in try device.resolve(source) }
+        let to = trapping { () throws(GraphicsError) in try device.resolve(target) }
+        device.call { () in
+            endEncoder()
+            nextEpoch()
+            encodeStructures("compaction") { made in
+                unsafe {
+                    made.copyAndCompactAccelerationStructure(from.handle, toAccelerationStructure: to.handle)
+                }
+            }
+        }
+    }
+
+    fn requireTracing(_ call: String, _ done: String) {
+        refuseRecorded()
+        requireDispatching(call)
+        refuseInPass(done)
+        if !device.features.hasRayTracing {
+            fatalError("\(call) needs GraphicsDeviceFeatures.hasRayTracing, which this device reports absent.")
+        }
+    }
+
+    // One encoder of work on structures, in an epoch of its own: what it
+    // writes is read after it without a barrier, as on Vulkan's backend, which
+    // places one itself. `readsAll` where a top level is built, of structures
+    // the encoder is not told of.
+    fn encodeStructures(_ title: String, readsAll: Bool = false, _ body: (MTLAccelerationStructureCommandEncoder) -> Void) {
+        unsafe {
+            guard let made = buffer.accelerationStructureCommandEncoder() else {
+                fatalError("Metal would not make an encoder for acceleration structures in '\(name)'.")
             }
 
-            // A build is read after it without a barrier, as on Vulkan's
-            // backend, which places one itself.
-            encodersInEpoch += 1
-            nextEpoch()
+            for fence in waits {
+                made.waitForFence(fence)
+            }
+
+            label(made.asMTLCommandEncoder, title)
+            if !device.usesResidencySets && readsAll {
+                let all = device.state.withLock { (s: inout MetalDeviceState) in
+                    var found: MTLResource[] = []
+                    for (_, other) in s.structures {
+                        found.append(MTLResource(raw: other.handle.raw))
+                    }
+
+                    return found
+                }
+
+                let arena = CArena()
+                made.useResources(arena.array(all), count: CUnsignedLong(all.count), usage: .MTLResourceUsageRead)
+            }
+
+            body(made)
+            made.updateFence(updates)
+            made.asMTLCommandEncoder.endEncoding()
         }
+
+        encodersInEpoch += 1
+        nextEpoch()
     }
 
     // The instances as Metal lays them out, from the interface's layout,
@@ -285,7 +357,7 @@ extension MetalCommandList {
     /// query of its end, of however many pools.
     public fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
         refuseRecorded()
-        let resolved = bounds(pool, index, 1)
+        let resolved = bounds(pool, index, 1, of: .Timestamp)
         if let open = pass {
             sampleInPass(open, resolved, index)
             return
@@ -361,10 +433,14 @@ extension MetalCommandList {
         return (start, end)
     }
 
-    fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int) -> MetalQueryPool {
+    fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int, of kind: QueryKind? = none) -> MetalQueryPool {
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(pool) }
         if first < 0 || count < 0 || count > resolved.count - first {
             fatalError("\(count) queries from \(first) are outside a pool of \(resolved.count).")
+        }
+
+        if kind != none && kind != resolved.kind {
+            fatalError("A \(kind!) was written to a query pool whose queries are each a \(resolved.kind).")
         }
 
         return resolved

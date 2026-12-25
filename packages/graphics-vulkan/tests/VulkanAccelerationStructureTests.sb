@@ -71,7 +71,7 @@ fn aTriangleIsBuiltIntoABottomLevel() throws {
         indexBytes.writeU32(2, at: 8, endian: .Little)
         try device.write(vertices, offset: 0, vertexBytes)
         try device.write(indices, offset: 0, indexBytes)
-        let input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3))
+        let input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3)])
         let sizes = try device.accelerationStructureSizes(input)
         expect(sizes.structure > 0 && sizes.scratch > 0)
         let structure = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: sizes.structure, name: "triangle"))
@@ -120,54 +120,80 @@ fn aVertexShaderTracesWhatWasJustBuilt() throws {
         order.writeU32(1, at: 4, endian: .Little)
         order.writeU32(2, at: 8, endian: .Little)
         let mesh = AccelerationStructureTriangles(vertexBuffer: try made.buffer(corners, usage), vertexCount: 3, vertexStride: 12, indexBuffer: try made.buffer(order, usage), indexCount: 3)
-        let triangle = try made.build(.BottomLevel, AccelerationStructureBuildInput(kind: .BottomLevel, triangles: mesh))
-        // Its record: the identity's three rows, the mask, and the address.
-        var record = U8[](repeating: 0, count: 64)
-        for at in [0, 20, 40] {
-            record.writeF32(1, at: at, endian: .Little)
+        let triangle = try made.build(.BottomLevel, AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [mesh]))
+        let scene = try made.scene(of: triangle.structure)
+        let hit = try made.trace(scene.structure) { list in
+            list.buildAccelerationStructure(triangle.structure, triangle.input, scratch: triangle.scratch)
+            list.buildAccelerationStructure(scene.structure, scene.input, scratch: scene.scratch)
         }
 
-        record.writeU32(AccelerationStructureInstance.identity(0).indexAndMask, at: 48, endian: .Little)
-        record.writeU64(try device.accelerationStructureAddress(triangle.structure), at: 56, endian: .Little)
-        let scene = try made.build(.TopLevel, AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(buffer: try made.buffer(record, usage), count: 1)))
-        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .AccelerationStructure, stages: .Vertex)], name: "scene"))
-        let descriptors = try device.createDescriptorSet(setLayout, name: "scene")
-        try device.updateDescriptorSet(descriptors, [DescriptorWrite.accelerationStructure(0, scene.structure)])
-        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "scene"))
-        let vertex = try device.createShader(.Vertex, TestShaders.tracingVertex, name: "trace")
-        let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "white")
-        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "trace"))
-        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColorTarget, .CopySource], name: "target"))
-        let view = try device.createTextureView(target)
-        let readback = try device.createBuffer(BufferDescription(size: 64 * 64 * 4, usage: .CopyDestination, access: .HostReadback, name: "readback"))
-        device.beginFrame()
-        let list = device.beginCommandList(.Graphics, name: "trace")
-        list.buildAccelerationStructure(triangle.structure, triangle.input, scratch: triangle.scratch)
-        list.buildAccelerationStructure(scene.structure, scene.input, scratch: scene.scratch)
-        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColorTarget)]))
-        list.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: view, clearColor: Vector4(0, 0, 0, 1))], name: "trace"))
-        list.bindPipeline(pipeline)
-        list.bindDescriptorSet(.PerFrame, descriptors)
-        list.draw(3)
-        list.endRenderPass()
-        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColorTarget, after: .CopySource)]))
-        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(64, 64, 1), to: readback, destinationOffset: 0)
-        list.finish()
-        device.graphicsQueue.submit([list])
-        device.endFrame()
-        device.waitIdle()
-        var pixels = U8[](repeating: 0, count: 64 * 64 * 4)
-        try device.read(readback, offset: 0, into: &pixels)
-        expect(pixels[0] == 255 && pixels[64 * 64 * 4 - 2] == 255, "the ray met nothing")
-        device.destroy(readback)
-        device.destroy(view)
-        device.destroy(target)
-        device.destroy(pipeline)
-        device.destroy(fragment)
-        device.destroy(vertex)
-        device.destroy(layout)
-        device.destroy(descriptors)
-        device.destroy(setLayout)
+        expect(hit, "the ray met nothing")
+    }
+}
+
+// The same scene, of a bottom level that was built far from the ray, then
+// moved under it by an update in place, and copied to one of its compacted
+// size, of two geometries. No ray meets it before the update.
+@test(arguments: [false, true])
+fn whatWasUpdatedAndCompactedIsTraced(_ isUpdated: Bool) throws {
+    var options = VulkanDeviceOptions()
+    options.validateSynchronization = true
+    try VulkanTestDevice.run(options) { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let made = Traced(device)
+        defer {
+            made.destroyAll()
+        }
+
+        let usage: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
+        var order = U8[](repeating: 0, count: 12)
+        order.writeU32(1, at: 4, endian: .Little)
+        order.writeU32(2, at: 8, endian: .Little)
+        let corners = try made.buffer(U8[](repeating: 0, count: 36), usage)
+        let place = { (x: F32) throws(GraphicsError) in
+            var bytes = U8[](repeating: 0, count: 36)
+            for corner in 0..<3 {
+                bytes.writeF32(corner == 1 ? x + 1 : x, at: corner * 12, endian: .Little)
+            }
+
+            bytes.writeF32(1, at: 28, endian: .Little)
+            try device.write(corners, offset: 0, bytes)
+        }
+
+        let near = AccelerationStructureTriangles(vertexBuffer: corners, vertexCount: 3, vertexStride: 12, indexBuffer: try made.buffer(order, usage), indexCount: 3)
+        var other = near
+        other.isOpaque = false
+        let mesh = try made.build(.BottomLevel, AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [near, other], use: .BuiltOften, isUpdatable: true, isCompactable: true))
+        let sizes = try device.createQueryPool(QueryPoolDescription(kind: .CompactedSize, count: 1, name: "sizes"))
+        try place(50)
+        made.submit { list in
+            list.buildAccelerationStructures([AccelerationStructureBuild(target: mesh.structure, input: mesh.input, scratch: mesh.scratch)])
+        }
+
+        if isUpdated {
+            try place(0)
+        }
+
+        let needed = try device.accelerationStructureSizes(mesh.input)
+        expect(needed.updateScratch > 0)
+        let second = try device.createBuffer(BufferDescription(size: needed.updateScratch, usage: [.Storage, .ShaderDeviceAddress], name: "update scratch"))
+        made.buffers.append(second)
+        made.submit { list in
+            list.resetQueries(sizes, first: 0, count: 1)
+            list.updateAccelerationStructure(mesh.structure, mesh.input, scratch: second)
+            list.writeCompactedSize(mesh.structure, sizes, 0)
+        }
+
+        var bytes: U64[] = [0]
+        expect(try device.resolveQueries(sizes, first: 0, into: &bytes))
+        expect(bytes[0] > 0 && bytes[0] <= U64(needed.structure), "\(bytes[0]) of \(needed.structure)")
+        let small = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: bytes[0] as Int, name: "small"))
+        made.structures.append(small)
+        made.submit { $0.compactAccelerationStructure(mesh.structure, into: small) }
+        let scene = try made.scene(of: small)
+        let hit = try made.trace(scene.structure) { $0.buildAccelerationStructure(scene.structure, scene.input, scratch: scene.scratch) }
+        expect(hit == isUpdated)
+        device.destroy(sizes)
     }
 }
 
@@ -195,6 +221,71 @@ final class Traced {
         let scratch = try device.createBuffer(BufferDescription(size: sizes.scratch, usage: [.Storage, .ShaderDeviceAddress], name: "scratch"))
         buffers.append(scratch)
         return (structure: structure, input: input, scratch: scratch)
+    }
+
+    // A top level of one instance of a bottom level, where it is.
+    fn scene(of mesh: AccelerationStructureHandle) throws(GraphicsError) -> (structure: AccelerationStructureHandle, input: AccelerationStructureBuildInput, scratch: BufferHandle) {
+        // Its record: the identity's three rows, the mask, and the address.
+        var record = U8[](repeating: 0, count: 64)
+        for at in [0, 20, 40] {
+            record.writeF32(1, at: at, endian: .Little)
+        }
+
+        record.writeU32(AccelerationStructureInstance.identity(0).indexAndMask, at: 48, endian: .Little)
+        record.writeU64(try device.accelerationStructureAddress(mesh), at: 56, endian: .Little)
+        return try build(.TopLevel, AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(buffer: try buffer(record, [.AccelerationStructureInput, .ShaderDeviceAddress]), count: 1)))
+    }
+
+    // Whether the ray meets anything of a top level, which is traced in the
+    // list that `build` records into first.
+    fn trace(_ scene: AccelerationStructureHandle, _ build: (any CommandList) -> Void) throws(GraphicsError) -> Bool {
+        let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .AccelerationStructure, stages: .Vertex)], name: "scene"))
+        let descriptors = try device.createDescriptorSet(setLayout, name: "scene")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.accelerationStructure(0, scene)])
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], name: "scene"))
+        let vertex = try device.createShader(.Vertex, TestShaders.tracingVertex, name: "trace")
+        let fragment = try device.createShader(.Fragment, TestShaders.fragment, name: "white")
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "trace"))
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColorTarget, .CopySource], name: "target"))
+        let view = try device.createTextureView(target)
+        let readback = try device.createBuffer(BufferDescription(size: 64 * 64 * 4, usage: .CopyDestination, access: .HostReadback, name: "readback"))
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "trace")
+        build(list)
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColorTarget)]))
+        list.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: view, clearColor: Vector4(0, 0, 0, 1))], name: "trace"))
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.draw(3)
+        list.endRenderPass()
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .ColorTarget, after: .CopySource)]))
+        list.copyTextureToBuffer(TextureRegion(texture: target), size: Int3(64, 64, 1), to: readback, destinationOffset: 0)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        var pixels = U8[](repeating: 0, count: 64 * 64 * 4)
+        try device.read(readback, offset: 0, into: &pixels)
+        device.destroy(readback)
+        device.destroy(view)
+        device.destroy(target)
+        device.destroy(pipeline)
+        device.destroy(fragment)
+        device.destroy(vertex)
+        device.destroy(layout)
+        device.destroy(descriptors)
+        device.destroy(setLayout)
+        return pixels[0] == 255 && pixels[64 * 64 * 4 - 2] == 255
+    }
+
+    fn submit(_ record: (any CommandList) -> Void) {
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: "structures")
+        record(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
     }
 
     fn destroyAll() {

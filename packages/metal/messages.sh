@@ -131,6 +131,9 @@ bind MTLRenderCommandEncoder setRenderPipelineState: setVertexBytes:length:atInd
     sampleCountersInBuffer:atSampleIndex:withBarrier:
 bind MTLAccelerationStructureCommandEncoder \
     buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset: updateFence: waitForFence: \
+    refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset: \
+    writeCompactedAccelerationStructureSize:toBuffer:offset: \
+    copyAndCompactAccelerationStructure:toAccelerationStructure: \
     useResources:count:usage:
 
 bind MTLDrawable drawableID

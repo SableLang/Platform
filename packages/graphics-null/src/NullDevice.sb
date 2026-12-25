@@ -529,7 +529,11 @@ public final class NullDevice: GraphicsDevice {
 
     public fn createQueryPool(_ description: QueryPoolDescription) throws(GraphicsError) -> QueryPoolHandle {
         requireAlive()
-        if !features.hasTimestampQueries {
+        if description.kind == .CompactedSize && !features.hasRayTracing {
+            throw .Unsupported("Query pool '\(description.name)' of compacted sizes was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        if description.kind == .Timestamp && !features.hasTimestampQueries {
             throw .Unsupported("Query pool '\(description.name)' was asked for on a device reporting no timestamp queries. Ask features.hasTimestampQueries and leave the timeline empty.")
         }
 
@@ -538,7 +542,7 @@ public final class NullDevice: GraphicsDevice {
         }
 
         try admit("a query pool")
-        return resources.withLock { QueryPoolHandle($0.queryPools.insert(QueryPoolRecord(name: description.name, count: description.count))) }
+        return resources.withLock { QueryPoolHandle($0.queryPools.insert(QueryPoolRecord(name: description.name, kind: description.kind, count: description.count))) }
     }
 
     public fn resolveQueries(_ pool: QueryPoolHandle, first: Int, into results: inout U64[:]) throws(GraphicsError) -> Bool {
@@ -560,7 +564,7 @@ public final class NullDevice: GraphicsDevice {
         }
 
         for index in 0..<wanted {
-            results[index] = U64(first + index + 1) * NullDevice.syntheticTick
+            results[index] = held.kind == .CompactedSize ? U64(held.sizes[first + index] ?? 0) : U64(first + index + 1) * NullDevice.syntheticTick
         }
 
         return true
@@ -572,16 +576,29 @@ public final class NullDevice: GraphicsDevice {
             throw .Unsupported("Acceleration-structure sizes were asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
         }
 
-        let triangles = input.triangles
         let isTopLevel = input.kind == .TopLevel
-        let counts = isTopLevel ? [input.instances.count] : [triangles.vertexCount, triangles.vertexStride, triangles.indexCount]
-        let offsets = isTopLevel ? [input.instances.offset] : [triangles.vertexOffset, triangles.indexOffset]
+        if !isTopLevel && input.triangles.isEmpty {
+            throw .Invalid("A bottom level is built of one geometry at least, and this input has none.")
+        }
+
+        var counts: Int[] = []
+        var offsets: Int[] = []
+        if isTopLevel {
+            counts.append(input.instances.count)
+            offsets.append(input.instances.offset)
+        } else {
+            for triangles in input.triangles {
+                counts.append(contentsOf: [triangles.vertexCount, triangles.vertexStride, triangles.indexCount])
+                offsets.append(contentsOf: [triangles.vertexOffset, triangles.indexOffset])
+            }
+        }
+
         if counts.contains(where: { $0 < 0 || $0 > U32.max as Int }) || offsets.contains(where: { $0 < 0 }) {
             throw .Invalid("A build of numbers no device takes, counts and a stride of 0 to \(U32.max) and offsets from 0: \(counts), at \(offsets).")
         }
 
-        let primitives = isTopLevel ? input.instances.count : triangles.indexCount / 3
-        return AccelerationStructureSizes(structure: 256 + 64 * primitives, scratch: 128 + 16 * primitives)
+        let primitives = input.primitiveCount
+        return AccelerationStructureSizes(structure: 256 + 64 * primitives, scratch: 128 + 16 * primitives, updateScratch: input.isUpdatable ? 64 + 8 * primitives : 0)
     }
 
     public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
@@ -597,7 +614,7 @@ public final class NullDevice: GraphicsDevice {
         }
 
         try admit("an acceleration structure")
-        return resources.withLock { AccelerationStructureHandle($0.structures.insert(description)) }
+        return resources.withLock { AccelerationStructureHandle($0.structures.insert(StructureRecord(description: description))) }
     }
 
     public fn accelerationStructureAddress(_ structure: AccelerationStructureHandle) throws(GraphicsError) -> U64 {
@@ -606,7 +623,7 @@ public final class NullDevice: GraphicsDevice {
             throw .Unsupported("An acceleration-structure address was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
         }
 
-        let alive = resources.withLock { $0.structures.contains(structure.slot(of: AccelerationStructureDescription.self)) }
+        let alive = resources.withLock { $0.structures.contains(structure.slot(of: StructureRecord.self)) }
         if !alive {
             throw .Invalid("The acceleration structure does not exist, or has been destroyed.")
         }
@@ -655,7 +672,7 @@ public final class NullDevice: GraphicsDevice {
     }
 
     public fn destroy(_ handle: AccelerationStructureHandle) {
-        resources.withLock { _ = $0.structures.remove(handle.slot(of: AccelerationStructureDescription.self)) }
+        resources.withLock { _ = $0.structures.remove(handle.slot(of: StructureRecord.self)) }
     }
 
     public fn write(_ buffer: BufferHandle, offset: Int, _ data: U8[:]) throws(GraphicsError) {
@@ -826,25 +843,93 @@ public final class NullDevice: GraphicsDevice {
                 return r.views.contains(slot) && r.textures.contains(r.views[slot].texture.slot(of: TextureDescription.self))
             }
             case .Sampler               => return r.samplers.contains(write.sampler.slot(of: SamplerDescription.self))
-            case .AccelerationStructure => return r.structures.contains(write.structure.slot(of: AccelerationStructureDescription.self))
+            case .AccelerationStructure => return r.structures.contains(write.structure.slot(of: StructureRecord.self))
         }
     }
 
     fn description(of structure: AccelerationStructureHandle) -> AccelerationStructureDescription? {
         return resources.withLock { (r: inout NullResources) in
-            let slot = structure.slot(of: AccelerationStructureDescription.self)
+            let slot = structure.slot(of: StructureRecord.self)
+            return r.structures.contains(slot) ? r.structures[slot].description : none
+        }
+    }
+
+    // Marks the queries a submitted list reset and wrote, and what the
+    // structures it built are of, in the order it did.
+    fn note(_ calls: RecordedCommand[]) {
+        for command in calls {
+            match command.call {
+                case .BuildAccelerationStructures(let builds) => {
+                    for build in builds {
+                        noteBuild(build)
+                    }
+                }
+                case .WriteCompactedSize(let structure, let pool, let index) => {
+                    let size = compactedSize(structure, "writeCompactedSize")
+                    note(pool, index..<(index + 1), written: true)
+                    resources.withLock { (r: inout NullResources) in
+                        let slot = pool.slot(of: QueryPoolRecord.self)
+                        if r.queryPools.contains(slot) {
+                            r.queryPools[slot].sizes[index] = size
+                        }
+                    }
+                }
+                case .CompactAccelerationStructure(let source, let target) => noteCompaction(source, target)
+                case .WriteTimestamp(let pool, let index)                  => note(pool, index..<(index + 1), written: true)
+                case .ResetQueries(let pool, let first, let count)         => note(pool, first..<(first + count), written: none)
+                case _                                                     => { }
+            }
+        }
+    }
+
+    // What a structure is of from now on; an update is held against what it
+    // was. One destroyed since the list recorded it is nobody's to ask about.
+    fn noteBuild(_ build: AccelerationStructureBuild) {
+        if build.source.isValid, let source = record(of: build.source) {
+            guard let before = source.built else {
+                fatalError("Acceleration structure '\(source.description.name)' was updated and was never built. The first build is one from nothing, with no source.")
+            }
+
+            precondition(before.isUpdatable, "Acceleration structure '\(source.description.name)' was updated, and was built without isUpdatable.")
+            precondition(before.updates(to: build.input), "Acceleration structure '\(source.description.name)' was updated with another input than it was built of: the kind, the flags, the geometries and the counts stay, and only where things are changes.")
+        }
+
+        note(build.target, builtOf: build.input)
+    }
+
+    fn noteCompaction(_ source: AccelerationStructureHandle, _ target: AccelerationStructureHandle) {
+        let size = compactedSize(source, "compactAccelerationStructure")
+        if let from = record(of: source), let to = record(of: target) {
+            precondition(to.description.size >= size, "Acceleration structure '\(from.description.name)' was compacted into '\(to.description.name)' of \(to.description.size) bytes, and takes \(size): ask with writeCompactedSize.")
+            note(target, builtOf: from.built)
+        }
+    }
+
+    // Half of what the input took.
+    fn compactedSize(_ structure: AccelerationStructureHandle, _ operation: String) -> Int {
+        guard let found = record(of: structure) else {
+            return 0
+        }
+
+        guard let built = found.built, built.isCompactable else {
+            fatalError("\(operation) of acceleration structure '\(found.description.name)', which was not built, or was built without isCompactable.")
+        }
+
+        return 128 + 32 * built.primitiveCount
+    }
+
+    fn record(of structure: AccelerationStructureHandle) -> StructureRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = structure.slot(of: StructureRecord.self)
             return r.structures.contains(slot) ? r.structures[slot] : none
         }
     }
 
-    // Marks the queries a submitted list reset and wrote, in the order it
-    // did.
-    fn noteQueries(_ calls: RecordedCommand[]) {
-        for command in calls {
-            match command.call {
-                case .WriteTimestamp(let pool, let index)          => note(pool, index..<(index + 1), written: true)
-                case .ResetQueries(let pool, let first, let count) => note(pool, first..<(first + count), written: none)
-                case _                                             => { }
+    fn note(_ structure: AccelerationStructureHandle, builtOf input: AccelerationStructureBuildInput?) {
+        resources.withLock { (r: inout NullResources) in
+            let slot = structure.slot(of: StructureRecord.self)
+            if r.structures.contains(slot) {
+                r.structures[slot].built = input
             }
         }
     }
@@ -931,7 +1016,7 @@ public final class NullDevice: GraphicsDevice {
                 }
             }
             case .AccelerationStructure => {
-                if !r.structures.contains(write.structure.slot(of: AccelerationStructureDescription.self)) {
+                if !r.structures.contains(write.structure.slot(of: StructureRecord.self)) {
                     throw .Invalid("Binding \(write.binding) is being written with an acceleration structure that does not exist, or has been destroyed.")
                 }
             }
@@ -1034,8 +1119,18 @@ struct PipelineRecord: Sendable {
 // they were last reset.
 struct QueryPoolRecord: Sendable {
     let name: String
+    let kind: QueryKind
     let count: Int
     var written: [Int: Bool] = [:]
+
+    // The compacted size each has, of a pool of those.
+    var sizes: [Int: Int] = [:]
+}
+
+// An acceleration structure, and the input it was built of last.
+struct StructureRecord: Sendable {
+    let description: AccelerationStructureDescription
+    var built: AccelerationStructureBuildInput? = none
 }
 
 // A pipeline layout: the slots it has sets at, and its push constants.
@@ -1072,7 +1167,7 @@ struct NullResources: Sendable {
     var setLayouts = SlabPool<SetLayoutRecord>()
     var sets = SlabPool<DescriptorSetRecord>()
     var queryPools = SlabPool<QueryPoolRecord>()
-    var structures = SlabPool<AccelerationStructureDescription>()
+    var structures = SlabPool<StructureRecord>()
     var descriptorWrites: Int = 0
     var recordedWrites: DescriptorWrite[]?
     var recordedBufferWrites: RecordedBufferWrite[]?

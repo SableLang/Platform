@@ -50,7 +50,7 @@ fn withoutRayTracingEveryCallIsRefused() throws {
 fn aBuildOfNumbersMetalDoesNotTakeIsInvalid() throws {
     try MetalTestDevice.run { device in
         try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
-        let triangles = { (stride: Int, vertices: Int, indices: Int) in AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexCount: vertices, vertexStride: stride, indexCount: indices)) }
+        let triangles = { (stride: Int, vertices: Int, indices: Int) in AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [AccelerationStructureTriangles(vertexCount: vertices, vertexStride: stride, indexCount: indices)]) }
         let instances = { (offset: Int, count: Int) in AccelerationStructureBuildInput(kind: .TopLevel, instances: AccelerationStructureInstances(offset: offset, count: count)) }
         for (input, saying) in [
             (triangles(-1, 3, 3), "The stride of the vertices is -1"),
@@ -98,7 +98,7 @@ fn aTriangleIsBuiltIntoABottomLevel() throws {
         indexBytes.writeU32(2, at: 8, endian: .Little)
         try device.write(vertices, offset: 0, vertexBytes)
         try device.write(indices, offset: 0, indexBytes)
-        let input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3))
+        let input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3)])
         let sizes = try device.accelerationStructureSizes(input)
         expect(sizes.structure > 0 && sizes.scratch > 0)
         let structure = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: sizes.structure, name: "triangle"))
@@ -183,7 +183,7 @@ fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool, _ late: String) t
         let vertices = late == "vertices" ? try writer.target(36) : corners
         let indices = try device.createBuffer(BufferDescription(size: 12, usage: usage, access: .HostUpload, name: "indices"))
         try device.write(indices, offset: 0, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0])
-        let bottomInput = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3))
+        let bottomInput = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [AccelerationStructureTriangles(vertexBuffer: vertices, vertexCount: 3, vertexStride: 12, indexBuffer: indices, indexCount: 3)])
         let bottomSizes = try device.accelerationStructureSizes(bottomInput)
         let bottom = try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: bottomSizes.structure, name: "bottom"))
         let address = try device.accelerationStructureAddress(bottom)
@@ -263,5 +263,165 @@ fn raysFindTheInstancesWhereTheyWerePut(_ residencySets: Bool, _ late: String) t
         }
 
         expect(hits == [5, 7, 10, 0xABCDE, -1, -1, -1, -1], "\(hits)")
+    }
+}
+
+// Two triangles as two geometries, the second not opaque, and rays cast at a
+// bottom level of them: what each ray met is its distance and geometry, or -1.
+final class Meadow {
+    let device: MetalDevice
+    let corners: BufferHandle
+    let input: AccelerationStructureBuildInput
+    let sizes: AccelerationStructureSizes
+    let scratch: BufferHandle
+    let layout: DescriptorSetLayoutHandle
+    let pipeline: PipelineHandle
+
+    init(_ device: MetalDevice, isUpdatable: Bool) throws {
+        self.device = device
+        let usage: BufferUsage = [.AccelerationStructureInput, .ShaderDeviceAddress]
+        corners = try device.createBuffer(BufferDescription(size: 72, usage: usage, access: .HostUpload, name: "corners"))
+        let order = try device.createBuffer(BufferDescription(size: 12, usage: usage, access: .HostUpload, name: "order"))
+        try device.write(order, offset: 0, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0])
+        let trunk = AccelerationStructureTriangles(vertexBuffer: corners, vertexCount: 3, vertexStride: 12, indexBuffer: order, indexCount: 3)
+        var leaves = trunk
+        leaves.vertexOffset = 36
+        leaves.isOpaque = false
+        input = AccelerationStructureBuildInput(kind: .BottomLevel, triangles: [trunk, leaves], use: isUpdatable ? .BuiltOften : .TracedOften, isUpdatable: isUpdatable, isCompactable: true)
+        sizes = try device.accelerationStructureSizes(input)
+        scratch = try device.createBuffer(BufferDescription(size: 256 + 2 * sizes.scratch.max(other: sizes.updateScratch) + 256, usage: [.Storage, .ShaderDeviceAddress], name: "scratch"))
+        layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .AccelerationStructure, stages: .Compute), DescriptorBinding(binding: 1, kind: .StorageBuffer, stages: .Compute)], name: "meadow"))
+        let shader = try device.createShader(.Compute, TestShaders.source("""
+            #include <metal_raytracing>
+            using namespace metal::raytracing;
+            struct Set0 { acceleration_structure<> scene [[id(0)]]; device float* output [[id(1)]]; };
+
+            kernel void cast(constant Set0& set [[buffer(0)]], uint i [[thread_position_in_grid]])
+            {
+                // Two over the first, and two over the second, of which the
+                // last passes over what is not opaque.
+                ray cast(float3(i < 2 ? 0 : 10, 0, 0), float3(0, 0, 1), 0.0, 100.0);
+                intersection_query<triangle_data> query;
+                query.reset(cast, set.scene);
+                while (query.next()) {
+                    if (i < 3) { query.commit_triangle_intersection(); }
+                }
+
+                bool hit = query.get_committed_intersection_type() == intersection_type::triangle;
+                set.output[i * 2] = hit ? query.get_committed_distance() : -1;
+                set.output[i * 2 + 1] = hit ? float(query.get_committed_geometry_id()) : -1;
+            }
+            """), name: "cast")
+        pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: shader, layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout], name: "meadow")), name: "meadow", workgroupSize: Int3(1, 1, 1)))
+    }
+
+    // Puts both triangles so far away.
+    fn place(_ depth: F32) throws {
+        var bytes = U8[](repeating: 0, count: 72)
+        let flat: F32[] = [-1, -1, 1, -1, 0, 1]
+        for i in 0..<6 {
+            bytes.writeF32(flat[i % 3 * 2] + (i < 3 ? 0 : 10), at: i * 12, endian: .Little)
+            bytes.writeF32(flat[i % 3 * 2 + 1], at: i * 12 + 4, endian: .Little)
+            bytes.writeF32(i < 3 ? depth : depth * 2, at: i * 12 + 8, endian: .Little)
+        }
+
+        try device.write(corners, offset: 0, bytes)
+    }
+
+    fn structure(_ size: Int) throws -> AccelerationStructureHandle {
+        return try device.createAccelerationStructure(AccelerationStructureDescription(kind: .BottomLevel, size: size, name: "meadow"))
+    }
+
+    // Records, submits and waits, and says what the rays met of a structure.
+    fn cast(at structure: AccelerationStructureHandle, _ record: (any CommandList) -> Void) throws -> F32[] {
+        let output = try device.createBuffer(BufferDescription(size: 32, usage: [.Storage, .CopySource], name: "hits"))
+        let readback = try device.createBuffer(BufferDescription(size: 32, usage: .CopyDestination, access: .HostReadback, name: "hits back"))
+        let descriptors = try device.createDescriptorSet(layout, name: "meadow")
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.accelerationStructure(0, structure), DescriptorWrite.storage(1, output)])
+        let list = device.beginCommandList(.Compute, name: "meadow")
+        record(list)
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.dispatch(4)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: output, before: .ShaderWrite, after: .CopySource)]))
+        list.copyBuffer(output, sourceOffset: 0, to: readback, destinationOffset: 0, size: 32)
+        list.finish()
+        device.computeQueue.submit([list])
+        device.waitIdle()
+        var read = U8[](repeating: 0, count: 32)
+        try device.read(readback, offset: 0, into: &read)
+        return (0..<8).map { read.readF32(at: $0 * 4, endian: .Little) }
+    }
+}
+
+// Two structures built by one call, both of two geometries, and then updated
+// by one: the first in place, and the second into a third.
+@test(arguments: [false, true])
+fn structuresAreBuiltTogetherAndUpdated(_ residencySets: Bool) throws {
+    var options = MetalDeviceOptions()
+    options.preferResidencySets = residencySets
+    try MetalTestDevice.run(options) { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let meadow = try Meadow(device, isUpdatable: true)
+        let sizes = meadow.sizes
+        let second = (sizes.scratch.max(other: sizes.updateScratch) + 255) / 256 * 256
+        let made = [try meadow.structure(sizes.structure), try meadow.structure(sizes.structure), try meadow.structure(sizes.structure)]
+        try meadow.place(5)
+        let builds = [
+            AccelerationStructureBuild(target: made[0], input: meadow.input, scratch: meadow.scratch),
+            AccelerationStructureBuild(target: made[1], input: meadow.input, scratch: meadow.scratch, scratchOffset: second),
+        ]
+        expect(try meadow.cast(at: made[0]) { $0.buildAccelerationStructures(builds) } == [5, 0, 5, 0, 10, 1, -1, -1])
+        expect(try meadow.cast(at: made[1]) { _ in } == [5, 0, 5, 0, 10, 1, -1, -1])
+        try meadow.place(20)
+        let updates = [
+            AccelerationStructureBuild(target: made[0], input: meadow.input, scratch: meadow.scratch, source: made[0]),
+            AccelerationStructureBuild(target: made[2], input: meadow.input, scratch: meadow.scratch, scratchOffset: second, source: made[1]),
+        ]
+        expect(try meadow.cast(at: made[0]) { $0.buildAccelerationStructures(updates) } == [20, 0, 20, 0, 40, 1, -1, -1])
+        expect(try meadow.cast(at: made[2]) { _ in } == [20, 0, 20, 0, 40, 1, -1, -1])
+        // The one updated from is what it was.
+        expect(try meadow.cast(at: made[1]) { _ in } == [5, 0, 5, 0, 10, 1, -1, -1])
+    }
+}
+
+@test
+fn aCompactedStructureIsSmallerAndTracedAlike() throws {
+    try MetalTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        let meadow = try Meadow(device, isUpdatable: false)
+        let pool = try device.createQueryPool(QueryPoolDescription(kind: .CompactedSize, count: 2, name: "sizes"))
+        let whole = try meadow.structure(meadow.sizes.structure)
+        try meadow.place(5)
+        var bytes: U64[] = [0]
+        expect(!(try device.resolveQueries(pool, first: 1, into: &bytes)))
+        _ = try meadow.cast(at: whole) { list in
+            list.resetQueries(pool, first: 0, count: 2)
+            list.buildAccelerationStructure(whole, meadow.input, scratch: meadow.scratch)
+            list.writeCompactedSize(whole, pool, 1)
+        }
+
+        expect(try device.resolveQueries(pool, first: 1, into: &bytes))
+        expect(bytes[0] > 0 && bytes[0] <= U64(meadow.sizes.structure), "\(bytes[0]) of \(meadow.sizes.structure)")
+        expect(!(try device.resolveQueries(pool, first: 0, into: &bytes)), "the first was not written")
+        expect(try device.resolveQueries(pool, first: 1, into: &bytes))
+        let small = try meadow.structure(bytes[0] as Int)
+        expect(try meadow.cast(at: small) { $0.compactAccelerationStructure(whole, into: small) } == [5, 0, 5, 0, 10, 1, -1, -1])
+        device.destroy(whole)
+        device.destroy(pool)
+        device.waitIdle()
+        expect(try meadow.cast(at: small) { _ in } == [5, 0, 5, 0, 10, 1, -1, -1])
+    }
+}
+
+@test
+fn anInputOfNoGeometryIsInvalid() throws {
+    try MetalTestDevice.run { device in
+        try skip(if: !device.features.hasRayTracing, "'\(device.adapter.name)' has no ray tracing")
+        expect(refusal { _ = try device.accelerationStructureSizes(AccelerationStructureBuildInput(kind: .BottomLevel)) }.contains("one geometry at least"))
+        let times = try device.createQueryPool(QueryPoolDescription(kind: .CompactedSize, count: 1, name: "sizes"))
+        expectPanic("whose queries are each a CompactedSize") {
+            device.beginCommandList(.Compute).writeTimestamp(times, 0)
+        }
     }
 }

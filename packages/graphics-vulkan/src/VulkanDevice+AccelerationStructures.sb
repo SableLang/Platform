@@ -12,12 +12,13 @@ extension VulkanDevice {
         checkOpen()
         try requireRayTracing("Acceleration-structure sizes were")
         let arena = CArena()
-        let (geometry, count) = try describeGeometry(input, addressed: false)
-        let build = VulkanDevice.describeBuild(input.kind, arena.put(geometry))
+        let (geometries, counts) = try describeGeometries(input, addressed: false)
+        let build = VulkanDevice.describeBuild(input, arena.array(geometries), U32(geometries.count))
         let sizes = arena.put(VkAccelerationStructureBuildSizesInfoKHR())
         unsafe {
-            api.vkGetAccelerationStructureBuildSizesKHR(handle, .VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, arena.put(build), arena.put(count), sizes)
-            return AccelerationStructureSizes(structure: Int(sizes.load().accelerationStructureSize), scratch: Int(sizes.load().buildScratchSize) + (scratchAlignment - 1))
+            api.vkGetAccelerationStructureBuildSizesKHR(handle, .VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, arena.put(build), arena.array(counts), sizes)
+            let slack = scratchAlignment - 1
+            return AccelerationStructureSizes(structure: Int(sizes.load().accelerationStructureSize), scratch: Int(sizes.load().buildScratchSize) + slack, updateScratch: input.isUpdatable ? Int(sizes.load().updateScratchSize) + slack : 0)
         }
     }
 
@@ -74,19 +75,34 @@ extension VulkanDevice {
         return try state.withLock { (s: inout DeviceState) throws(GraphicsError) in try s.structures.held(handle.slot(of: VulkanAccelerationStructure.self), "The acceleration structure") }
     }
 
-    // The input's one geometry, and how many primitives it has: addressed
+    // The input's geometries, and how many primitives each has: addressed
     // for a build, and not for a size query, which reads no memory.
-    fn describeGeometry(_ input: AccelerationStructureBuildInput, addressed: Bool) throws(GraphicsError) -> (VkAccelerationStructureGeometryKHR, U32) {
+    fn describeGeometries(_ input: AccelerationStructureBuildInput, addressed: Bool) throws(GraphicsError) -> (VkAccelerationStructureGeometryKHR[], U32[]) {
         if input.kind == .TopLevel {
             let instances = input.instances
             let count = try VulkanDevice.narrow(instances.count, "The number of instances")
             try VulkanDevice.checkPositive(instances.offset, "The offset of the instances")
             let address = addressed ? (try address(of: instances.buffer, "instance")) + U64(instances.offset) : 0
             let data = VkAccelerationStructureGeometryInstancesDataKHR(arrayOfPointers: 0, data: VkDeviceOrHostAddressConstKHR(deviceAddress: address))
-            return (VkAccelerationStructureGeometryKHR(geometryType: .VK_GEOMETRY_TYPE_INSTANCES_KHR, geometry: VkAccelerationStructureGeometryDataKHR(instances: data)), count)
+            return ([VkAccelerationStructureGeometryKHR(geometryType: .VK_GEOMETRY_TYPE_INSTANCES_KHR, geometry: VkAccelerationStructureGeometryDataKHR(instances: data))], [count])
         }
 
-        let triangles = input.triangles
+        if input.triangles.isEmpty {
+            throw .Invalid("A bottom level is built of one geometry at least, and this input has none.")
+        }
+
+        var geometries: VkAccelerationStructureGeometryKHR[] = []
+        var counts: U32[] = []
+        for triangles in input.triangles {
+            let (geometry, count) = try describeGeometry(triangles, addressed: addressed)
+            geometries.append(geometry)
+            counts.append(count)
+        }
+
+        return (geometries, counts)
+    }
+
+    fn describeGeometry(_ triangles: AccelerationStructureTriangles, addressed: Bool) throws(GraphicsError) -> (VkAccelerationStructureGeometryKHR, U32) {
         let vertexCount = try VulkanDevice.narrow(triangles.vertexCount, "The number of vertices")
         let indexCount = try VulkanDevice.narrow(triangles.indexCount, "The number of indices")
         try VulkanDevice.checkPositive(triangles.vertexOffset, "The offset of the vertices")
@@ -96,7 +112,7 @@ extension VulkanDevice {
         let indices = addressed ? (try address(of: triangles.indexBuffer, "index")) + U64(triangles.indexOffset) : 0
         let data = VkAccelerationStructureGeometryTrianglesDataKHR(vertexFormat: .VK_FORMAT_R32G32B32_SFLOAT, vertexData: VkDeviceOrHostAddressConstKHR(deviceAddress: vertices), vertexStride: U64(triangles.vertexStride),
             maxVertex: vertexCount == 0 ? 0 : vertexCount - 1, indexType: .VK_INDEX_TYPE_UINT32, indexData: VkDeviceOrHostAddressConstKHR(deviceAddress: indices))
-        return (VkAccelerationStructureGeometryKHR(geometryType: .VK_GEOMETRY_TYPE_TRIANGLES_KHR, geometry: VkAccelerationStructureGeometryDataKHR(triangles: data), flags: [.VK_GEOMETRY_OPAQUE_BIT_KHR]), indexCount / 3)
+        return (VkAccelerationStructureGeometryKHR(geometryType: .VK_GEOMETRY_TYPE_TRIANGLES_KHR, geometry: VkAccelerationStructureGeometryDataKHR(triangles: data), flags: triangles.isOpaque ? [.VK_GEOMETRY_OPAQUE_BIT_KHR] : []), indexCount / 3)
     }
 
     static fn checkPositive(_ value: Int, _ what: String) throws(GraphicsError) {
@@ -105,9 +121,18 @@ extension VulkanDevice {
         }
     }
 
-    // A build of one geometry, preferring fast tracing.
-    static fn describeBuild(_ kind: AccelerationStructureKind, _ geometry: RawPtr<VkAccelerationStructureGeometryKHR>) -> VkAccelerationStructureBuildGeometryInfoKHR {
-        return VkAccelerationStructureBuildGeometryInfoKHR(type: VulkanEnums.toVulkan(kind), flags: [.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR], mode: .VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, geometryCount: 1, pGeometries: geometry)
+    // A build of an input from nothing.
+    static fn describeBuild(_ input: AccelerationStructureBuildInput, _ geometries: RawPtr<VkAccelerationStructureGeometryKHR>, _ count: U32) -> VkAccelerationStructureBuildGeometryInfoKHR {
+        var flags: VkBuildAccelerationStructureFlagsKHR = input.use == .BuiltOften ? [.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR] : [.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR]
+        if input.isUpdatable {
+            flags = flags | .VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
+        }
+
+        if input.isCompactable {
+            flags = flags | .VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
+        }
+
+        return VkAccelerationStructureBuildGeometryInfoKHR(type: VulkanEnums.toVulkan(input.kind), flags: flags, mode: .VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, geometryCount: count, pGeometries: geometries)
     }
 
     // A buffer's GPU address, which it has only where it was made to.

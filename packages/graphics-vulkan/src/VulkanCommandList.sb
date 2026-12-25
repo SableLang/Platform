@@ -424,37 +424,96 @@ public final class VulkanCommandList: CommandList {
         }
     }
 
-    public fn buildAccelerationStructure(_ target: AccelerationStructureHandle, _ input: AccelerationStructureBuildInput, scratch: BufferHandle, scratchOffset: Int) {
-        refuseRecorded()
-        requireDispatching("buildAccelerationStructure")
-        refuseInPass("built an acceleration structure")
-        if !device.features.hasRayTracing {
-            fatalError("buildAccelerationStructure needs GraphicsDeviceFeatures.hasRayTracing, which this device reports absent.")
+    public fn buildAccelerationStructures(_ builds: AccelerationStructureBuild[:]) {
+        requireTracing("buildAccelerationStructures", "built an acceleration structure")
+        if builds.isEmpty {
+            return
         }
 
-        let structure = trapping { () throws(GraphicsError) in try device.resolve(target) }
-        let (geometry, count) = trapping { () throws(GraphicsError) in try device.describeGeometry(input, addressed: true) }
-        let scratchAddress = trapping { () throws(GraphicsError) in try device.address(of: scratch, "scratch") }
         let arena = CArena()
-        var build = VulkanDevice.describeBuild(input.kind, arena.put(geometry))
-        build.dstAccelerationStructure = structure.handle
-        build.scratchData = VkDeviceOrHostAddressKHR(deviceAddress: VulkanDevice.alignScratch(scratchAddress + U64(scratchOffset), device.scratchAlignment))
-        let range = arena.put(VkAccelerationStructureBuildRangeInfoKHR(primitiveCount: count))
-        let supported = VulkanBarriers.supportedStages(kind)
+        var described: VkAccelerationStructureBuildGeometryInfoKHR[] = []
+        var ranges: RawPtr<VkAccelerationStructureBuildRangeInfoKHR>[] = []
+        for build in builds {
+            let structure = trapping { () throws(GraphicsError) in try device.resolve(build.target) }
+            let (geometries, counts) = trapping { () throws(GraphicsError) in try device.describeGeometries(build.input, addressed: true) }
+            let scratch = trapping { () throws(GraphicsError) in try device.address(of: build.scratch, "scratch") }
+            var one = VulkanDevice.describeBuild(build.input, arena.array(geometries), U32(geometries.count))
+            one.dstAccelerationStructure = structure.handle
+            one.scratchData = VkDeviceOrHostAddressKHR(deviceAddress: VulkanDevice.alignScratch(scratch + U64(build.scratchOffset), device.scratchAlignment))
+            if build.source.isValid {
+                one.mode = .VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                one.srcAccelerationStructure = trapping { () throws(GraphicsError) in try device.resolve(build.source) }.handle
+            }
 
-        // No ResourceState names a build, so it waits by itself: for what
-        // wrote its input, for the build before it, which may have used the
-        // same scratch memory or built what this one reads, and for what
-        // traced the structure it is to replace.
+            described.append(one)
+            ranges.append(arena.array(counts.map { VkAccelerationStructureBuildRangeInfoKHR(primitiveCount: $0) }))
+        }
+
+        waitForStructures()
+        unsafe {
+            api.vkCmdBuildAccelerationStructuresKHR(buffer, U32(described.count), arena.array(described), arena.array(ranges))
+        }
+
+        releaseStructures()
+    }
+
+    public fn writeCompactedSize(_ structure: AccelerationStructureHandle, _ pool: QueryPoolHandle, _ index: Int) {
+        requireTracing("writeCompactedSize", "asked for a compacted size")
+        let measured = trapping { () throws(GraphicsError) in try device.resolve(structure) }
+        let resolved = bounds(pool, index, 1, of: .CompactedSize)
+        let arena = CArena()
+        unsafe {
+            api.vkCmdWriteAccelerationStructuresPropertiesKHR(buffer, 1, arena.put(measured.handle), .VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, resolved.handle, U32(index))
+        }
+
+        queryChanges.append(VulkanQueryChange(pool: pool, first: index, count: 1, isWrite: true))
+    }
+
+    public fn compactAccelerationStructure(_ source: AccelerationStructureHandle, into target: AccelerationStructureHandle) {
+        requireTracing("compactAccelerationStructure", "compacted an acceleration structure")
+        let from = trapping { () throws(GraphicsError) in try device.resolve(source) }
+        let to = trapping { () throws(GraphicsError) in try device.resolve(target) }
+        let arena = CArena()
+        waitForStructures()
+        unsafe {
+            api.vkCmdCopyAccelerationStructureKHR(buffer, arena.put(VkCopyAccelerationStructureInfoKHR(src: from.handle, dst: to.handle, mode: .VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR)))
+        }
+
+        releaseStructures()
+    }
+
+    fn requireTracing(_ call: String, _ done: String) {
+        refuseRecorded()
+        requireDispatching(call)
+        refuseInPass(done)
+        if !device.features.hasRayTracing {
+            fatalError("\(call) needs GraphicsDeviceFeatures.hasRayTracing, which this device reports absent.")
+        }
+    }
+
+    // No ResourceState names a build, so it waits by itself: for what wrote
+    // its input, for the build before it, which may have used the same
+    // scratch memory or built what this one reads, and for what traced the
+    // structure it is to replace. A copy of a structure runs in the same
+    // stage, and waits for the same.
+    fn waitForStructures() {
         let before = VkMemoryBarrier(srcAccessMask: [.VK_ACCESS_TRANSFER_WRITE_BIT, .VK_ACCESS_SHADER_WRITE_BIT, .VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR],
             dstAccessMask: [.VK_ACCESS_SHADER_READ_BIT, .VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, .VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR])
         let sources: VkPipelineStageFlags = [.VK_PIPELINE_STAGE_TRANSFER_BIT, .VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, .VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, .VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, .VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR]
+        wait(sources & VulkanBarriers.supportedStages(kind), [.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR], before)
+    }
+
+    // What reads a structure after it is written waits for that.
+    fn releaseStructures() {
         let after = VkMemoryBarrier(srcAccessMask: [.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR], dstAccessMask: [.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR, .VK_ACCESS_SHADER_READ_BIT])
         let readers: VkPipelineStageFlags = [.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, .VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, .VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, .VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT]
+        wait([.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR], readers & VulkanBarriers.supportedStages(kind), after)
+    }
+
+    fn wait(_ sources: VkPipelineStageFlags, _ readers: VkPipelineStageFlags, _ memory: VkMemoryBarrier) {
+        let arena = CArena()
         unsafe {
-            api.vkCmdPipelineBarrier(buffer, sources & supported, [.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR], [], 1, arena.put(before), 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
-            api.vkCmdBuildAccelerationStructuresKHR(buffer, 1, arena.put(build), arena.put(range))
-            api.vkCmdPipelineBarrier(buffer, [.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR], readers & supported, [], 1, arena.put(after), 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
+            api.vkCmdPipelineBarrier(buffer, sources, readers, [], 1, arena.put(memory), 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
         }
     }
 
@@ -678,7 +737,7 @@ public final class VulkanCommandList: CommandList {
 
     public fn writeTimestamp(_ pool: QueryPoolHandle, _ index: Int) {
         refuseRecorded()
-        let resolved = bounds(pool, index, 1)
+        let resolved = bounds(pool, index, 1, of: .Timestamp)
         unsafe {
             api.vkCmdWriteTimestamp(buffer, [.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT], resolved.handle, U32(index))
         }
@@ -969,10 +1028,14 @@ public final class VulkanCommandList: CommandList {
         }
     }
 
-    fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int) -> VulkanQueryPool {
+    fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int, of kind: QueryKind? = none) -> VulkanQueryPool {
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(pool) }
         if first < 0 || count < 0 || count > resolved.count - first {
             fatalError("\(count) queries from \(first) are outside a pool of \(resolved.count). Vulkan's behavior there is undefined rather than an error.")
+        }
+
+        if kind != none && kind != resolved.kind {
+            fatalError("A \(kind!) was written to a query pool whose queries are each a \(resolved.kind).")
         }
 
         return resolved
