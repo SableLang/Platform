@@ -120,6 +120,9 @@ const state = {
     // The element a lock was asked for on and is not yet answered.
     pointerLockAsked: null,
 
+    // The chords the program handles: a key's usage, and in the low byte what is held with it.
+    ownedChords: new Set(),
+
     // Whether the program wants the display awake, the browser's lock on it, and whether one is asked for.
     staysAwake: false,
     wakeLock: null,
@@ -1207,8 +1210,8 @@ function attach(canvas) {
         // Tab moves focus out of the canvas, F-keys open browser UI and others scroll the page.
         // Suppressed while the canvas has focus, except for the ones a user needs to keep: reload,
         // devtools, and the whole set once Ctrl, Alt or Meta is held, because Ctrl+W closing the tab
-        // and Alt+Left going back are not ours to take.
-        if (opensBrowserUi(event) || scrollsPage(event) || opensQuickFind(event)) {
+        // and Alt+Left going back are not ours to take. What the program says it handles is.
+        if (isOwned(event) || opensBrowserUi(event) || scrollsPage(event) || opensQuickFind(event)) {
             event.preventDefault();
         }
     });
@@ -1373,6 +1376,26 @@ function focusLost(handle) {
     // subsequent click looking alt-held.
     state.modifiers = 0;
     push(Kind.windowFocusLost, handle, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+// The two sides of each modifier as its left one, and no locks.
+const eitherSide = modifiers => (modifiers | (modifiers >> 1)) & 0x55;
+
+/** Keeps a chord from the browser: a HID usage, and the modifiers held with it, of either side. */
+export function ownChord(key, modifiers) {
+    state.ownedChords.add(key * 256 + eitherSide(modifiers));
+}
+
+/** Gives all of them back. */
+export function disownChords() {
+    state.ownedChords.clear();
+}
+
+/** Whether a press is a chord the program handles. One AltGr types with is text. */
+function isOwned(event) {
+    const held = (event.shiftKey ? Mod.leftShift : 0) | (event.ctrlKey ? Mod.leftControl : 0)
+        | (event.altKey ? Mod.leftAlt : 0) | (event.metaKey ? Mod.leftMeta : 0);
+    return state.ownedChords.has(keyOf(event) * 256 + held) && !event.getModifierState?.("AltGraph");
 }
 
 /** Whether a chord is the browser's or the system's. AltGr's are not among the keys asked about. */
@@ -1967,7 +1990,7 @@ function ensureTextInput() {
         push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiers,
             0, 0, 0, 0, characterOf(event), key, event.repeat ? 1 : 0);
 
-        if (opensBrowserUi(event)) {
+        if (isOwned(event) || opensBrowserUi(event)) {
             event.preventDefault();
         }
     });
@@ -2569,6 +2592,7 @@ export function shutDown() {
 
     setAsksBeforeLeaving(false);
     setDisplayAwake(false);
+    disownChords();
     stopFrameLoop();
     state.textInput?.remove();
     state.textInput = null;

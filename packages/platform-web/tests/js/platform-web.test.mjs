@@ -340,6 +340,7 @@ const calls = {
     batteryLevel: ["batteryLevel"],
     isBatteryCharging: ["batteryCharging"],
     batteryDischargingTime: ["batteryDischargingTime"],
+    setOwnedChords: ["disownChords", "ownChord"],
     isDisplayAwake: ["isDisplayAwake"],
     setDisplayAwake: ["setDisplayAwake"],
     openUrl: ["openUrl"],
@@ -1372,6 +1373,24 @@ for (const code of ["Tab", "F1", "F3", "Space", "Backspace", "ArrowUp", "PageUp"
     check(!prevents(canvasElement, "keydown", { code, altKey: true }), `…and Alt+${code} is not`);
     check(!prevents(canvasElement, "keydown", { code, ctrlKey: true }), `…nor Ctrl+${code}`);
 }
+
+// A chord the program handles is kept from the browser too, in the canvas and in the text field.
+platform.ownChord(22, 1 << 2);
+platform.ownChord(9, 1 << 3 | 1 << 1);
+platform.activateTextInput(view);
+const typingField = document.activeElement;
+
+for (const [where, element] of [["the canvas", canvasElement], ["the text field", typingField]]) {
+    check(prevents(element, "keydown", { code: "KeyS", ctrlKey: true }), `Ctrl+S, which the program handles, is not the browser's on ${where}`);
+    check(prevents(element, "keydown", { code: "KeyF", ctrlKey: true, shiftKey: true }), "…nor one asked for by its right-hand modifiers");
+    check(!prevents(element, "keydown", { code: "KeyS", ctrlKey: true, shiftKey: true }), "…with another modifier it is another chord");
+    check(!prevents(element, "keydown", { code: "KeyP", ctrlKey: true }), "…and one not named is the browser's");
+}
+
+platform.deactivateTextInput();
+platform.disownChords();
+check(!prevents(canvasElement, "keydown", { code: "KeyS", ctrlKey: true }), "given back, it is the browser's again");
+queued();
 for (const code of ["F5", "F11", "F12", "KeyA"]) {
     check(!prevents(canvasElement, "keydown", { code }), `${code} is the browser's`);
 }
