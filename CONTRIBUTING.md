@@ -141,8 +141,8 @@ hold each call to the bytes it writes; its JavaScript under Node (`node --test
 packages/graphics-webgpu-browser/tests/js/*.test.mjs`), against a stub of WebGPU,
 on those same bytes; and `examples/web-gpu`, built for the browser, in headless
 Chromium by `packages/graphics-webgpu-browser/tests/js/browser-gpu-page.mjs`,
-which reads the triangle from the canvas, at one size and another. The adapter
-is SwiftShader on Linux; elsewhere it is the machine's.
+which reads the triangle from the canvas, at one size and another. That needs a
+GPU, so CI runs it on macOS.
 
 `xr-openxr`'s live tests need an OpenXR loader and runtime, and skip with the
 reason without one (`PLATFORM_REQUIRE_OPENXR=1` makes that a failure, as the CI

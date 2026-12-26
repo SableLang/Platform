@@ -9,7 +9,8 @@
 //     node packages/graphics-webgpu-browser/tests/js/browser-gpu-page.mjs <the directory of web-gpu.wasm>
 //
 // Served, driven and waited for as platform-web's browser-page.mjs has it,
-// --serve and CHROME too; on Linux the adapter is SwiftShader.
+// --serve and CHROME too. It needs a GPU, a virtual machine's at least: without
+// one Chrome gives a device and cannot make the image of the canvas.
 
 import { createServer } from "node:http";
 import { readFile, mkdtemp } from "node:fs/promises";
@@ -128,22 +129,19 @@ function chrome() {
     fail("no Chromium: name one with CHROME");
 }
 
-// A runner has no GPU: SwiftShader, which Chrome brings, is the adapter, and the canvas is put on
-// the page through it too. CHROME_GPU_FLAGS names other flags to do it by.
-const software = process.env.CHROME_GPU_FLAGS?.split(" ").filter(flag => flag)
-    ?? ["--headless=new", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-angle=swiftshader", "--disable-vulkan-surface"];
-
 profile = await mkdtemp(join(tmpdir(), "web-gpu-chrome-"));
 browser = spawn(chrome(), [
+    "--headless=new",
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--no-default-browser-check",
     "--window-size=800,600",
+    // The GPU of a virtual machine too, which Chrome may have on its list of those not to use.
+    "--ignore-gpu-blocklist",
+    "--enable-unsafe-webgpu",
     // Ubuntu 24.04 keeps unprivileged user namespaces from Chrome's sandbox; the page is our own.
-    ...(process.platform === "linux"
-        ? ["--no-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader", ...software]
-        : ["--headless=new"]),
+    ...(process.platform === "linux" ? ["--no-sandbox", "--enable-features=Vulkan"] : []),
     "about:blank"
 ], { stdio: ["ignore", "ignore", "pipe"] });
 
