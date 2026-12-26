@@ -1,0 +1,258 @@
+module Platform.Audio.Wasapi
+
+import Platform.Audio
+import Platform.Audio.Streams
+import Platform.Native
+
+// A shared stream of WASAPI's, for the one thread that has it, whose apartment
+// it leaves as it is closed.
+final class SystemWasapiStream: AudioStream {
+    let system: WasapiLibrary
+    let channels: Int
+    let entered: Bool
+
+    // What is let go of in `free`; null where it was not made.
+    var client: RawPtr<AudioClient> = .null
+    var render: RawPtr<RenderClient> = .null
+    var capture: RawPtr<CaptureClient> = .null
+    var event: RawPtr<Opaque> = .null
+
+    // How many frames WASAPI's buffer holds, and whether it is being played.
+    var size: Int = 0
+    var isStarted: Bool = false
+
+    // Where WASAPI writes what it answers.
+    let arena: CArena = CArena()
+    let number: RawPtr<UINT32>
+    let bytes: RawPtr<RawPtr<BYTE>>
+    let flags: RawPtr<DWORD>
+
+    // What a packet had past what was asked for: WASAPI gives a packet whole.
+    var rest: F32[] = []
+    var given: Int = 0
+
+    init(_ system: WasapiLibrary, _ id: String, _ format: AudioFormat, queuedFrames: Int, recording: Bool, entered: Bool) throws(AudioError) {
+        self.system = system
+        self.entered = entered
+        channels = format.channels
+        unsafe {
+            number = arena.put(0 as UINT32)
+            bytes = arena.put(RawPtr<BYTE>.null)
+            flags = arena.put(0 as DWORD)
+        }
+
+        do {
+            try activate(id)
+            try prepare(id, format, queuedFrames, recording)
+        } catch {
+            free()
+            throw error
+        }
+    }
+
+    // The device's audio client.
+    fn activate(_ id: String) throws(AudioError) {
+        let endpoints = try WasapiEndpoints(system)
+        defer {
+            endpoints.close()
+        }
+
+        let endpoint = try endpoints.endpoint(id)
+        unsafe {
+            defer {
+                unsafe {
+                    endpoints.release(endpoint)
+                }
+            }
+
+            let made = arena.put(RawPtr<Opaque>.null)
+            try accept(endpoint.load().calls.load().Activate.function()(endpoint, arena.put(WasapiIds.client), CLSCTX_ALL, .null, made), "open", id)
+            client = made.load().cast(to: AudioClient.self)
+        }
+    }
+
+    // The stream: woken by an event, Windows converting between its format and
+    // the device's.
+    fn prepare(_ id: String, _ format: AudioFormat, _ queuedFrames: Int, _ recording: Bool) throws(AudioError) {
+        unsafe {
+            let calls = client.load().calls.load()
+            let block = channels * 4
+            let wanted = arena.put(WaveFormat(tag: WAVE_FORMAT_IEEE_FLOAT, channels: WORD(channels), rate: DWORD(format.sampleRate), bytesPerSecond: DWORD(format.sampleRate * block), blockAlign: WORD(block), bitsPerSample: 32, extra: 0))
+            // In units of 100 ns. Never less than two of Windows' periods of
+            // 10 ms, as one is taken at a time.
+            let duration = (queuedFrames * 10_000_000 / format.sampleRate).clamped(to: 200_000...20_000_000)
+            let how = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            try accept(calls.Initialize.function()(client, AUDCLNT_SHAREMODE_SHARED, how, LONGLONG(duration), 0, wanted, .null), "set to \(format)", id)
+            try accept(calls.GetBufferSize.function()(client, number), "give the buffer of", id)
+            size = Int(number.load())
+            event = system.calls.CreateEventW(.null, 0, 0, .null)
+            if event.isNull {
+                throw .Refused("Windows would not make an event for the audio device '\(id)'.")
+            }
+
+            try accept(calls.SetEventHandle.function()(client, event), "take the event of", id)
+            let made = arena.put(RawPtr<Opaque>.null)
+            try accept(calls.GetService.function()(client, arena.put(recording ? WasapiIds.capture : WasapiIds.render), made), "give the samples of", id)
+            if recording {
+                capture = made.load().cast(to: CaptureClient.self)
+                try accept(calls.Start.function()(client), "start", id)
+                isStarted = true
+            } else {
+                render = made.load().cast(to: RenderClient.self)
+            }
+        }
+    }
+
+    fn accept(_ status: HRESULT, _ what: String, _ id: String) throws(AudioError) {
+        if status < 0 {
+            throw WasapiLibrary.refusal(status, "\(what) the audio device '\(id)'")
+        }
+    }
+
+    // As much as there is room for, waiting for more. Started once it is full,
+    // so that there is a whole buffer between the source and a gap.
+    fn write(_ samples: F32[:]) -> AudioStreamWrite {
+        let frames = samples.count / channels
+        var written = 0
+        var naps = 0
+        var isLate = false
+        unsafe {
+            let calls = client.load().calls.load()
+            let output = render.load().calls.load()
+            while written < frames {
+                if calls.GetCurrentPadding.function()(client, number) < 0 {
+                    return .Gone
+                }
+
+                let queued = Int(number.load())
+                isLate = isLate || (isStarted && queued == 0)
+                let count = (size - queued).min(other: frames - written)
+                if count > 0 {
+                    if output.GetBuffer.function()(render, UINT32(count), bytes) < 0 {
+                        return .Gone
+                    }
+
+                    let target = bytes.load().cast(to: F32.self)
+                    for i in 0..<(count * channels) {
+                        target.store(samples[written * channels + i], at: i)
+                    }
+
+                    if output.ReleaseBuffer.function()(render, UINT32(count), 0) < 0 {
+                        return .Gone
+                    }
+
+                    written += count
+                    naps = 0
+                    continue
+                }
+
+                if !isStarted {
+                    if calls.Start.function()(client) < 0 {
+                        return .Gone
+                    }
+
+                    isStarted = true
+                }
+
+                // Two seconds in which nothing was played: it never will be.
+                naps += 1
+                if naps > 20 {
+                    return .Gone
+                }
+
+                _ = system.calls.WaitForSingleObject(event, 100)
+            }
+        }
+
+        return isLate ? .Late : .Taken
+    }
+
+    fn read(_ samples: inout F32[:]) -> Int? {
+        if given == rest.count {
+            guard let found = takePacket() else {
+                return none
+            }
+
+            if !found {
+                unsafe {
+                    _ = system.calls.WaitForSingleObject(event, 100)
+                }
+
+                guard let after = takePacket() else {
+                    return none
+                }
+
+                if !after {
+                    return 0
+                }
+            }
+        }
+
+        let count = (samples.count / channels * channels).min(other: rest.count - given)
+        for i in 0..<count {
+            samples[i] = rest[given + i]
+        }
+
+        given += count
+        return count / channels
+    }
+
+    // The next packet, into `rest`: whether there was one, or none where the
+    // microphone is gone.
+    fn takePacket() -> Bool? {
+        unsafe {
+            let calls = capture.load().calls.load()
+            if calls.GetNextPacketSize.function()(capture, number) < 0 {
+                return none
+            }
+
+            if number.load() == 0 {
+                return false
+            }
+
+            if calls.GetBuffer.function()(capture, bytes, number, flags, .null, .null) < 0 {
+                return none
+            }
+
+            let count = Int(number.load()) * channels
+            let source = bytes.load().cast(to: F32.self)
+            let isSilent = (flags.load() & AUDCLNT_BUFFERFLAGS_SILENT) != 0
+            rest.removeAll(keepingCapacity: true)
+            given = 0
+            for i in 0..<count {
+                rest.append(isSilent ? 0 : source.load(at: i))
+            }
+
+            return calls.ReleaseBuffer.function()(capture, number.load()) < 0 ? none : count > 0
+        }
+    }
+
+    fn close() {
+        unsafe {
+            _ = client.load().calls.load().Stop.function()(client)
+        }
+
+        free()
+        system.leave(entered)
+    }
+
+    fn free() {
+        unsafe {
+            if !render.isNull {
+                _ = render.load().calls.load().Release.function()(render)
+            }
+
+            if !capture.isNull {
+                _ = capture.load().calls.load().Release.function()(capture)
+            }
+
+            if !client.isNull {
+                _ = client.load().calls.load().Release.function()(client)
+            }
+
+            if !event.isNull {
+                _ = system.calls.CloseHandle(event)
+            }
+        }
+    }
+}
