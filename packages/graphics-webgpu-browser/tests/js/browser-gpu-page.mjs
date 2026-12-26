@@ -137,8 +137,9 @@ browser = spawn(chrome(), [
     "--no-default-browser-check",
     "--window-size=800,600",
     // Ubuntu 24.04 keeps unprivileged user namespaces from Chrome's sandbox; the page is our own.
-    // A runner has no GPU: SwiftShader, which Chrome brings, is the adapter.
-    ...(process.platform === "linux" ? ["--no-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader"] : []),
+    // A runner has no GPU: SwiftShader, which Chrome brings, is the adapter. The page is put together
+    // through its Vulkan too, as an image WebGPU draws in cannot be shared with OpenGL there.
+    ...(process.platform === "linux" ? ["--no-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-angle=vulkan", "--disable-vulkan-surface", "--use-webgpu-adapter=swiftshader"] : []),
     "about:blank"
 ], { stdio: ["ignore", "ignore", "pipe"] });
 
