@@ -65,7 +65,7 @@ fn main() throws {
         platform.dispose()
     }
 
-    let window = platform.createWindow(WindowOptions(title: "Hello", size: Int2(800, 500), isVisible: true))
+    let window = try platform.createWindow(WindowOptions(title: "Hello", size: Int2(800, 500), isVisible: true))
     var isRunning = true
     while isRunning {
         for event in platform.pumpEvents() {
