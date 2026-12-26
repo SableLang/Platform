@@ -44,6 +44,10 @@ import Sable.IO
 /// }
 /// ```
 public final class MetalDevice: GraphicsDevice {
+    // A withLock in `unsafe` lends the closure this object, or gives out a
+    // record that is a class: the compiler cannot see that what is called
+    // there keeps nothing of the lock's, and that such a record is only
+    // changed as its owner's thread or this lock has it.
     let state: Mutex<MetalDeviceState> = Mutex(MetalDeviceState())
     let frameworks: MetalFrameworks
 
@@ -311,16 +315,18 @@ public final class MetalDevice: GraphicsDevice {
     /// frame `framesInFlight` ago is done, and frees what was destroyed then.
     public fn beginFrame() {
         var freed: RetiredObject[] = []
-        let (slot, serial) = state.withLock { (s: inout MetalDeviceState) in
-            requireAlive(s)
-            // The slot being left has seen everything submitted so far.
-            s.slotSerials[s.slot] = s.slotSerials[s.slot].max(other: s.issued)
-            let next = s.frame % framesInFlight
-            // Taken before the wait: what another thread submits and destroys
-            // during it, with one frame in flight, is not waited for.
-            freed = s.retiring[next]
-            s.retiring[next] = []
-            return (next, s.slotSerials[next])
+        let (slot, serial) = unsafe {
+            state.withLock { (s: inout MetalDeviceState) in
+                requireAlive(s)
+                // The slot being left has seen everything submitted so far.
+                s.slotSerials[s.slot] = s.slotSerials[s.slot].max(other: s.issued)
+                let next = s.frame % framesInFlight
+                // Taken before the wait: what another thread submits and destroys
+                // during it, with one frame in flight, is not waited for.
+                freed = s.retiring[next]
+                s.retiring[next] = []
+                return (next, s.slotSerials[next])
+            }
         }
 
         waitUntilComplete(serial)
@@ -377,14 +383,16 @@ public final class MetalDevice: GraphicsDevice {
     /// and one more traps: Metal would wait for ever for one to finish.
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
         let queue = queue(for: kind)
-        let (slot, isFull) = state.withLock { (s: inout MetalDeviceState) in
-            requireAlive(s)
-            let isFull = queue.openLists >= MetalQueue.maxOpenLists
-            if !isFull {
-                queue.openLists += 1
-            }
+        let (slot, isFull) = unsafe {
+            state.withLock { (s: inout MetalDeviceState) in
+                requireAlive(s)
+                let isFull = queue.openLists >= MetalQueue.maxOpenLists
+                if !isFull {
+                    queue.openLists += 1
+                }
 
-            return (s.slot, isFull)
+                return (s.slot, isFull)
+            }
         }
 
         if isFull {
@@ -425,10 +433,12 @@ public final class MetalDevice: GraphicsDevice {
     /// first, where they were not disposed already. A second call does
     /// nothing.
     public fn dispose() {
-        let chains = state.withLock { (s: inout MetalDeviceState) in
-            let links = s.swapchains
-            s.swapchains = []
-            return links
+        let chains = unsafe {
+            state.withLock { (s: inout MetalDeviceState) in
+                let links = s.swapchains
+                s.swapchains = []
+                return links
+            }
         }
 
         for link in chains {
@@ -581,20 +591,27 @@ public final class MetalDevice: GraphicsDevice {
                 match object {
                     case .Object(let raw) => frameworks.release(raw)
                     case .Resource(let raw) => {
-                        state.withLock { endResidency(&$0, raw) }
+                        unsafe {
+                            state.withLock { endResidency(&$0, raw) }
+                        }
+
                         frameworks.release(raw)
                     }
                     case .Drawable(let raw) => {
                         state.withLock { $0.alive[raw.address] = none }
                         frameworks.release(raw)
                     }
-                    case .Arguments(let block) => state.withLock { returnArguments(&$0, block) }
+                    case .Arguments(let block) => unsafe {
+                        state.withLock { returnArguments(&$0, block) }
+                    }
                 }
             }
 
             // A set keeps what was taken out of it until it is committed, and
             // the next submission may be long in coming.
-            state.withLock { commitResidency(&$0) }
+            unsafe {
+                state.withLock { commitResidency(&$0) }
+            }
         }
     }
 
@@ -653,51 +670,53 @@ public final class MetalDevice: GraphicsDevice {
         }
 
         return call { () in
-            let point = state.withLock { (s: inout MetalDeviceState) -> TimelinePoint? in
-                requireAlive(s)
-                reap(&s)
-                if s.lost != none {
-                    return none
-                }
-
-                for list in lists {
-                    let spent = list.spend()
-                    buffers.append(spent.buffer)
-                    transients.append(contentsOf: spent.transients)
-                }
-
-                commitResidency(&s)
-                let serial = s.issued + 1
-                for list in lists {
-                    for change in list.queryChanges {
-                        change.pool.apply(change, serial: serial)
+            let point = unsafe {
+                state.withLock { (s: inout MetalDeviceState) -> TimelinePoint? in
+                    requireAlive(s)
+                    reap(&s)
+                    if s.lost != none {
+                        return none
                     }
 
-                    for taken in list.samples {
-                        samples.release(taken, serial: serial)
+                    for list in lists {
+                        let spent = list.spend()
+                        buffers.append(spent.buffer)
+                        transients.append(contentsOf: spent.transients)
                     }
 
-                    list.samples = []
+                    commitResidency(&s)
+                    let serial = s.issued + 1
+                    for list in lists {
+                        for change in list.queryChanges {
+                            change.pool.apply(change, serial: serial)
+                        }
 
-                    s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
+                        for taken in list.samples {
+                            samples.release(taken, serial: serial)
+                        }
+
+                        list.samples = []
+
+                        s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
+                    }
+
+                    queue.openLists -= lists.count
+                    queue.issued += 1
+                    let reached = queue.issued
+                    unsafe {
+                        // Work given up on does not get as far as its signal.
+                        if !refuses("commit") {
+                            buffers[buffers.count - 1].encodeSignalEvent(queue.timeline.raw, value: reached)
+                        }
+
+                        for buffer in buffers {
+                            buffer.commit()
+                        }
+                    }
+
+                    issue(&s, to: queue, buffers, after: foreign, transients)
+                    return TimelinePoint(queue: queue.kind, value: reached)
                 }
-
-                queue.openLists -= lists.count
-                queue.issued += 1
-                let reached = queue.issued
-                unsafe {
-                    // Work given up on does not get as far as its signal.
-                    if !refuses("commit") {
-                        buffers[buffers.count - 1].encodeSignalEvent(queue.timeline.raw, value: reached)
-                    }
-
-                    for buffer in buffers {
-                        buffer.commit()
-                    }
-                }
-
-                issue(&s, to: queue, buffers, after: foreign, transients)
-                return TimelinePoint(queue: queue.kind, value: reached)
             }
 
             if let reached = point {
@@ -817,19 +836,21 @@ public final class MetalDevice: GraphicsDevice {
     fn waitUntilComplete(_ serial: U64, of queue: MetalQueue? = none, through value: U64 = .max) {
         call { () in
             var waiting: MTLCommandBuffer[] = []
-            state.withLock { (s: inout MetalDeviceState) in
-                reap(&s)
-                // Newest first, as a submission waits for older ones only.
-                var points = [graphics, compute, transfer].filter { queue == none || $0 === queue! }.map { TimelinePoint(queue: $0.kind, value: value) }
-                for submission in s.inFlight.reversed() where submission.serial <= serial {
-                    if !points.contains(where: { $0.queue == submission.done.queue && submission.done.value <= $0.value }) {
-                        continue
-                    }
+            unsafe {
+                state.withLock { (s: inout MetalDeviceState) in
+                    reap(&s)
+                    // Newest first, as a submission waits for older ones only.
+                    var points = [graphics, compute, transfer].filter { queue == none || $0 === queue! }.map { TimelinePoint(queue: $0.kind, value: value) }
+                    for submission in s.inFlight.reversed() where submission.serial <= serial {
+                        if !points.contains(where: { $0.queue == submission.done.queue && submission.done.value <= $0.value }) {
+                            continue
+                        }
 
-                    points.append(contentsOf: submission.waits)
-                    for buffer in submission.buffers.reversed() {
-                        frameworks.keep(buffer.raw)
-                        waiting.append(buffer)
+                        points.append(contentsOf: submission.waits)
+                        for buffer in submission.buffers.reversed() {
+                            frameworks.keep(buffer.raw)
+                            waiting.append(buffer)
+                        }
                     }
                 }
             }
@@ -860,24 +881,26 @@ public final class MetalDevice: GraphicsDevice {
     // queues may not be, past which `reap` does not go.
     fn hasReached(_ point: TimelinePoint) -> Bool {
         return call { () in
-            state.withLock { (s: inout MetalDeviceState) in
-                requireAlive(s)
-                let issued = queue(for: point.queue).issued
-                precondition(point.value <= issued, "Point \(point.value) of the \(point.queue) queue was asked for, which has only issued \(issued). A TimelinePoint may only be one a submitter handed back.")
-                reap(&s)
-                if s.lost != none {
-                    return true
-                }
+            unsafe {
+                state.withLock { (s: inout MetalDeviceState) in
+                    requireAlive(s)
+                    let issued = queue(for: point.queue).issued
+                    precondition(point.value <= issued, "Point \(point.value) of the \(point.queue) queue was asked for, which has only issued \(issued). A TimelinePoint may only be one a submitter handed back.")
+                    reap(&s)
+                    if s.lost != none {
+                        return true
+                    }
 
-                for submission in s.inFlight where submission.done.queue == point.queue && submission.done.value <= point.value {
-                    unsafe {
-                        if submission.buffers[submission.buffers.count - 1].status() != .MTLCommandBufferStatusCompleted {
-                            return false
+                    for submission in s.inFlight where submission.done.queue == point.queue && submission.done.value <= point.value {
+                        unsafe {
+                            if submission.buffers[submission.buffers.count - 1].status() != .MTLCommandBufferStatusCompleted {
+                                return false
+                            }
                         }
                     }
-                }
 
-                return true
+                    return true
+                }
             }
         }
     }
@@ -891,7 +914,9 @@ public final class MetalDevice: GraphicsDevice {
     fn findLoss() -> String? {
         if !isDisposed {
             call { () in
-                state.withLock { reap(&$0) }
+                unsafe {
+                    state.withLock { reap(&$0) }
+                }
             }
         }
 
@@ -919,17 +944,19 @@ public final class MetalDevice: GraphicsDevice {
         // Held until the lock is given back: one whose last reference went
         // meanwhile is disposed of with this one, which takes the lock.
         var held: MetalSwapchain[] = []
-        state.withLock { (s: inout MetalDeviceState) in
-            var kept: SwapchainLink[] = []
-            for link in s.swapchains {
-                if let other = link.chain {
-                    held.append(other)
-                    kept.append(link)
+        unsafe {
+            state.withLock { (s: inout MetalDeviceState) in
+                var kept: SwapchainLink[] = []
+                for link in s.swapchains {
+                    if let other = link.chain {
+                        held.append(other)
+                        kept.append(link)
+                    }
                 }
-            }
 
-            kept.append(SwapchainLink(chain))
-            s.swapchains = kept
+                kept.append(SwapchainLink(chain))
+                s.swapchains = kept
+            }
         }
     }
 

@@ -62,6 +62,10 @@ public final class VulkanDevice: GraphicsDevice {
     // that wants one.
     static let framesAPoolIsSpare: Int = 8
 
+    // A withLock in `unsafe` lends the closure this object, or gives out a
+    // record that is a class: the compiler cannot see that what is called
+    // there keeps nothing of the lock's, and that such a record is only
+    // changed as its owner's thread or this lock has it.
     let state: Mutex<DeviceState> = Mutex(DeviceState())
     let queueList: HardwareQueue[]
     let sharedFamilies: U32[]
@@ -138,7 +142,7 @@ public final class VulkanDevice: GraphicsDevice {
         refusedCall = options.refusedCall
         logger = options.logger
         framesInFlight = options.framesInFlight.max(other: 1)
-        poolResets = (0..<framesInFlight).map { _ in Atomic<Int>(0) }
+        poolResets = (0..<framesInFlight).map { _ in Atomic(0) }
         unsafe {
             api = VkDeviceDispatch(handle, instance.api.PFN_vkGetDeviceProcAddr!)
         }
@@ -570,9 +574,11 @@ public final class VulkanDevice: GraphicsDevice {
 
     // `lose`, of a call made without the device's lock.
     fn lost(_ call: String) {
-        state.withLock { (s: inout DeviceState) in
-            if !s.disposed {
-                lose(&s, call)
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                if !s.disposed {
+                    lose(&s, call)
+                }
             }
         }
     }
@@ -580,12 +586,14 @@ public final class VulkanDevice: GraphicsDevice {
     // Why the device was lost, having looked at what has finished since it
     // last did: none while it is well.
     fn findLoss() -> String? {
-        return state.withLock { (s: inout DeviceState) in
-            if !s.disposed && s.loss == none {
-                reap(&s)
-            }
+        return unsafe {
+            state.withLock { (s: inout DeviceState) in
+                if !s.disposed && s.loss == none {
+                    reap(&s)
+                }
 
-            return s.loss
+                return s.loss
+            }
         }
     }
 
@@ -627,14 +635,16 @@ public final class VulkanDevice: GraphicsDevice {
         }
 
         let result = refuses("vkDeviceWaitIdle") ? .VK_ERROR_DEVICE_LOST : waited
-        state.withLock { (s: inout DeviceState) in
-            if result == .VK_SUCCESS {
-                reap(&s)
-            } else if result == .VK_ERROR_DEVICE_LOST {
-                lose(&s, "vkDeviceWaitIdle")
-            } else {
-                s.inFlight = []
-                s.completed = s.issued
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                if result == .VK_SUCCESS {
+                    reap(&s)
+                } else if result == .VK_ERROR_DEVICE_LOST {
+                    lose(&s, "vkDeviceWaitIdle")
+                } else {
+                    s.inFlight = []
+                    s.completed = s.issued
+                }
             }
         }
 
@@ -646,25 +656,27 @@ public final class VulkanDevice: GraphicsDevice {
     /// frame.
     public fn beginCommandList(_ kind: QueueKind, name: String) -> any CommandList {
         let queue = queue(for: kind)
-        let (buffer, slot, begun) = state.withLock { (s: inout DeviceState) in
-            precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
-            let key = CommandPoolKey(thread: Thread.current.id, frame: s.slot, family: queue.family)
-            if s.commandPools[key] == none {
-                s.commandPools[key] = takeCommandPool(&s, queue.family)
-            }
-
-            let slot = s.slot
-            var buffer = VkCommandBuffer.null
-            s.commandPools.modify(key) { pool in
-                if pool.used == pool.buffers.count {
-                    pool.buffers.append(makeCommandBuffer(pool.handle))
+        let (buffer, slot, begun) = unsafe {
+            state.withLock { (s: inout DeviceState) in
+                precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
+                let key = CommandPoolKey(thread: Thread.current.id, frame: s.slot, family: queue.family)
+                if s.commandPools[key] == none {
+                    s.commandPools[key] = takeCommandPool(&s, queue.family)
                 }
 
-                pool.used += 1
-                buffer = pool.buffers[pool.used - 1]
-            }
+                let slot = s.slot
+                var buffer = VkCommandBuffer.null
+                s.commandPools.modify(key) { pool in
+                    if pool.used == pool.buffers.count {
+                        pool.buffers.append(makeCommandBuffer(pool.handle))
+                    }
 
-            return (buffer, slot, poolResets[slot].load())
+                    pool.used += 1
+                    buffer = pool.buffers[pool.used - 1]
+                }
+
+                return (buffer, slot, poolResets[slot].load())
+            }
         }
 
         let arena = CArena()
@@ -702,10 +714,12 @@ public final class VulkanDevice: GraphicsDevice {
     /// instance: its swapchains first, where they were not disposed already.
     /// A second call does nothing.
     public fn dispose() {
-        let chains = state.withLock { (s: inout DeviceState) in
-            let links = s.swapchains
-            s.swapchains = []
-            return links
+        let chains = unsafe {
+            state.withLock { (s: inout DeviceState) in
+                let links = s.swapchains
+                s.swapchains = []
+                return links
+            }
         }
 
         for link in chains {
@@ -1011,103 +1025,105 @@ public final class VulkanDevice: GraphicsDevice {
             buffers.append(list.buffer)
         }
 
-        return state.withLock { (s: inout DeviceState) in
-            precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
-            reap(&s)
-            if s.loss != none {
-                return .empty
-            }
+        return unsafe {
+            state.withLock { (s: inout DeviceState) in
+                precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
+                reap(&s)
+                if s.loss != none {
+                    return .empty
+                }
 
-            var waitSemaphores: VkSemaphore[] = []
-            var waitStages: VkPipelineStageFlags[] = []
-            var waitValues: U64[] = []
-            var consumed: VkSemaphore[] = []
-            var signal = VkSemaphore.null
-            let presenting = queue === graphics
-            if presenting {
-                for wait in takePendingWaits(&s) {
-                    waitSemaphores.append(wait.semaphore)
-                    waitStages.append(wait.stage)
-                    waitValues.append(0)
-                    if wait.pooled {
-                        consumed.append(wait.semaphore)
+                var waitSemaphores: VkSemaphore[] = []
+                var waitStages: VkPipelineStageFlags[] = []
+                var waitValues: U64[] = []
+                var consumed: VkSemaphore[] = []
+                var signal = VkSemaphore.null
+                let presenting = queue === graphics
+                if presenting {
+                    for wait in takePendingWaits(&s) {
+                        waitSemaphores.append(wait.semaphore)
+                        waitStages.append(wait.stage)
+                        waitValues.append(0)
+                        if wait.pooled {
+                            consumed.append(wait.semaphore)
+                        }
+                    }
+
+                    if s.presentExpected {
+                        signal = takeSemaphore(&s)
                     }
                 }
 
-                if s.presentExpected {
-                    signal = takeSemaphore(&s)
-                }
-            }
-
-            var timelineWaits = 0
-            for point in waits {
-                if point.isEmpty {
-                    continue
-                }
-
-                let producer = self.queue(for: point.queue)
-                if producer === queue || !producer.hasTimeline {
-                    continue
-                }
-
-                waitSemaphores.append(producer.timeline)
-                waitStages.append([.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT])
-                waitValues.append(point.value)
-                timelineWaits += 1
-            }
-
-            let wantsPoint = produce && queue.hasTimeline
-            let reached = wantsPoint ? queue.issued + 1 : 0
-            var signalSemaphores: VkSemaphore[] = []
-            var signalValues: U64[] = []
-            if !signal.raw.isNull {
-                signalSemaphores.append(signal)
-                signalValues.append(0)
-            }
-
-            if wantsPoint {
-                signalSemaphores.append(queue.timeline)
-                signalValues.append(reached)
-            }
-
-            var info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
-                commandBufferCount: U32(buffers.count), pCommandBuffers: arena.array(buffers), signalSemaphoreCount: U32(signalSemaphores.count), pSignalSemaphores: arena.array(signalSemaphores))
-            if timelineWaits > 0 || wantsPoint {
-                info.chain(arena.put(VkTimelineSemaphoreSubmitInfo(waitSemaphoreValueCount: U32(waitValues.count), pWaitSemaphoreValues: arena.array(waitValues),
-                    signalSemaphoreValueCount: U32(signalValues.count), pSignalSemaphoreValues: arena.array(signalValues))))
-            }
-
-            let result = issue(&s, queue, info, consumed, arena)
-            requireUnlessLost(result, "vkQueueSubmit")
-            if result != .VK_SUCCESS {
-                return .empty
-            }
-
-            let serial = s.issued
-            for list in lists {
-                s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
-                for change in list.queryChanges {
-                    let slot = change.pool.slot(of: VulkanQueryPool.self)
-                    if !s.queryPools.contains(slot) {
+                var timelineWaits = 0
+                for point in waits {
+                    if point.isEmpty {
                         continue
                     }
 
-                    for query in change.first..<(change.first + change.count) {
-                        s.queryPools[slot].serials[query] = change.isWrite ? serial : 0
+                    let producer = self.queue(for: point.queue)
+                    if producer === queue || !producer.hasTimeline {
+                        continue
+                    }
+
+                    waitSemaphores.append(producer.timeline)
+                    waitStages.append([.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT])
+                    waitValues.append(point.value)
+                    timelineWaits += 1
+                }
+
+                let wantsPoint = produce && queue.hasTimeline
+                let reached = wantsPoint ? queue.issued + 1 : 0
+                var signalSemaphores: VkSemaphore[] = []
+                var signalValues: U64[] = []
+                if !signal.raw.isNull {
+                    signalSemaphores.append(signal)
+                    signalValues.append(0)
+                }
+
+                if wantsPoint {
+                    signalSemaphores.append(queue.timeline)
+                    signalValues.append(reached)
+                }
+
+                var info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
+                    commandBufferCount: U32(buffers.count), pCommandBuffers: arena.array(buffers), signalSemaphoreCount: U32(signalSemaphores.count), pSignalSemaphores: arena.array(signalSemaphores))
+                if timelineWaits > 0 || wantsPoint {
+                    info.chain(arena.put(VkTimelineSemaphoreSubmitInfo(waitSemaphoreValueCount: U32(waitValues.count), pWaitSemaphoreValues: arena.array(waitValues),
+                        signalSemaphoreValueCount: U32(signalValues.count), pSignalSemaphoreValues: arena.array(signalValues))))
+                }
+
+                let result = issue(&s, queue, info, consumed, arena)
+                requireUnlessLost(result, "vkQueueSubmit")
+                if result != .VK_SUCCESS {
+                    return .empty
+                }
+
+                let serial = s.issued
+                for list in lists {
+                    s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
+                    for change in list.queryChanges {
+                        let slot = change.pool.slot(of: VulkanQueryPool.self)
+                        if !s.queryPools.contains(slot) {
+                            continue
+                        }
+
+                        for query in change.first..<(change.first + change.count) {
+                            s.queryPools[slot].serials[query] = change.isWrite ? serial : 0
+                        }
                     }
                 }
-            }
 
-            if presenting {
-                s.lastSignaled = signal
-            }
+                if presenting {
+                    s.lastSignaled = signal
+                }
 
-            if !wantsPoint {
-                return .empty
-            }
+                if !wantsPoint {
+                    return .empty
+                }
 
-            queue.issued = reached
-            return TimelinePoint(queue: submitter.kind, value: reached)
+                queue.issued = reached
+                return TimelinePoint(queue: submitter.kind, value: reached)
+            }
         }
     }
 
@@ -1129,26 +1145,28 @@ public final class VulkanDevice: GraphicsDevice {
         // Held until the lock is given back, as in `adopt`.
         var held: VulkanSwapchain[] = []
         var taken: VkSemaphore[] = []
-        state.withLock { (s: inout DeviceState) in
-            var kept: PendingWait[] = []
-            for wait in s.pendingWaits {
-                if semaphores.contains(wait.semaphore) {
-                    taken.append(wait.semaphore)
-                } else {
-                    kept.append(wait)
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                var kept: PendingWait[] = []
+                for wait in s.pendingWaits {
+                    if semaphores.contains(wait.semaphore) {
+                        taken.append(wait.semaphore)
+                    } else {
+                        kept.append(wait)
+                    }
                 }
-            }
 
-            s.pendingWaits = kept
-            var expected = false
-            for link in s.swapchains {
-                if let other = link.chain {
-                    held.append(other)
-                    expected = expected || other !== chain && other.imageAcquired
+                s.pendingWaits = kept
+                var expected = false
+                for link in s.swapchains {
+                    if let other = link.chain {
+                        held.append(other)
+                        expected = expected || other !== chain && other.imageAcquired
+                    }
                 }
-            }
 
-            s.presentExpected = expected
+                s.presentExpected = expected
+            }
         }
 
         return taken
@@ -1161,28 +1179,30 @@ public final class VulkanDevice: GraphicsDevice {
     // submission's result: one that failed signals nothing.
     fn handOver(signaling presentable: VkSemaphore) -> VkResult {
         let arena = CArena()
-        return state.withLock { (s: inout DeviceState) in
-            precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
-            reap(&s)
-            if s.loss != none {
-                return .VK_ERROR_DEVICE_LOST
-            }
-
-            var waitSemaphores: VkSemaphore[] = []
-            var waitStages: VkPipelineStageFlags[] = []
-            var consumed: VkSemaphore[] = []
-            for wait in takePendingWaits(&s) {
-                waitSemaphores.append(wait.semaphore)
-                waitStages.append(wait.stage)
-                if wait.pooled {
-                    consumed.append(wait.semaphore)
+        return unsafe {
+            state.withLock { (s: inout DeviceState) in
+                precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
+                reap(&s)
+                if s.loss != none {
+                    return .VK_ERROR_DEVICE_LOST
                 }
-            }
 
-            s.presentExpected = false
-            let info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
-                signalSemaphoreCount: 1, pSignalSemaphores: arena.put(presentable))
-            return issue(&s, graphics, info, consumed, arena, refusal: "vkQueueSubmit for a present")
+                var waitSemaphores: VkSemaphore[] = []
+                var waitStages: VkPipelineStageFlags[] = []
+                var consumed: VkSemaphore[] = []
+                for wait in takePendingWaits(&s) {
+                    waitSemaphores.append(wait.semaphore)
+                    waitStages.append(wait.stage)
+                    if wait.pooled {
+                        consumed.append(wait.semaphore)
+                    }
+                }
+
+                s.presentExpected = false
+                let info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
+                    signalSemaphoreCount: 1, pSignalSemaphores: arena.put(presentable))
+                return issue(&s, graphics, info, consumed, arena, refusal: "vkQueueSubmit for a present")
+            }
         }
     }
 
@@ -1312,17 +1332,19 @@ public final class VulkanDevice: GraphicsDevice {
     // and submitting meanwhile.
     fn waitUntilComplete(_ serial: U64) {
         var fences: VkFence[] = []
-        state.withLock { (s: inout DeviceState) in
-            // Refused, the wait is made, whether or not the GPU is done.
-            if !refuses("vkWaitForFences") {
-                reap(&s)
-            }
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                // Refused, the wait is made, whether or not the GPU is done.
+                if !refuses("vkWaitForFences") {
+                    reap(&s)
+                }
 
-            for submission in s.inFlight where submission.serial <= serial {
-                fences.append(submission.fence)
-            }
+                for submission in s.inFlight where submission.serial <= serial {
+                    fences.append(submission.fence)
+                }
 
-            s.waitedFences.append(contentsOf: fences)
+                s.waitedFences.append(contentsOf: fences)
+            }
         }
 
         if fences.isEmpty {
@@ -1341,18 +1363,20 @@ public final class VulkanDevice: GraphicsDevice {
 
         requireUnlessLost(result, "vkWaitForFences")
 
-        state.withLock { (s: inout DeviceState) in
-            for fence in fences {
-                if let at = s.waitedFences.firstIndex(of: fence) {
-                    s.waitedFences.remove(at: at)
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                for fence in fences {
+                    if let at = s.waitedFences.firstIndex(of: fence) {
+                        s.waitedFences.remove(at: at)
+                    }
                 }
-            }
 
-            if result == .VK_ERROR_DEVICE_LOST {
-                lose(&s, "vkWaitForFences")
-            }
+                if result == .VK_ERROR_DEVICE_LOST {
+                    lose(&s, "vkWaitForFences")
+                }
 
-            reap(&s)
+                reap(&s)
+            }
         }
     }
 
@@ -1394,17 +1418,19 @@ public final class VulkanDevice: GraphicsDevice {
         // Held until the lock is given back: one whose last reference went
         // meanwhile is disposed of with this one, which takes the lock.
         var held: VulkanSwapchain[] = []
-        state.withLock { (s: inout DeviceState) in
-            var kept: SwapchainLink[] = []
-            for link in s.swapchains {
-                if let other = link.chain {
-                    held.append(other)
-                    kept.append(link)
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                var kept: SwapchainLink[] = []
+                for link in s.swapchains {
+                    if let other = link.chain {
+                        held.append(other)
+                        kept.append(link)
+                    }
                 }
-            }
 
-            kept.append(SwapchainLink(chain))
-            s.swapchains = kept
+                kept.append(SwapchainLink(chain))
+                s.swapchains = kept
+            }
         }
     }
 
