@@ -7,7 +7,7 @@
    this stands in for it, as packages/platform-terminal/include/win32.h does for
    the Windows SDK's. On Linux, with PLATFORM_ALSA_HEADERS defined, ALSA's own
    is included first, and the compiler then checks every function and constant
-   here against it (generate.sh check; CI's ALSA job runs it). */
+   here against it (generate.sh check-headers; CI's ALSA job runs it). */
 #pragma once
 
 #ifdef PLATFORM_ALSA_HEADERS

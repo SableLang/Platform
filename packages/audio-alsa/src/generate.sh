@@ -21,7 +21,7 @@ check)
     exec "$here/../../../tools/check-generated.sh" packages/audio-alsa/src/generate.sh packages/audio-alsa/src/AlsaBinding.sb
     ;;
 check-headers)
-    exec "${CC:-cc}" -fsyntax-only -x c -std=gnu17 -Wall -Werror -D PLATFORM_ALSA_HEADERS "$header"
+    exec "${CC:-cc}" -fsyntax-only -x c -std=gnu17 -Wall -Werror -D PLATFORM_ALSA_HEADERS -include "$header" /dev/null
     ;;
 esac
 
