@@ -5,13 +5,12 @@
 //
 //     node packages/platform-web/tests/js/platform-web.test.mjs
 //
-// Ported from Vixen.Platform.Web.Tests' vixen-platform.test.mjs, and taking
-// over from its InteropSurfaceTests the check that the script and the program
-// agree: platform-web.js is a contract, not a helper. The twelve-double record,
-// the event kinds, the HID key table and the WebHost calls are each written
-// twice, once here and once in Sable, and nothing can make one side derive the
-// other across the language boundary. So the Sable sources are read here, and
-// every copy compared.
+// platform-web.js on a stub of the DOM, and that the script and the program
+// agree: it is a contract, not a helper. The twelve-double record, the event
+// kinds, the HID key table and the WebHost calls are each written twice, once
+// here and once in Sable, and nothing can make one side derive the other across
+// the language boundary. So the Sable sources are read here, and every copy
+// compared.
 //
 // Everything asserted is arithmetic and table lookup; what needs a real
 // browser (pointer lock, the IME, full screen) is not touched. No clock, no

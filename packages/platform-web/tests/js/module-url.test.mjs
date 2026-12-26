@@ -1,16 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) Rikarin
 // SPDX-License-Identifier: Apache-2.0
 //
-// Where a page's JavaScript is imported from, under Node: what Vixen's
-// BrowserModuleUrlTests held.
+// Where a page's JavaScript is imported from, under Node.
 //
 //     node packages/platform-web/tests/js/module-url.test.mjs
 //
-// A relative import is resolved against the module that makes it. Vixen's
-// was made by .NET's runtime, from its own directory, and so a URL that
-// looked right named nothing for months. Here the page imports
-// browser-web-host.js and that imports platform-web.js, so each import is
-// resolved as a browser would and must name a file that exists; and
+// A relative import is resolved against the module that makes it. The page
+// imports browser-web-host.js and that imports platform-web.js, so each import
+// is resolved as a browser would and must name a file that exists; and
 // browser-page.mjs must serve it, since a page is only as good as what is
 // beside it. No clock, no network, no dependencies.
 

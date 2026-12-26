@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The browser half of audio-webaudio (www/web-audio.js), under Node against a
-// stub of Web Audio: from Vixen's vixen-audio.test.mjs, which held the block's
-// deinterleaving and the microphone's ring, and here the queue, the silence
-// before a gesture, the rate the browser grants, and letting go as well.
+// stub of Web Audio: the block's deinterleaving, the microphone's ring, the
+// queue, the silence before a gesture, the rate the browser grants, and
+// letting go.
 //
 //     node packages/audio-webaudio/tests/js/web-audio.test.mjs
 //

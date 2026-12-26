@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) Rikarin
 // SPDX-License-Identifier: Apache-2.0
 //
-// The browser half of graphics-webgpu-browser, ported from Vixen's
-// vixen-webgpu.js: `navigator.gpu`, for a program that cannot hold what it
-// gives.
+// The browser half of graphics-webgpu-browser: `navigator.gpu`, for a program
+// that cannot hold what it gives.
 //
 // Two jobs. A device's objects are kept in a table, at numbers the program
 // chooses, because a WebGPU object cannot cross to WebAssembly and a number

@@ -206,25 +206,12 @@ frames.
 6. Add a row to its table in [README.md](README.md): where it runs and what a
    user has to install. Say under "What has not been tried" what has not.
 
-## Where it comes from
+## What does not belong here
 
-Platform is the platform layer of the [Vixen](https://github.com/Rikarin/Vixen)
-port to Sable: Vixen's `Platform/`, and `Vixen.Platform`, `Vixen.Graphics` and
-`Vixen.Graphics.RenderGraph` from its `Core/`. A module's index file says what it
-was ported from, or that it is new. Each API is called from Sable through C
-([Rikarin/Sable#314](https://github.com/Rikarin/Sable/issues/314)), not through
-Silk.NET.
-
-What is in Vixen's `Platform/` and is **not** ported here: the golden-image
-tests (`Vixen.Graphics.Golden.Tests`, 47k lines) and the GPU tests of Raven
-and VFX, which test the renderer and go with it to vixen-engine; the mixer,
-spatial audio and ECS systems of `Vixen.Audio`, and the components of
-`Vixen.Xr`, which depend on the engine and go there too; `Vixen.Audio`'s
-signal processing (`Dsp/`) and decoders and streaming (`Streaming/`, but for
-its ring buffer), which go with the mixer that uses them; and `Vixen.Input`,
-the engine's input management (action maps, bindings, rebinding), which is
-the engine's own. Of `Core/Vixen.App.Hosting` only the `FrameLimiter` is
-here, in `platform`, and `platform-ui` paces its loop with it.
+An engine's parts: a renderer, a shader compiler, an ECS, a virtual file system,
+a mixer with its signal processing, decoders and spatial audio, and input
+management (action maps, bindings, rebinding). They may depend on this
+repository, never the other way ([AGENTS.md](AGENTS.md)).
 
 ## Before opening a pull request
 

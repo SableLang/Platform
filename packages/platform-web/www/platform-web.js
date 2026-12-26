@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) Rikarin
 // SPDX-License-Identifier: Apache-2.0
 //
-// The browser half of Platform.Web, ported from Vixen.Platform.Web's
-// vixen-platform.js. Every export is one call of the WebHost protocol
-// (packages/platform-web/src/WebHost.sb), which the program makes across the
-// WebAssembly boundary; tests/js/platform-web.test.mjs runs it under Node
-// against a DOM stub.
+// The browser half of Platform.Web. Every export is one call of the WebHost
+// protocol (packages/platform-web/src/WebHost.sb), which the program makes
+// across the WebAssembly boundary; tests/js/platform-web.test.mjs runs it
+// under Node against a DOM stub.
 //
 // ── One drain per frame, not one call per event ──────────────────────────────────────────────
 //
@@ -2579,9 +2578,8 @@ export function pollGamepads(view) {
     const capacity = Math.floor(view.length / GamepadRecord);
     let written = 0;
 
-    // Staged and handed over with one set(), so the view is written once. (Vixen's view was a
-    // .NET MemoryView with no indexer, and writing through `view[at]` reached nothing; the rule
-    // is kept so that a host whose view is not a typed array works too.)
+    // Staged and handed over with one set(), so the view is written once. A host whose view is
+    // not a typed array works too.
     const staged = new Float64Array(capacity * GamepadRecord);
 
     for (let slot = 0; slot < pads.length && written < capacity; slot++) {

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) Rikarin
 // SPDX-License-Identifier: Apache-2.0
 //
-// The browser half of audio-webaudio, ported from Vixen's vixen-audio.js.
+// The browser half of audio-webaudio.
 //
 // The mix is made in software, so none of Web Audio's graph is used: no
 // PannerNode, no ConvolverNode, no gain automation. What arrives here is
