@@ -52,6 +52,139 @@ layer 1.4.370 or later, also
 it does not know `VK_KHR_portability_subset`, which MoltenVK requires, and the
 tests fail on any warning.
 
+## What each package's tests need
+
+`graphics-vulkan`'s tests need a Vulkan loader and driver, and skip with the
+reason without one (`PLATFORM_REQUIRE_VULKAN=1` makes that a failure, as the
+CI jobs on lavapipe do). They run under the Khronos validation layer
+wherever it is installed, and fail on anything it says. On macOS, Homebrew's
+`vulkan-loader`, `molten-vk` and `vulkan-validationlayers` will do, with
+`VK_LAYER_PATH` pointed at a copy of the layer's manifest that loads
+(`tools/vulkan-layer-path.sh` says why):
+
+```bash
+export VK_LAYER_PATH="$(tools/vulkan-layer-path.sh)" VK_LAYER_MESSAGE_ID_FILTER=WARNING-CreateDevice-extension-not-found
+```
+
+The filter is for the layer from 1.4.370 on, as above.
+
+`graphics-metal`'s tests need a Mac with macOS 15 or later and a GPU of the
+Mac 2 or Common 3 family, and nothing installed; elsewhere they skip with the
+reason (`PLATFORM_REQUIRE_METAL=1` makes that a failure, as the CI job does).
+They turn Metal's API validation on themselves and fail on anything it says.
+`MTL_SHADER_VALIDATION=1 sable test` checks the shaders as well.
+
+`graphics-opengl`'s tests of its translation run everywhere, against a
+recorder of the GL calls. Its tests on a driver need EGL (Mesa's, on Linux:
+`apt install libegl1 libegl-mesa0 libgl1-mesa-dri libgles2`), make their
+contexts offscreen on Mesa's surfaceless platform, and skip with the reason
+without one (`PLATFORM_REQUIRE_OPENGL=1` makes that a failure, as the CI job on
+llvmpipe does). macOS has no EGL, and its OpenGL stops at 4.1, below the 4.5
+this backend needs for `glClipControl`, so only the recorder's tests run there.
+The GLSL ES the translator writes is checked by `glslangValidator` where it is
+installed (`brew install glslang`, `apt install glslang-tools`).
+
+`graphics-webgpu`'s tests that need wgpu-native skip with the reason without
+it (`PLATFORM_REQUIRE_WEBGPU=1` makes that a failure, as the CI job on
+lavapipe does); the rest run on a recording fake everywhere. On macOS,
+`brew install wgpu-native`; elsewhere, a release from
+github.com/gfx-rs/wgpu-native, with `PLATFORM_WEBGPU_PATH` naming the
+directory that holds the library.
+
+`audio-audioqueue`'s run on a fake of the system everywhere, and on a Mac with an
+output play silence on each; the one that hears a microphone skips unless the
+program may.
+
+`audio-alsa`'s run on ALSA's `null` device, and need its library (`apt install libasound2t64`), and skip with
+the reason without it (`PLATFORM_REQUIRE_ALSA=1` makes that a failure, as the CI
+job that installs it does).
+
+`audio-openal`'s tests need OpenAL Soft (`brew install openal-soft`, `apt
+install libopenal1`), and skip with the reason without it
+(`PLATFORM_REQUIRE_OPENAL=1` makes that a failure, as the CI jobs that install
+it do). Most run on its loopback device, which needs no sound card; those of
+the default device and the microphone skip where there is none, and play
+silence where there is.
+
+`platform-terminal`'s tests run themselves again in a pseudoterminal, and skip
+with the reason where there is none; on Windows two of them share the console
+the tests are run in, if there is one. `platform-clipboard`'s use a pasteboard of
+their own on macOS; the test of the real clipboard, the only one there is on
+Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
+with a clipboard set it, and puts back the text that was there.
+
+`platform-web`'s Sable tests run on a fake of the page everywhere. Its JavaScript
+half has tests of its own, run under Node (`node --test
+packages/platform-web/tests/js/*.test.mjs`), which also check that the script and the
+Sable agree on the record, the event kinds, the key table, every `WebHost`
+call and every function `BrowserWebHost` imports. `BrowserWebHost` itself is
+compiled for `wasm32-browser` alone, and runs in a page: `examples/web-canvas`,
+built for the browser, is loaded in headless Chromium by
+`packages/platform-web/tests/js/browser-page.mjs`, which checks that the canvas
+was drawn and that a click, one over the hidden text field too, and a key
+reached the program. The build needs
+wasi-libc's sysroot (wasi-sdk's, through `WASI_SDK_PATH`), and the script
+Chromium (`CHROME`, or `google-chrome` on the path).
+
+`audio-webaudio` is tested the same three ways: its Sable tests on a fake of the
+page; its JavaScript under Node (`node --test
+packages/audio-webaudio/tests/js/*.test.mjs`), against a stub of Web Audio whose
+clocks a test moves; and `examples/web-audio`, built for the browser, in headless
+Chromium by `packages/audio-webaudio/tests/js/browser-audio-page.mjs`. That one
+checks what reaches the `AudioContext`: that nothing does before a click, that
+the program's tone does after it, sample for sample and without a break, that a
+suspended context is resumed, that the microphone is heard (Chromium's made-up
+one), and again after a close, and that closing lets it all go. It needs no sound card and no microphone.
+
+`graphics-webgpu-browser` likewise: its Sable tests on a fake of the page, which
+hold each call to the bytes it writes; its JavaScript under Node (`node --test
+packages/graphics-webgpu-browser/tests/js/*.test.mjs`), against a stub of WebGPU,
+on those same bytes; and `examples/web-gpu`, built for the browser, in headless
+Chromium by `packages/graphics-webgpu-browser/tests/js/browser-gpu-page.mjs`,
+which reads the triangle from the canvas, at one size and another. The adapter
+is SwiftShader on Linux; elsewhere it is the machine's.
+
+`xr-openxr`'s live tests need an OpenXR loader and runtime, and skip with the
+reason without one (`PLATFORM_REQUIRE_OPENXR=1` makes that a failure, as the CI
+job that runs Monado's simulated headset does). So does `examples/xr-vulkan`,
+where XR and Vulkan meet: a graphics-vulkan device made for the runtime, each
+eye's swapchain image cleared and read back, and frames submitted (`cd
+examples/xr-vulkan && sable test`, or `sable run`). It is not a member of the
+workspace, because no backend may depend on another; CI's openxr job runs it.
+
+`examples/vulkan-window` is where a desktop window and Vulkan meet, in the
+same way: a graphics-vulkan device made for a platform-desktop window's
+surface, its swapchain cleared, presented and resized with the window (`cd
+examples/vulkan-window && sable test`, or `sable run`). CI's Vulkan job on
+Windows runs it.
+
+`examples/metal-window` is the swap of one for the other: a triangle turning in
+a window, on Metal or on Vulkan, with the one file that differs between them.
+Its test draws the triangle with both and compares the pictures, and presents a
+window through Metal (`cd examples/metal-window && sable test`, or `sable run
+-- --vulkan`). CI's Metal job runs it, and its MoltenVK job, which has both, the
+comparison.
+
+The other examples are for checking by hand what a test cannot:
+`examples/mobile-window` is one application on both phones: a window that fills
+with a color at each touch and says each event it is given.
+`examples/mobile-window/android/run.sh` builds its APK and runs it on the
+emulator or phone `adb` lists (it needs the Android SDK with an NDK, and a
+JDK), and `examples/mobile-window/ios/run.sh` its `.app` on the booted
+simulator (it needs Xcode). With `--check` each also touches it, types at it,
+puts it away and brings it back, and fails unless it said it was told, which
+is what CI's android and ios jobs run.
+
+`examples/desktop-window` prints every event the desktop reports but the
+pointer's moves, and
+`examples/ui-window` shows an Anbu document in a desktop window (`cd
+examples/ui-window && sable run`). The examples are not members, so the root's
+`sable fmt` and `sable check` skip them; CI's test job runs both in each
+example's directory, and fails if a git dependency is pinned to two commits
+across the manifests (`tools/pins.sh`, which keeps `ui-window`'s Anbu the one
+`platform-ui` is built against); its display job runs `ui-window` for a few
+frames.
+
 ## Adding a backend
 
 1. Make `packages/<name>/` with a `package.sb` that depends on
@@ -67,7 +200,31 @@ tests fail on any warning.
    backend.
 4. Its tests `skip(if:)` with the reason where the runner has no driver or
    display.
-5. Add a row to the table in [README.md](README.md).
+5. Run the checks every backend shares: `Platform.Graphics.Testing`'s for
+   graphics, and `Platform.Audio.Streams` and its `.Testing` for audio over
+   blocking streams.
+6. Add a row to its table in [README.md](README.md): where it runs and what a
+   user has to install. Say under "What has not been tried" what has not.
+
+## Where it comes from
+
+Platform is the platform layer of the [Vixen](https://github.com/Rikarin/Vixen)
+port to Sable: Vixen's `Platform/`, and `Vixen.Platform`, `Vixen.Graphics` and
+`Vixen.Graphics.RenderGraph` from its `Core/`. A module's index file says what it
+was ported from, or that it is new. Each API is called from Sable through C
+([Rikarin/Sable#314](https://github.com/Rikarin/Sable/issues/314)), not through
+Silk.NET.
+
+What is in Vixen's `Platform/` and is **not** ported here: the golden-image
+tests (`Vixen.Graphics.Golden.Tests`, 47k lines) and the GPU tests of Raven
+and VFX, which test the renderer and go with it to vixen-engine; the mixer,
+spatial audio and ECS systems of `Vixen.Audio`, and the components of
+`Vixen.Xr`, which depend on the engine and go there too; `Vixen.Audio`'s
+signal processing (`Dsp/`) and decoders and streaming (`Streaming/`, but for
+its ring buffer), which go with the mixer that uses them; and `Vixen.Input`,
+the engine's input management (action maps, bindings, rebinding), which is
+the engine's own. Of `Core/Vixen.App.Hosting` only the `FrameLimiter` is
+here, in `platform`, and `platform-ui` paces its loop with it.
 
 ## Before opening a pull request
 
