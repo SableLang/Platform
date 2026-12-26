@@ -1,0 +1,130 @@
+module Platform.Audio.Alsa
+
+import Platform.Audio
+import Platform.Audio.Streams
+import Platform.Native
+import Sable.Interop
+
+// A PCM of the library's, for the one thread that has it.
+final class SystemAlsaStream: AudioStream {
+    let alsa: AlsaLibrary
+    let pcm: RawPtr<snd_pcm_t>
+    let channels: Int
+
+    init(_ alsa: AlsaLibrary, _ name: String, _ format: AudioFormat, queuedFrames: Int, recording: Bool) throws(AudioError) {
+        self.alsa = alsa
+        channels = format.channels
+        let (opened, status) = SystemAlsaStream.open(alsa, name, recording: recording)
+        pcm = opened
+        if status < 0 {
+            throw alsa.refusal(status, "open '\(name)'")
+        }
+
+        unsafe {
+            // Waiting for a card that another program has is not wanted, and
+            // waiting for one to play is.
+            _ = alsa.calls.snd_pcm_nonblock(pcm, 0)
+            let latency = (queuedFrames * 1_000_000 / format.sampleRate).clamped(to: 1000...10_000_000)
+            let set = alsa.calls.snd_pcm_set_params(pcm, .SND_PCM_FORMAT_FLOAT_LE, .SND_PCM_ACCESS_RW_INTERLEAVED, CUnsignedInt(channels), CUnsignedInt(format.sampleRate), 1, CUnsignedInt(latency))
+            if set < 0 {
+                _ = alsa.calls.snd_pcm_close(pcm)
+                throw alsa.refusal(Int(set), "set '\(name)' to \(format)")
+            }
+
+            if recording {
+                _ = alsa.calls.snd_pcm_start(pcm)
+            }
+        }
+    }
+
+    // Opens a PCM of a name, not waiting for one that is taken: it, and what
+    // ALSA said, less than 0 where it did not.
+    static fn open(_ alsa: AlsaLibrary, _ name: String, recording: Bool) -> (RawPtr<snd_pcm_t>, Int) {
+        let arena = CArena()
+        return name.replacing("\0", with: "").withCString { text in
+            unsafe {
+                let made = arena.put(RawPtr<snd_pcm_t>.null)
+                let status = alsa.calls.snd_pcm_open(made, text.pointer, recording ? .SND_PCM_STREAM_CAPTURE : .SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK)
+                return (made.load(), Int(status))
+            }
+        }
+    }
+
+    fn write(_ samples: F32[:]) -> AudioStreamWrite {
+        let frames = samples.count / channels
+        var written = 0
+        var mended = 0
+        var isLate = false
+        while written < frames {
+            let took = samples.withPointer { place in
+                unsafe {
+                    return Int(alsa.calls.snd_pcm_writei(pcm, place.advanced(by: written * channels).cast(to: Opaque.self), snd_pcm_uframes_t(frames - written)))
+                }
+            }
+
+            if took > 0 {
+                written += took
+                continue
+            }
+
+            // Played dry, or the machine slept. Not for ever, where it takes
+            // nothing though it says it was mended.
+            mended += 1
+            if mended > 8 || !mend(took) {
+                return .Gone
+            }
+
+            isLate = isLate || took == -AlsaLibrary.brokenPipe
+        }
+
+        return isLate ? .Late : .Taken
+    }
+
+    fn read(_ samples: inout F32[:]) -> Int? {
+        unsafe {
+            let ready = Int(alsa.calls.snd_pcm_wait(pcm, 100))
+            if ready == 0 {
+                return 0
+            }
+
+            let frames = samples.count / channels
+            let found = ready < 0 ? ready : samples.withMutablePointer { place in
+                unsafe {
+                    return Int(alsa.calls.snd_pcm_readi(pcm, place.cast(to: Opaque.self), snd_pcm_uframes_t(frames)))
+                }
+            }
+
+            if found >= 0 {
+                return found
+            }
+
+            if !mend(found) {
+                return none
+            }
+
+            // Recovered, it is only ready to be started.
+            _ = alsa.calls.snd_pcm_start(pcm)
+            return 0
+        }
+    }
+
+    // Makes the PCM ready again after what it said; false where it cannot be.
+    fn mend(_ status: Int) -> Bool {
+        if status == 0 {
+            return true
+        }
+
+        if ![AlsaLibrary.interrupted, AlsaLibrary.brokenPipe, AlsaLibrary.suspended].contains(-status) {
+            return false
+        }
+
+        return unsafe { alsa.calls.snd_pcm_recover(pcm, CInt(status), 1) >= 0 }
+    }
+
+    fn close() {
+        unsafe {
+            _ = alsa.calls.snd_pcm_drop(pcm)
+            _ = alsa.calls.snd_pcm_close(pcm)
+        }
+    }
+}

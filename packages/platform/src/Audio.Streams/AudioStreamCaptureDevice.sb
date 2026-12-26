@@ -1,0 +1,146 @@
+module Platform.Audio.Streams
+
+import Platform.Audio
+import Sable.Concurrency
+
+/// A microphone, on an `AudioStream`: a thread of its own reads it, 10 ms at a
+/// time, into a ring, where a reader takes it.
+///
+/// ```sable
+/// fn listen(_ backend: AudioStreamBackend) throws(AudioError) -> AudioStreamCaptureDevice {
+///     let microphone = try backend.openStreamCaptureDevice()
+///     try microphone.start()
+///     return microphone
+/// }
+/// ```
+public final class AudioStreamCaptureDevice: AudioCaptureDevice {
+    let host: any AudioStreamHost
+    let ring: AudioRingBuffer
+    let listening: Atomic<Bool> = Atomic(false)
+    let lost: Atomic<Int> = Atomic(0)
+    let gone: Atomic<Bool> = Atomic(false)
+    var ear: JoinHandle<(), Never>? = none
+    var refused: AudioError? = none
+    var closed: Bool = false
+
+    init(_ host: any AudioStreamHost, info: AudioDeviceInfo, format: AudioFormat, bufferedFrames: Int) {
+        self.host = host
+        self.info = info
+        self.format = format
+        self.bufferedFrames = bufferedFrames.max(other: AudioStreamCaptureDevice.blockFrames(at: format.sampleRate))
+        ring = AudioRingBuffer(capacity: self.bufferedFrames * format.channels)
+    }
+
+    // 10 ms of frames: what is read at a time.
+    static fn blockFrames(at sampleRate: Int) -> Int => (sampleRate / 100).max(other: 1)
+
+    /// Which device this is.
+    public let info: AudioDeviceInfo
+
+    /// The format it was opened in, which the system converts to.
+    public let format: AudioFormat
+
+    /// How many frames it holds for a reader: a block at least.
+    public let bufferedFrames: Int
+
+    /// Whether it is capturing: no longer, once the microphone was unplugged.
+    public var isRunning: Bool => listening.load()
+
+    /// Whether the microphone is still there, as far as listening has said.
+    public var isConnected: Bool => !gone.load()
+
+    /// Why it is not capturing: the microphone went away, or the system
+    /// did not open it.
+    public var failure: AudioError? => gone.load() ? .Unavailable("The microphone \(info.name) is no longer connected.") : refused
+
+    /// How many frames are waiting to be read.
+    public var available: Int => closed ? 0 : ring.count / format.channels
+
+    /// How many frames were thrown away because the ring was full.
+    public var overruns: Int => lost.load()
+
+    /// Starts capturing; nothing, where it is started already. Throws where
+    /// the system does not open the microphone.
+    public fn start() throws(AudioError) {
+        if closed {
+            throw .Refused("The \(host.name) microphone was disposed.")
+        }
+
+        if listening.load() {
+            return
+        }
+
+        stop()
+        if gone.load() {
+            throw .Refused("The microphone \(info.name) is no longer connected.")
+        }
+
+        let opening = StreamOpening()
+        listening.store(true)
+        // The thread has the stream to itself, which is not Sendable, and the
+        // ring is made for one that writes and one that reads.
+        unsafe {
+            ear = Thread.spawn(name: "audio capture", priority: .High) {
+                self.listen(opening)
+            }
+        }
+
+        refused = opening.refusal()
+        if let failure = refused {
+            stop()
+            throw failure
+        }
+    }
+
+    /// Stops capturing. What was captured stays to be read.
+    public fn stop() {
+        listening.store(false)
+        if let thread = ear {
+            thread.join()
+            ear = none
+        }
+    }
+
+    /// Takes up to `frameCount` frames of what was captured.
+    public fn read(_ destination: inout F32[:], frameCount: Int) -> Int {
+        let channels = format.channels
+        let wanted = frameCount.min(other: destination.count / channels) * channels
+        if closed || wanted <= 0 {
+            return 0
+        }
+
+        return ring.read(&destination[0..<wanted]) / channels
+    }
+
+    /// Stops, and lets go of the microphone and what it captured.
+    public fn dispose() {
+        stop()
+        closed = true
+    }
+
+    // The thread. The ring is given whole frames, so what is left out is too.
+    fn listen(_ opening: StreamOpening) {
+        // A tenth of a second in the system's queue, for a thread that is late.
+        guard let stream = opening.open(host, info.id, format, queuedFrames: AudioStreamCaptureDevice.blockFrames(at: format.sampleRate) * 10, recording: true) else {
+            return
+        }
+
+        let channels = format.channels
+        var block: F32[:] = F32[](repeating: 0, count: AudioStreamCaptureDevice.blockFrames(at: format.sampleRate) * channels)
+        while listening.load() {
+            guard let frames = stream.read(&block) else {
+                gone.store(true)
+                listening.store(false)
+                break
+            }
+
+            let kept = frames.min(other: ring.free / channels)
+            ring.write(block[0..<(kept * channels)])
+            if kept < frames {
+                lost.add(frames - kept)
+            }
+        }
+
+        stream.close()
+    }
+}

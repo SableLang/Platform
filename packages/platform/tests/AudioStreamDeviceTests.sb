@@ -1,0 +1,151 @@
+module AudioStreamDeviceTests
+
+// AudioStreamDevice (Platform.Audio.Streams) over a system a test speaks for: what it
+// pulls, how it stops, a source that stops it from its own render included, and
+// a card that is unplugged. Its thread is waited for, never timed.
+
+import Sable.Concurrency
+import Sable.Testing
+import Platform.Audio
+import Platform.Audio.Streams
+import Platform.Audio.Streams.Testing
+
+// Counts up, a sample at a time, and does what it was told in its nth render.
+class Counter: AudioRenderSource {
+    var next: F32 = 0
+    var renders: Int = 0
+    var prepared: (AudioFormat, Int)? = none
+    var at: Int = 0
+    var act: () -> Void = { }
+    let acted: Semaphore = Semaphore(permits: 0)
+
+    fn prepare(_ format: AudioFormat, maxFrames: Int) {
+        prepared = (format, maxFrames)
+    }
+
+    fn render(_ destination: inout F32[:], frameCount: Int) {
+        renders += 1
+        for i in 0..<destination.count {
+            destination[i] = next
+            next += 1
+        }
+
+        if renders == at {
+            act()
+            acted.release()
+        }
+    }
+}
+
+let small = AudioDeviceOptions(format: .mono48k, bufferFrames: 2, bufferCount: 3)
+
+@test
+fn itWritesWhatTheSourceRenders() throws {
+    let host = FakeAudioStreamHost()
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    expect(!device.isRunning && host.streams.isEmpty)
+    let source = Counter()
+    try device.start(source)
+    let stream = host.streams[0]
+    expect(stream.id == "default" && stream.queuedFrames == 6 && stream.format == .mono48k)
+    stream.waitForWrites(3)
+    expect(device.isRunning && device.isConnected)
+    expect(stream.played[0..<6].toArray() == [0, 1, 2, 3, 4, 5])
+    device.stop()
+    expect(!device.isRunning && stream.isClosed && device.renderedFrames >= 6 && device.underruns == 0)
+    expect(source.prepared!.0 == .mono48k && source.prepared!.1 == 2)
+    device.stop()
+}
+
+@test
+fn aBlockThatCameLateIsAnUnderrun() throws {
+    let host = FakeAudioStreamHost()
+    host.says = [.Taken, .Late, .Taken, .Late]
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    try device.start(Counter())
+    host.streams[0].waitForWrites(5)
+    expect(device.underruns == 2 && device.isRunning)
+    device.stop()
+    expect(device.underruns == 2)
+}
+
+@test
+fn aCardThatIsUnpluggedIsGoneForGood() throws {
+    let host = FakeAudioStreamHost()
+    host.says = [.Taken, .Gone]
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    try device.start(Counter())
+    host.streams[0].waitForWrites(2)
+    device.stop()
+    expect(!device.isConnected && !device.isRunning && host.streams[0].isClosed && device.renderedFrames == 4)
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) }!.description().contains("no longer connected"))
+}
+
+@test
+fn itStartsAgainAndNotTwice() throws {
+    let host = FakeAudioStreamHost()
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    try device.start(Counter())
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) }!.description().contains("already running"))
+    device.stop()
+    try device.start(Counter())
+    host.streams[1].waitForWrites(1)
+    device.dispose()
+    device.dispose()
+    expect(host.streams.count == 2 && host.streams[1].isClosed)
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) }!.description().contains("disposed"))
+}
+
+@test
+fn whatTheSystemRefusesIsSaidAndItStartsAfter() throws {
+    let host = FakeAudioStreamHost()
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    host.openFailure = .Refused("busy")
+    expect(expectThrows(AudioError.self) { try device.start(Counter()) } == .Refused("busy"))
+    expect(!device.isRunning)
+    try device.start(Counter())
+    expect(device.isRunning)
+    device.stop()
+}
+
+// What the render that stops it wrote is not played.
+@test
+fn aSourceMayStopItsDevice() throws {
+    let host = FakeAudioStreamHost()
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    let source = Counter()
+    source.at = 4
+    var refused = ""
+    source.act = {
+        device.stop()
+        do {
+            try device.start(source)
+        } catch {
+            refused = error.description()
+        }
+    }
+
+    try device.start(source)
+    source.acted.acquire()
+    device.stop()
+    expect(refused.contains("from its own render"))
+    expect(host.streams[0].isClosed && host.streams[0].played.count == 6 && !device.isRunning)
+    source.at = 0
+    try device.start(source)
+    host.streams[1].waitForWrites(1)
+    device.stop()
+}
+
+@test
+fn aSourceMayDisposeOfItsDevice() throws {
+    let host = FakeAudioStreamHost()
+    let device = try AudioStreamBackend(host).openStreamDevice(small)
+    let source = Counter()
+    source.at = 1
+    source.act = { device.dispose() }
+    try device.start(source)
+    source.acted.acquire()
+    device.stop()
+    expect(host.streams[0].isClosed && host.streams[0].played.isEmpty)
+    expect(expectThrows(AudioError.self) { try device.start(source) }!.description().contains("disposed"))
+}
