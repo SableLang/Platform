@@ -128,18 +128,22 @@ function chrome() {
     fail("no Chromium: name one with CHROME");
 }
 
+// A runner has no GPU: SwiftShader, which Chrome brings, is the adapter, and the canvas is put on
+// the page through it too. CHROME_GPU_FLAGS names other flags to do it by.
+const software = process.env.CHROME_GPU_FLAGS?.split(" ").filter(flag => flag)
+    ?? ["--headless=new", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-angle=swiftshader", "--disable-vulkan-surface"];
+
 profile = await mkdtemp(join(tmpdir(), "web-gpu-chrome-"));
 browser = spawn(chrome(), [
-    "--headless=new",
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--no-default-browser-check",
     "--window-size=800,600",
     // Ubuntu 24.04 keeps unprivileged user namespaces from Chrome's sandbox; the page is our own.
-    // A runner has no GPU: SwiftShader, which Chrome brings, is the adapter. The page is put together
-    // through its Vulkan too, as an image WebGPU draws in cannot be shared with OpenGL there.
-    ...(process.platform === "linux" ? ["--no-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-angle=vulkan", "--disable-vulkan-surface", "--use-webgpu-adapter=swiftshader"] : []),
+    ...(process.platform === "linux"
+        ? ["--no-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader", ...software]
+        : ["--headless=new"]),
     "about:blank"
 ], { stdio: ["ignore", "ignore", "pipe"] });
 
@@ -151,7 +155,7 @@ const socketUrl = await new Promise((found, failed) => {
             found(match[1]);
         }
     });
-    browser.on("exit", code => failed(new Error(`Chromium exited (${code}) before it listened:\n${said}`)));
+    browser.on("exit", code => failed(new Error(`Chromium exited (${code}) before it listened`)));
 }).catch(error => fail(error.message));
 
 // ── The DevTools protocol, over one socket ───────────────────────────────────────────────────
