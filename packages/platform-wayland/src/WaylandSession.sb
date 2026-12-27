@@ -1,0 +1,278 @@
+module Platform.Wayland
+
+import Platform
+import Platform.Linux
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+// What the parts of the platform share: the connection, what the compositor
+// has, the windows, and the last input, by which a compositor knows that the
+// user meant what is asked of it.
+final class WaylandSession {
+    let wire: any WaylandWire
+    let events: PlatformEventBuffer
+    let lifecycle: DesktopLifecycle
+    let memory: SharedPages?
+    let logger: Logger?
+    let applicationId: String
+    let handed: HandedToken = HandedToken()
+
+    // What the compositor has, by the number it goes under.
+    var globals: [Int: (name: String, version: Int)] = [:]
+    let registry: WaylandObject
+    var compositor: WaylandObject? = none
+    var subcompositor: WaylandObject? = none
+    var shm: WaylandObject? = none
+    var windowBase: WaylandObject? = none
+    var viewporter: WaylandObject? = none
+    var fractionalScales: WaylandObject? = none
+    var decorations: WaylandObject? = none
+    var activation: WaylandObject? = none
+    var icons: WaylandObject? = none
+    var alphas: WaylandObject? = none
+    var inhibitors: WaylandObject? = none
+    var seat: WaylandObject? = none
+
+    let displays: WaylandDisplays
+
+    // Emptied as the platform is disposed.
+    // sable:allow reference_cycle
+    var windows: WaylandWindow[] = []
+
+    // The number of the last thing the user did, which the compositor gave it.
+    var serial: Int = 0
+
+    // The window that last had the keyboard, and the one that has it.
+    var lastFocused: U32 = 0
+    weak var focused: WaylandWindow? = none
+
+    // Whether the display is kept from sleeping.
+    var isKeptAwake: Bool = false
+
+    // Whether the last window's closing asks the application to quit.
+    var quitsWithLastWindow: Bool = true
+
+    // Light or dark, for the title bars drawn here.
+    var scheme: SystemColorScheme = .Unknown
+
+    // When the pump that is going on began.
+    var now: Instant = .now()
+
+    // The compositor's clock, whose start it does not say, on this one's.
+    var clock: (time: U32, instant: Instant)? = none
+
+    // Told as a global comes after the first ones, or goes.
+    // sable:allow reference_cycle
+    var added: ((String, Int) -> ())? = none
+    var nextWindow: U32 = 1
+
+    // The tokens asked for and not yet answered.
+    var tokens: WaylandObject[] = []
+
+    init(_ wire: any WaylandWire, events: PlatformEventBuffer, memory: SharedPages?, applicationId: String, logger: Logger?) throws(WaylandUnavailable) {
+        self.wire = wire
+        self.events = events
+        self.memory = memory
+        self.logger = logger
+        self.applicationId = applicationId
+        lifecycle = DesktopLifecycle(events: events)
+        displays = WaylandDisplays()
+        let made = wire.make(wire.display, WlDisplay.getRegistry, [.New], .named("wl_registry"), version: 1)
+        if made == 0 {
+            throw WaylandUnavailable(reason: "The compositor could not be asked what it has.")
+        }
+
+        registry = WaylandObject(wire, made, .named("wl_registry"), version: 1)
+        registry.hear { opcode, values in
+            if opcode == WlRegistry.Event.global {
+                self.globals[values[0].integer] = (name: values[1].text, version: values[2].integer)
+                self.added?(values[1].text, values[0].integer)
+            } else if opcode == WlRegistry.Event.globalRemove {
+                self.globals[values[0].integer] = none
+                if self.displays.remove(values[0].integer) {
+                    self.displaysChanged()
+                }
+            }
+        }
+
+        if !wire.roundTrip() {
+            throw WaylandUnavailable(reason: "The compositor did not say what it has: \(wire.failure ?? "it went away").")
+        }
+
+        compositor = bind("wl_compositor")
+        shm = bind("wl_shm")
+        windowBase = bind("xdg_wm_base")
+        if compositor == none || shm == none || windowBase == none {
+            throw WaylandUnavailable(reason: "The compositor has no windows for a program: it lacks \(compositor == none ? "wl_compositor" : shm == none ? "wl_shm" : "xdg_wm_base").")
+        }
+
+        subcompositor = bind("wl_subcompositor")
+        viewporter = bind("wp_viewporter")
+        fractionalScales = viewporter == none ? none : bind("wp_fractional_scale_manager_v1")
+        decorations = bind("zxdg_decoration_manager_v1")
+        activation = bind("xdg_activation_v1")
+        icons = bind("xdg_toplevel_icon_manager_v1")
+        alphas = bind("wp_alpha_modifier_v1")
+        inhibitors = bind("zwp_idle_inhibit_manager_v1")
+        seat = bind("wl_seat")
+
+        // One that is not answered has the compositor take the program for
+        // hung.
+        windowBase?.hear { opcode, values in
+            if opcode == XdgWmBase.Event.ping {
+                self.windowBase?.send(XdgWmBase.pong, [values[0]])
+            }
+        }
+
+        let positions = bind("zxdg_output_manager_v1")
+        displays.positions = positions
+        for (number, _) in all("wl_output") {
+            addDisplay(number)
+        }
+
+        // Until `close`.
+        added = { name, number in
+            if name == "wl_output" {
+                self.addDisplay(number)
+            }
+        }
+    }
+
+    // Those of a name, in the order the compositor told of them.
+    fn all(_ name: String) -> (number: Int, version: Int)[] {
+        var found: (number: Int, version: Int)[] = []
+        for (number, global) in globals where global.name == name {
+            found.append((number: number, version: global.version))
+        }
+
+        return found.sorted { $0.number < $1.number }
+    }
+
+    // The first of a name; none where the compositor has none.
+    fn bind(_ name: String) -> WaylandObject? {
+        guard let first = all(name).first else {
+            return none
+        }
+
+        return bind(name, first.number, first.version)
+    }
+
+    fn bind(_ name: String, _ number: Int, _ offered: Int) -> WaylandObject? {
+        let kind = WaylandInterface.named(name)
+        let version = offered < kind.version ? offered : kind.version
+        let made = wire.make(registry.address, WlRegistry.bind, [.Int(number), .Text(name), .Int(version), .New], kind, version: version)
+        return made == 0 ? none : WaylandObject(wire, made, kind, version: version)
+    }
+
+    fn addDisplay(_ number: Int) {
+        guard let global = globals[number], let output = bind("wl_output", number, global.version) else {
+            return
+        }
+
+        displays.add(output, number: number) { self.displaysChanged() }
+    }
+
+    fn schemeChanged(to scheme: SystemColorScheme) {
+        self.scheme = scheme
+        for window in windows where !window.isClosed {
+            window.focusChanged()
+        }
+    }
+
+    fn displaysChanged() {
+        events.post(.application(.DisplaysChanged, at: now))
+        for window in windows where !window.isClosed {
+            window.displaysChanged()
+        }
+    }
+
+    // When something happened, by the compositor's milliseconds, which wrap.
+    fn instant(_ time: Int) -> Instant {
+        let given = time as U32
+        guard let last = clock else {
+            clock = (time: given, instant: now)
+            return now
+        }
+
+        // The later of two may be told first.
+        let passed = Int(given) - Int(last.time)
+        let since = passed < -0x8000_0000 ? passed + 0x1_0000_0000 : passed > 0x8000_0000 ? passed - 0x1_0000_0000 : passed
+        var instant = last.instant + .milliseconds(since)
+        if instant > now {
+            instant = now
+        }
+
+        clock = (time: given, instant: instant)
+        return instant
+    }
+
+    // The open window of a surface, and which part of it the surface is.
+    fn window(of surface: Int) -> (window: WaylandWindow, part: WaylandPart)? {
+        if surface == 0 {
+            return none
+        }
+
+        for window in windows where !window.isClosed {
+            if let part = window.part(of: surface) {
+                return (window: window, part: part)
+            }
+        }
+
+        return none
+    }
+
+    fn window(id: U32) -> WaylandWindow? => windows.first(where: { !$0.isClosed && $0.id == id })
+
+    // Asks for a token to come to the front with, or to be marked as wanting
+    // attention where the user did nothing that says otherwise (`isMeant`).
+    fn requestActivation(of window: WaylandWindow, isMeant: Bool) {
+        guard let activation = activation, let token = activation.make(XdgActivationV1.getActivationToken, "xdg_activation_token_v1") else {
+            return
+        }
+
+        if isMeant, let seat = seat, serial != 0 {
+            token.send(XdgActivationTokenV1.setSerial, [.Int(serial), .Object(seat.address)])
+        }
+
+        token.send(XdgActivationTokenV1.setAppId, [.Text(applicationId)])
+        if let front = focused {
+            token.send(XdgActivationTokenV1.setSurface, [.Object(front.content.address)])
+        }
+
+        tokens.append(token)
+        token.hear { opcode, values in
+            if opcode == XdgActivationTokenV1.Event.done {
+                self.tokens.removeAll { $0 === token }
+                token.end(XdgActivationTokenV1.destroy)
+                if !window.isClosed {
+                    self.activate(window, with: values[0].text)
+                }
+            }
+        }
+
+        token.send(XdgActivationTokenV1.commit)
+    }
+
+    fn activate(_ window: WaylandWindow, with token: String) {
+        activation?.send(XdgActivationV1.activate, [.Text(token), .Object(window.content.address)])
+    }
+
+    // Ends the connection, once the windows are gone.
+    fn close() {
+        added = none
+        for token in tokens {
+            token.end(XdgActivationTokenV1.destroy)
+        }
+
+        tokens = []
+        displays.close()
+        for object in [seat, inhibitors, alphas, icons, activation, decorations, fractionalScales, viewporter, windowBase, shm, subcompositor, compositor] {
+            object?.end()
+        }
+
+        registry.end()
+        wire.close()
+    }
+}

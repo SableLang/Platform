@@ -1,0 +1,124 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Text
+
+// The seat's data device (wl_data_device): what another program drags over a
+// window, and the clipboard's selection, which comes the same way.
+final class WaylandDrag {
+    let session: WaylandSession
+    let device: WaylandObject
+    let clipboard: WaylandSelection
+
+    // Told of and not yet said what they are for, by address.
+    var offers: [Int: WaylandOffer] = [:]
+    var over: (window: WaylandWindow, offer: WaylandOffer, type: String)? = none
+    var position: Vector2 = .zero
+
+    init(_ session: WaylandSession, _ device: WaylandObject, clipboard: WaylandSelection) {
+        self.session = session
+        self.device = device
+        self.clipboard = clipboard
+        device.hear { opcode, values in self.hear(opcode, values) }
+    }
+
+    fn hear(_ opcode: U32, _ values: WaylandValue[]) {
+        match opcode {
+            case _ where opcode == WlDataDevice.Event.dataOffer => { offers[values[0].object] = WaylandOffer(session, values[0].object, of: device, isPrimary: false) }
+            case _ where opcode == WlDataDevice.Event.selection => { clipboard.selected(offers.remove(values[0].object)) }
+            case _ where opcode == WlDataDevice.Event.enter => {
+                leave()
+                position = Vector2(values[2].number, values[3].number)
+                if let offer = offers.remove(values[4].object) {
+                    enter(values[1].object, offer, serial: values[0].integer)
+                }
+            }
+            case _ where opcode == WlDataDevice.Event.motion => {
+                position = Vector2(values[1].number, values[2].number)
+                tell(.DropMoved)
+            }
+            case _ where opcode == WlDataDevice.Event.drop  => { drop() }
+            case _ where opcode == WlDataDevice.Event.leave => { leave() }
+            case _                                          => { }
+        }
+    }
+
+    fn enter(_ surface: Int, _ offer: WaylandOffer, serial: Int) {
+        // Files before the text that names them.
+        var wanted = WaylandSelection.textTypes
+        wanted.insert(WaylandSelection.fileListType, at: 0)
+        guard let (window, part) = session.window(of: surface), part == .Content && window.takesDrops, let type = wanted.first(where: { offer.types.contains($0) }) else {
+            // No type at all, which is how it is refused.
+            offer.object.send(WlDataOffer.accept, [.Int(serial), .Object(0)])
+            offer.end()
+            return
+        }
+
+        offer.object.send(WlDataOffer.accept, [.Int(serial), .Text(type)])
+        if offer.object.version >= 3 {
+            offer.object.send(WlDataOffer.setActions, [.Int(WlDataDeviceManager.DndAction.copy), .Int(WlDataDeviceManager.DndAction.copy)])
+        }
+
+        over = (window: window, offer: offer, type: type)
+        tell(.DropBegin)
+    }
+
+    fn tell(_ kind: PlatformEventKind) {
+        if let (window, _, _) = over {
+            session.events.post(.drop(kind, windowId: window.id, at: session.now, text: "", position: position))
+        }
+    }
+
+    fn drop() {
+        guard let (window, offer, type) = over else {
+            return
+        }
+
+        let bytes = offer.read(type) ?? []
+        var isAny = false
+        var text = type == WaylandSelection.fileListType ? "" : .fromUtf8Lossy(bytes)
+        if type == WaylandSelection.fileListType {
+            for file in FileUrl.files(in: bytes).files {
+                isAny = true
+                session.events.post(.drop(file: file, windowId: window.id, at: session.now, position: position))
+            }
+
+            // A link out of a browser is a list of no files, and a text.
+            if !isAny, let other = WaylandSelection.textTypes.first(where: { offer.types.contains($0) }) {
+                text = .fromUtf8Lossy(offer.read(other) ?? [])
+            }
+        }
+
+        if !text.isEmpty {
+            isAny = true
+            session.events.post(.drop(.DropText, windowId: window.id, at: session.now, text: text, position: position))
+        }
+
+        if isAny && offer.object.version >= 3 {
+            offer.object.send(WlDataOffer.finish)
+        }
+
+        tell(isAny ? .DropComplete : .DropCanceled)
+        offer.end()
+        over = none
+    }
+
+    // It goes, or the window does.
+    fn leave() {
+        tell(.DropCanceled)
+        over?.offer.end()
+        over = none
+    }
+
+    fn close() {
+        leave()
+        for (_, offer) in offers {
+            offer.end()
+        }
+
+        offers = [:]
+        device.end(device.version >= 2 ? WlDataDevice.release : none)
+    }
+}

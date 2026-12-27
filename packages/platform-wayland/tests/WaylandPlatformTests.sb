@@ -1,0 +1,222 @@
+module WaylandPlatformTests
+
+// WaylandPlatform and WaylandDisplays (Platform.Wayland), over a compositor
+// the test plays.
+
+import Platform
+import Platform.Headless
+import Platform.Wayland
+import Sable.Drawing
+import Sable.IO
+import Sable.Diagnostics
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+
+fn made(_ compositor: PlayedCompositor, _ files: HeadlessFileSystemHost) throws -> WaylandPlatform {
+    var options = WaylandPlatformOptions()
+    options.fileSystem = files
+    return try compositor.platform(options)
+}
+
+@test
+fn aCompositorWithoutWindowsIsRefused() {
+    let files = try! HeadlessFileSystemHost()
+    let compositor = PlayedCompositor()
+    compositor.globals = [("wl_compositor", 6), ("wl_shm", 1)]
+    let error = expectThrows(WaylandUnavailable.self) { _ = try made(compositor, files) }
+    expect(error?.reason == "The compositor has no windows for a program: it lacks xdg_wm_base." && compositor.isClosed)
+    try! files.remove()
+}
+
+@test
+fn aPlatformCanDoWhatItsCompositorHas() {
+    let files = try! HeadlessFileSystemHost()
+    let compositor = PlayedCompositor()
+    let platform = try! made(compositor, files)
+    expect(platform.name == "Desktop (Wayland)" && platform.has(.Clipboard) && platform.has(.DragAndDrop) && !platform.has(.WindowPositioning) && !platform.has(.GameControllers))
+    expect(platform.primarySelection != none && (platform.textInput as? WaylandTextInput)?.hasInputMethods == true && platform.pointers.main == .Fine && platform.pointers.any.contains(.Coarse))
+    platform.dispose()
+    platform.dispose()
+    expect(compositor.leftOver == [])
+
+    let bare = PlayedCompositor()
+    bare.globals = [("wl_compositor", 4), ("wl_shm", 1), ("xdg_wm_base", 1)]
+    let least = try! made(bare, files)
+    expect(!least.has(.Clipboard) && least.primarySelection == none && least.displays.displays.isEmpty && !least.clipboard.setText("a"))
+    let window = try! least.create(WindowOptions(size: Int2(20, 10), isVisible: true))
+    window.isDecorated = true
+    window.focus()
+    window.opacity = 0.5
+    expect(window.opacity == 1 && window.present(Image(width: 20, height: 10, fill: Rgba8(r: 0, g: 0, b: 0, a: 255))))
+    window.cursorMode = .Relative
+    expect(window.cursorMode == .Normal)
+    least.keepsDisplayAwake = true
+    expect(!least.keepsDisplayAwake)
+    least.dispose()
+    expect(bare.leftOver == [])
+    try! files.remove()
+}
+
+@test
+fn displaysComeAndGo() {
+    let files = try! HeadlessFileSystemHost()
+    let compositor = PlayedCompositor()
+    let platform = try! made(compositor, files)
+    let display = platform.displays.displays[0]
+    expect(display.name == "DP-1" && display.isPrimary && display.currentMode.refreshRate == 60 && display.bounds == RectF(x: 0, y: 0, width: 1920, height: 1080))
+    let window = try! platform.create(WindowOptions(isVisible: true))
+    let first = compositor.last("wl_output")
+    compositor.tell("wl_registry", "global", [.Int(50), .Text("wl_output"), .Int(4)])
+    compositor.tell("zxdg_output_v1", "logical_position", [.Int(0), .Int(0)])
+    _ = platform.pumpEvents()
+    let second = compositor.last("wl_output")
+    expect(second != first && platform.displays.displays.count == 2)
+    compositor.tell("zxdg_output_v1", "logical_position", [.Int(1920), .Int(0)])
+    compositor.tell("zxdg_output_v1", "logical_size", [.Int(1280), .Int(720)])
+    compositor.tell(second, "done")
+    compositor.tell("wl_surface", "enter", [.Object(second)])
+    expect(platform.pumpEvents().contains(where: { $0.kind == .DisplaysChanged }))
+    expect(window.displayIndex == 1 && platform.displays.display(for: window)?.dpiScale == 1.5)
+    expect(platform.displays.display(at: Vector2(2000, 10))?.index == 1 && platform.displays.display(at: Vector2(-5, 0)) == none)
+    compositor.tell("wl_registry", "global_remove", [.Int(50)])
+    _ = platform.pumpEvents()
+    expect(platform.displays.displays.count == 1 && window.displayIndex == 0)
+    platform.dispose()
+    try! files.remove()
+}
+
+@test
+fn aCompositorThatGoesAwayIsAQuitOnce() {
+    let files = try! HeadlessFileSystemHost()
+    let compositor = PlayedCompositor()
+    let platform = try! made(compositor, files)
+    compositor.failure = "it went away"
+    expect(platform.pumpEvents().map { $0.kind } == [.Quit] && platform.pumpEvents().isEmpty)
+    platform.waitForEvents(timeout: none)
+    expect(compositor.waits.isEmpty)
+    platform.dispose()
+    try! files.remove()
+}
+
+@test
+fn aWaitIsForTheCompositorAndTheWaker() {
+    let files = try! HeadlessFileSystemHost()
+    let compositor = PlayedCompositor()
+    let platform = try! made(compositor, files)
+    platform.waitForEvents(timeout: .milliseconds(5))
+    platform.waitForEvents(timeout: none)
+    platform.waitForEvents(timeout: .zero)
+    platform.waker.wake()
+    platform.waker.wake()
+    expect(platform.pumpEvents().isEmpty)
+    expect(compositor.waits.map { $0.0 } == [5, 100])
+    platform.dispose()
+    platform.waker.wake()
+    try! files.remove()
+}
+
+@test
+fn aPingIsAnsweredAndTheDisplayKeptAwake() {
+    let files = try! HeadlessFileSystemHost()
+    let compositor = PlayedCompositor()
+    let platform = try! made(compositor, files)
+    let window = try! platform.create(WindowOptions(isVisible: true))
+    compositor.tell("xdg_wm_base", "ping", [.Int(77)])
+    _ = platform.pumpEvents()
+    expect(compositor.taken("xdg_wm_base.pong") == ["xdg_wm_base.pong(77)"])
+    platform.keepsDisplayAwake = true
+    expect(platform.keepsDisplayAwake && compositor.all("zwp_idle_inhibitor_v1").count == 1)
+    window.hide()
+    expect(compositor.all("zwp_idle_inhibitor_v1").isEmpty)
+    window.show()
+    platform.keepsDisplayAwake = false
+    expect(compositor.all("zwp_idle_inhibitor_v1").isEmpty)
+    expect(!platform.openUrl("--help") && platform.window(id: window.id) != none && platform.window(id: 99) == none)
+    platform.dispose()
+    try! files.remove()
+}
+
+@test
+fn aLaterStartIsHandedOver() {
+    let files = try! HeadlessFileSystemHost()
+    let folder = files.cacheDirectory
+    let first = try! SingleInstance.claim("org.example.Editor", in: folder)!
+    expect(try! SingleInstance.claim("org.example.Editor", opening: [FilePath("/tmp/a")], in: folder, activationToken: "handed") == none)
+    var options = WaylandPlatformOptions()
+    options.fileSystem = files
+    options.instance = first
+    let compositor = PlayedCompositor()
+    let platform = try! compositor.platform(options)
+    let window = try! platform.create(WindowOptions(isVisible: true))
+    expect(platform.pumpEvents().contains(where: { $0.kind == .OpenRequested }))
+    window.focus()
+    expect(compositor.taken("xdg_activation_v1.activate") == ["xdg_activation_v1.activate('handed', wl_surface)"])
+    platform.dispose()
+    try! files.remove()
+}
+
+// Services of a test's in the place of the desktop's.
+final class Services: PlatformSupplement {
+    let center: HeadlessNotificationCenter = HeadlessNotificationCenter()
+    let battery: HeadlessPowerInfo = HeadlessPowerInfo()
+
+    var name: String => "Services"
+
+    init() { }
+
+    fn augment(_ baseline: PlatformServices) -> PlatformServices {
+        var services = baseline
+        services.notifications = center
+        services.power = battery
+        return services
+    }
+
+    fn dispose() { }
+}
+
+@test
+fn whatTheDesktopHasBesidesIsTheSupplements() {
+    let files = try! HeadlessFileSystemHost()
+    let services = Services()
+    var options = WaylandPlatformOptions()
+    options.fileSystem = files
+    options.supplement = services
+    let platform = try! PlayedCompositor().platform(options)
+    let window = try! platform.create(WindowOptions(isVisible: true))
+    expect(platform.notifications != none && platform.windows.count == 1 && platform.droppedEventCount == 0)
+    _ = platform.pumpEvents()
+    let start = Instant.now()
+    services.battery.source = .Battery
+    services.center.post(Notification(id: 4, title: "Done")) { _ in }
+    expect(services.center.press(4))
+    let events = platform.pumpEvents(at: start + .seconds(60))
+    expect(events.contains(where: { $0.kind == .PowerChanged }) && platform.power.source == .Battery)
+    let pressed = events.first(where: { $0.kind == .NotificationPressed })
+    expect(pressed != none && pressed?.windowId == window.id)
+    platform.dispose()
+    try! files.remove()
+}
+
+@test
+fn whatTheCompositorLacksIsLogged() {
+    let files = try! HeadlessFileSystemHost()
+    for lacks in [false, true] {
+        let logger = Logger("wayland", sinks: [])
+        logger.keepLines()
+        var options = WaylandPlatformOptions()
+        options.fileSystem = files
+        options.logger = logger
+        let compositor = PlayedCompositor()
+        if lacks {
+            compositor.globals = compositor.globals.filter { $0.0 != "zwp_text_input_manager_v3" }
+        }
+
+        let platform = try! compositor.platform(options)
+        expect(logger.lines().contains(where: { "\($0)".contains("The compositor has no zwp_text_input_manager_v3.") }) == lacks)
+        expect(lacks || !logger.lines().contains(where: { "\($0)".contains("The compositor has no") }))
+        platform.dispose()
+    }
+
+    try! files.remove()
+}

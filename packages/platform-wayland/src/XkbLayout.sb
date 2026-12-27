@@ -1,0 +1,220 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Interop
+import Sable.IO.{ Environment }
+
+// A keymap of the compositor's, read by libxkbcommon.
+package final class XkbLayout: KeyboardLayout {
+    let api: LibraryFunctions
+
+    // Read by nothing: held so that the library stays open for `api`.
+    // sable:allow unused_internal
+    let library: DynamicLibrary
+    let context: RawPtr<xkb_context>
+    let keymap: RawPtr<xkb_keymap>
+    let state: RawPtr<xkb_state>
+    let table: RawPtr<xkb_compose_table>
+    let compose: RawPtr<xkb_compose_state>
+    var isClosed: Bool = false
+
+    // The layout a keymap's text describes; none where the library is not
+    // installed, or cannot read it.
+    package static fn read(_ text: String) -> XkbLayout? {
+        unsafe {
+            guard let library = try? DynamicLibrary.open("libxkbcommon.so.0") else {
+                return none
+            }
+
+            let api = LibraryFunctions(library)
+            let context = api.xkb_context_new(.XKB_CONTEXT_NO_FLAGS)
+            if context.isNull {
+                return none
+            }
+
+            let keymap = text.withCString {
+                unsafe {
+                    api.xkb_keymap_new_from_string(context, $0.pointer, .XKB_KEYMAP_FORMAT_TEXT_V1, .XKB_KEYMAP_COMPILE_NO_FLAGS)
+                }
+            }
+
+            if keymap.isNull {
+                api.xkb_context_unref(context)
+                return none
+            }
+
+            // Without a table for the user's language, keys are what they are.
+            let table = language.withCString {
+                unsafe {
+                    api.xkb_compose_table_new_from_locale(context, $0.pointer, .XKB_COMPOSE_COMPILE_NO_FLAGS)
+                }
+            }
+
+            let compose = table.isNull ? RawPtr<xkb_compose_state>.null : api.xkb_compose_state_new(table, .XKB_COMPOSE_STATE_NO_FLAGS)
+            return XkbLayout(api, library, context, keymap, api.xkb_state_new(keymap), table, compose)
+        }
+    }
+
+    // Of the text the user types, as the C library finds it.
+    static var language: String {
+        get {
+            for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+                if let value = Environment.variable(name), !value.isEmpty && !value.contains("\0") {
+                    return value
+                }
+            }
+
+            return "C"
+        }
+    }
+
+    init(_ api: LibraryFunctions, _ library: DynamicLibrary, _ context: RawPtr<xkb_context>, _ keymap: RawPtr<xkb_keymap>, _ state: RawPtr<xkb_state>, _ table: RawPtr<xkb_compose_table>, _ compose: RawPtr<xkb_compose_state>) {
+        self.api = api
+        self.library = library
+        self.context = context
+        self.keymap = keymap
+        self.state = state
+        self.table = table
+        self.compose = compose
+    }
+
+    // X11's numbers, which its keymaps go by, are the kernel's and 8.
+    static fn number(_ code: Int) -> xkb_keycode_t => (code + 8) as U32
+
+    package fn update(depressed: Int, latched: Int, locked: Int, group: Int) {
+        unsafe {
+            _ = api.xkb_state_update_mask(state, depressed as U32, latched as U32, locked as U32, 0, 0, group as U32)
+        }
+    }
+
+    package var modifiers: KeyModifiers {
+        get {
+            var held = KeyModifiers.None
+            for (name, modifier) in [(XKB_MOD_NAME_SHIFT, KeyModifiers.LeftShift), (XKB_MOD_NAME_CTRL, .LeftControl), (XKB_MOD_NAME_ALT, .LeftAlt), (XKB_MOD_NAME_LOGO, .LeftMeta)] where isActive(name, .XKB_STATE_MODS_DEPRESSED) || isActive(name, .XKB_STATE_MODS_LATCHED) {
+                held = held | modifier
+            }
+
+            for (name, modifier) in [(XKB_MOD_NAME_CAPS, KeyModifiers.CapsLock), (XKB_MOD_NAME_NUM, .NumLock)] where isActive(name, .XKB_STATE_MODS_LOCKED) {
+                held = held | modifier
+            }
+
+            return held
+        }
+    }
+
+    fn isActive(_ name: String, _ kind: xkb_state_component) -> Bool {
+        return name.withCString { text in
+            unsafe {
+                return api.xkb_state_mod_name_is_active(state, text.pointer, kind) > 0
+            }
+        }
+    }
+
+    package fn character(_ code: Int) -> String {
+        unsafe {
+            let symbol = api.xkb_state_key_get_one_sym(state, XkbLayout.number(code))
+            let typed = printed {
+                unsafe {
+                    api.xkb_state_key_get_utf8(state, XkbLayout.number(code), $0, $1)
+                }
+            }
+
+            // A dead key types nothing by itself: XKB_KEY_dead_grave and those
+            // after it, whose accents stand in the same order.
+            return typed.isEmpty ? XkbLayout.accents[symbol as Int] ?? "" : typed
+        }
+    }
+
+    // The accents of the dead keys keyboards have.
+    static let accents: [Int: String] = [0xFE50: "`", 0xFE51: "´", 0xFE52: "^", 0xFE53: "~", 0xFE54: "¯", 0xFE55: "˘", 0xFE56: "˙", 0xFE57: "¨", 0xFE58: "˚", 0xFE59: "˝", 0xFE5A: "ˇ", 0xFE5B: "¸", 0xFE5C: "˛"]
+
+    package fn typed(_ code: Int) -> String {
+        unsafe {
+            if !compose.isNull {
+                let symbol = api.xkb_state_key_get_one_sym(state, XkbLayout.number(code))
+                if api.xkb_compose_state_feed(compose, symbol) == .XKB_COMPOSE_FEED_ACCEPTED {
+                    let status = api.xkb_compose_state_get_status(compose)
+                    if status == .XKB_COMPOSE_COMPOSING {
+                        return ""
+                    }
+
+                    if status == .XKB_COMPOSE_CANCELLED {
+                        api.xkb_compose_state_reset(compose)
+                        return ""
+                    }
+
+                    if status == .XKB_COMPOSE_COMPOSED {
+                        let made = printed {
+                            unsafe {
+                                api.xkb_compose_state_get_utf8(compose, $0, $1)
+                            }
+                        }
+
+                        api.xkb_compose_state_reset(compose)
+                        return made
+                    }
+                }
+            }
+
+            return printed {
+                unsafe {
+                    api.xkb_state_key_get_utf8(state, XkbLayout.number(code), $0, $1)
+                }
+            }
+        }
+    }
+
+    // A text the library writes where it is told to; empty for a control
+    // character.
+    fn printed(_ write: (RawPtr<CChar>, CSize) -> CInt) -> String {
+        unsafe {
+            let place = RawPtr<CChar>.allocate(count: 64)
+            defer {
+                place.deallocate()
+            }
+
+            place.initialize(to: 0, at: 0)
+            if write(place, 64) <= 0 {
+                return ""
+            }
+
+            let text = CStr.viewing(place).string
+            return (text.scalars.contains { $0.code < 0x20 || $0.code == 0x7F }) ? "" : text
+        }
+    }
+
+    package fn repeats(_ code: Int) -> Bool {
+        unsafe {
+            return api.xkb_keymap_key_repeats(keymap, XkbLayout.number(code)) != 0
+        }
+    }
+
+    package fn reset() {
+        unsafe {
+            if !compose.isNull {
+                api.xkb_compose_state_reset(compose)
+            }
+        }
+    }
+
+    package fn close() {
+        if isClosed {
+            return
+        }
+
+        isClosed = true
+        unsafe {
+            if !compose.isNull {
+                api.xkb_compose_state_unref(compose)
+            }
+
+            if !table.isNull {
+                api.xkb_compose_table_unref(table)
+            }
+
+            api.xkb_state_unref(state)
+            api.xkb_keymap_unref(keymap)
+            api.xkb_context_unref(context)
+        }
+    }
+}

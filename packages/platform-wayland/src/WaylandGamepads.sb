@@ -1,0 +1,237 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Collections
+import Sable.Interop
+import Sable.Time
+
+// The gamepads, which no compositor tells of: read from the kernel, by the
+// names its gamepad drivers give their buttons and sticks
+// (Documentation/input/gamepad.rst). They are heard while a window of the
+// application's has the keyboard.
+final class WaylandGamepads {
+    // How often a device that may not be read yet is tried.
+    static let tries: Int = 20
+
+    let devices: GamepadDevices
+    let input: MobileInputSource
+    let events: PlatformEventBuffer
+    var polling: DesktopPolling = DesktopPolling()
+    var pads: [String: WaylandGamepad] = [:]
+
+    // Those looked at that are none, and how often one could not be.
+    var others: Set<String> = Set()
+    var refused: [String: Int] = [:]
+    var isHeard: Bool = false
+
+    init(_ devices: GamepadDevices, input: MobileInputSource, events: PlatformEventBuffer) {
+        self.devices = devices
+        self.input = input
+        self.events = events
+    }
+
+    var files: CInt[] => pads.values.map { $0.file }.toArray()
+
+    fn pump(at now: Instant, isInFront: Bool) {
+        if polling.isDue(at: now) {
+            look(at: now)
+        }
+
+        let wasHeard = isHeard
+        isHeard = isInFront
+        for name in pads.keys.toArray().sorted() {
+            guard let pad = pads[name] else {
+                continue
+            }
+
+            if !isInFront && wasHeard {
+                post(pad.pad.release(at: now))
+            } else if isInFront && !wasHeard {
+                resume(pad, at: now)
+            }
+
+            // All that waits, whether it is heard or not.
+            while true {
+                guard let bytes = devices.read(pad.file) else {
+                    forget(name, at: now)
+                    break
+                }
+
+                if bytes.isEmpty {
+                    break
+                }
+
+                if isInFront {
+                    hear(pad, bytes, at: now)
+                }
+            }
+        }
+    }
+
+    // Which there are.
+    fn look(at now: Instant) {
+        let names = devices.names()
+        for name in pads.keys.toArray() where !names.contains(name) {
+            forget(name, at: now)
+        }
+
+        for name in others.toArray() where !names.contains(name) {
+            others.remove(name)
+        }
+
+        for name in refused.keys.toArray() where !names.contains(name) {
+            refused[name] = none
+        }
+
+        for name in names.sorted() where pads[name] == none && !others.contains(name) && (refused[name] ?? 0) < WaylandGamepads.tries {
+            guard let file = devices.open(name) else {
+                refused[name] = (refused[name] ?? 0) + 1
+                continue
+            }
+
+            guard let about = devices.about(file) else {
+                devices.close(file)
+                others.insert(name)
+                continue
+            }
+
+            let pad = WaylandGamepad(file, about, input.connect(about.name.isEmpty ? "Gamepad" : about.name, WaylandGamepad.kind(about)))
+            pads[name] = pad
+            events.post(.gamepadConnection(.GamepadConnected, at: now, deviceId: pad.pad.deviceId))
+            if isHeard {
+                resume(pad, at: now)
+            }
+        }
+    }
+
+    // Takes how it is now, where what it said was not heard.
+    fn resume(_ pad: WaylandGamepad, at now: Instant) {
+        let (buttons, axes) = devices.state(pad.file, pad.about)
+        for button in pad.about.buttons {
+            post(pad.press(button, buttons.contains(button), at: now))
+        }
+
+        for (axis, value) in axes {
+            post(pad.move(axis, value, at: now))
+        }
+    }
+
+    fn hear(_ pad: WaylandGamepad, _ bytes: U8[], at now: Instant) {
+        for index in 0..<bytes.count / GamepadDevices.eventSize {
+            let start = index * GamepadDevices.eventSize + 16
+            let kind = Int(bytes[start]) | Int(bytes[start + 1]) << 8
+            let code = Int(bytes[start + 2]) | Int(bytes[start + 3]) << 8
+            let value = GamepadDevices.integer(bytes, at: start + 4)
+            match (kind, code) {
+                // EV_KEY and EV_ABS; and SYN_DROPPED, of EV_SYN: it said more
+                // than there was room for.
+                case (1, _) => { post(pad.press(code, value != 0, at: now)) }
+                case (3, _) => { post(pad.move(code, value, at: now)) }
+                case (0, 3) => { resume(pad, at: now) }
+                case _      => { }
+            }
+        }
+    }
+
+    fn post(_ all: PlatformEvent[]) {
+        for event in all {
+            events.post(event)
+        }
+    }
+
+    fn forget(_ name: String, at now: Instant) {
+        if let pad = pads.remove(name) {
+            devices.close(pad.file)
+            post(input.disconnect(pad.pad, at: now))
+        }
+    }
+
+    fn close() {
+        for pad in pads.values {
+            devices.close(pad.file)
+        }
+
+        pads = [:]
+    }
+}
+
+// One gamepad: its file, and which of its buttons and axes are which.
+final class WaylandGamepad {
+    let file: CInt
+    let about: GamepadAbout
+    let pad: MobileGamepad
+    let axes: [Int: GamepadAxis]
+    let buttons: [Int: GamepadButton]
+
+    init(_ file: CInt, _ about: GamepadAbout, _ pad: MobileGamepad) {
+        self.file = file
+        self.about = about
+        self.pad = pad
+        // ABS_X and ABS_Y; then ABS_RX and ABS_RY with the triggers on ABS_Z
+        // and ABS_RZ, or, by a plain HID device, the right stick on those two
+        // and the triggers on ABS_BRAKE and ABS_GAS.
+        var sticks: [Int: GamepadAxis] = [0: .LeftStickX, 1: .LeftStickY]
+        if about.axes[3] != none {
+            sticks[3] = .RightStickX
+            sticks[4] = .RightStickY
+            sticks[2] = .LeftTrigger
+            sticks[5] = .RightTrigger
+        } else {
+            sticks[2] = .RightStickX
+            sticks[5] = .RightStickY
+            sticks[10] = .LeftTrigger
+            sticks[9] = .RightTrigger
+        }
+
+        for axis in sticks.keys.toArray() where about.axes[axis] == none {
+            sticks[axis] = none
+        }
+
+        axes = sticks
+        var named: [Int: GamepadButton] = [0x130: .South, 0x131: .East, 0x136: .LeftShoulder, 0x137: .RightShoulder, 0x13A: .Back, 0x13B: .Start, 0x13C: .Guide, 0x13D: .LeftStick, 0x13E: .RightStick, 0x220: .DPadUp, 0x221: .DPadDown, 0x222: .DPadLeft, 0x223: .DPadRight, 0x2C4: .RightPaddle1, 0x2C5: .RightPaddle2, 0x2C6: .LeftPaddle1, 0x2C7: .LeftPaddle2]
+        // The kernel names 0x133 for the north and 0x134 for the west, and the
+        // drivers of Sony's and Nintendo's do too. The Xbox one's has them by
+        // the letters on them, X and Y, which are the other way round, and so
+        // do those that copy it.
+        let isByPlace = about.vendor == 0x054C || about.vendor == 0x057E
+        named[0x133] = isByPlace ? .North : .West
+        named[0x134] = isByPlace ? .West : .North
+        buttons = named
+    }
+
+    static fn kind(_ about: GamepadAbout) -> GamepadKind {
+        return match about.vendor {
+            case 0x045E                                                              => .Xbox
+            case 0x054C                                                              => .PlayStation
+            case 0x057E                                                              => .Nintendo
+            case _ where about.name.contains("Xbox") || about.name.contains("X-Box") => .Xbox
+            case _                                                                   => .Unknown
+        }
+    }
+
+    fn press(_ button: Int, _ isDown: Bool, at now: Instant) -> PlatformEvent[] {
+        // A trigger that is a button alone is one pulled all the way.
+        if button == 0x138 || button == 0x139 {
+            let axis = button == 0x138 ? GamepadAxis.LeftTrigger : .RightTrigger
+            return axes.values.contains(axis) ? [] : pad.move(axis, to: isDown ? 1 : 0, at: now).map { [$0] } ?? []
+        }
+
+        return pad.press(buttons[button] ?? .None, isDown, at: now).map { [$0] } ?? []
+    }
+
+    fn move(_ axis: Int, _ value: Int, at now: Instant) -> PlatformEvent[] {
+        // ABS_HAT0X and ABS_HAT0Y: a cross of buttons.
+        if axis == 0x10 || axis == 0x11 {
+            let (less, more) = axis == 0x10 ? (GamepadButton.DPadLeft, GamepadButton.DPadRight) : (.DPadUp, .DPadDown)
+            return [pad.press(less, value < 0, at: now), pad.press(more, value > 0, at: now)].compactMap { $0 }
+        }
+
+        guard let known = axes[axis], let (least, most) = about.axes[axis], most > least else {
+            return []
+        }
+
+        let part = F32(value - least) / F32(most - least)
+        let held = part < 0 ? 0 : part > 1 ? 1 : part
+        return pad.move(known, to: known == .LeftTrigger || known == .RightTrigger ? held : held * 2 - 1, at: now).map { [$0] } ?? []
+    }
+}

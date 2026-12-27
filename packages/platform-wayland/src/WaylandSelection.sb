@@ -1,0 +1,268 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Concurrency
+import Sable.Drawing
+import Sable.Interop
+import Sable.IO
+import Sable.Text
+
+/// A selection of the seat's: the clipboard, or the primary selection that
+/// selecting text fills and the middle button pastes from. Text, images, files
+/// and data of any MIME type.
+///
+/// **What is copied is the program's to give**, as long as it runs: another
+/// program that pastes asks this one, at its next `pumpEvents`. Put something
+/// on it in answer to a key or a click: a compositor takes it from a program
+/// whose window the user has just used, and from no other, so before that a
+/// `set` is false. What another program copied can be read while a window of
+/// this one has the keyboard.
+///
+/// Reading waits for the program that has it, for two seconds of its silence at
+/// most.
+///
+/// ```sable
+/// fn paste(_ platform: WaylandPlatform) -> String? => platform.primarySelection?.text()
+/// ```
+public final class WaylandSelection: Clipboard {
+    let session: WaylandSession
+    let isPrimary: Bool
+    let manager: WaylandObject?
+    let device: WaylandObject?
+
+    // What another program has, and what this one put there.
+    var offer: WaylandOffer? = none
+    var own: (source: WaylandObject, formats: (String, ClipboardSource)[])? = none
+
+    // The MIME types an image is offered and looked for as, and a text.
+    static let imageTypes: String[] = ["image/png", "image/bmp"]
+    static let textTypes: String[] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+    static let fileListType = "text/uri-list"
+
+    // How long the program that has it may say nothing.
+    static let patience: Int = 2000
+
+    init(_ session: WaylandSession, manager: WaylandObject?, device: WaylandObject?, isPrimary: Bool) {
+        self.session = session
+        self.manager = manager
+        self.device = device
+        self.isPrimary = isPrimary
+    }
+
+    /// Whether there is text on it.
+    public var hasText: Bool => types.contains { WaylandSelection.textTypes.contains($0) }
+
+    /// Whether there is an image this can read.
+    public var hasImage: Bool => types.contains { WaylandSelection.imageTypes.contains($0) }
+
+    // The MIME types it is in now.
+    var types: String[] => own.map { $0.formats.map { $0.0 } } ?? offer?.types ?? []
+
+    /// The text on it, or none where there is none.
+    public fn text() -> String? {
+        for type in WaylandSelection.textTypes {
+            if let bytes = data(format: type) {
+                return bytes.isEmpty ? none : .fromUtf8Lossy(bytes)
+            }
+        }
+
+        return none
+    }
+
+    /// Puts text on it, without the NULs it has, if any.
+    @discardable
+    public fn setText(_ text: String) -> Bool => setContents(ClipboardContents(text: text))
+
+    /// The image on it, as straight RGBA8; none where there is none, or none
+    /// this can decode.
+    public fn image() -> Image<Rgba8>? {
+        for type in WaylandSelection.imageTypes {
+            if let bytes = data(format: type), let image = ClipboardImage.decoded(bytes, as: type) {
+                return image
+            }
+        }
+
+        return none
+    }
+
+    /// Puts an image on it, as PNG and as BMP, each encoded as something pastes
+    /// it so. False where it has no pixels.
+    @discardable
+    public fn setImage(_ image: Image<Rgba8>) -> Bool => setContents(ClipboardContents(image: image))
+
+    /// Its data of a MIME type, or none where it has none.
+    public fn data(format: String) -> U8[]? {
+        if let ours = own {
+            return ours.formats.first(where: { $0.0 == format }).map { WaylandSelection.bytes($0.1, as: format) }
+        }
+
+        guard let given = offer, given.types.contains(format) else {
+            return none
+        }
+
+        return given.read(format)
+    }
+
+    /// Puts data of a MIME type on it, in place of what was there. False, with
+    /// nothing changed, for a type that is empty or has a NUL in it.
+    @discardable
+    public fn setData(_ data: U8[:], format: String) -> Bool => setContents(ClipboardContents(data: [format: data.toArray()]))
+
+    /// The files on it, in the order they were copied.
+    public fn files() -> FilePath[] => data(format: WaylandSelection.fileListType).map { FileUrl.files(in: $0).files } ?? []
+
+    /// Puts one thing on it in every format it is in: its text as
+    /// `text/plain`, its image as PNG and BMP, its files as `text/uri-list`
+    /// and its data by MIME type. False, with nothing changed, for a type that
+    /// is empty or has a NUL in it, an image of no pixels, a file whose path is
+    /// empty or has a NUL in it, and before the user did anything in a window
+    /// of the program's.
+    @discardable
+    public fn setContents(_ contents: ClipboardContents) -> Bool {
+        if !contents.isWellFormed || contents.data.keys.contains(where: { $0.contains("\0") }) {
+            return false
+        }
+
+        var formats: (String, ClipboardSource)[] = []
+        if let text = contents.text, !text.isEmpty {
+            let bytes = text.replacing("\0", with: "").utf8Bytes() as U8[]
+            for type in WaylandSelection.textTypes {
+                formats.append((type, .Bytes(bytes)))
+            }
+        }
+
+        if let image = contents.image {
+            for type in WaylandSelection.imageTypes {
+                formats.append((type, .Picture(image)))
+            }
+        }
+
+        if !contents.files.isEmpty {
+            formats.append((WaylandSelection.fileListType, .Bytes(FileUrl.list(contents.files))))
+        }
+
+        for (type, bytes) in contents.data where !formats.contains(where: { $0.0 == type }) {
+            formats.append((type, .Bytes(bytes)))
+        }
+
+        return put(formats)
+    }
+
+    /// Empties it.
+    public fn clear() {
+        _ = put([])
+    }
+
+    fn put(_ formats: (String, ClipboardSource)[]) -> Bool {
+        guard let ours = device, session.serial != 0 else {
+            return false
+        }
+
+        var source: WaylandObject? = none
+        if !formats.isEmpty {
+            source = isPrimary ? manager?.make(ZwpPrimarySelectionDeviceManagerV1.createSource, "zwp_primary_selection_source_v1") : manager?.make(WlDataDeviceManager.createDataSource, "wl_data_source")
+            if source == none {
+                return false
+            }
+        }
+
+        let last = own
+        own = none
+        if let made = source {
+            own = (source: made, formats: formats)
+            made.hear { opcode, values in self.hear(made, opcode, values) }
+            for (type, _) in formats {
+                made.send(isPrimary ? ZwpPrimarySelectionSourceV1.offer : WlDataSource.offer, [.Text(type)])
+            }
+        }
+
+        ours.send(isPrimary ? ZwpPrimarySelectionDeviceV1.setSelection : WlDataDevice.setSelection, [.Object(source?.address ?? 0), .Int(session.serial)])
+        if let before = last {
+            end(before.source)
+        }
+
+        // The offer that was there is what this replaced.
+        replace(none)
+        changed()
+        session.wire.flush()
+        return true
+    }
+
+    fn hear(_ source: WaylandObject, _ opcode: U32, _ values: WaylandValue[]) {
+        if opcode == (isPrimary ? ZwpPrimarySelectionSourceV1.Event.send : WlDataSource.Event.send) {
+            let file = values[1].integer as CInt
+            let type = values[0].text
+            guard let given = own?.formats.first(where: { $0.0 == type })?.1 else {
+                SystemCalls.close(file)
+                return
+            }
+
+            // Away from here: who reads it may take as long as they like, and a
+            // picture is encoded now.
+            _ = Thread.spawn {
+                SystemCalls.writeAll(WaylandSelection.bytes(given, as: type), to: file)
+            }
+        } else if opcode == (isPrimary ? ZwpPrimarySelectionSourceV1.Event.cancelled : WlDataSource.Event.cancelled) {
+            // Another program's is there now.
+            end(source)
+            if own?.source === source {
+                own = none
+                changed()
+            }
+        }
+    }
+
+    fn end(_ source: WaylandObject) {
+        source.end(isPrimary ? ZwpPrimarySelectionSourceV1.destroy : WlDataSource.destroy)
+    }
+
+    // The compositor says what is there now: another program's, or this one's
+    // own, given back to it.
+    fn selected(_ given: WaylandOffer?) {
+        replace(given)
+        if own == none {
+            changed()
+        }
+    }
+
+    fn replace(_ given: WaylandOffer?) {
+        if offer !== given {
+            offer?.end()
+        }
+
+        offer = given
+    }
+
+    // The primary selection is not the clipboard, whose event this is.
+    fn changed() {
+        if !isPrimary {
+            session.events.post(.application(.ClipboardChanged, at: session.now))
+        }
+    }
+
+    static fn bytes(_ source: ClipboardSource, as type: String) -> U8[] {
+        return match source {
+            case .Bytes(let bytes)   => bytes
+            case .Picture(let image) => ClipboardImage.encoded(image, as: type) ?? []
+        }
+    }
+
+    fn close() {
+        replace(none)
+        if let last = own {
+            end(last.source)
+        }
+
+        own = none
+        if isPrimary {
+            device?.end(ZwpPrimarySelectionDeviceV1.destroy)
+            manager?.end(ZwpPrimarySelectionDeviceManagerV1.destroy)
+        }
+    }
+}
+
+// What one format is made of: its bytes, or a picture to encode as it.
+union ClipboardSource: Sendable {
+    Bytes(U8[])
+    Picture(Image<Rgba8>)
+}

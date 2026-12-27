@@ -1,0 +1,318 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Math.Geometry
+import Sable.Time
+
+// The seat's pointer (wl_pointer): the window it is over, its buttons and its
+// wheel, the frame's buttons and edges, and the cursor.
+final class WaylandPointer {
+    // The kernel's numbers for the buttons, BTN_LEFT and those after it, as
+    // bits of MouseTracker's.
+    static let buttons: [Int: Int] = [0x110: 1, 0x111: 2, 0x112: 4, 0x113: 8, 0x114: 16, 0x115: 16, 0x116: 8]
+
+    let session: WaylandSession
+    let object: WaylandObject
+    let cursors: WaylandCursors
+    let relative: WaylandObject?
+    let constraints: WaylandObject?
+    let modifiers: () -> KeyModifiers
+    var tracker: MouseTracker = MouseTracker()
+    var held: Int = 0
+
+    // The window it is over, which part of it, where, and the number under
+    // which it came.
+    var over: (window: WaylandWindow, part: WaylandPart)? = none
+    var position: Vector2 = .zero
+    var entered: Int = 0
+    var barClick: Instant? = none
+
+    // What came of the wheel since the last `frame`, by axis: x and y.
+    var turned: WaylandWheel = WaylandWheel()
+
+    init(_ session: WaylandSession, _ object: WaylandObject, _ cursors: WaylandCursors, relative: WaylandObject?, constraints: WaylandObject?, modifiers: @escaping () -> KeyModifiers) {
+        self.session = session
+        self.object = object
+        self.cursors = cursors
+        self.constraints = constraints
+        self.modifiers = modifiers
+        self.relative = relative?.make(ZwpRelativePointerManagerV1.getRelativePointer, "zwp_relative_pointer_v1", [.New, .Object(object.address)])
+        object.hear { opcode, values in self.hear(opcode, values) }
+        self.relative?.hear { opcode, values in
+            if opcode == ZwpRelativePointerV1.Event.relativeMotion {
+                self.moved(by: Vector2(values[2].number, values[3].number))
+            }
+        }
+    }
+
+    fn hear(_ opcode: U32, _ values: WaylandValue[]) {
+        match opcode {
+            case _ where opcode == WlPointer.Event.enter => { enter(values[0].integer, values[1].object, Vector2(values[2].number, values[3].number)) }
+            case _ where opcode == WlPointer.Event.leave => { leave() }
+            case _ where opcode == WlPointer.Event.motion => {
+                position = Vector2(values[1].number, values[2].number)
+                moved(at: session.instant(values[0].integer))
+            }
+            case _ where opcode == WlPointer.Event.button => {
+                session.serial = values[0].integer
+                press(values[2].integer, isDown: values[3].integer == WlPointer.ButtonState.pressed, at: session.instant(values[1].integer))
+            }
+            case _ where opcode == WlPointer.Event.axis => {
+                turned.time = values[0].integer
+                turned.add(axis: values[1].integer, moved: values[2].number)
+                if object.version < 5 {
+                    turn()
+                }
+            }
+            case _ where opcode == WlPointer.Event.axisSource   => { turned.source = values[0].integer }
+            case _ where opcode == WlPointer.Event.axisDiscrete => { turned.add(axis: values[0].integer, notches: values[1].integer as F32) }
+            case _ where opcode == WlPointer.Event.axisValue120 => { turned.add(axis: values[0].integer, notches: F32(values[1].integer) / 120) }
+            case _ where opcode == WlPointer.Event.frame        => { turn() }
+            case _                                              => { }
+        }
+    }
+
+    fn enter(_ serial: Int, _ surface: Int, _ place: Vector2) {
+        leave()
+        entered = serial
+        position = place
+        guard let found = session.window(of: surface) else {
+            return
+        }
+
+        over = found
+        applyCursor()
+        if found.part == .Content {
+            session.events.post(.window(.WindowMouseEntered, windowId: found.window.id, at: session.now))
+            moved(at: session.now)
+        }
+    }
+
+    // It goes from the window: its buttons are let go, and it is over none.
+    fn leave() {
+        guard let last = over else {
+            return
+        }
+
+        over = none
+        held = 0
+        if last.part == .Content {
+            for event in tracker.clear(window: last.window.id, time: session.now) {
+                session.events.post(event)
+            }
+
+            session.events.post(.window(.WindowMouseLeft, windowId: last.window.id, at: session.now))
+        }
+    }
+
+    fn moved(at time: Instant) {
+        guard let (window, part) = over else {
+            return
+        }
+
+        if part == .Content {
+            for event in tracker.told(at: position, held: held, window: window.id, time: time, modifiers: modifiers()) {
+                session.events.post(event)
+            }
+        } else {
+            applyCursor()
+        }
+    }
+
+    // How far the mouse went, whatever became of the pointer: what a window in
+    // relative mode is told, whose pointer stays in its place.
+    fn moved(by distance: Vector2) {
+        if let (window, part) = over, part == .Content && window.asksCursor == .Relative {
+            session.events.post(.mouseMoved(windowId: window.id, at: session.now, position: position, delta: distance, modifiers: modifiers()))
+        }
+    }
+
+    fn press(_ button: Int, isDown: Bool, at time: Instant) {
+        guard let (window, part) = over, let bit = WaylandPointer.buttons[button] else {
+            return
+        }
+
+        if part != .Content {
+            if isDown {
+                pressFrame(window, part, bit, at: time)
+            }
+
+            return
+        }
+
+        held = isDown ? held | bit : held & ~bit
+        moved(at: time)
+    }
+
+    // A press on the frame drawn here. What it starts, a move, a resize or a
+    // menu, is the compositor's, which takes the pointer with it.
+    fn pressFrame(_ window: WaylandWindow, _ part: WaylandPart, _ bit: Int, at time: Instant) {
+        guard let frame = window.frame, let top = window.toplevel, let seat = session.seat else {
+            return
+        }
+
+        let user: WaylandValue[] = [.Object(seat.address), .Int(session.serial)]
+        if part != .Title {
+            if bit == 1 && window.canResize {
+                var values = user
+                values.append(.Int(frame.edge(part, at: position, window.extent)))
+                top.send(XdgToplevel.resize, values)
+            }
+
+            return
+        }
+
+        if bit == 2 {
+            var values = user
+            values.append(.Int(position.x as Int))
+            values.append(.Int(position.y as Int - frame.top))
+            top.send(XdgToplevel.showWindowMenu, values)
+            return
+        }
+
+        if bit != 1 {
+            return
+        }
+
+        let last = barClick
+        barClick = none
+        match frame.button(at: position) {
+            case 1 => { window.askToClose() }
+            case 2 => { toggle(window) }
+            case 3 => { window.minimize() }
+            case _ => {
+                if let before = last, time - before <= MouseTracker.clickTime {
+                    toggle(window)
+                } else {
+                    barClick = time
+                    top.send(XdgToplevel.move_, user)
+                }
+            }
+        }
+    }
+
+    fn toggle(_ window: WaylandWindow) {
+        if window.canResize {
+            window.mode = window.mode == .Maximized ? .Windowed : .Maximized
+        }
+    }
+
+    fn turn() {
+        let wheel = turned
+        turned = WaylandWheel()
+        let delta = wheel.delta
+        guard let (window, part) = over, part == .Content && delta != .zero else {
+            return
+        }
+
+        let isNotched = wheel.isNotched && delta.x == F32(Int(delta.x)) && delta.y == F32(Int(delta.y))
+        session.events.post(.mouseWheel(windowId: window.id, at: session.instant(wheel.time), position: position, delta: delta, modifiers: modifiers(), isNotched: isNotched))
+    }
+
+    // Draws what the window it is over wants, or the edge it is at.
+    fn applyCursor() {
+        guard let (window, part) = over else {
+            return
+        }
+
+        if part != .Content {
+            cursors.show(WaylandPointer.shape(window, part, at: position), on: object, serial: entered, scale: window.scale)
+        } else if window.asksCursor.hidesPointer {
+            cursors.hide(on: object, serial: entered)
+        } else if let (image, hotspot) = window.ownCursor {
+            cursors.show(image, hotspot: (x: hotspot.x as Int, y: hotspot.y as Int), on: object, serial: entered)
+        } else {
+            cursors.show(window.shape, on: object, serial: entered, scale: window.scale)
+        }
+    }
+
+    static fn shape(_ window: WaylandWindow, _ part: WaylandPart, at place: Vector2) -> CursorShape {
+        guard let frame = window.frame, part != .Title && window.canResize else {
+            return .Arrow
+        }
+
+        return match frame.edge(part, at: place, window.extent) {
+            case 1, 2  => .ResizeVertical
+            case 4, 8  => .ResizeHorizontal
+            case 5, 10 => .ResizeDiagonalDown
+            case _     => .ResizeDiagonalUp
+        }
+    }
+
+    // Keeps the pointer in a window, or in its place, or lets it go: what is
+    // left of the mode asked for where the compositor cannot.
+    fn constrain(_ window: WaylandWindow, _ mode: CursorMode) -> CursorMode {
+        // One at a time is the protocol's rule.
+        window.constraint?.end(ZwpLockedPointerV1.destroy)
+        window.constraint = none
+        let user: WaylandValue[] = [.New, .Object(window.content.address), .Object(object.address), .Object(0), .Int(ZwpPointerConstraintsV1.Lifetime.persistent)]
+        if mode == .Relative {
+            if relative == none {
+                return .Normal
+            }
+
+            window.constraint = constraints?.make(ZwpPointerConstraintsV1.lockPointer, "zwp_locked_pointer_v1", user)
+            return window.constraint == none ? .Normal : .Relative
+        }
+
+        if mode.confinesPointer {
+            window.constraint = constraints?.make(ZwpPointerConstraintsV1.confinePointer, "zwp_confined_pointer_v1", user)
+            if window.constraint == none {
+                return mode.hidesPointer ? .Hidden : .Normal
+            }
+        }
+
+        return mode
+    }
+
+    fn close() {
+        leave()
+        for window in session.windows where !window.isClosed {
+            window.constraint?.end(ZwpLockedPointerV1.destroy)
+            window.constraint = none
+        }
+
+        relative?.end(ZwpRelativePointerV1.destroy)
+        cursors.forget()
+        object.end(object.version >= 3 ? WlPointer.release : none)
+    }
+}
+
+// What a wheel or a touchpad turned, of one moment.
+struct WaylandWheel {
+    var time: Int = 0
+    var source: Int = -1
+    var moved: Vector2 = .zero
+    var notches: Vector2? = none
+
+    mutating fn add(axis: Int, moved value: F32) {
+        if axis == WlPointer.Axis.verticalScroll {
+            moved.y += value
+        } else {
+            moved.x += value
+        }
+    }
+
+    mutating fn add(axis: Int, notches value: F32) {
+        var all = notches ?? .zero
+        if axis == WlPointer.Axis.verticalScroll {
+            all.y += value
+        } else {
+            all.x += value
+        }
+
+        notches = all
+    }
+
+    var isNotched: Bool => notches != none && (source == WlPointer.AxisSource.wheel || source == -1)
+
+    // In notches, up and to the right, where Wayland has down. A touchpad's
+    // distance is in the window's units, ten of which compositors have a
+    // notch be.
+    var delta: Vector2 {
+        get {
+            let all = notches ?? moved / 10
+            return Vector2(all.x, all.y == 0 ? 0 : -all.y)
+        }
+    }
+}

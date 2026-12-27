@@ -1,0 +1,159 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Math.Geometry
+import Sable.Time
+
+// The user's devices (wl_seat): the keyboard, the pointer and the touch screen
+// as they come and go, and what goes with them: text input, the selections and
+// what is dragged. The first seat, where a compositor has several.
+final class WaylandSeat {
+    let session: WaylandSession
+    let layouts: (String) -> (any KeyboardLayout)?
+    let cursors: WaylandCursors
+    let relative: WaylandObject?
+    let constraints: WaylandObject?
+    let textManager: WaylandObject?
+    let dataManager: WaylandObject?
+    let text: WaylandTextInput
+    let clipboard: WaylandSelection
+    let primary: WaylandSelection?
+    let drag: WaylandDrag?
+    var keyboard: WaylandKeyboard? = none
+    var pointer: WaylandPointer? = none
+    var touch: WaylandTouch? = none
+
+    init(_ session: WaylandSession, layouts: @escaping (String) -> (any KeyboardLayout)?) {
+        self.session = session
+        self.layouts = layouts
+        cursors = WaylandCursors(session)
+        relative = session.bind("zwp_relative_pointer_manager_v1")
+        constraints = session.bind("zwp_pointer_constraints_v1")
+        let seat = session.seat
+        textManager = session.bind("zwp_text_input_manager_v3")
+        text = WaylandTextInput(session, seat.flatMap { found in textManager?.make(ZwpTextInputManagerV3.getTextInput, "zwp_text_input_v3", [.New, .Object(found.address)]) })
+        dataManager = session.bind("wl_data_device_manager")
+        let device = seat.flatMap { found in dataManager?.make(WlDataDeviceManager.getDataDevice, "wl_data_device", [.New, .Object(found.address)]) }
+        clipboard = WaylandSelection(session, manager: dataManager, device: device, isPrimary: false)
+        drag = device.map { WaylandDrag(session, $0, clipboard: clipboard) }
+        let primaryManager = session.bind("zwp_primary_selection_device_manager_v1")
+        if let manager = primaryManager, let found = seat, let made = manager.make(ZwpPrimarySelectionDeviceManagerV1.getDevice, "zwp_primary_selection_device_v1", [.New, .Object(found.address)]) {
+            let selection = WaylandSelection(session, manager: manager, device: made, isPrimary: true)
+            primary = selection
+            var last: WaylandOffer? = none
+            made.hear { opcode, values in
+                if opcode == ZwpPrimarySelectionDeviceV1.Event.dataOffer {
+                    last = WaylandOffer(session, values[0].object, of: made, isPrimary: true)
+                } else if opcode == ZwpPrimarySelectionDeviceV1.Event.selection {
+                    selection.selected(values[0].object == 0 ? none : last)
+                    last = none
+                }
+            }
+        } else {
+            primary = none
+        }
+
+        seat?.hear { opcode, values in
+            if opcode == WlSeat.Event.capabilities {
+                self.has(values[0].integer)
+            }
+        }
+    }
+
+    // What the seat has now.
+    fn has(_ devices: Int) {
+        guard let seat = session.seat else {
+            return
+        }
+
+        if (devices & WlSeat.Capability.keyboard) == 0 {
+            keyboard?.close()
+            keyboard = none
+        } else if keyboard == none, let made = seat.make(WlSeat.getKeyboard, "wl_keyboard") {
+            keyboard = WaylandKeyboard(session, made, text: text, layouts: layouts)
+        }
+
+        if (devices & WlSeat.Capability.pointer) == 0 {
+            pointer?.close()
+            pointer = none
+        } else if pointer == none, let made = seat.make(WlSeat.getPointer, "wl_pointer") {
+            let found = WaylandPointer(session, made, cursors, relative: relative, constraints: constraints) { self.keyboard?.modifiers ?? .None }
+            pointer = found
+            // A mouse that was unplugged took what kept it with it.
+            for window in session.windows where !window.isClosed && window.asksCursor != .Normal {
+                window.asksCursor = found.constrain(window, window.asksCursor)
+            }
+        }
+
+        if (devices & WlSeat.Capability.touch) == 0 {
+            touch?.close()
+            touch = none
+        } else if touch == none, let made = seat.make(WlSeat.getTouch, "wl_touch") {
+            touch = WaylandTouch(session, made)
+        }
+    }
+
+    var pointers: SystemPointers {
+        get {
+            return match (pointer != none, touch != none) {
+                case (false, true) => SystemPointers(main: .Coarse, any: [.Coarse])
+                case (true, true)  => SystemPointers(main: .Fine, any: [.Fine, .Coarse])
+                case _             => .mouse
+            }
+        }
+    }
+
+    // What is left of a mode while there is no pointer to ask for: one that
+    // comes is held then.
+    fn possible(_ mode: CursorMode) -> CursorMode {
+        if mode == .Relative {
+            return constraints == none || relative == none ? .Normal : mode
+        }
+
+        return mode.confinesPointer && constraints == none ? (mode.hidesPointer ? .Hidden : .Normal) : mode
+    }
+
+    // Has the seat know of a window, and forget it as it goes.
+    fn follow(_ window: WaylandWindow) {
+        window.cursorChanged = { changed in
+            if let mouse = self.pointer, mouse.over?.window === changed {
+                mouse.applyCursor()
+            }
+        }
+
+        window.constraintAsked = { asking, mode in self.pointer?.constrain(asking, mode) ?? self.possible(mode) }
+        window.left = { gone in
+            if self.pointer?.over?.window === gone {
+                self.pointer?.leave()
+            }
+
+            self.touch?.cancel(gone.id)
+            if self.drag?.over?.window === gone {
+                self.drag?.leave()
+            }
+
+            if self.session.focused === gone {
+                self.keyboard?.lose()
+            }
+
+            if self.text.active === gone {
+                self.text.deactivate()
+            }
+        }
+    }
+
+    fn close() {
+        text.close()
+        drag?.close()
+        clipboard.close()
+        primary?.close()
+        keyboard?.close()
+        pointer?.close()
+        touch?.close()
+        cursors.close()
+        relative?.end(ZwpRelativePointerManagerV1.destroy)
+        constraints?.end(ZwpPointerConstraintsV1.destroy)
+        textManager?.end(ZwpTextInputManagerV3.destroy)
+        dataManager?.end()
+    }
+}

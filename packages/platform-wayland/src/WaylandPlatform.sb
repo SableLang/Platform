@@ -1,0 +1,478 @@
+module Platform.Wayland
+
+import Platform
+import Platform.Linux
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Process
+import Sable.Time
+
+/// A Linux desktop's windows and input, asked of its Wayland compositor
+/// directly.
+///
+/// `platform-desktop` is the same through SDL, for X11 and the other systems
+/// besides. This one needs `libwayland-client`, `libwayland-cursor` and, for
+/// what keys type, `libxkbcommon`, which every Wayland desktop has.
+///
+/// ```sable
+/// fn main() throws {
+///     let platform = try WaylandPlatform()
+///     defer {
+///         platform.dispose()
+///     }
+///
+///     _ = try platform.create(WindowOptions(title: "Hello", isVisible: true))
+///     while !platform.pumpEvents().contains(where: { $0.kind == .Quit }) {
+///         platform.waitForEvents(timeout: none)
+///     }
+/// }
+/// ```
+public final class WaylandPlatform: Platform {
+    let session: WaylandSession
+    let events: PlatformEventBuffer
+    let owner: Int
+    let seat: WaylandSeat
+    let gamepads: WaylandGamepads?
+    let supplement: (any PlatformSupplement)?
+    let settings: LinuxSettings?
+    let appearance: DesktopAppearance
+    let accessibilitySource: DesktopAccessibility
+    let powerWatch: PowerWatch
+    let platformWaker: WaylandWaker
+    let inputs: MobileInputSource = MobileInputSource()
+    let center: (any NotificationCenter)?
+    let instance: SingleInstance?
+    var instancePolling: DesktopPolling = DesktopPolling()
+    let applicationName: String
+    let logger: Logger?
+    var toldDropped: Int = 0
+    var disposed: Bool = false
+
+    // Whether the compositor's end was told.
+    var toldEnd: Bool = false
+
+    /// Where the application's files go.
+    public let fileSystem: any FileSystemHost
+
+    /// The clipboard (`WaylandSelection`).
+    public let clipboard: any Clipboard
+
+    /// Pickers and message boxes, where `zenity` is installed
+    /// (`WaylandDialogs`).
+    public let dialogs: any NativeDialogs
+
+    /// The battery and the temperature, as the kernel says them.
+    public let power: any PowerInfo
+
+    /// Notifications over D-Bus; none without a session bus.
+    public let notifications: Notifications?
+
+    /// What it can do, by what the compositor has.
+    public let capabilities: PlatformCapabilities
+
+    /// Joins the session's compositor, or the one the options name. Throws
+    /// where there is none, a library is missing, or the compositor has no
+    /// windows to give (`unavailableReason`).
+    public convenience init(_ options: WaylandPlatformOptions = WaylandPlatformOptions()) throws(WaylandUnavailable) {
+        let (wire, reason) = LibWayland.connect(options.display)
+        guard let joined = wire else {
+            throw WaylandUnavailable(reason: reason)
+        }
+
+        try self.init(options, wire: joined, memory: SharedPages.system, layouts: { XkbLayout.read($0) }, devices: options.enableGameControllers ? .system : none)
+    }
+
+    // One over a connection that is there: a test's compositor, or the
+    // system's.
+    package init(_ options: WaylandPlatformOptions, wire: any WaylandWire, memory: SharedPages?, layouts: @escaping (String) -> (any KeyboardLayout)?, devices: GamepadDevices?) throws(WaylandUnavailable) {
+        owner = Thread.current.id
+        logger = options.logger
+        let organization = options.organization.trimmed().isEmpty ? "Platform" : options.organization
+        let application = options.application.trimmed().isEmpty ? "Desktop" : options.application
+        applicationName = application
+        instance = options.instance
+        let ringing = WaylandWaker()
+        platformWaker = ringing
+        events = PlatformEventBuffer()
+        let given = (options.identifier ?? "").replacing("\0", with: "").trimmed()
+        let identifier = given.isEmpty ? none : String(given) as String?
+        if let folders = options.fileSystem {
+            fileSystem = folders
+        } else {
+            do {
+                fileSystem = try StandardFileSystemHost(organization: organization, application: application)
+            } catch {
+                ringing.close()
+                wire.close()
+                throw WaylandUnavailable(reason: "The platform's folders could not be made: \(error).")
+            }
+        }
+
+        do {
+            session = try WaylandSession(wire, events: events, memory: memory, applicationId: identifier ?? WaylandPlatform.programName, logger: options.logger)
+        } catch {
+            ringing.close()
+            wire.close()
+            throw error
+        }
+
+        session.quitsWithLastWindow = options.quitsWithLastWindow
+        seat = WaylandSeat(session, layouts: layouts)
+        gamepads = devices.map { WaylandGamepads($0, input: inputs, events: events) }
+
+        // What the devices, the displays and the selections are.
+        _ = wire.roundTrip()
+        _ = wire.roundTrip()
+
+        // How it was to begin with is no change.
+        events.clear()
+        var services = PlatformServices(clipboard: seat.clipboard, dialogs: WaylandDialogs.zenity(), power: WaylandPower(), capabilities: WaylandPlatform.detect(seat, hasGamepads: devices != none))
+        if let chosen = options.supplement {
+            supplement = chosen
+        } else {
+            supplement = options.useNativeSupplement ? LinuxPlatformSupplement(application: application, identifier: identifier) : none
+        }
+
+        if let chosen = supplement {
+            services = chosen.augment(services)
+        }
+
+        clipboard = services.clipboard
+        dialogs = services.dialogs
+        power = services.power
+        capabilities = services.capabilities
+        center = services.notifications
+        powerWatch = PowerWatch(power)
+        notifications = center == none ? none : Notifications(waker: PlatformWaker { ringing.wake() })
+        let portal = options.useNativeSupplement ? LinuxSettings.ofSession() : none
+        settings = portal
+        var scheme: (() -> SystemColorScheme)? = none
+        var accent: (() -> SystemAccent)? = none
+        var accessibility: (() -> SystemAccessibility)? = none
+        if let from = portal {
+            scheme = { from.colorScheme() }
+            accent = { from.accent() }
+            accessibility = { from.accessibility() }
+        }
+
+        appearance = DesktopAppearance(scheme: scheme, accent: accent, semanticColors: none, repeatable: portal != none)
+        accessibilitySource = DesktopAccessibility(read: accessibility, repeatable: portal != none)
+        session.scheme = appearance.scheme
+        let missing = ["wp_viewporter", "wp_fractional_scale_manager_v1", "zxdg_decoration_manager_v1", "xdg_activation_v1", "wp_cursor_shape_manager_v1", "zwp_text_input_manager_v3", "zwp_pointer_constraints_v1", "zwp_relative_pointer_manager_v1", "wl_data_device_manager", "zwp_primary_selection_device_manager_v1"].filter { session.all($0).isEmpty }
+        if !missing.isEmpty {
+            logger?.info("The compositor has no \(missing.joined(separator: ", ")).")
+        }
+    }
+
+    /// Whether a compositor can be joined here.
+    public static var isAvailable: Bool => unavailableReason == none
+
+    /// Why not, in a sentence; none where one can.
+    public static var unavailableReason: String? {
+        get {
+            let (wire, reason) = LibWayland.connect(none)
+            wire?.close()
+            return wire == none ? reason : none
+        }
+    }
+
+    // What the program's own file is called.
+    static var programName: String => Environment.executablePath.flatMap { $0.fileName.map { "\($0)" } } ?? "sable"
+
+    // By what the compositor has.
+    static fn detect(_ seat: WaylandSeat, hasGamepads: Bool) -> PlatformCapabilities {
+        var all: PlatformCapabilities = [.Windowing, .MultiWindow, .DisplayEnumeration, .Cursor, .TextInput, .PowerInfo]
+        if seat.drag != none {
+            all = all | .Clipboard | .DragAndDrop
+        }
+
+        if hasGamepads {
+            all = all | .GameControllers
+        }
+
+        if WaylandDialogs.isAvailable {
+            all = all | .NativeDialogs | .MessageBoxes
+        }
+
+        return all | LinuxFiles.capabilities
+    }
+
+    /// "Desktop (Wayland)".
+    public var name: String => "Desktop (Wayland)"
+
+    /// Every window that was not disposed before the last pump.
+    public var windows: (any Window)[] => session.windows.map { $0 as any Window }
+
+    /// The displays (`WaylandDisplays`).
+    public var displays: any Displays => session.displays
+
+    /// Light or dark, as the desktop's portal says.
+    public var colorScheme: SystemColorScheme => appearance.scheme
+
+    /// The accessibility settings, as the portal says.
+    public var accessibility: SystemAccessibility => accessibilitySource.current
+
+    /// The accent color, as the portal says.
+    public var accent: SystemAccent => appearance.accent
+
+    /// What the seat has: a mouse, a touch screen, or both.
+    public var pointers: SystemPointers => seat.pointers
+
+    /// The application's state.
+    public var lifecycle: any Lifecycle => session.lifecycle
+
+    /// What is held, as the events of the last pump said.
+    public var input: any InputSource => inputs
+
+    /// Text input (`WaylandTextInput`).
+    public var textInput: any TextInput => seat.text
+
+    /// What selecting text fills and the middle button pastes from; none where
+    /// the compositor has no `zwp_primary_selection_device_manager_v1`.
+    public var primarySelection: (any Clipboard)? => seat.primary.map { $0 as any Clipboard }
+
+    /// The desktop's trash, by the freedesktop.org specification.
+    public let trash: (any Trash)? = FreedesktopTrash()
+
+    /// Makes a window.
+    public fn createWindow(_ options: WindowOptions) throws(WindowUnavailable) -> any Window {
+        return try create(options)
+    }
+
+    /// Makes a window, as its own type.
+    public fn create(_ options: WindowOptions) throws(WindowUnavailable) -> WaylandWindow {
+        checkUsable()
+        let window = try WaylandWindow(session, options)
+        session.windows.append(window)
+        seat.follow(window)
+        if let above = options.owner.flatMap({ session.window(id: $0) }) {
+            above.owned = above.owned.filter { !$0.isClosed }
+            above.owned.append(window)
+            window.owner = above
+        }
+
+        if options.isVisible {
+            window.show()
+        }
+
+        return window
+    }
+
+    /// The window of an id its events carry.
+    public fn window(id: U32) -> (any Window)? => session.window(id: id).map { $0 as any Window }
+
+    /// How many events were lost because nobody pumped.
+    public var droppedEventCount: Int => events.droppedCount
+
+    /// What happened since the last pump. A compositor that goes away takes the
+    /// windows with it: that is a `Quit`, and the reason is logged.
+    public fn pumpEvents() -> PlatformEvent[] => pumpEvents(at: .now())
+
+    // `pumpEvents` at an instant a test gives.
+    package fn pumpEvents(at now: Instant) -> PlatformEvent[] {
+        checkUsable()
+        session.now = now
+        session.windows = session.windows.filter { !$0.isClosed }
+        if !session.wire.dispatch() && !toldEnd {
+            toldEnd = true
+            logger?.error("The connection to the compositor is over: \(session.wire.failure ?? "it went away").")
+            session.lifecycle.quitReceived(at: now)
+        }
+
+        platformWaker.pumped()
+        seat.keyboard?.pump(at: now)
+        gamepads?.pump(at: now, isInFront: session.focused != none)
+        if events.droppedCount > toldDropped {
+            logger?.warning("\(events.droppedCount - toldDropped) events were lost: nobody pumped them for so long that the queue was full.")
+            toldDropped = events.droppedCount
+        }
+
+        pumpInstance(at: now)
+        pumpNotifications(at: now)
+        if appearance.pump(at: now) {
+            session.schemeChanged(to: appearance.scheme)
+            events.post(.application(.SystemColorSchemeChanged, at: now))
+        }
+
+        if accessibilitySource.pump(at: now) {
+            events.post(.application(.SystemAccessibilityChanged, at: now))
+        }
+
+        if powerWatch.pump(at: now, asked: false) {
+            events.post(.application(.PowerChanged, at: now))
+        }
+
+        session.wire.flush()
+        let told = events.drain()
+        for event in told {
+            inputs.observe(event)
+        }
+
+        return told
+    }
+
+    // What a later start of the application handed over.
+    fn pumpInstance(at now: Instant) {
+        guard let first = instance, instancePolling.isDue(at: now) else {
+            return
+        }
+
+        for start in first.handed() {
+            if let token = start.activationToken {
+                session.handed.token = token
+            }
+
+            if start.opened.isEmpty {
+                events.post(.application(.ReopenRequested, at: now))
+            }
+
+            for target in start.opened {
+                events.post(.open(target, at: now))
+            }
+        }
+    }
+
+    // Hands over what was posted, and brings the window forward for what was
+    // pressed.
+    fn pumpNotifications(at now: Instant) {
+        guard let center = center, let requests = notifications else {
+            return
+        }
+
+        for id in requests.serve(center) {
+            if let linux = center as? LinuxNotificationCenter, let token = linux.takeActivationToken(of: id) {
+                session.handed.token = token
+            }
+
+            let window = Notifications.bringForward(windows, preferring: session.lastFocused)
+            events.post(.notificationPressed(id, windowId: window, at: now))
+        }
+    }
+
+    /// How long `waitForEvents` waits at most: what is polled is looked at
+    /// then.
+    public static let longestWait: Duration = .milliseconds(100)
+
+    /// Waits until the compositor, a gamepad or `waker` has something to say.
+    public fn waitForEvents(timeout: Duration?) {
+        checkUsable()
+        if events.pendingCount > 0 || toldEnd {
+            return
+        }
+
+        var wait = timeout ?? WaylandPlatform.longestWait
+        if wait > WaylandPlatform.longestWait {
+            wait = WaylandPlatform.longestWait
+        }
+
+        // The key held types again then.
+        if let next = seat.keyboard?.wait(at: .now()), next < wait {
+            wait = next
+        }
+
+        let milliseconds = (wait.totalNanoseconds + 999_999) / 1_000_000
+        if milliseconds > 0 {
+            var files = platformWaker.files
+            files.append(contentsOf: gamepads?.files ?? [])
+            session.wire.wait(milliseconds: milliseconds, files: files)
+        }
+    }
+
+    /// Nothing: a compositor never keeps a program inside `pumpEvents`.
+    public fn drawWhileHeld(_ draw: (() -> ())?) { checkUsable() }
+
+    /// Ends `waitForEvents` from any thread.
+    public var waker: PlatformWaker {
+        get {
+            let ours = platformWaker
+            return PlatformWaker { ours.wake() }
+        }
+    }
+
+    /// Whether the display is kept from sleeping while a window is on it;
+    /// false where the compositor has no `zwp_idle_inhibit_manager_v1`.
+    public var keepsDisplayAwake: Bool {
+        get {
+            return session.isKeptAwake
+        }
+        set {
+            checkUsable()
+            session.isKeptAwake = newValue && session.inhibitors != none
+            for window in session.windows where !window.isClosed {
+                window.keepAwake(session.isKeptAwake)
+            }
+        }
+    }
+
+    /// Opens a URL with `xdg-open`; false where that is not installed.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        checkUsable()
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        // One that begins with '-' is an option to it, and no URL.
+        if url.contains("\0") || url.hasPrefix("-") || !ExternalTool.exists("xdg-open") {
+            return false
+        }
+
+        // Some desktops' stays as long as what it opened.
+        _ = Thread.spawn {
+            _ = try? Thread.blockOn { try await Command("xdg-open").argument(url).output() }
+        }
+
+        return true
+    }
+
+    /// Shows files in the desktop's file manager.
+    @discardable
+    public fn showInFileManager(_ paths: FilePath[:]) -> Bool {
+        checkUsable()
+        return LinuxFiles.show(paths, open: { self.openUrl($0) })
+    }
+
+    /// Lists a file among those the desktops share as recent.
+    @discardable
+    public fn addRecent(_ path: FilePath) -> Bool {
+        checkUsable()
+        return LinuxFiles.addRecent(path, application: applicationName)
+    }
+
+    /// Takes the application's out of that list.
+    @discardable
+    public fn clearRecents() -> Bool {
+        checkUsable()
+        return LinuxFiles.clearRecents(application: applicationName)
+    }
+
+    /// Closes every window and the connection. Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+        session.lifecycle.stopping()
+        for window in session.windows {
+            window.dispose()
+        }
+
+        session.windows = []
+        gamepads?.close()
+        seat.close()
+        notifications?.close()
+        center?.dispose()
+        settings?.close()
+        supplement?.dispose()
+        instance?.release()
+        events.clear()
+        platformWaker.close()
+        session.close()
+    }
+
+    fn checkUsable() {
+        precondition(!disposed, "the platform has been disposed")
+        precondition(Thread.current.id == owner, "a WaylandPlatform was used from a thread that did not make it")
+    }
+}

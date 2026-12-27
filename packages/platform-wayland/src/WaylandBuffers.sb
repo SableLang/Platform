@@ -1,0 +1,134 @@
+module Platform.Wayland
+
+import Platform.Linux
+import Sable.Interop
+
+// The pictures one surface shows from memory the compositor shares (wl_shm):
+// up to three, of one size, of which the compositor may still read some.
+final class WaylandBuffers {
+    // One the compositor shows, one it is about to, and one to draw into.
+    static let most: Int = 3
+
+    let shm: WaylandObject
+    let memory: SharedPages
+    let hasAlpha: Bool
+    var pictures: WaylandBuffer[] = []
+
+    init(_ shm: WaylandObject, _ memory: SharedPages, hasAlpha: Bool) {
+        self.shm = shm
+        self.memory = memory
+        self.hasAlpha = hasAlpha
+    }
+
+    // One of the size the compositor does not read: one there is, or a new
+    // one; none where it reads all there may be, or there is no memory.
+    fn take(_ width: Int, _ height: Int) -> WaylandBuffer? {
+        // The protocol counts bytes in 32 bits.
+        if width <= 0 || height <= 0 || width * height * 4 > I32.max as Int {
+            return none
+        }
+
+        var kept: WaylandBuffer[] = []
+        for picture in pictures {
+            if picture.isRead || (picture.width == width && picture.height == height) {
+                kept.append(picture)
+            } else {
+                picture.end(memory)
+            }
+        }
+
+        pictures = kept
+        if let picture = pictures.first(where: { !$0.isRead }) {
+            return picture
+        }
+
+        if pictures.count >= WaylandBuffers.most {
+            return none
+        }
+
+        let size = width * height * 4
+        guard let (file, pixels) = memory.make(size) else {
+            return none
+        }
+
+        defer {
+            // What carries it to the compositor has a descriptor of its own.
+            memory.close(file)
+        }
+
+        guard let pool = shm.make(WlShm.createPool, "wl_shm_pool", [.New, .File(file), .Int(size)]) else {
+            memory.free(pixels, size)
+            return none
+        }
+
+        let format = hasAlpha ? WlShm.Format.argb8888 : WlShm.Format.xrgb8888
+        let made = pool.make(WlShmPool.createBuffer, "wl_buffer", [.New, .Int(0), .Int(width), .Int(height), .Int(width * 4), .Int(format)])
+
+        // The buffer keeps the pool's memory.
+        pool.end(WlShmPool.destroy)
+        guard let buffer = made else {
+            memory.free(pixels, size)
+            return none
+        }
+
+        let picture = WaylandBuffer(buffer, width: width, height: height, pixels: pixels.cast(to: U32.self))
+        pictures.append(picture)
+        return picture
+    }
+
+    // Lets all of them go, after the surface that shows one.
+    fn close() {
+        for picture in pictures {
+            picture.end(memory)
+        }
+
+        pictures = []
+    }
+}
+
+// One picture: memory the compositor shares, and its wl_buffer.
+final class WaylandBuffer {
+    let object: WaylandObject
+    let width: Int
+    let height: Int
+
+    // A word each: blue in the low byte, then green, red and, where it has
+    // one, alpha, by which the others are multiplied.
+    let pixels: RawPtr<U32>
+
+    // Whether the compositor may still read it.
+    var isRead: Bool = false
+
+    init(_ object: WaylandObject, width: Int, height: Int, pixels: RawPtr<U32>) {
+        self.object = object
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+        object.hear { opcode, _ in
+            if opcode == WlBuffer.Event.release {
+                self.isRead = false
+            }
+        }
+    }
+
+    fn end(_ memory: SharedPages) {
+        object.end(WlBuffer.destroy)
+        unsafe {
+            memory.free(pixels.cast(to: Opaque.self), width * height * 4)
+        }
+    }
+
+    // Gives it to a surface to show, all of it new.
+    fn show(on surface: WaylandObject) {
+        isRead = true
+        surface.send(WlSurface.attach, [.Object(object.address), .Int(0), .Int(0)])
+        if surface.version >= 4 {
+            surface.send(WlSurface.damageBuffer, [.Int(0), .Int(0), .Int(width), .Int(height)])
+        } else {
+            // In the window's units, past the end of which nothing is.
+            surface.send(WlSurface.damage, [.Int(0), .Int(0), .Int(I32.max as Int), .Int(I32.max as Int)])
+        }
+
+        surface.send(WlSurface.commit)
+    }
+}

@@ -29,6 +29,10 @@ You need [Sable](https://github.com/Rikarin/Sable#install), at the version in
 | Fedora | `dnf install SDL3` |
 | Windows | put `SDL3.dll` from [SDL's releases](https://github.com/libsdl-org/SDL/releases) beside your program |
 
+On a Linux desktop with Wayland, an Anbu application runs without SDL too
+(`platform-wayland`). Where SDL is installed, `PLATFORM_WINDOWS=wayland`
+chooses it.
+
 Add the packages to your `package.sb`:
 
 ```sable
@@ -185,6 +189,7 @@ install.
 | Package | Runs on | You need |
 |---|---|---|
 | `platform-desktop` | macOS, Linux, Windows | SDL 3 |
+| `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |
 | `platform-android` | Android 9 and later | the Android SDK and NDK, to build |
 | `platform-ios` | iPhone and iPad | Xcode, to build |
@@ -299,6 +304,8 @@ simulator and in headless Chromium. These have not been tried:
 - **WebGPU:** `graphics-webgpu` has not run on Windows, and
   `graphics-webgpu-browser` has drawn only in Chromium on a Mac.
 - **`platform-ui`:** not on a phone or in a browser.
+- **`platform-wayland`:** only under Weston, not on GNOME or KDE, and with no
+  real touch screen, gamepad or input method.
 - **`platform-clipboard`:** not on Wayland or WSL.
 
 If something does not work for you,

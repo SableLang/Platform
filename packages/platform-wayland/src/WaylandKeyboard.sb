@@ -1,0 +1,209 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Collections
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Text
+import Sable.Time
+
+// The seat's keyboard (wl_keyboard): which window has it, the keys down, and
+// the repeats of the one held, which Wayland leaves to the program.
+final class WaylandKeyboard {
+    let session: WaylandSession
+    let object: WaylandObject
+    let layouts: (String) -> (any KeyboardLayout)?
+
+    // What typing goes to while text input is on: told each press's text.
+    let text: WaylandTextInput
+    var layout: (any KeyboardLayout)? = none
+    var down: Set<Key> = Set()
+
+    // What the layout says is held that no key held says: by a latch, or a key
+    // that was down before the window had the keyboard.
+    var beside: KeyModifiers = .None
+    var locks: KeyModifiers = .None
+
+    // How soon a key held types again, and then how often.
+    var delay: Duration = .milliseconds(600)
+    var interval: Duration? = .milliseconds(40)
+    var held: (code: Int, next: Instant)? = none
+
+    init(_ session: WaylandSession, _ object: WaylandObject, text: WaylandTextInput, layouts: @escaping (String) -> (any KeyboardLayout)?) {
+        self.session = session
+        self.object = object
+        self.text = text
+        self.layouts = layouts
+        object.hear { opcode, values in self.hear(opcode, values) }
+    }
+
+    var modifiers: KeyModifiers {
+        get {
+            var all = beside | locks
+            for key in down {
+                all = all | EvdevKeys.modifier(key)
+            }
+
+            return all
+        }
+    }
+
+    fn hear(_ opcode: U32, _ values: WaylandValue[]) {
+        match opcode {
+            case _ where opcode == WlKeyboard.Event.keymap => { takeKeymap(format: values[0].integer, values[1].integer as I32, size: values[2].integer) }
+            case _ where opcode == WlKeyboard.Event.enter => {
+                session.serial = values[0].integer
+                down = Set(values[2].numbers.map { EvdevKeys.key($0) }.filter { $0 != .Unknown })
+                if let (window, _) = session.window(of: values[1].object) {
+                    gain(window)
+                }
+            }
+            case _ where opcode == WlKeyboard.Event.leave => {
+                session.serial = values[0].integer
+                lose()
+            }
+            case _ where opcode == WlKeyboard.Event.key => {
+                session.serial = values[0].integer
+                press(values[2].integer, isDown: values[3].integer != WlKeyboard.KeyState.released, at: session.instant(values[1].integer))
+            }
+            case _ where opcode == WlKeyboard.Event.modifiers => {
+                layout?.update(depressed: values[1].integer, latched: values[2].integer, locked: values[3].integer, group: values[4].integer)
+                let said = layout?.modifiers ?? .None
+                locks = said & (KeyModifiers.CapsLock | .NumLock)
+                var others = KeyModifiers.None
+                var keys = KeyModifiers.None
+                for key in down {
+                    keys = keys | EvdevKeys.modifier(key)
+                }
+
+                for (left, pair) in [(KeyModifiers.LeftShift, KeyModifiers.Shift), (.LeftControl, .Control), (.LeftAlt, .Alt), (.LeftMeta, .Meta)] where said.hasAny(left) && !keys.hasAny(pair) {
+                    others = others | left
+                }
+
+                beside = others
+            }
+            case _ where opcode == WlKeyboard.Event.repeatInfo => {
+                let rate = values[0].integer
+                interval = rate <= 0 ? none : .nanoseconds(1_000_000_000 / rate)
+                delay = .milliseconds(values[1].integer)
+            }
+            case _ => { }
+        }
+    }
+
+    fn takeKeymap(format: Int, _ file: CInt, size: Int) {
+        let bytes = SystemCalls.readAll(file, size)
+        SystemCalls.close(file)
+        if format != WlKeyboard.KeymapFormat.xkbV1 {
+            return
+        }
+
+        // It ends with a NUL.
+        let end = bytes.firstIndex(of: 0) ?? bytes.count
+        if let made = layouts(.fromUtf8Lossy(bytes[0..<end])) {
+            layout?.close()
+            layout = made
+        } else {
+            session.logger?.warning("The keyboard's layout could not be read, so keys are told by their places and type nothing: libxkbcommon is not installed, or did not take the compositor's keymap.")
+        }
+    }
+
+    fn gain(_ window: WaylandWindow) {
+        if session.focused === window {
+            return
+        }
+
+        lose()
+        session.focused = window
+        session.lastFocused = window.id
+        session.lifecycle.setForeground(true)
+        session.events.post(.window(.WindowFocusGained, windowId: window.id, at: session.now))
+        window.focusChanged()
+        text.windowChanged()
+    }
+
+    // The window that has it has it no more: the compositor says so, or it
+    // goes. Its keys are let go by the platform's queue.
+    fn lose() {
+        guard let window = session.focused else {
+            return
+        }
+
+        session.focused = none
+        session.lifecycle.setForeground(false)
+        held = none
+        layout?.reset()
+        session.events.post(.window(.WindowFocusLost, windowId: window.id, at: session.now))
+        window.focusChanged()
+        text.windowChanged()
+        down = Set()
+        beside = .None
+    }
+
+    fn press(_ code: Int, isDown: Bool, at time: Instant) {
+        guard let window = session.focused else {
+            return
+        }
+
+        let key = EvdevKeys.key(code)
+        if isDown {
+            if key != .Unknown {
+                down.insert(key)
+            }
+
+            tell(code, in: window, at: time, isRepeat: false)
+            // One after another starts again; a modifier does not repeat, and
+            // ends none.
+            if let wait = interval.map({ _ in delay }), layout?.repeats(code) ?? (EvdevKeys.modifier(key) == .None) {
+                held = (code: code, next: session.now + wait)
+            }
+        } else {
+            down.remove(key)
+            if held?.code == code {
+                held = none
+            }
+
+            session.events.post(.keyboard(.KeyUp, windowId: window.id, at: time, key: key, modifiers: modifiers))
+        }
+    }
+
+    fn tell(_ code: Int, in window: WaylandWindow, at time: Instant, isRepeat: Bool) {
+        let now = modifiers
+        // AltGr types, and is on such a layout no Alt the layout says is held.
+        let isChord = now.hasAny(KeyModifiers.Control | .Meta | .LeftAlt) || (now.hasAny(.RightAlt) && layout?.modifiers.hasAny(.LeftAlt) != false)
+        let character = isChord ? "" : layout?.character(code) ?? ""
+        session.events.post(.keyboard(.KeyDown, windowId: window.id, at: time, key: EvdevKeys.key(code), modifiers: now, isRepeat: isRepeat, character: character))
+        if text.isOn(window) && !isChord {
+            let typed = layout?.typed(code) ?? ""
+            if !typed.isEmpty {
+                session.events.post(.textInput(windowId: window.id, at: time, text: typed))
+            }
+        }
+    }
+
+    // The repeats due by an instant.
+    fn pump(at now: Instant) {
+        guard let window = session.focused, let step = interval else {
+            held = none
+            return
+        }
+
+        // After a frame that took long, no more than the frame can show.
+        var left = 8
+        while let last = held, last.next <= now {
+            tell(last.code, in: window, at: last.next, isRepeat: true)
+            left -= 1
+            held = (code: last.code, next: left == 0 ? now + step : last.next + step)
+        }
+    }
+
+    // How long until the next.
+    fn wait(at now: Instant) -> Duration? => held.map { $0.next > now ? $0.next - now : .zero }
+
+    fn close() {
+        lose()
+        layout?.close()
+        layout = none
+        object.end(object.version >= 3 ? WlKeyboard.release : none)
+    }
+}

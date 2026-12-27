@@ -1,0 +1,250 @@
+module Platform.Wayland
+
+import Sable.Interop
+
+// The few calls of the system a Wayland client needs that Sable's library has
+// not: a pipe another process writes to, waiting for several files at once, and
+// reading a file it is given by descriptor.
+package struct SystemCalls {
+    package static let readable: Int = 1
+    package static let writable: Int = 4
+
+    // Both ends of a pipe, to read from and to write to; closed in a program
+    // this one starts, on Linux.
+    package static fn pipe() -> (read: CInt, write: CInt)? {
+        unsafe {
+            let ends = RawPtr<CInt>.allocate(count: 2)
+            ends.initialize(to: -1, at: 0)
+            ends.initialize(to: -1, at: 1)
+            defer {
+                ends.deallocate()
+            }
+
+            #if os(linux)
+            // O_CLOEXEC.
+            let itsMake: ((RawPtr<CInt>, CInt) -> CInt)? = DynamicLibrary.program.symbol("pipe2")
+            guard let make = itsMake, make(ends, 0x80000) == 0 else {
+                return none
+            }
+            #else
+            let itsMake: ((RawPtr<CInt>) -> CInt)? = DynamicLibrary.program.symbol("pipe")
+            guard let make = itsMake, make(ends) == 0 else {
+                return none
+            }
+            #endif
+            return (read: ends.load(at: 0), write: ends.load(at: 1))
+        }
+    }
+
+    // A device's file, to read without waiting; none where it may not be.
+    static fn open(_ path: String) -> CInt? {
+        unsafe {
+            let itsOpen: ((RawPtr<CChar>, CInt) -> CInt)? = DynamicLibrary.program.symbol("open")
+            guard let open = itsOpen else {
+                return none
+            }
+
+            // O_NONBLOCK and O_CLOEXEC, as Linux numbers them.
+            let file = path.withCString {
+                unsafe {
+                    open($0.pointer, 0x80800)
+                }
+            }
+
+            return file < 0 ? none : file
+        }
+    }
+
+    // What a device answers a request, in so many bytes; none where it does not
+    // know it.
+    static fn ioctl(_ file: CInt, _ request: Int, _ count: Int) -> U8[]? {
+        unsafe {
+            let itsAsk: ((CInt, CUnsignedLong, RawPtr<U8>) -> CInt)? = DynamicLibrary.program.symbol("ioctl")
+            guard let ask = itsAsk else {
+                return none
+            }
+
+            let place = RawPtr<U8>.allocate(count: count)
+            defer {
+                place.deallocate()
+            }
+
+            for index in 0..<count {
+                place.initialize(to: 0, at: index)
+            }
+
+            return ask(file, request as CUnsignedLong, place) < 0 ? none : copied(place, count)
+        }
+    }
+
+    // Writes a few bytes, which there is room for.
+    static fn write(_ bytes: U8[], to file: CInt) {
+        unsafe {
+            let itsWrite: ((CInt, RawPtr<U8>, CSize) -> CLong)? = DynamicLibrary.program.symbol("write")
+            if let write = itsWrite {
+                bytes.withPointer { place in
+                    unsafe {
+                        _ = write(file, RawPtr(address: place.address), bytes.count as CSize)
+                    }
+                }
+            }
+        }
+    }
+
+    package static fn close(_ file: CInt) {
+        unsafe {
+            let itsClose: ((CInt) -> CInt)? = DynamicLibrary.program.symbol("close")
+            if let close = itsClose, file >= 0 {
+                _ = close(file)
+            }
+        }
+    }
+
+    // Which of the files are ready for `events`, waiting for so long at most;
+    // forever for less than 0. A file that was closed at its other end is
+    // ready.
+    package static fn poll(_ files: CInt[], for events: Int = SystemCalls.readable, milliseconds: Int) -> Bool[] {
+        unsafe {
+            let itsPoll: ((RawPtr<U32>, CUnsignedLong, CInt) -> CInt)? = DynamicLibrary.program.symbol("poll")
+            guard let poll = itsPoll, !files.isEmpty else {
+                return files.map { _ in false }
+            }
+
+            // struct pollfd: the file, and then what is asked and what is
+            // answered, 16 bits each.
+            let asked = RawPtr<U32>.allocate(count: files.count * 2)
+            defer {
+                asked.deallocate()
+            }
+
+            for index in 0..<files.count {
+                asked.initialize(to: files[index] as U32, at: index * 2)
+                asked.initialize(to: events as U32, at: index * 2 + 1)
+            }
+
+            if poll(asked, files.count as CUnsignedLong, milliseconds as CInt) <= 0 {
+                return files.map { _ in false }
+            }
+
+            var ready: Bool[] = []
+            for index in 0..<files.count {
+                ready.append(asked.load(at: index * 2 + 1) >> 16 != 0)
+            }
+
+            return ready
+        }
+    }
+
+    // What a file has to read, up to so many bytes: none at its end, and where
+    // it cannot be read.
+    package static fn read(_ file: CInt, _ count: Int = 65536) -> U8[] {
+        unsafe {
+            let itsRead: ((CInt, RawPtr<U8>, CSize) -> CLong)? = DynamicLibrary.program.symbol("read")
+            guard let read = itsRead else {
+                return []
+            }
+
+            let place = RawPtr<U8>.allocate(count: count)
+            defer {
+                place.deallocate()
+            }
+
+            let got = read(file, place, count as CSize) as Int
+            return copied(place, got)
+        }
+    }
+
+    // So many bytes from the start of a file, wherever another reader of the
+    // same descriptor is in it: a keymap's.
+    package static fn readAll(_ file: CInt, _ count: Int) -> U8[] {
+        unsafe {
+            let itsRead: ((CInt, RawPtr<U8>, CSize, I64) -> CLong)? = DynamicLibrary.program.symbol("pread")
+            guard let read = itsRead, count > 0 else {
+                return []
+            }
+
+            let place = RawPtr<U8>.allocate(count: count)
+            defer {
+                place.deallocate()
+            }
+
+            var got = 0
+            while got < count {
+                let more = read(file, place.advanced(by: got), (count - got) as CSize, got as I64) as Int
+                if more <= 0 {
+                    break
+                }
+
+                got += more
+            }
+
+            return copied(place, got)
+        }
+    }
+
+    unsafe static fn copied(_ place: RawPtr<U8>, _ count: Int) -> U8[] {
+        var bytes: U8[] = []
+        bytes.reserveCapacity(count < 0 ? 0 : count)
+        for index in 0..<(count < 0 ? 0 : count) {
+            unsafe {
+                bytes.append(place.load(at: index))
+            }
+        }
+
+        return bytes
+    }
+
+    // Writes all of it and closes the file, giving up on a reader that takes
+    // nothing for ten seconds. For a thread of its own: it waits for whoever
+    // reads, and it has the thread told nothing of one who went away, which
+    // would end the program (SIGPIPE).
+    package static fn writeAll(_ bytes: U8[], to file: CInt) {
+        defer {
+            close(file)
+        }
+
+        unsafe {
+            let itsWrite: ((CInt, RawPtr<U8>, CSize) -> CLong)? = DynamicLibrary.program.symbol("write")
+            guard let write = itsWrite else {
+                return
+            }
+
+            ignoreBrokenPipes()
+            var sent = 0
+            bytes.withPointer { place in
+                while sent < bytes.count && poll([file], for: SystemCalls.writable, milliseconds: 10_000)[0] {
+                    unsafe {
+                        // No more than a pipe always has room for once it says
+                        // it is ready, so that this waits in poll alone.
+                        let part = bytes.count - sent < 4096 ? bytes.count - sent : 4096
+                        let more = write(file, RawPtr(address: place.address + sent), part as CSize) as Int
+                        if more <= 0 {
+                            return
+                        }
+
+                        sent += more
+                    }
+                }
+            }
+        }
+    }
+
+    // Blocks SIGPIPE on this thread.
+    static fn ignoreBrokenPipes() {
+        #if os(linux)
+        unsafe {
+            let itsMask: ((CInt, RawPtr<U64>, RawPtr<U64>) -> CInt)? = DynamicLibrary.program.symbol("pthread_sigmask")
+            if let mask = itsMask {
+                // sigset_t, 1024 bits: signal 13. SIG_BLOCK is 0.
+                let signals = RawPtr<U64>.allocate(count: 16)
+                for index in 0..<16 {
+                    signals.initialize(to: index == 0 ? 1 << 12 : 0, at: index)
+                }
+
+                _ = mask(0, signals, .null)
+                signals.deallocate()
+            }
+        }
+        #endif
+    }
+}

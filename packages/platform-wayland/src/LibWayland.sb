@@ -1,0 +1,433 @@
+module Platform.Wayland
+
+import Sable.Interop
+
+// The connection to a compositor through libwayland-client, opened as the
+// program runs. The connection is the platform's own, and its default queue the
+// platform's: what a graphics API does with it is on queues of its own.
+final class LibWayland: WaylandWire {
+    let api: LibraryFunctions
+    let connection: RawPtr<wl_display>
+
+    // Read by nothing: held so that they stay open for `api`.
+    // sable:allow unused_internal
+    let libraries: DynamicLibrary[]
+
+    // Where C finds the object an event is of, by the object's address.
+    var places: [Int: RawPtr<WaylandObject>] = [:]
+    var theme: (size: Int, theme: RawPtr<wl_cursor_theme>)? = none
+    var isClosed: Bool = false
+
+    // The interfaces' descriptions, as C has them. Never given back, since a
+    // proxy keeps its interface's address.
+    static let descriptions: [String: Int] = LibWayland.describe()
+
+    init(_ api: LibraryFunctions, _ libraries: DynamicLibrary[], _ connection: RawPtr<wl_display>) {
+        self.api = api
+        self.libraries = libraries
+        self.connection = connection
+    }
+
+    // Joins the compositor of a name, or the session's; or says why not.
+    static fn connect(_ name: String?) -> (wire: LibWayland?, reason: String) {
+        let libraries: DynamicLibrary[]
+        do {
+            // By the names of a runtime alone, with no headers installed. The
+            // cursor's library uses the client's.
+            unsafe {
+                libraries = [try DynamicLibrary.open("libwayland-client.so.0"), try DynamicLibrary.open("libwayland-cursor.so.0")]
+            }
+        } catch {
+            return (wire: none, reason: "Wayland's libraries could not be opened: \(error).")
+        }
+
+        unsafe {
+            let api = LibraryFunctions(loader: { name in LibWayland.find(name, in: libraries) })
+            let connection = if let given = name {
+                given.withCString { text in
+                    unsafe {
+                        api.wl_display_connect(text.pointer)
+                    }
+                }
+            } else {
+                api.wl_display_connect(.null)
+            }
+
+            if connection.isNull {
+                return (wire: none, reason: "There is no Wayland compositor to join: \(name.map { "none is called \($0)" } ?? "WAYLAND_DISPLAY names none that answers").")
+            }
+
+            return (wire: LibWayland(api, libraries, connection), reason: "")
+        }
+    }
+
+    static fn find(_ wanted: String, in libraries: DynamicLibrary[]) -> RawPtr<Opaque> {
+        unsafe {
+            for library in libraries {
+                if let found = library.address(of: wanted) {
+                    return found
+                }
+            }
+
+            return .null
+        }
+    }
+
+    static fn describe() -> [String: Int] {
+        unsafe {
+            var made: [String: RawPtr<wl_interface>] = [:]
+            for name in WaylandInterface.all.keys {
+                let place = RawPtr<wl_interface>.allocate(count: 1)
+                place.initialize(to: wl_interface())
+                made[name] = place
+            }
+
+            // Once each has its place, so that they can name one another.
+            fn messages(_ list: WaylandMessage[]) -> RawPtr<wl_message> {
+                unsafe {
+                    let described = RawPtr<wl_message>.allocate(count: list.count + 1)
+                    for index in 0..<list.count {
+                        let count = list[index].kinds.count
+                        let types = RawPtr<RawPtr<wl_interface>>.allocate(count: count + 1)
+                        for argument in 0..<count {
+                            let kind = argument < list[index].types.count ? list[index].types[argument] : ""
+                            types.initialize(to: made[kind] ?? .null, at: argument)
+                        }
+
+                        var message = wl_message()
+                        message.name = lasting(list[index].name)
+                        message.signature = lasting(list[index].signature)
+                        message.types = types
+                        described.initialize(to: message, at: index)
+                    }
+
+                    return described
+                }
+            }
+
+            var addresses: [String: Int] = [:]
+            for (name, kind) in WaylandInterface.all {
+                guard let place = made[name] else {
+                    continue
+                }
+
+                var described = wl_interface()
+                described.name = lasting(name)
+                described.version = kind.version as CInt
+                described.method_count = kind.requests.count as CInt
+                described.methods = messages(kind.requests)
+                described.event_count = kind.events.count as CInt
+                described.events = messages(kind.events)
+                place.store(described)
+                addresses[name] = place.address
+            }
+
+            return addresses
+        }
+    }
+
+    // A C string that lives as long as the process.
+    static fn lasting(_ text: String) -> RawPtr<CChar> {
+        unsafe {
+            let bytes = text.utf8.toArray()
+            let made = RawPtr<U8>.allocate(count: bytes.count + 1)
+            for index in 0..<bytes.count {
+                made.initialize(to: bytes[index], at: index)
+            }
+
+            made.initialize(to: 0, at: bytes.count)
+            return made.cast(to: CChar.self)
+        }
+    }
+
+    var display: Int => connection.address
+
+    var failure: String? {
+        get {
+            unsafe {
+                let error = api.wl_display_get_error(connection)
+                if error == 0 {
+                    return none
+                }
+
+                // EPROTO: a request the protocol does not allow.
+                if error != 71 {
+                    return "the compositor ended the connection (error \(error) of the system's)"
+                }
+
+                var interface: RawPtr<wl_interface> = .null
+                var object: U32 = 0
+                let code = Memory.withPointer(to: &interface) { kind in
+                    Memory.withPointer(to: &object) { number in
+                        unsafe {
+                            api.wl_display_get_protocol_error(connection, kind, number)
+                        }
+                    }
+                }
+
+                let name = interface.isNull ? "an object" : CStr.viewing(interface.load().name).string
+                return "the compositor would not take a request to \(name): error \(code) of its"
+            }
+        }
+    }
+
+    // What the values are to C, for as long as `body` runs.
+    fn withArguments<T>(_ values: WaylandValue[], _ body: (RawPtr<wl_argument>) -> T) -> T {
+        unsafe {
+            let arguments = RawPtr<wl_argument>.allocate(count: values.count + 1)
+            // Without the NULs, which end them.
+            let texts = values.map { value in
+                if case .Text(let text) = value {
+                    return try? CString(text.replacing("\0", with: ""))
+                }
+
+                return none as CString?
+            }
+
+            for index in 0..<values.count {
+                let argument = match values[index] {
+                    case .Int(let value)    => wl_argument(i: value as I32)
+                    case .Fixed(let value)  => wl_argument(i: (value * 256).rounded() as I32)
+                    case .Object(let value) => wl_argument(o: RawPtr(address: value))
+                    case .File(let value)   => wl_argument(h: value)
+                    case .Text(_)           => wl_argument(s: texts[index]?.pointer ?? RawPtr<CChar>.null)
+                    case .New, .Numbers(_)  => wl_argument(n: 0)
+                }
+
+                arguments.initialize(to: argument, at: index)
+            }
+
+            let result = body(arguments)
+            _ = texts
+            arguments.deallocate()
+            return result
+        }
+    }
+
+    fn send(_ object: Int, _ opcode: U32, _ values: WaylandValue[]) {
+        withArguments(values) { arguments in
+            unsafe {
+                api.wl_proxy_marshal_array(RawPtr(address: object), opcode, arguments)
+            }
+        }
+    }
+
+    fn make(_ object: Int, _ opcode: U32, _ values: WaylandValue[], _ interface: WaylandInterface, version: Int) -> Int {
+        guard let described = LibWayland.descriptions[interface.name] else {
+            return 0
+        }
+
+        return withArguments(values) { arguments in
+            unsafe {
+                return api.wl_proxy_marshal_array_constructor_versioned(RawPtr(address: object), opcode, arguments, RawPtr(address: described), version as U32).address
+            }
+        }
+    }
+
+    fn listen(_ object: Int, _ target: WaylandObject) {
+        unsafe {
+            if let place = places[object] {
+                place.store(target)
+                return
+            }
+
+            let place = RawPtr<WaylandObject>.allocate(count: 1)
+            place.initialize(to: target)
+            places[object] = place
+            _ = api.wl_proxy_add_dispatcher(RawPtr(address: object), cFunction(platformWaylandEvent), place.cast(to: Opaque.self), .null)
+        }
+    }
+
+    fn release(_ object: Int) {
+        unsafe {
+            api.wl_proxy_destroy(RawPtr(address: object))
+            if let place = places.remove(object) {
+                place.deinitialize(count: 1)
+                place.deallocate()
+            }
+        }
+    }
+
+    fn roundTrip() -> Bool {
+        unsafe {
+            return api.wl_display_roundtrip(connection) >= 0
+        }
+    }
+
+    fn dispatch() -> Bool {
+        unsafe {
+            // A compositor that never stops talking is heard again in the next
+            // pump.
+            for _ in 0..<256 {
+                while api.wl_display_prepare_read(connection) != 0 {
+                    if api.wl_display_dispatch_pending(connection) < 0 {
+                        return false
+                    }
+                }
+
+                _ = api.wl_display_flush(connection)
+                if !SystemCalls.poll([api.wl_display_get_fd(connection)], milliseconds: 0)[0] {
+                    api.wl_display_cancel_read(connection)
+                    return api.wl_display_get_error(connection) == 0
+                }
+
+                if api.wl_display_read_events(connection) < 0 || api.wl_display_dispatch_pending(connection) < 0 {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    fn flush() {
+        unsafe {
+            _ = api.wl_display_flush(connection)
+        }
+    }
+
+    fn wait(milliseconds: Int, files: CInt[]) {
+        unsafe {
+            // Something was read by a graphics API's thread, and waits.
+            if api.wl_display_prepare_read(connection) != 0 {
+                return
+            }
+
+            _ = api.wl_display_flush(connection)
+            var all = [api.wl_display_get_fd(connection)]
+            all.append(contentsOf: files)
+            if SystemCalls.poll(all, milliseconds: milliseconds)[0] {
+                _ = api.wl_display_read_events(connection)
+            } else {
+                api.wl_display_cancel_read(connection)
+            }
+        }
+    }
+
+    fn themeCursor(_ names: String[], size: Int, shm: Int) -> ThemeCursor? {
+        unsafe {
+            if theme?.size != size {
+                if let last = theme {
+                    api.wl_cursor_theme_destroy(last.theme)
+                    theme = none
+                }
+
+                let name = WaylandCursors.themeName
+                let loaded = if let given = name {
+                    given.withCString { text in
+                        unsafe {
+                            api.wl_cursor_theme_load(text.pointer, size as CInt, RawPtr(address: shm))
+                        }
+                    }
+                } else {
+                    api.wl_cursor_theme_load(.null, size as CInt, RawPtr(address: shm))
+                }
+
+                if loaded.isNull {
+                    return none
+                }
+
+                theme = (size: size, theme: loaded)
+            }
+
+            guard let kept = theme else {
+                return none
+            }
+
+            for name in names {
+                let cursor = name.withCString { text in
+                    unsafe {
+                        api.wl_cursor_theme_get_cursor(kept.theme, text.pointer)
+                    }
+                }
+
+                if cursor.isNull || cursor.load().image_count == 0 {
+                    continue
+                }
+
+                let place = cursor.load().images.load()
+                let image = place.load()
+                return ThemeCursor(buffer: api.wl_cursor_image_get_buffer(place).address, width: image.width as Int, height: image.height as Int, hotspotX: image.hotspot_x as Int, hotspotY: image.hotspot_y as Int)
+            }
+
+            return none
+        }
+    }
+
+    fn close() {
+        if isClosed {
+            return
+        }
+
+        isClosed = true
+        unsafe {
+            if let last = theme {
+                api.wl_cursor_theme_destroy(last.theme)
+            }
+
+            theme = none
+            for (object, place) in places {
+                api.wl_proxy_destroy(RawPtr(address: object))
+                place.deinitialize(count: 1)
+                place.deallocate()
+            }
+
+            places = [:]
+            _ = api.wl_display_flush(connection)
+            api.wl_display_disconnect(connection)
+        }
+    }
+
+    // An event's arguments, by its description.
+    unsafe static fn values(_ kinds: Char[], _ arguments: RawPtr<wl_argument>) -> WaylandValue[] {
+        var values: WaylandValue[] = []
+        for index in 0..<kinds.count {
+            unsafe {
+                let argument = arguments.load(at: index)
+                values.append(match kinds[index] {
+                    case 'i'      => WaylandValue.Int(argument.i as Int)
+                    case 'u'      => .Int(argument.u as Int)
+                    case 'f'      => .Fixed((argument.f as F32) / 256)
+                    case 's'      => .Text(argument.s.isNull ? "" : CStr.viewing(argument.s).string)
+                    case 'o', 'n' => .Object(argument.o.address)
+                    case 'h'      => .File(argument.h)
+                    case _        => .Numbers(LibWayland.numbers(argument.a))
+                })
+            }
+        }
+
+        return values
+    }
+
+    unsafe static fn numbers(_ array: RawPtr<wl_array>) -> Int[] {
+        var numbers: Int[] = []
+        unsafe {
+            if array.isNull {
+                return numbers
+            }
+
+            let held = array.load()
+            let place = held.data.cast(to: U32.self)
+            for index in 0..<(held.size as Int) / 4 {
+                numbers.append(place.load(at: index) as Int)
+            }
+        }
+
+        return numbers
+    }
+}
+
+// Every event, as libwayland calls for it: where the object is, its proxy, the
+// event's number, its description and its arguments.
+fn platformWaylandEvent(_ place: RawPtr<Opaque>, _ _proxy: RawPtr<Opaque>, _ opcode: U32, _ _message: RawPtr<wl_message>, _ arguments: RawPtr<wl_argument>) -> CInt {
+    unsafe {
+        // Held here: what it does may let it go.
+        let object = place.cast(to: WaylandObject.self).load()
+        let events = object.interface.events
+        if (opcode as Int) < events.count {
+            object.tell(opcode, LibWayland.values(events[opcode as Int].kinds, arguments))
+        }
+    }
+
+    return 0
+}

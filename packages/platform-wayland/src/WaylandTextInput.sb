@@ -1,0 +1,211 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Drawing
+import Sable.Text
+
+/// Text input: what the keyboard's layout makes of the keys, dead keys and
+/// Compose sequences with it, and an input method's text where the compositor
+/// has one to offer (`zwp_text_input_v3`).
+///
+/// ```sable
+/// fn focusField(_ text: WaylandTextInput, _ window: WaylandWindow) {
+///     text.activate(window, as: .Email)
+///     assert(text.isActive && !text.hasOnScreenKeyboard)
+/// }
+/// ```
+public final class WaylandTextInput: TextInput {
+    let session: WaylandSession
+    let object: WaylandObject?
+    var active: WaylandWindow? = none
+    var purpose: TextInputPurpose = .Text
+    var area: RectF? = none
+
+    // The surface the compositor lets text into, and whether it was told that
+    // text is wanted there.
+    var entered: Int = 0
+    var isEnabled: Bool = false
+
+    // What came since the last `done`, which is when it counts.
+    var committed: String = ""
+    var composing: (text: String, start: Int, end: Int)? = none
+    var isComposing: Bool = false
+
+    init(_ session: WaylandSession, _ object: WaylandObject?) {
+        self.session = session
+        self.object = object
+        object?.hear { opcode, values in self.hear(opcode, values) }
+    }
+
+    /// Whether it is on.
+    public var isActive: Bool => active?.isClosed == false
+
+    /// Whether an input method can be used here: the compositor has
+    /// `zwp_text_input_manager_v3`. Without it what the layout types is typed.
+    public var hasInputMethods: Bool => object != none
+
+    /// False: a compositor with a keyboard on the screen shows it by itself, and
+    /// does not say so.
+    public var hasOnScreenKeyboard: Bool => false
+
+    /// False, as `hasOnScreenKeyboard` is.
+    public var isOnScreenKeyboardVisible: Bool => false
+
+    /// Empty, as `hasOnScreenKeyboard` is false.
+    public var onScreenKeyboardArea: RectF => RectF(x: 0, y: 0, width: 0, height: 0)
+
+    /// Starts text input for a window.
+    public fn activate(_ window: any Window, as purpose: TextInputPurpose) {
+        let ours = WaylandTextInput.open(window)
+        if let last = active, last !== ours {
+            deactivate()
+        }
+
+        active = ours
+        self.purpose = purpose
+        // Turned on now, it is told the purpose with that.
+        let wasEnabled = isEnabled
+        windowChanged()
+        if wasEnabled && isEnabled {
+            tell()
+        }
+    }
+
+    /// Stops it.
+    public fn deactivate() {
+        active = none
+        area = none
+        windowChanged()
+    }
+
+    /// Where the caret is, which an input method shows its choices by.
+    public fn setCandidateArea(_ area: RectF, in window: any Window) {
+        let ours = WaylandTextInput.open(window)
+        if area.x.isNaN || area.y.isNaN || area.width.isNaN || area.height.isNaN || active !== ours {
+            return
+        }
+
+        self.area = area
+        if isEnabled {
+            tell()
+        }
+    }
+
+    static fn open(_ window: any Window) -> WaylandWindow {
+        guard let ours = window as? WaylandWindow else {
+            preconditionFailure("the window was not made by a WaylandPlatform")
+        }
+
+        precondition(!ours.isClosed, "text input was given a window that has been disposed")
+        return ours
+    }
+
+    fn isOn(_ window: WaylandWindow) -> Bool => active === window
+
+    // Turns the compositor's on or off, by which window has the keyboard.
+    fn windowChanged() {
+        let isWanted = isActive && entered != 0 && active?.content.address == entered && session.focused === active
+        if isWanted == isEnabled {
+            return
+        }
+
+        isEnabled = isWanted
+        if isWanted {
+            object?.send(ZwpTextInputV3.enable)
+            tell()
+        } else {
+            object?.send(ZwpTextInputV3.disable)
+            object?.send(ZwpTextInputV3.commit)
+            endComposition()
+        }
+    }
+
+    // What the text is, and where.
+    fn tell() {
+        let kind = match purpose {
+            case .Text     => ZwpTextInputV3.ContentPurpose.normal
+            case .Password => ZwpTextInputV3.ContentPurpose.password
+            case .Number   => ZwpTextInputV3.ContentPurpose.number
+            case .Email    => ZwpTextInputV3.ContentPurpose.email
+            case .Url      => ZwpTextInputV3.ContentPurpose.url
+            case .Phone    => ZwpTextInputV3.ContentPurpose.phone
+        }
+
+        let hints = purpose == .Password ? ZwpTextInputV3.ContentHint.hiddenText | ZwpTextInputV3.ContentHint.sensitiveData : ZwpTextInputV3.ContentHint.none_
+        object?.send(ZwpTextInputV3.setContentType, [.Int(hints), .Int(kind)])
+        if let caret = area {
+            // A billion at most either way, which 32 bits hold.
+            let sides = [caret.x, caret.y, caret.width < 1 ? 1 : caret.width, caret.height < 1 ? 1 : caret.height]
+            object?.send(ZwpTextInputV3.setCursorRectangle, sides.map { WaylandValue.Int(($0 < -1e9 ? -1e9 : $0 > 1e9 ? 1e9 : $0) as Int) })
+        }
+
+        object?.send(ZwpTextInputV3.commit)
+    }
+
+    fn hear(_ opcode: U32, _ values: WaylandValue[]) {
+        match opcode {
+            case _ where opcode == ZwpTextInputV3.Event.enter => {
+                entered = values[0].object
+                windowChanged()
+            }
+            case _ where opcode == ZwpTextInputV3.Event.leave => {
+                entered = 0
+                windowChanged()
+            }
+            case _ where opcode == ZwpTextInputV3.Event.preeditString => { composing = (text: values[0].text, start: values[1].integer, end: values[2].integer) }
+            case _ where opcode == ZwpTextInputV3.Event.commitString  => { committed += values[0].text }
+            case _ where opcode == ZwpTextInputV3.Event.done          => { apply() }
+            case _                                                    => { }
+        }
+    }
+
+    fn apply() {
+        let (text, next) = (committed, composing)
+        committed = ""
+        composing = none
+        guard let window = active, isEnabled else {
+            return
+        }
+
+        if !text.isEmpty {
+            // What was being composed is over with it.
+            endComposition()
+            session.events.post(.textInput(windowId: window.id, at: session.now, text: text))
+        }
+
+        if let edit = next, !edit.text.isEmpty {
+            let bytes = edit.text.utf8Bytes() as U8[]
+            let all = edit.text.scalars.count
+            let start = edit.start < 0 ? all : WaylandTextInput.scalars(bytes, before: edit.start)
+            let end = edit.end < 0 ? start : WaylandTextInput.scalars(bytes, before: edit.end)
+            isComposing = true
+            session.events.post(.textEditing(windowId: window.id, at: session.now, text: edit.text, selectionStart: start < end ? start : end, selectionLength: start < end ? end - start : start - end))
+        } else {
+            endComposition()
+        }
+    }
+
+    // Says that nothing is being composed, where something was.
+    fn endComposition() {
+        if isComposing, let window = active {
+            session.events.post(.textEditing(windowId: window.id, at: session.now, text: "", selectionStart: 0, selectionLength: 0))
+        }
+
+        isComposing = false
+    }
+
+    // How many scalars start before so many bytes of UTF-8.
+    static fn scalars(_ bytes: U8[], before count: Int) -> Int {
+        var found = 0
+        for index in 0..<bytes.count where index < count && (bytes[index] & 0xC0) != 0x80 {
+            found += 1
+        }
+
+        return found
+    }
+
+    fn close() {
+        active = none
+        object?.end(ZwpTextInputV3.destroy)
+    }
+}

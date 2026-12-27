@@ -1,0 +1,266 @@
+module Platform.Wayland
+
+import Platform
+import Platform.Linux
+import Sable.Interop
+
+// What the package's tests look at the platform through: a compositor played in
+// the same process, with no libwayland and no Linux. It answers what a window
+// cannot go on without (what there is, a size as it is shown, a token), notes
+// all it is asked, and says what a test has it say.
+//
+// `package`, not `public`: the wire stays inside this package.
+package final class PlayedCompositor: WaylandWire {
+    /// What it has, by name; what a test takes out it has not.
+    package var globals: (String, Int)[] = [("wl_compositor", 6), ("wl_subcompositor", 1), ("wl_shm", 1), ("xdg_wm_base", 6), ("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1), ("zxdg_decoration_manager_v1", 1), ("xdg_activation_v1", 1), ("xdg_toplevel_icon_manager_v1", 1), ("wp_alpha_modifier_v1", 1), ("zwp_idle_inhibit_manager_v1", 1), ("wl_seat", 7), ("wl_output", 4), ("zxdg_output_manager_v1", 3), ("wp_cursor_shape_manager_v1", 1), ("zwp_relative_pointer_manager_v1", 1), ("zwp_pointer_constraints_v1", 1), ("zwp_text_input_manager_v3", 1), ("wl_data_device_manager", 3), ("zwp_primary_selection_device_manager_v1", 1)]
+
+    /// The devices its seat has: 1 for a pointer, 2 for a keyboard, 4 for a
+    /// touch screen, added.
+    package var devices: Int = 7
+
+    /// Whether it draws title bars itself.
+    package var decorates: Bool = true
+
+    /// Every request, as `wl_surface.attach(3, 0, 0)`.
+    package var asked: String[] = []
+
+    /// What another program gives of a MIME type.
+    package var given: [String: U8[]] = [:]
+
+    /// Why the connection ended; none while it goes on.
+    package var failure: String? = none
+
+    /// The cursors its theme has, by name.
+    package var theme: [String: ThemeCursor] = [:]
+
+    /// How long it was waited for, and with how many files.
+    package private(set) var waits: (Int, Int)[] = []
+
+    var objects: [Int: (interface: WaylandInterface, target: WaylandObject?)] = [:]
+
+    // Told, and so emptied, by the next dispatch.
+    // sable:allow reference_cycle
+    var told: (() -> ())[] = []
+    var next: Int = 100
+
+    // The window's configurations count up.
+    var serial: Int = 1
+
+    package init() { }
+
+    package var display: Int => 1
+
+    package var pendingCount: Int => told.count
+
+    /// A platform on it, with memory and folders of a test's.
+    package fn platform(_ options: WaylandPlatformOptions, layout: (any KeyboardLayout)? = none, devices: GamepadDevices? = none) throws(WaylandUnavailable) -> WaylandPlatform {
+        var made = options
+        made.useNativeSupplement = false
+        return try WaylandPlatform(made, wire: self, memory: PlayedCompositor.memory, layouts: { _ in layout }, devices: devices)
+    }
+
+    // Memory of the process's own, which nobody else sees.
+    package static var memory: SharedPages => SharedPages(make: { size in
+        unsafe {
+            let words = RawPtr<U32>.allocate(count: size / 4)
+            for index in 0..<size / 4 {
+                words.initialize(to: 0, at: index)
+            }
+
+            return (-1, words.cast(to: Opaque.self))
+        }
+    }, close: { _ in }, free: { place, _ in
+        unsafe {
+            place.cast(to: U32.self).deallocate()
+        }
+    })
+
+    /// The objects there are of an interface, in the order they were made.
+    package fn all(_ name: String) -> Int[] => objects.keys.toArray().filter { objects[$0]!.interface.name == name }.sorted()
+
+    /// The last made of an interface; traps where there is none.
+    package fn last(_ name: String) -> Int {
+        guard let found = all(name).last else {
+            preconditionFailure("the platform has no \(name)")
+        }
+
+        return found
+    }
+
+    /// What was asked since the last time this was, of objects of an interface;
+    /// of all where none is named.
+    package fn taken(_ name: String = "") -> String[] {
+        let found = asked.filter { $0.hasPrefix(name) }
+        asked = []
+        return found
+    }
+
+    /// Has the last object of an interface told an event, by its name, at the
+    /// next pump.
+    package fn tell(_ interface: String, _ event: String, _ values: WaylandValue[] = []) {
+        tell(last(interface), event, values)
+    }
+
+    /// Has an object told an event.
+    package fn tell(_ object: Int, _ event: String, _ values: WaylandValue[] = []) {
+        told.append {
+            guard let (interface, target) = self.objects[object] else {
+                return
+            }
+
+            guard let number = interface.events.firstIndex(where: { $0.name == event }) else {
+                preconditionFailure("\(interface.name) has no event \(event)")
+            }
+
+            target?.tell(number as U32, values)
+        }
+    }
+
+    /// Has another program offer something of these types: its address, for the
+    /// event that says what it is for.
+    package fn offer(_ types: String[], isPrimary: Bool = false) -> Int {
+        let kind = isPrimary ? "zwp_primary_selection_offer_v1" : "wl_data_offer"
+        let made = add(kind)
+        tell(isPrimary ? "zwp_primary_selection_device_v1" : "wl_data_device", "data_offer", [.Object(made)])
+        for type in types {
+            tell(made, "offer", [.Text(type)])
+        }
+
+        return made
+    }
+
+    /// Has the last window shown be of a size, in some states.
+    package fn configure(_ width: Int, _ height: Int, _ states: Int[] = []) {
+        tell("xdg_toplevel", "configure", [.Int(width), .Int(height), .Numbers(states)])
+        serial += 1
+        tell("xdg_surface", "configure", [.Int(serial)])
+    }
+
+    fn add(_ interface: String) -> Int {
+        next += 1
+        objects[next] = (interface: .named(interface), target: none)
+        return next
+    }
+
+    fn note(_ object: Int, _ opcode: U32, _ values: WaylandValue[]) -> String {
+        let interface = object == display ? .named("wl_display") : objects[object]?.interface
+        guard let kind = interface else {
+            preconditionFailure("a request to an object that is gone, or was none: \(object)")
+        }
+
+        let request = kind.requests[opcode as Int]
+        precondition(request.kinds.count == values.count, "\(kind.name).\(request.name) takes \(request.kinds.count) arguments, and was given \(values.count)")
+        let shown = values.map { value in
+            return match value {
+                case .Int(let number)    => "\(number)"
+                case .Fixed(let number)  => "\(number)"
+                case .Text(let text)     => "'\(text)'"
+                case .Object(let number) => number == 0 ? "none" : objects[number]?.interface.name ?? "gone"
+                case .New                => "new"
+                case .File(_)            => "file"
+                case .Numbers(_)         => "numbers"
+            }
+        }
+
+        let line = "\(kind.name).\(request.name)(\(shown.joined(separator: ", ")))"
+        asked.append(line)
+        return "\(kind.name).\(request.name)"
+    }
+
+    package fn send(_ object: Int, _ opcode: U32, _ values: WaylandValue[]) {
+        match note(object, opcode, values) {
+            case "wl_surface.commit" => {
+                // The first of a window's that has its role.
+                if let top = all("xdg_toplevel").last, !configured.contains(top) {
+                    configured.append(top)
+                    configure(0, 0)
+                }
+            }
+            case "xdg_toplevel.set_maximized"           => { configure(1000, 700, [1, 4]) }
+            case "xdg_toplevel.set_fullscreen"          => { configure(1920, 1080, [2, 4]) }
+            case "xdg_activation_token_v1.commit"       => { tell(object, "done", [.Text("a token")]) }
+            case "zxdg_toplevel_decoration_v1.set_mode" => { tell(object, "configure", [.Int(decorates ? 2 : 1)]) }
+            case "wl_data_offer.receive", "zwp_primary_selection_offer_v1.receive" => {
+                if let bytes = given[values[0].text], !bytes.isEmpty {
+                    SystemCalls.write(bytes, to: values[1].integer as CInt)
+                }
+            }
+            case _ => { }
+        }
+    }
+
+    var configured: Int[] = []
+
+    package fn make(_ object: Int, _ opcode: U32, _ values: WaylandValue[], _ interface: WaylandInterface, version: Int) -> Int {
+        // Only the registry's bind says which interface it is of, so its
+        // description has the name and version beside.
+        let request = note(object, opcode, values)
+        let made = add(interface.name)
+        match (request, interface.name) {
+            case ("wl_display.get_registry", _) => {
+                for index in 0..<globals.count {
+                    tell(made, "global", [.Int(index + 1), .Text(globals[index].0), .Int(globals[index].1)])
+                }
+            }
+            case (_, "wl_seat") => { tell(made, "capabilities", [.Int(devices)]) }
+            case (_, "wl_output") => {
+                tell(made, "geometry", [.Int(0), .Int(0), .Int(600), .Int(340), .Int(0), .Text("Acme"), .Text("Panel"), .Int(0)])
+                tell(made, "mode", [.Int(1), .Int(1920), .Int(1080), .Int(60_000)])
+                tell(made, "scale", [.Int(1)])
+                tell(made, "name", [.Text("DP-1")])
+                tell(made, "done")
+            }
+            case _ => { }
+        }
+
+        return made
+    }
+
+    package fn listen(_ object: Int, _ target: WaylandObject) {
+        guard let known = objects[object] else {
+            preconditionFailure("an object that is gone, or was none, was listened to: \(object)")
+        }
+
+        objects[object] = (interface: known.interface, target: target)
+    }
+
+    package fn release(_ object: Int) {
+        precondition(objects.remove(object) != none, "an object was let go twice: \(object)")
+    }
+
+    package fn roundTrip() -> Bool => dispatch()
+
+    package fn dispatch() -> Bool {
+        // What is said in answer meanwhile is told too, as a compositor's is.
+        while !told.isEmpty {
+            let all = told
+            told = []
+            for say in all {
+                say()
+            }
+        }
+
+        return failure == none
+    }
+
+    package fn flush() { }
+
+    package fn wait(milliseconds: Int, files: CInt[]) {
+        waits.append((milliseconds, files.count))
+    }
+
+    package fn themeCursor(_ names: String[], size: Int, shm: Int) -> ThemeCursor? {
+        return names.first(where: { theme[$0] != none }).flatMap { theme[$0] }
+    }
+
+    /// Whether the connection was ended, with every object let go before.
+    package private(set) var isClosed: Bool = false
+
+    /// What was left when it was.
+    package private(set) var leftOver: String[] = []
+
+    package fn close() {
+        isClosed = true
+        leftOver = objects.keys.toArray().sorted().map { objects[$0]!.interface.name }
+    }
+}

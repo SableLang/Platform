@@ -1,0 +1,961 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A window of a Wayland compositor's: a `wl_surface` with the role of an
+/// `xdg_toplevel` while it is shown.
+///
+/// **The compositor decides, and says so later.** A mode asked for is the
+/// window's once the compositor has answered, with `WindowModeChanged`; a size
+/// asked for is taken at once where the window is neither maximized, tiled nor
+/// in full screen, and ignored where it is. What Wayland has no way to ask or
+/// to be told reads back as not so: where a window is (`position` is zero),
+/// that it is above others, that it is minimized.
+///
+/// **Shown again, it has to be drawn again**: hiding a window takes its picture
+/// from the compositor. `WindowExposed` says when.
+///
+/// Its title bar is the compositor's where that draws them
+/// (`zxdg_decoration_manager_v1`). Where it does not, as GNOME's does not, a
+/// plain one is drawn here, with the three buttons and no title.
+///
+/// Made by `WaylandPlatform.createWindow` on the platform's thread, and used
+/// from there alone.
+///
+/// ```sable
+/// fn halve(_ window: WaylandWindow) {
+///     window.size = window.size / 2
+/// }
+/// ```
+public final class WaylandWindow: Window, PixelPresenter {
+    let session: WaylandSession
+
+    // What the application draws.
+    let content: WaylandObject
+    let viewport: WaylandObject?
+    let fractional: WaylandObject?
+    let alpha: WaylandObject?
+    let buffers: WaylandBuffers?
+    let drawn: WaylandSurface
+
+    // Its role, while it is shown.
+    var role: WaylandObject? = none
+    var toplevel: WaylandObject? = none
+    var decoration: WaylandObject? = none
+    var frame: WaylandFrame? = none
+    var inhibitor: WaylandObject? = none
+
+    // Keeps the pointer in it, or in its place.
+    var constraint: WaylandObject? = none
+
+    // The windows made with this one for their owner, and that one.
+    var owned: WaylandWindow[] = []
+    weak var owner: WaylandWindow? = none
+
+    // The size it has where nothing but itself says how large it is, and the
+    // one it has now.
+    var floating: Int2
+    var extent: Int2
+
+    // In 120ths, as the compositor counts it; 0 until it says.
+    var scale: Int = 120
+
+    // The outputs it is on, by address, in the order it came to them.
+    var outputs: Int[] = []
+    var preferredScale: Int = 0
+
+    // What the compositor told and has not yet asked to be taken.
+    var pendingSize: Int2 = .zero
+    var pendingStates: Int[] = []
+    var states: Int[] = []
+    var isConfigured: Bool = false
+    var drawsItsFrame: Bool = false
+
+    var name: String
+    var wantedMode: WindowMode
+    var displayWanted: Int?
+    var least: Int2?
+    var most: Int2?
+    var canResize: Bool
+    var wantsDecoration: Bool
+    var icon: Image<Rgba8>? = none
+    var iconObject: (WaylandObject, WaylandBuffers)? = none
+    var askedScheme: SystemColorScheme? = none
+    var strength: F32 = 1
+    var asksCursor: CursorMode = .Normal
+    var shape: CursorShape = .Arrow
+
+    // The cursor `setCursor` gave it.
+    var ownCursor: (image: Image<Rgba8>, hotspot: Int2)? = none
+
+    /// The id its events carry.
+    public let id: U32
+
+    /// Whether files and text dropped on it are reported. A drag over one that
+    /// takes none is refused, and looks it.
+    public var acceptsDrops: Bool {
+        get {
+            checkOpen()
+            return takesDrops
+        }
+        set {
+            checkOpen()
+            takesDrops = newValue
+        }
+    }
+
+    var takesDrops: Bool
+
+    // Called where the cursor over it, or what it does with the pointer, is
+    // another.
+    var cursorChanged: ((WaylandWindow) -> ())? = none
+    var constraintAsked: ((WaylandWindow, CursorMode) -> CursorMode)? = none
+
+    // Called as it goes, or is hidden, for those that point to it.
+    var left: ((WaylandWindow) -> ())? = none
+
+    init(_ session: WaylandSession, _ options: WindowOptions) throws(WindowUnavailable) {
+        self.session = session
+        guard let surface = session.compositor?.make(WlCompositor.createSurface, "wl_surface") else {
+            throw WindowUnavailable(reason: "The compositor would not make a surface.")
+        }
+
+        content = surface
+        viewport = session.viewporter?.make(WpViewporter.getViewport, "wp_viewport", [.New, .Object(surface.address)])
+        fractional = session.fractionalScales?.make(WpFractionalScaleManagerV1.getFractionalScale, "wp_fractional_scale_v1", [.New, .Object(surface.address)])
+        alpha = session.alphas?.make(WpAlphaModifierV1.getSurface, "wp_alpha_modifier_surface_v1", [.New, .Object(surface.address)])
+        if let shm = session.shm, let memory = session.memory {
+            buffers = WaylandBuffers(shm, memory, hasAlpha: false)
+        } else {
+            buffers = none
+        }
+
+        drawn = WaylandSurface(display: session.wire.display, surface: surface.address)
+        id = session.nextWindow
+        session.nextWindow += 1
+        floating = Int2(options.size.x.max(other: 1), options.size.y.max(other: 1))
+        extent = floating
+        name = options.title
+        wantedMode = options.mode
+        displayWanted = options.displayIndex
+        least = options.minimumSize
+        most = options.maximumSize
+        canResize = options.isResizable
+        wantsDecoration = options.isDecorated
+        takesDrops = options.acceptsDrops
+        scale = session.displays.largestScale * 120
+        drawn.pixelSize = pixelSize
+        surface.hear { opcode, values in self.hearSurface(opcode, values) }
+        fractional?.hear { opcode, values in
+            if opcode == WpFractionalScaleV1.Event.preferredScale {
+                self.preferredScale = values[0].integer
+                self.rescale()
+            }
+        }
+    }
+
+    fn hearSurface(_ opcode: U32, _ values: WaylandValue[]) {
+        match opcode {
+            case _ where opcode == WlSurface.Event.enter => {
+                outputs.append(values[0].object)
+                rescale()
+            }
+            case _ where opcode == WlSurface.Event.leave => {
+                outputs.removeAll { $0 == values[0].object }
+                rescale()
+            }
+            case _ where opcode == WlSurface.Event.preferredBufferScale => {
+                if fractional == none {
+                    preferredScale = values[0].integer * 120
+                    rescale()
+                }
+            }
+            case _ => { }
+        }
+    }
+
+    // The displays, or the scale of one, are others.
+    fn displaysChanged() {
+        outputs.removeAll { address in
+            !session.displays.outputs.contains { $0.output.address == address }
+        }
+
+        rescale()
+    }
+
+    fn rescale() {
+        var next = preferredScale
+        if next <= 0 {
+            // The largest of those it is on, so that it is sharp on each.
+            let known = session.displays.outputs.filter { outputs.contains($0.output.address) }
+            next = (known.map { $0.scale }.max() ?? scale / 120) * 120
+        }
+
+        if next == scale || next <= 0 {
+            return
+        }
+
+        let before = pixelSize
+        scale = next
+        lay()
+        session.events.post(.windowDpiChanged(windowId: id, at: session.now, dpiScale: dpiScale, contentScale: 1))
+        if pixelSize != before {
+            session.events.post(.windowResized(windowId: id, at: session.now, size: extent, pixelSize: pixelSize))
+        }
+    }
+
+    // Tells the compositor how large what is drawn is in its units, which it
+    // takes with the next picture.
+    fn lay() {
+        drawn.pixelSize = pixelSize
+        if let view = viewport {
+            view.send(WpViewport.setDestination, [.Int(extent.x as Int), .Int(extent.y as Int)])
+        } else if content.version >= 3 {
+            content.send(WlSurface.setBufferScale, [.Int(scale / 120)])
+        }
+
+        let top = frame?.top ?? 0
+        role?.send(XdgSurface.setWindowGeometry, [.Int(0), .Int(-top), .Int(extent.x as Int), .Int(extent.y as Int + top)])
+        frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), isActive: isFocused)
+    }
+
+    fn isIn(_ state: Int) -> Bool => states.contains(state)
+
+    // Whether its size is its own to say.
+    var isFloating: Bool => ![XdgToplevel.State.maximized, XdgToplevel.State.fullscreen, XdgToplevel.State.tiledLeft, XdgToplevel.State.tiledRight, XdgToplevel.State.tiledTop, XdgToplevel.State.tiledBottom].contains(where: { isIn($0) })
+
+    // Makes it one of so many units, and says so.
+    fn resize(to size: Int2) {
+        if size == extent {
+            return
+        }
+
+        extent = size
+        lay()
+        session.events.post(.windowResized(windowId: id, at: session.now, size: size, pixelSize: pixelSize))
+    }
+
+    fn hearRole(_ opcode: U32, _ values: WaylandValue[]) {
+        if opcode != XdgSurface.Event.configure {
+            return
+        }
+
+        role?.send(XdgSurface.ackConfigure, [values[0]])
+        let before = (mode: isConfigured ? mode : .Windowed, isOccluded: isOccluded, isFirst: !isConfigured)
+        states = pendingStates
+        isConfigured = true
+        updateFrame()
+        let top = (frame?.top ?? 0) as I32
+        var next = Int2(pendingSize.x, pendingSize.y - top)
+        if pendingSize.x <= 0 {
+            next.x = floating.x
+        }
+
+        if pendingSize.y <= 0 {
+            next.y = floating.y
+        }
+
+        next = Int2(next.x.max(other: 1), next.y.max(other: 1))
+        if isFloating {
+            floating = next
+        }
+
+        resize(to: next)
+        lay()
+        let now = mode
+        if now != before.mode {
+            if now == .Maximized {
+                session.events.post(.window(.WindowMaximized, windowId: id, at: session.now))
+            } else if before.mode == .Maximized {
+                session.events.post(.window(.WindowRestored, windowId: id, at: session.now))
+            }
+
+            session.events.post(.window(.WindowModeChanged, windowId: id, at: session.now))
+        }
+
+        if isOccluded && !before.isOccluded {
+            session.events.post(.window(.WindowOccluded, windowId: id, at: session.now))
+        }
+
+        if before.isFirst {
+            showNothing()
+        }
+
+        if before.isFirst || (before.isOccluded && !isOccluded) {
+            session.events.post(.window(.WindowExposed, windowId: id, at: session.now))
+        }
+    }
+
+    // Shows a clear picture until there is another. What drew to the window
+    // while it was hidden (Vulkan's swapchain) waits for that frame to be shown
+    // before it gives the next, and the picture went with `show`: with nothing
+    // to show, the compositor would never say so.
+    fn showNothing() {
+        let size = viewport == none ? pixelSize : Int2(1, 1)
+        guard let picture = buffers?.take(size.x as Int, size.y as Int) else {
+            return
+        }
+
+        WaylandPixels.clear(picture, 0)
+        picture.show(on: content)
+    }
+
+    fn hearToplevel(_ opcode: U32, _ values: WaylandValue[]) {
+        match opcode {
+            case _ where opcode == XdgToplevel.Event.configure => {
+                pendingSize = Int2(values[0].integer as I32, values[1].integer as I32)
+                pendingStates = values[2].numbers
+            }
+            case _ where opcode == XdgToplevel.Event.close => { askToClose() }
+            case _                                         => { }
+        }
+    }
+
+    fn askToClose() {
+        session.events.post(.window(.WindowCloseRequested, windowId: id, at: session.now))
+        if session.quitsWithLastWindow && session.windows.filter({ !$0.isClosed && $0.role != none }).count <= 1 {
+            session.lifecycle.quitReceived(at: session.now)
+        }
+    }
+
+    // Draws the frame here, or stops, by whose it is and the window's mode.
+    fn updateFrame() {
+        let isWanted = wantsDecoration && drawsItsFrame && !isIn(XdgToplevel.State.fullscreen)
+        if !isWanted {
+            frame?.close()
+            frame = none
+        } else if frame == none {
+            frame = WaylandFrame.make(session, content, scheme: askedScheme)
+            tellLimits()
+        }
+    }
+
+    // Its smallest and largest size, its title bar among them.
+    fn tellLimits() {
+        guard let top = toplevel else {
+            return
+        }
+
+        let bar = (frame?.top ?? 0) as I32
+        let smallest = canResize ? least : floating
+        let largest = canResize ? most : floating
+        top.send(XdgToplevel.setMinSize, [.Int(smallest.map { $0.x as Int } ?? 0), .Int(smallest.map { ($0.y + bar) as Int } ?? 0)])
+        top.send(XdgToplevel.setMaxSize, [.Int(largest.map { $0.x as Int } ?? 0), .Int(largest.map { ($0.y + bar) as Int } ?? 0)])
+    }
+
+    fn held(_ size: Int2) -> Int2 {
+        var held = Int2(size.x.max(other: 1), size.y.max(other: 1))
+        if let limit = least {
+            held = Int2(held.x.max(other: limit.x), held.y.max(other: limit.y))
+        }
+
+        if let limit = most {
+            held = Int2(held.x.min(other: limit.x), held.y.min(other: limit.y))
+        }
+
+        return held
+    }
+
+    // It has the keyboard, or no more, or the system's appearance is another:
+    // the frame drawn here shows it.
+    fn focusChanged() {
+        if frame != none && isConfigured {
+            lay()
+        }
+    }
+
+    // Which part of it a surface is.
+    fn part(of surface: Int) -> WaylandPart? {
+        return surface == content.address ? .Content : frame?.part(of: surface)
+    }
+
+    /// The title bar's text, where the compositor draws one, and what it calls
+    /// the window elsewhere.
+    public var title: String {
+        get {
+            checkOpen()
+            return name
+        }
+        set {
+            checkOpen()
+            name = newValue.replacing("\0", with: "")
+            toplevel?.send(XdgToplevel.setTitle, [.Text(name)])
+        }
+    }
+
+    /// The client area's size in logical points.
+    public var size: Int2 {
+        get {
+            checkOpen()
+            return extent
+        }
+        set {
+            checkOpen()
+            let wanted = held(newValue)
+            floating = wanted
+            if !canResize {
+                tellLimits()
+            }
+
+            if isFloating {
+                resize(to: wanted)
+            }
+        }
+    }
+
+    /// The framebuffer's size in physical pixels: halves rounded up, as the
+    /// compositor rounds a scale with a fraction.
+    public var pixelSize: Int2 {
+        get {
+            checkOpen()
+            return Int2(((extent.x as Int * scale + 60) / 120) as I32, ((extent.y as Int * scale + 60) / 120) as I32)
+        }
+    }
+
+    /// Always zero, and a write ignored: Wayland tells no window where it is.
+    public var position: Int2 {
+        get {
+            checkOpen()
+            return .zero
+        }
+        set { checkOpen() }
+    }
+
+    /// Physical pixels to a logical point: the scale the user gave the display,
+    /// with its fraction where the compositor says it
+    /// (`wp_fractional_scale_v1`).
+    public var dpiScale: F32 {
+        get {
+            checkOpen()
+            return F32(scale) / 120
+        }
+    }
+
+    /// Always 1: the user's scale is in `dpiScale`.
+    public var contentScale: F32 {
+        get {
+            checkOpen()
+            return 1
+        }
+    }
+
+    /// How the window relates to its display. There is one full screen under
+    /// Wayland, and it reads as `BorderlessFullscreen` whichever was asked for.
+    public var mode: WindowMode {
+        get {
+            checkOpen()
+            if !isConfigured {
+                return wantedMode == .ExclusiveFullscreen ? .BorderlessFullscreen : wantedMode
+            }
+
+            return isIn(XdgToplevel.State.fullscreen) ? .BorderlessFullscreen : isIn(XdgToplevel.State.maximized) ? .Maximized : .Windowed
+        }
+        set {
+            checkOpen()
+            wantedMode = newValue
+            tellMode()
+        }
+    }
+
+    fn tellMode() {
+        guard let top = toplevel else {
+            return
+        }
+
+        match wantedMode {
+            case .BorderlessFullscreen, .ExclusiveFullscreen => {
+                var place = 0
+                if let index = displayWanted, index >= 0 && index < session.displays.outputs.count {
+                    place = session.displays.outputs[index].output.address
+                }
+
+                top.send(XdgToplevel.setFullscreen, [.Object(place)])
+            }
+            case .Maximized => {
+                top.send(XdgToplevel.unsetFullscreen)
+                top.send(XdgToplevel.setMaximized)
+            }
+            case .Windowed => {
+                top.send(XdgToplevel.unsetFullscreen)
+                top.send(XdgToplevel.unsetMaximized)
+            }
+        }
+    }
+
+    /// Whether the user may resize it.
+    public var isResizable: Bool {
+        get {
+            checkOpen()
+            return canResize
+        }
+        set {
+            checkOpen()
+            canResize = newValue
+            tellLimits()
+        }
+    }
+
+    /// The smallest the user may make it.
+    public var minimumSize: Int2? {
+        get {
+            checkOpen()
+            return least
+        }
+        set {
+            checkOpen()
+            least = newValue
+            limitsChanged()
+        }
+    }
+
+    /// The largest the user may make it.
+    public var maximumSize: Int2? {
+        get {
+            checkOpen()
+            return most
+        }
+        set {
+            checkOpen()
+            most = newValue
+            limitsChanged()
+        }
+    }
+
+    fn limitsChanged() {
+        tellLimits()
+        if held(floating) != floating {
+            size = floating
+        }
+    }
+
+    /// Whether it has a title bar and a border: the compositor's, or the plain
+    /// one drawn here.
+    public var isDecorated: Bool {
+        get {
+            checkOpen()
+            return wantsDecoration
+        }
+        set {
+            checkOpen()
+            wantsDecoration = newValue
+            tellDecoration()
+            if isConfigured {
+                updateFrame()
+                lay()
+            }
+        }
+    }
+
+    fn tellDecoration() {
+        decoration?.send(ZxdgToplevelDecorationV1.setMode, [.Int(wantsDecoration ? ZxdgToplevelDecorationV1.Mode.serverSide : ZxdgToplevelDecorationV1.Mode.clientSide)])
+    }
+
+    /// Always false, and a write ignored: Wayland has no way to ask for it.
+    public var isAlwaysOnTop: Bool {
+        get {
+            checkOpen()
+            return false
+        }
+        set { checkOpen() }
+    }
+
+    /// How opaque the window is, where the compositor can make it less
+    /// (`wp_alpha_modifier_v1`); 1 elsewhere. NaN traps. It shows with the next
+    /// picture.
+    public var opacity: F32 {
+        get {
+            checkOpen()
+            return strength
+        }
+        set {
+            checkOpen()
+            precondition(!newValue.isNaN, "an opacity must be a number")
+            if let modifier = alpha {
+                strength = newValue < 0 ? 0 : newValue > 1 ? 1 : newValue
+                modifier.send(WpAlphaModifierSurfaceV1.setMultiplier, [.Int((F64(strength) * 4_294_967_295).rounded() as Int)])
+            }
+        }
+    }
+
+    /// Whether the title bar drawn here is light or dark, none to follow the
+    /// system's; always none where the compositor draws it.
+    public var colorScheme: SystemColorScheme? {
+        get {
+            checkOpen()
+            return frame == none ? none : askedScheme
+        }
+        set {
+            checkOpen()
+            askedScheme = newValue == .Unknown ? none : newValue
+            frame?.scheme = askedScheme
+            if isConfigured {
+                lay()
+            }
+        }
+    }
+
+    /// Whether it is on screen: shown, and not hidden since.
+    public var isVisible: Bool {
+        get {
+            checkOpen()
+            return role != none
+        }
+    }
+
+    /// Whether the compositor says nobody can see it (`suspended`, which it may
+    /// say of one that is minimized too).
+    public var isOccluded: Bool {
+        get {
+            checkOpen()
+            return isIn(XdgToplevel.State.suspended)
+        }
+    }
+
+    /// Whether it has the keyboard.
+    public var isFocused: Bool {
+        get {
+            checkOpen()
+            return session.focused === self
+        }
+    }
+
+    /// Always false: a compositor does not tell a window it is minimized.
+    public var isMinimized: Bool {
+        get {
+            checkOpen()
+            return false
+        }
+    }
+
+    /// Whether it has been disposed.
+    public private(set) var isClosed: Bool = false
+
+    /// Which display it came to first, of those it is on; 0 until it is on one.
+    public var displayIndex: Int {
+        get {
+            checkOpen()
+            return outputs.first.flatMap { address in
+                session.displays.outputs.firstIndex(where: { $0.output.address == address })
+            } ?? 0
+        }
+    }
+
+    /// What the cursor does over it. A compositor without
+    /// `zwp_pointer_constraints_v1` keeps no pointer in a window, and one
+    /// without `zwp_relative_pointer_manager_v1` tells no movement of one it
+    /// holds: the mode reads back as what is left of it.
+    public var cursorMode: CursorMode {
+        get {
+            checkOpen()
+            return asksCursor
+        }
+        set {
+            checkOpen()
+            if newValue != asksCursor {
+                asksCursor = constraintAsked.map { $0(self, newValue) } ?? (newValue.hidesPointer && newValue != .Relative ? .Hidden : .Normal)
+                cursorChanged?(self)
+            }
+        }
+    }
+
+    /// Which stock cursor is drawn over it: the compositor's
+    /// (`wp_cursor_shape_manager_v1`), or else the user's theme's.
+    public var cursorShape: CursorShape {
+        get {
+            checkOpen()
+            return shape
+        }
+        set {
+            checkOpen()
+            if newValue != shape || ownCursor != none {
+                shape = newValue
+                ownCursor = none
+                cursorChanged?(self)
+            }
+        }
+    }
+
+    /// Draws a cursor of the application's own, a pixel of its to a unit of the
+    /// window's.
+    public fn setCursor(_ image: Image<Rgba8>, hotspot: Int2) {
+        checkOpen()
+        ownCursor = (image: CursorImage.checked(image, hotspot: hotspot), hotspot: hotspot)
+        cursorChanged?(self)
+    }
+
+    /// What a graphics backend presents to: the connection and the
+    /// `wl_surface`. A backend presents to it once `WindowExposed` said it may,
+    /// and not while it is hidden.
+    public var surface: any Surface {
+        get {
+            checkOpen()
+            return drawn
+        }
+    }
+
+    /// Shows the window, and waits for the compositor to say how large it is.
+    /// It is seen once something is drawn in it.
+    public fn show() {
+        checkOpen()
+        if role != none {
+            return
+        }
+
+        // A surface that has a picture may be given no role.
+        content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
+        content.send(WlSurface.commit)
+        guard let base = session.windowBase, let made = base.make(XdgWmBase.getXdgSurface, "xdg_surface", [.New, .Object(content.address)]) else {
+            return
+        }
+
+        role = made
+        made.hear { opcode, values in self.hearRole(opcode, values) }
+        guard let top = made.make(XdgSurface.getToplevel, "xdg_toplevel") else {
+            made.end(XdgSurface.destroy)
+            role = none
+            return
+        }
+
+        toplevel = top
+        top.hear { opcode, values in self.hearToplevel(opcode, values) }
+        top.send(XdgToplevel.setTitle, [.Text(name)])
+        top.send(XdgToplevel.setAppId, [.Text(session.applicationId)])
+        if let above = owner?.toplevel {
+            top.send(XdgToplevel.setParent, [.Object(above.address)])
+        }
+
+        decoration = session.decorations?.make(ZxdgDecorationManagerV1.getToplevelDecoration, "zxdg_toplevel_decoration_v1", [.New, .Object(top.address)])
+        drawsItsFrame = decoration == none
+        decoration?.hear { opcode, values in
+            if opcode == ZxdgToplevelDecorationV1.Event.configure {
+                self.drawsItsFrame = values[0].integer != ZxdgToplevelDecorationV1.Mode.serverSide
+            }
+        }
+
+        tellDecoration()
+        tellLimits()
+        tellIcon()
+        if wantedMode != .Windowed {
+            tellMode()
+        }
+
+        keepAwake(session.isKeptAwake)
+        content.send(WlSurface.commit)
+        session.events.post(.window(.WindowShown, windowId: id, at: session.now))
+
+        // Nothing may be drawn before the first size it is given. The second
+        // turn is for a compositor that answers once it is idle.
+        for _ in 0..<2 where !isConfigured {
+            _ = session.wire.roundTrip()
+        }
+
+        for child in owned where !child.isClosed {
+            child.toplevel?.send(XdgToplevel.setParent, [.Object(top.address)])
+        }
+    }
+
+    /// Hides the window without destroying it.
+    public fn hide() {
+        checkOpen()
+        if role == none {
+            return
+        }
+
+        leave()
+        unmap()
+        session.wire.flush()
+    }
+
+    // The last events of one that goes from the screen.
+    fn leave() {
+        left?(self)
+        session.events.post(.window(.WindowHidden, windowId: id, at: session.now))
+    }
+
+    fn unmap() {
+        wantedMode = mode
+        inhibitor?.end(ZwpIdleInhibitorV1.destroy)
+        inhibitor = none
+        frame?.close()
+        frame = none
+        decoration?.end(ZxdgToplevelDecorationV1.destroy)
+        decoration = none
+        toplevel?.end(XdgToplevel.destroy)
+        toplevel = none
+        role?.end(XdgSurface.destroy)
+        role = none
+        content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
+        content.send(WlSurface.commit)
+        isConfigured = false
+        states = []
+        pendingStates = []
+        pendingSize = .zero
+        extent = floating
+        outputs = []
+        drawn.pixelSize = pixelSize
+    }
+
+    /// Asks for the window to be minimized. The compositor does not say that it
+    /// did (`isMinimized`).
+    public fn minimize() {
+        checkOpen()
+        toplevel?.send(XdgToplevel.setMinimized)
+    }
+
+    /// Nothing: a window is not told it is minimized, and Wayland has no way to
+    /// ask for it back but `focus`.
+    public fn restore() { checkOpen() }
+
+    /// Asks for the window to come to the front (`xdg_activation_v1`), with the
+    /// token a later start of the application handed over, or one asked for in
+    /// the name of the last thing the user did.
+    public fn focus() {
+        checkOpen()
+        if role == none {
+            return
+        }
+
+        if let token = session.handed.take() {
+            session.activate(self, with: token)
+        } else {
+            session.requestActivation(of: self, isMeant: true)
+        }
+    }
+
+    /// Nothing: the compositor places windows.
+    public fn center() { checkOpen() }
+
+    /// Asks the compositor to mark it as wanting attention.
+    public fn requestAttention() {
+        checkOpen()
+        if role != none {
+            session.requestActivation(of: self, isMeant: false)
+        }
+    }
+
+    /// Sets the window's icon, where the compositor takes one
+    /// (`xdg_toplevel_icon_manager_v1`), and nothing elsewhere: it finds a
+    /// window's icon by the application's `.desktop` file
+    /// (`WaylandPlatformOptions.identifier`). One that is not square is drawn
+    /// in the middle of one that is.
+    public fn setIcon(_ image: Image<Rgba8>) {
+        checkOpen()
+        icon = WindowIcon.checked(image)
+        tellIcon()
+    }
+
+    fn tellIcon() {
+        guard let given = icon, let icons = session.icons, let top = toplevel, let shm = session.shm, let memory = session.memory else {
+            return
+        }
+
+        let side = given.width > given.height ? given.width : given.height
+        let kept = WaylandBuffers(shm, memory, hasAlpha: true)
+        guard let made = icons.make(XdgToplevelIconManagerV1.createIcon, "xdg_toplevel_icon_v1"), let picture = kept.take(side, side) else {
+            return
+        }
+
+        WaylandPixels.clear(picture, 0)
+        WaylandPixels.draw(given, into: picture, x: (side - given.width) / 2, y: (side - given.height) / 2)
+        made.send(XdgToplevelIconV1.addBuffer, [.Object(picture.object.address), .Int(1)])
+        icons.send(XdgToplevelIconManagerV1.setIcon, [.Object(top.address), .Object(made.address)])
+        forgetIcon()
+
+        // Its picture has to stay as long as it does.
+        iconObject = (made, kept)
+    }
+
+    fn forgetIcon() {
+        if let (object, pictures) = iconObject {
+            object.end(XdgToplevelIconV1.destroy)
+            pictures.close()
+        }
+
+        iconObject = none
+    }
+
+    // Keeps the display from sleeping while it is on it, or lets it.
+    fn keepAwake(_ isKept: Bool) {
+        if isKept && inhibitor == none && role != none {
+            inhibitor = session.inhibitors?.make(ZwpIdleInhibitManagerV1.createInhibitor, "zwp_idle_inhibitor_v1", [.New, .Object(content.address)])
+        } else if !isKept {
+            inhibitor?.end(ZwpIdleInhibitorV1.destroy)
+            inhibitor = none
+        }
+    }
+
+    /// Shows an image drawn on the CPU, through memory the compositor shares
+    /// (`wl_shm`), from the top left corner. One smaller than the window leaves
+    /// the rest as it was. False for a window that is hidden, and while the
+    /// compositor still reads every picture it was given: offer the next later.
+    @discardable
+    public fn present(_ image: Image<Rgba8>) -> Bool {
+        checkOpen()
+        guard isConfigured, let pictures = buffers else {
+            return false
+        }
+
+        let size = pixelSize
+        let last = shown
+        guard let picture = pictures.take(size.x as Int, size.y as Int) else {
+            return false
+        }
+
+        if image.width < picture.width || image.height < picture.height {
+            WaylandPixels.copy(last, into: picture)
+        }
+
+        WaylandPixels.draw(image, into: picture, x: 0, y: 0)
+        lay()
+        picture.show(on: content)
+        shown = picture
+        session.wire.flush()
+        return session.wire.failure == none
+    }
+
+    // The picture given last.
+    var shown: WaylandBuffer? = none
+
+    /// Destroys the window, and those it owns.
+    public fn dispose() {
+        if isClosed {
+            return
+        }
+
+        let closing = owned
+        owned = []
+        for window in closing {
+            window.dispose()
+        }
+
+        if role != none {
+            leave()
+            unmap()
+        }
+
+        constraint?.end(ZwpLockedPointerV1.destroy)
+        constraint = none
+        forgetIcon()
+        fractional?.end(WpFractionalScaleV1.destroy)
+        viewport?.end(WpViewport.destroy)
+        alpha?.end(WpAlphaModifierSurfaceV1.destroy)
+        content.end(WlSurface.destroy)
+        shown = none
+        buffers?.close()
+        cursorChanged = none
+        constraintAsked = none
+        left = none
+        owner = none
+        drawn.isGone = true
+        isClosed = true
+        session.wire.flush()
+    }
+
+    fn checkOpen() {
+        precondition(!isClosed, "window \(id) has been disposed")
+    }
+}
