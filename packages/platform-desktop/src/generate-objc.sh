@@ -13,8 +13,8 @@
 #
 # --bind names the messages one by one, so that nothing else of the
 # frameworks' classes is bound; AppKit.h brings every header of it and Foundation,
-# and CFCGTypes.h is named besides for CGRect and CGPoint, whose names come
-# only from a header that is named. A message is sent through
+# and CFCGTypes.h and NSRange.h are named besides for CGRect, CGPoint and
+# NSRange, whose names come only from a header that is named. A message is sent through
 # Sable.Interop's ObjCRuntime, which opens libobjc as the program runs, and
 # MacOSFrameworks opens the frameworks: nothing links with either, and the
 # binding compiles on every system. --internal keeps the declarations the
@@ -87,7 +87,15 @@ messages="$messages,-[NSWindow registerForDraggedTypes:],-[NSWindow unregisterDr
 messages="$messages,-[NSApplication effectiveAppearance],-[NSApplication setAppearance:]"
 messages="$messages,+[NSAppearance currentAppearance],+[NSAppearance setCurrentAppearance:]"
 
+# The spelling checker (MacOSSpellChecker).
+messages="$messages,+[NSSpellChecker sharedSpellChecker],+[NSSpellChecker uniqueSpellDocumentTag]"
+messages="$messages,-[NSSpellChecker checkSpellingOfString:startingAt:language:wrap:inSpellDocumentWithTag:wordCount:]"
+messages="$messages,-[NSSpellChecker guessesForWordRange:inString:language:inSpellDocumentWithTag:]"
+messages="$messages,-[NSSpellChecker availableLanguages],-[NSSpellChecker learnWord:]"
+messages="$messages,-[NSSpellChecker ignoreWord:inSpellDocumentWithTag:],-[NSSpellChecker closeSpellDocumentWithTag:]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
+    "$frameworks/Foundation.framework/Headers/NSRange.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
     --bind "$messages" --internal --module Platform.Desktop -o "$here/MacOSBinding.sb"
 "$sable" fix "$here/MacOSBinding.sb"

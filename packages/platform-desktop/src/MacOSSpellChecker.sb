@@ -1,0 +1,194 @@
+module Platform.Desktop
+
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+
+/// macOS's spelling checker, `NSSpellChecker`.
+///
+/// AppKit has one for the program and keeps it to no thread, as it does its
+/// windows: it is asked by one at a time here, and let go of between two words,
+/// so that a long text keeps nobody waiting for long.
+///
+/// ```sable
+/// if let checker = MacOSSpellChecker.make() {
+///     assert(checker.languages.contains("en"))
+/// } else {
+///     assert(Sable.Core.Platform.operatingSystem != .MacOS)
+/// }
+/// ```
+@immutable
+public final class MacOSSpellChecker: SpellChecker {
+    // One at a time, whichever checker asks: AppKit's is the program's.
+    static let turn: Mutex<Bool> = Mutex(false)
+
+    // What the words that are ignored are kept under.
+    let document: Int
+
+    // Whether there are any, which AppKit is to forget with this.
+    let ignores: Atomic<Bool> = Atomic(false)
+
+    init(document: Int) {
+        self.document = document
+    }
+
+    deinit {
+        if !ignores.load() {
+            return
+        }
+
+        let document = document
+        _ = MacOSSpellChecker.ask { checker, _ in
+            unsafe {
+                checker.closeSpellDocumentWithTag(document as CLong)
+            }
+        }
+    }
+
+    /// The system's, or none off macOS. AppKit makes its own, which takes a
+    /// frame's time, once one is first asked something.
+    public static fn make() -> MacOSSpellChecker? {
+        return MacOSFrameworks.shared == none ? none : MacOSSpellChecker(document: unsafe { NSSpellChecker.uniqueSpellDocumentTag() } as Int)
+    }
+
+    // Asks AppKit's; none off macOS.
+    static fn ask<R>(_ body: (NSSpellChecker, MacOSFrameworks) -> R) -> R? {
+        guard let macOS = MacOSFrameworks.shared else {
+            return none
+        }
+
+        // Nothing of AppKit's leaves the body, and only one thread is in it.
+        unsafe {
+            return turn.withLock { _ in
+                macOS.objc.withAutoreleasePool {
+                    let checker = unsafe { NSSpellChecker.sharedSpellChecker() }
+                    return checker.isNull ? none : body(checker, macOS)
+                }
+            }
+        }
+    }
+
+    /// AppKit's, the user's own first.
+    public var languages: String[] => MacOSSpellChecker.offered().map { SpellingText.tag($0) }
+
+    // As AppKit writes them: `en_GB`.
+    static fn offered() -> String[] {
+        return ask { checker, _ in
+            unsafe {
+                texts(NSArray(raw: checker.availableLanguages()))
+            }
+        } ?? []
+    }
+
+    // The strings of an NSArray, none for nil.
+    unsafe static fn texts(_ list: NSArray) -> String[] {
+        var texts: String[] = []
+        for index in 0..<list.count() as Int {
+            texts.append(MacOSFrameworks.text(NSString(raw: list.objectAtIndex(index as CUnsignedLong))))
+        }
+
+        return texts
+    }
+
+    // AppKit's name of a language, or none for the user's own; AppKit itself
+    // finds nothing wrong in one it does not know.
+    static fn name(of language: String?) throws(SpellingError) -> String? {
+        guard let asked = language else {
+            return none
+        }
+
+        guard let name = SpellingText.match(asked, in: offered()) else {
+            throw .NoDictionary(language: asked)
+        }
+
+        return name
+    }
+
+    /// Where the misspelled words are.
+    public fn misspellings(in text: String, language: String?) throws(SpellingError) -> Range<String.Index>[] {
+        let name = try MacOSSpellChecker.name(of: language)
+        if text.isEmpty {
+            return []
+        }
+
+        guard let macOS = MacOSFrameworks.shared else {
+            return []
+        }
+
+        let document = document
+        var found: Range<Int>[] = []
+        // The text is made once, and kept by a pool of its own round the
+        // turns.
+        macOS.objc.withAutoreleasePool {
+            let string = NSString(raw: macOS.string(SpellingText.whole(text)).raw)
+            let tongue = name.map { NSString(raw: macOS.string($0).raw) }
+            var start = 0
+            while true {
+                let next = MacOSSpellChecker.ask { checker, _ in
+                    unsafe {
+                        let word = checker.checkSpellingOfString(string, startingAt: start as CLong, language: tongue, wrap: false, inSpellDocumentWithTag: document as CLong, wordCount: .null)
+                        // Where there is none it answers NSNotFound, of no length.
+                        return word.length == 0 ? 0..<0 : Int(word.location)..<Int(word.location + word.length)
+                    }
+                }
+
+                guard let range = next, range.lowerBound >= start && !range.isEmpty else {
+                    break
+                }
+
+                found.append(range)
+                start = range.upperBound
+            }
+        }
+
+        return SpellingText.ranges(found, in: text)
+    }
+
+    /// AppKit's guesses.
+    public fn suggestions(for word: String, language: String?) throws(SpellingError) -> String[] {
+        let name = try MacOSSpellChecker.name(of: language)
+        if word.isEmpty {
+            return []
+        }
+
+        let document = document
+        let length = Win32.wide(SpellingText.whole(word)).count - 1
+        return MacOSSpellChecker.ask { checker, macOS in
+            unsafe {
+                let string = NSString(raw: macOS.string(SpellingText.whole(word)).raw)
+                let tongue = name.map { NSString(raw: macOS.string($0).raw) }
+                let guesses = checker.guessesForWordRange(_NSRange(location: 0, length: length as CUnsignedLong), inString: string, language: tongue, inSpellDocumentWithTag: document as CLong)
+                return MacOSSpellChecker.texts(NSArray(raw: guesses))
+            }
+        } ?? []
+    }
+
+    /// Puts it in the user's dictionary, which is one for every language.
+    public fn learn(_ word: String, language: String?) throws(SpellingError) {
+        _ = try MacOSSpellChecker.name(of: language)
+        if word.isEmpty {
+            return
+        }
+
+        _ = MacOSSpellChecker.ask { checker, macOS in
+            unsafe {
+                checker.learnWord(NSString(raw: macOS.string(SpellingText.whole(word)).raw))
+            }
+        }
+    }
+
+    /// Has AppKit pass it over, for this checker.
+    public fn ignore(_ word: String) {
+        if word.isEmpty {
+            return
+        }
+
+        ignores.store(true)
+        let document = document
+        _ = MacOSSpellChecker.ask { checker, macOS in
+            unsafe {
+                checker.ignoreWord(NSString(raw: macOS.string(SpellingText.whole(word)).raw), inSpellDocumentWithTag: document as CLong)
+            }
+        }
+    }
+}
