@@ -1,12 +1,12 @@
 # Platform
 
-Windows, input, graphics, audio and XR for programs written in
+Windows, input, graphics, audio, video decoding and XR for programs written in
 [Sable](https://github.com/Rikarin/Sable), on macOS, Linux, Windows, iOS,
 Android and the web.
 
 - **One interface, many systems.** You write against `Platform`,
-  `Platform.Graphics`, `Platform.Audio` and `Platform.Xr`, and choose the
-  backends when you create them.
+  `Platform.Graphics`, `Platform.Audio`, `Platform.Video` and `Platform.Xr`, and
+  choose the backends when you create them.
 - **You build only what you use.** Each backend is a package of its own: a web
   build never sees Win32, and a test needs no GPU.
 - **Tests without hardware.** There is a window system with no screen, a
@@ -224,6 +224,19 @@ the barriers between them.
 
 Each plays sound and records from a microphone. Mixing and decoding are not
 here.
+
+### Video
+
+| Package | Runs on | You need |
+|---|---|---|
+| `video-videotoolbox` | macOS, iOS | nothing |
+| `video-null` | anywhere, with pictures made up: for tests | nothing |
+
+You give a decoder the compressed packets of a film (H.264, H.265, VP9 or AV1,
+where the machine decodes it), and it gives the pictures in the order they are
+shown. With `graphics-metal` a picture is a texture without being copied.
+Reading files, sound and timing are not here. There is no decoder yet for
+Windows, Linux, Android or browsers.
 
 ### XR
 

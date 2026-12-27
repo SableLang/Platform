@@ -95,6 +95,10 @@ directory that holds the library.
 output play silence on each; the one that hears a microphone skips unless the
 program may.
 
+`video-videotoolbox`'s decode four clips of our own on a Mac (`tests/Clips.sb`),
+those of a codec it has no decoder for skipped, and read their setup bytes
+everywhere.
+
 `audio-alsa`'s run on ALSA's `null` device, and need its library (`apt install libasound2t64`), and skip with
 the reason without it (`PLATFORM_REQUIRE_ALSA=1` makes that a failure, as the CI
 job that installs it does).
@@ -209,7 +213,7 @@ frames.
 ## What does not belong here
 
 An engine's parts: a renderer, a shader compiler, an ECS, a virtual file system,
-a mixer with its signal processing, decoders and spatial audio, and input
+a mixer with its signal processing, sound and image decoders and spatial audio, and input
 management (action maps, bindings, rebinding). They may depend on this
 repository, never the other way ([AGENTS.md](AGENTS.md)).
 

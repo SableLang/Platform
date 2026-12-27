@@ -1,0 +1,139 @@
+module Platform.Video.VideoToolbox
+
+import Platform.Graphics
+import Platform.Video
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A picture of VideoToolbox's: a `CVPixelBuffer`, over an `IOSurface` that a
+/// graphics device samples where it is. `VideoToolboxDecoder` gives them.
+public final class VideoToolboxPicture: VideoPicture {
+    /// Its packet's time.
+    public let time: Duration
+
+    /// Its packet's duration.
+    public let duration: Duration?
+
+    /// Its size, as the decoder gave it.
+    public let size: Int2
+
+    /// 8 or 10.
+    public let bitDepth: Int
+
+    /// The colors the video says it has, in the range the decoder gave them
+    /// in.
+    public let color: VideoColor
+
+    let frameworks: VideoFrameworks
+    let importer: (any VideoImageImporter)?
+    var image: RawPtr<Opaque>
+    var made: VideoTextures? = none
+
+    // Of an image kept for it, which it lets go of.
+    init(_ frameworks: VideoFrameworks, _ image: RawPtr<Opaque>, _ packet: VideoPacket, _ matrix: VideoMatrix, _ importer: (any VideoImageImporter)?) {
+        self.frameworks = frameworks
+        self.image = image
+        self.importer = importer
+        time = packet.time
+        duration = packet.duration
+        unsafe {
+            let buffer = image.cast(to: __CVBuffer.self)
+            let kind = CInt(frameworks.calls.CVPixelBufferGetPixelFormatType(buffer))
+            size = Int2(Int(frameworks.calls.CVPixelBufferGetWidth(buffer)) as I32, Int(frameworks.calls.CVPixelBufferGetHeight(buffer)) as I32)
+            bitDepth = kind == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || kind == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ? 10 : 8
+            let isFull = kind == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || kind == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            color = VideoColor(matrix, isFullRange: isFull)
+        }
+    }
+
+    deinit {
+        release()
+    }
+
+    /// Its planes as textures of the importer's device, over its `IOSurface`.
+    public fn planes() throws(GraphicsError) -> VideoPlanes {
+        if image.isNull {
+            throw .Invalid("The planes of a released picture were asked for.")
+        }
+
+        if let held = made {
+            return held.planes
+        }
+
+        guard let importer = importer else {
+            throw .Unsupported("The decoder was made with no importer, so its pictures are no textures. Give makeDecoder() a MetalVideoImageImporter.")
+        }
+
+        let calls = frameworks.calls
+        let held = image
+        let address = image.address
+        unsafe {
+            let surface = calls.CVPixelBufferGetIOSurface(image.cast(to: __CVBuffer.self))
+            let textures = try VideoTextures(of: surface.address, size: size, bitDepth: bitDepth, importer,
+                keep: {
+                unsafe {
+                    _ = calls.CFRetain(held)
+                }
+            },
+                whenFreed: {
+                unsafe {
+                    VideoFrameworks.shared?.release(RawPtr(address: address))
+                }
+            })
+
+            made = textures
+            return textures.planes
+        }
+    }
+
+    /// Its bytes, copied row by row.
+    public fn copy() throws(VideoError) -> VideoPixels {
+        if image.isNull {
+            throw .Refused("A released picture was copied.")
+        }
+
+        unsafe {
+            let calls = frameworks.calls
+            let buffer = image.cast(to: __CVBuffer.self)
+            let locked = calls.CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags(kCVPixelBufferLock_ReadOnly))
+            if locked != 0 {
+                throw .Refused("The system did not let the picture be read: error \(locked).")
+            }
+
+            defer {
+                _ = calls.CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags(kCVPixelBufferLock_ReadOnly))
+            }
+
+            let bytes = bitDepth > 8 ? 2 : 1
+            return VideoPixels(size: size, bitDepth: bitDepth, luma: rows(buffer, 0, Int(size.x) * bytes, Int(size.y)), chroma: rows(buffer, 1, (Int(size.x) + 1) / 2 * 2 * bytes, (Int(size.y) + 1) / 2))
+        }
+    }
+
+    // A plane's rows of so many bytes, without what is between them.
+    unsafe fn rows(_ buffer: RawPtr<__CVBuffer>, _ plane: CSize, _ width: Int, _ height: Int) -> U8[] {
+        unsafe {
+            let from = frameworks.calls.CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast(to: U8.self)
+            let stride = Int(frameworks.calls.CVPixelBufferGetBytesPerRowOfPlane(buffer, plane))
+            var made = U8[](repeating: 0, count: width * height)
+            made.withMutablePointer { into in
+                unsafe {
+                    for row in 0..<height {
+                        into.advanced(by: row * width).moveInitialize(from: from.advanced(by: row * stride), count: width)
+                    }
+                }
+            }
+
+            return made
+        }
+    }
+
+    /// Gives it back. The system uses its memory again once the device is done
+    /// with the textures.
+    public fn release() {
+        made?.release()
+        made = none
+        frameworks.release(image)
+        image = .null
+    }
+}

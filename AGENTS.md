@@ -1,7 +1,7 @@
 # Working on Platform: notes for coding agents
 
 Platform is windows, input devices, the graphics interface and its backends,
-audio devices and XR, for programs written in Sable. [README.md](README.md) has
+audio devices, video decoding and XR, for programs written in Sable. [README.md](README.md) has
 the packages; [CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the
 commands; this file is what to hold to while changing things.
 
@@ -18,7 +18,7 @@ commands; this file is what to hold to while changing things.
   what bindgen cannot do yet is a gap in Sable, not a reason to write C.
 - **No engine.** Nothing here names an ECS, a renderer, an asset or a
   shader compiler, and a dependency may point from those at this repository,
-  never the other way. A mixer, spatial audio, decoders, a virtual file system
+  never the other way. A mixer, spatial audio, sound and image decoders, a virtual file system
   and input management (action maps, bindings, rebinding) are an engine's too:
   what is here is the devices under them.
 - **No Anbu, except in `platform-ui`.** The platform's events and input

@@ -1,0 +1,297 @@
+module Platform.Video.VideoToolbox
+
+import Platform.Native
+import Platform.Video
+import Sable.Interop
+import Sable.Time
+
+/// A decoder of VideoToolbox's: `VideoToolboxBackend` makes them.
+///
+/// A packet is decoded by the time `decode` returns. Where an app was in the
+/// background the system may have taken its decoder: the packet it says so at
+/// throws `VideoError.Refused`, and the decoder goes on from the next key
+/// frame.
+public final class VideoToolboxDecoder: VideoDecoder {
+    /// What it was made for.
+    public let configuration: VideoConfiguration
+
+    /// Whether the system decodes it in hardware.
+    public private(set) var isHardware: Bool = false
+
+    let frameworks: VideoFrameworks
+    let importer: (any VideoImageImporter)?
+    let setup: VideoSetup
+    var order: PictureOrder<VideoToolboxPicture>
+    var format: CMVideoFormatDescriptionRef = .null
+    var session: VTDecompressionSessionRef = .null
+
+    // What the session calls, held until it is gone.
+    // sable:allow unused_internal
+    var output: CCallback<(RawPtr<Opaque>, RawPtr<Opaque>, CInt, CUnsignedInt, RawPtr<__CVBuffer>) -> ()>? = none
+
+    // What the call under way was answered with: a picture of ours to let go
+    // of, and how it went.
+    let answer: DecodedImage = DecodedImage()
+
+    // The time of the key frame begun with; none where one is to come.
+    var began: Duration? = none
+    var isEnded: Bool = false
+    var isDisposed: Bool = false
+
+    init(_ frameworks: VideoFrameworks, _ configuration: VideoConfiguration, _ importer: (any VideoImageImporter)?) throws(VideoError) {
+        self.frameworks = frameworks
+        self.configuration = configuration
+        self.importer = importer
+        setup = try .read(configuration)
+        order = PictureOrder(reorder: setup.reorder)
+        try open()
+    }
+
+    deinit {
+        dispose()
+    }
+
+    static fn codec(_ codec: VideoCodec) -> CMVideoCodecType => CMVideoCodecType(match codec {
+        case .Av1  => kCMVideoCodecType_AV1
+        case .H264 => kCMVideoCodecType_H264
+        case .H265 => kCMVideoCodecType_HEVC
+        case .Vp9  => kCMVideoCodecType_VP9
+    })
+
+    // Makes the system's session, and what describes the video to it.
+    fn open() throws(VideoError) {
+        let calls = frameworks.calls
+        let codec = VideoToolboxDecoder.codec(configuration.codec)
+        let arena = CArena()
+        var status: CInt = 0
+        unsafe {
+            if calls.PFN_VTRegisterSupplementalVideoDecoderIfAvailable != none {
+                calls.VTRegisterSupplementalVideoDecoderIfAvailable(codec)
+            }
+
+            if format.isNull {
+                let name = frameworks.string(setup.atom)
+                let record = frameworks.data(setup.record)
+                let atoms = frameworks.dictionary([(name.raw, record.raw)])
+                // The system reads no colors of the video's own, and guesses
+                // where it is not told.
+                let standard = match setup.color.matrix {
+                    case .Bt601  => "ITU_R_601_4"
+                    case .Bt709  => "ITU_R_709_2"
+                    case .Bt2020 => "ITU_R_2020"
+                }
+
+                let matrix = frameworks.constant("kCVImageBufferYCbCrMatrix_\(standard)")
+                let extensions = frameworks.dictionary([
+                    (frameworks.constant("kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms"), atoms.raw),
+                    (frameworks.constant("kCMFormatDescriptionExtension_YCbCrMatrix"), matrix),
+                    (frameworks.constant("kCMFormatDescriptionExtension_FullRangeVideo"), frameworks.constant(setup.color.isFullRange ? "kCFBooleanTrue" : "kCFBooleanFalse")),
+                ])
+                let made = arena.put(CMVideoFormatDescriptionRef.null)
+                status = calls.CMVideoFormatDescriptionCreate(.null, codec, configuration.size.x, configuration.size.y, extensions, made)
+                format = made.load()
+                for object in [extensions.raw, atoms.raw, record.raw, name.raw] {
+                    frameworks.release(object)
+                }
+
+                if status != 0 {
+                    throw .Invalid("The system did not take the video's setup bytes: error \(status).")
+                }
+            }
+
+            // The decoder's own of the two ranges, and never compressed for
+            // the GPU alone, so that each plane is a texture as it is.
+            let formats = frameworks.numbers(setup.bitDepth > 8 ? [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange]
+                : [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange])
+            let nothing = frameworks.dictionary([])
+            let yes = frameworks.constant("kCFBooleanTrue")
+            let pixels = frameworks.dictionary([
+                (frameworks.constant("kCVPixelBufferPixelFormatTypeKey"), formats.raw),
+                (frameworks.constant("kCVPixelBufferIOSurfacePropertiesKey"), nothing.raw),
+                (frameworks.constant("kCVPixelBufferMetalCompatibilityKey"), yes),
+            ])
+            let wanted = frameworks.dictionary([(frameworks.constant("kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder"), yes)])
+            // The times it is also given, which are structs of C's packed to
+            // four bytes, are not declared and so not read (#1119).
+            let answer = answer
+            let callback = CCallback(context: .First) { (_: RawPtr<Opaque>, _: RawPtr<Opaque>, status: CInt, _: CUnsignedInt, image: RawPtr<__CVBuffer>) in
+                answer.take(status, image)
+            }
+
+            output = callback
+            let record = arena.put(DecodedCallback(function: callback.function, context: callback.context))
+            let made = arena.put(VTDecompressionSessionRef.null)
+            status = calls.VTDecompressionSessionCreate(.null, format, wanted, pixels, record.cast(to: VTDecompressionOutputCallbackRecord.self), made)
+            session = made.load()
+            for object in [wanted.raw, pixels.raw, nothing.raw, formats.raw] {
+                frameworks.release(object)
+            }
+        }
+
+        if status != 0 {
+            session = .null
+            throw .Unsupported("This system has no decoder for the video, which is \(configuration.codec) of \(configuration.size.x)×\(configuration.size.y) pixels and \(setup.bitDepth) bits a channel: error \(status).")
+        }
+
+        isHardware = asksHardware()
+    }
+
+    // Whether the session says it is hardware.
+    fn asksHardware() -> Bool {
+        let key = frameworks.constant("kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder")
+        if key.isNull {
+            return true
+        }
+
+        let arena = CArena()
+        unsafe {
+            let made = arena.put(RawPtr<Opaque>.null)
+            _ = frameworks.calls.VTSessionCopyProperty(session.raw, CFStringRef(raw: key), .null, made.cast(to: Opaque.self))
+            let value = made.load()
+            let isTrue = value == frameworks.constant("kCFBooleanTrue")
+            frameworks.release(value)
+            return isTrue
+        }
+    }
+
+    /// Takes the next packet, and decodes it. One that cannot be decoded
+    /// because it leans on what was before the key frame begun with, and is
+    /// shown before that, is passed over: a film gone to the middle of has
+    /// those.
+    public fn decode(_ packet: VideoPacket) throws(VideoError) {
+        try check()
+        if isEnded {
+            throw .Refused("A packet was given after finish(). Call reset() first.")
+        }
+
+        if began == none && !packet.isKeyFrame {
+            throw .Invalid("The packet at \(packet.time) is not a key frame, which a decoder begins with.")
+        }
+
+        if packet.data.isEmpty {
+            throw .Invalid("The packet at \(packet.time) has no bytes.")
+        }
+
+        if session.isNull {
+            try open()
+        }
+
+        let start = began ?? packet.time
+        began = start
+        let status = frameworks.objc.withAutoreleasePool { send(packet) }
+        let image = answer.taken()
+        if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderRemovedErr {
+            frameworks.release(image)
+            close()
+            began = none
+            throw .Refused("The system took its video decoder back: error \(status).")
+        }
+
+        if status != 0 {
+            frameworks.release(image)
+            if packet.time < start {
+                return
+            }
+
+            throw .Invalid("The packet at \(packet.time) cannot be decoded: error \(status).")
+        }
+
+        if !image.isNull {
+            order.insert(VideoToolboxPicture(frameworks, image, packet, setup.color.matrix, importer), at: packet.time)
+        }
+    }
+
+    // Gives the session a packet, and says how it went.
+    fn send(_ packet: VideoPacket) -> CInt {
+        let calls = frameworks.calls
+        let arena = CArena()
+        let count = packet.data.count
+        answer.clear()
+        unsafe {
+            let block = arena.put(CMBlockBufferRef.null)
+            // Its own memory, into which the packet is copied.
+            var status = calls.CMBlockBufferCreateWithMemoryBlock(.null, .null, CSize(count), .null, .null, 0, CSize(count), CMBlockBufferFlags(kCMBlockBufferAssureMemoryNowFlag), block)
+            if status != 0 {
+                return status
+            }
+
+            let bytes = block.load()
+            status = packet.data.withPointer { data in
+                unsafe {
+                    return calls.CMBlockBufferReplaceDataBytes(data.cast(to: Opaque.self), bytes, 0, CSize(count))
+                }
+            }
+
+            let sample = arena.put(CMSampleBufferRef.null)
+            if status == 0 {
+                status = calls.CMSampleBufferCreateReady(.null, bytes, format, 1, 0, .null, 1, arena.put(CSize(count)), sample)
+            }
+
+            if status == 0 {
+                status = calls.VTDecompressionSessionDecodeFrame(session, sample.load(), 0, .null, .null)
+                _ = calls.VTDecompressionSessionWaitForAsynchronousFrames(session)
+            }
+
+            frameworks.release(sample.load().raw)
+            frameworks.release(bytes.raw)
+            return status != 0 ? status : answer.status
+        }
+    }
+
+    /// The next picture to be shown: once as many more are there as the
+    /// video's setup bytes say may come before it, or there are no more
+    /// packets.
+    public fn next() -> (any VideoPicture)? => order.next(isLast: isEnded)
+
+    /// Says that there are no more packets, and lets the pictures held back
+    /// go.
+    public fn finish() throws(VideoError) {
+        try check()
+        isEnded = true
+    }
+
+    /// Forgets the pictures not taken, and begins again with a key frame.
+    public fn reset() {
+        order.waiting = []
+        isEnded = false
+        began = none
+    }
+
+    /// Lets go of the system's decoder. Pictures taken stay.
+    public fn dispose() {
+        isDisposed = true
+        order.waiting = []
+        close()
+        frameworks.release(format.raw)
+        format = .null
+    }
+
+    fn close() {
+        if session.isNull {
+            return
+        }
+
+        unsafe {
+            frameworks.calls.VTDecompressionSessionInvalidate(session)
+        }
+
+        frameworks.release(session.raw)
+        session = .null
+        output = none
+    }
+
+    fn check() throws(VideoError) {
+        if isDisposed {
+            throw .Refused("The decoder was used after it was disposed of.")
+        }
+    }
+}
+
+// VTDecompressionOutputCallbackRecord, which C aligns to four bytes.
+struct DecodedCallback {
+    // sable:allow unused_internal
+    let function: CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, CInt, CUnsignedInt, RawPtr<__CVBuffer>) -> ()>
+
+    // sable:allow unused_internal
+    let context: RawPtr<Opaque>
+}

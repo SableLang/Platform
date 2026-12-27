@@ -12,7 +12,7 @@ bind MTLDevice name registryID hasUnifiedMemory isLowPower isRemovable supportsF
     argumentBuffersSupport readWriteTextureSupport supportsBCTextureCompression isDepth24Stencil8PixelFormatSupported maxBufferLength \
     recommendedMaxWorkingSetSize currentAllocatedSize maxThreadsPerThreadgroup maxThreadgroupMemoryLength \
     supportsTextureSampleCount: supportsCounterSampling: counterSets sampleTimestamps:gpuTimestamp: \
-    newCommandQueueWithMaxCommandBufferCount: newBufferWithLength:options: newTextureWithDescriptor: newSamplerStateWithDescriptor: \
+    newCommandQueueWithMaxCommandBufferCount: newBufferWithLength:options: newTextureWithDescriptor: newTextureWithDescriptor:iosurface:plane: newSamplerStateWithDescriptor: \
     newDepthStencilStateWithDescriptor: newLibraryWithSource:options:error: newLibraryWithData:error: \
     newRenderPipelineStateWithDescriptor:options:reflection:error: \
     newComputePipelineStateWithDescriptor:options:reflection:error: newFence newSharedEvent \
