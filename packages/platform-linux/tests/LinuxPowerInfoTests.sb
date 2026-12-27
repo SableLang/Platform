@@ -1,0 +1,212 @@
+module LinuxPowerInfoTests
+
+// LinuxPowerInfo (Platform.Linux), over a sysfs of the test's own in a
+// temporary folder, removed as the test ends.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+import Platform
+import Platform.Linux
+
+@immutable
+final class Nothing: Clipboard, NativeDialogs, PowerInfo {
+    var hasText: Bool => false
+    var hasImage: Bool => false
+    fn text() -> String? => none
+
+    @discardable
+    fn setText(_ text: String) -> Bool => false
+
+    fn image() -> Image<Rgba8>? => none
+
+    @discardable
+    fn setImage(_ image: Image<Rgba8>) -> Bool => false
+
+    fn data(format: String) -> U8[]? => none
+
+    @discardable
+    fn setData(_ data: U8[:], format: String) -> Bool => false
+
+    fn clear() { }
+
+    async fn openFile(_ options: FileDialogOptions, owner: U32?) -> Sable.IO.FilePath? => none
+    async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> Sable.IO.FilePath[] => []
+    async fn saveFile(_ options: FileDialogOptions, owner: U32?) -> Sable.IO.FilePath? => none
+    async fn openFolder(_ options: FileDialogOptions, owner: U32?) -> Sable.IO.FilePath? => none
+    async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult => .None
+
+    var source: PowerSource => .Mains
+    var batteryLevel: F32? => none
+    var estimatedTimeRemaining: Duration? => none
+    var thermal: ThermalState? => .Nominal
+    var isLowPowerMode: Bool? => false
+}
+
+fn write(_ root: FilePath, _ path: String, _ text: String) {
+    let file = root.appending(path)
+    try! Directory.create(file.parent!, recursive: true)
+    try! File.write(file, text)
+}
+
+@test
+fn aDischargingBatteryIsTheSourceAndItsCapacityTheLevel() {
+    let folder = try! Temp.directory()
+    write(folder.path, "sys/class/power_supply/BAT0/type", "Battery\n")
+    write(folder.path, "sys/class/power_supply/BAT0/capacity", "42\n")
+    write(folder.path, "sys/class/power_supply/BAT0/status", "Discharging\n")
+    write(folder.path, "sys/class/power_supply/AC/type", "Mains\n")
+    write(folder.path, "sys/class/power_supply/AC/online", "0\n")
+    let (source, level) = LinuxPowerInfo.battery(in: folder.path)
+    expect(source == .Battery)
+    expect(level == 0.42)
+}
+
+// A folder's mains, offline, and its batteries: each a status, a percentage
+// and what it holds when full, none where it does not say.
+fn batteries(_ root: FilePath, _ all: (String, Int, Int?)[:], unit: String = "energy_full") {
+    write(root, "sys/class/power_supply/AC/type", "Mains\n")
+    write(root, "sys/class/power_supply/AC/online", "0\n")
+    for index in 0..<all.count {
+        let battery = "sys/class/power_supply/BAT\(index)"
+        write(root, "\(battery)/type", "Battery\n")
+        write(root, "\(battery)/status", "\(all[index].0)\n")
+        write(root, "\(battery)/capacity", "\(all[index].1)\n")
+        if let full = all[index].2 {
+            write(root, "\(battery)/\(unit)", "\(full)\n")
+        }
+    }
+}
+
+@test(arguments: ["Not charging", "Full", "Unknown", "Charging"])
+fn oneOfTwoBatteriesDischargingIsTheSourceWhicheverItIs(_ other: String) {
+    let first = try! Temp.directory()
+    batteries(first.path, [("Discharging", 5, none), (other, 80, none)])
+    expect(LinuxPowerInfo.battery(in: first.path).0 == .Battery)
+    let second = try! Temp.directory()
+    batteries(second.path, [(other, 80, none), ("Discharging", 5, none)])
+    expect(LinuxPowerInfo.battery(in: second.path).0 == .Battery)
+}
+
+@test
+fn oneOfTwoBatteriesChargingIsCharging() {
+    let first = try! Temp.directory()
+    batteries(first.path, [("Charging", 5, none), ("Full", 100, none)])
+    expect(LinuxPowerInfo.battery(in: first.path).0 == .Charging)
+    let second = try! Temp.directory()
+    batteries(second.path, [("Not charging", 100, none), ("Charging", 5, none)])
+    expect(LinuxPowerInfo.battery(in: second.path).0 == .Charging)
+}
+
+@test
+fn theLevelIsOfAllBatteriesByWhatEachHolds() {
+    let folder = try! Temp.directory()
+    batteries(folder.path, [("Full", 100, 20_000_000), ("Discharging", 20, 60_000_000)])
+    expect(LinuxPowerInfo.battery(in: folder.path).1 == 0.4)
+    let charge = try! Temp.directory()
+    batteries(charge.path, [("Discharging", 20, 6_000_000), ("Full", 100, 2_000_000)], unit: "charge_full")
+    expect(LinuxPowerInfo.battery(in: charge.path).1 == 0.4)
+    // One does not say, so each counts the same.
+    let unsaid = try! Temp.directory()
+    batteries(unsaid.path, [("Full", 100, 20_000_000), ("Discharging", 20, none)])
+    expect(LinuxPowerInfo.battery(in: unsaid.path).1 == 0.6)
+}
+
+@test
+fn aDevicesBatteryIsNotTheSystems() {
+    let folder = try! Temp.directory()
+    // A real name carries the pad's address (`ps-controller-battery-00:11:…`);
+    // without the colons, which Windows refuses in a file name.
+    let pad = "sys/class/power_supply/ps-controller-battery-001122334455"
+    write(folder.path, "sys/class/power_supply/AC/type", "Mains\n")
+    write(folder.path, "sys/class/power_supply/AC/online", "1\n")
+    write(folder.path, "\(pad)/type", "Battery\n")
+    write(folder.path, "\(pad)/scope", "Device\n")
+    write(folder.path, "\(pad)/capacity", "30\n")
+    write(folder.path, "\(pad)/status", "Discharging\n")
+    let (source, level) = LinuxPowerInfo.battery(in: folder.path)
+    expect(source == .Mains)
+    expect(level == none)
+}
+
+@test
+fn anAbsentBatteryIsSkipped() {
+    let folder = try! Temp.directory()
+    write(folder.path, "sys/class/power_supply/BAT1/type", "Battery\n")
+    write(folder.path, "sys/class/power_supply/BAT1/present", "0\n")
+    write(folder.path, "sys/class/power_supply/BAT1/status", "Unknown\n")
+    write(folder.path, "sys/class/power_supply/BAT0/type", "Battery\n")
+    write(folder.path, "sys/class/power_supply/BAT0/present", "1\n")
+    write(folder.path, "sys/class/power_supply/BAT0/scope", "System\n")
+    write(folder.path, "sys/class/power_supply/BAT0/capacity", "55\n")
+    write(folder.path, "sys/class/power_supply/BAT0/status", "Discharging\n")
+    let (source, level) = LinuxPowerInfo.battery(in: folder.path)
+    expect(source == .Battery)
+    expect(level == 0.55)
+}
+
+@test
+fn noBatteryIsMains() {
+    let folder = try! Temp.directory()
+    write(folder.path, "sys/class/power_supply/AC/type", "Mains\n")
+    write(folder.path, "sys/class/power_supply/AC/online", "1\n")
+    let (source, level) = LinuxPowerInfo.battery(in: folder.path)
+    expect(source == .Mains && level == none)
+    let (nothing, none_) = LinuxPowerInfo.battery(in: folder.path.appending("missing"))
+    expect(nothing == .Mains && none_ == none)
+}
+
+@test(arguments: [("Charging", false, PowerSource.Charging), ("Discharging", true, PowerSource.Battery), ("Full", false, PowerSource.Mains), ("Not charging", false, PowerSource.Mains), ("Unknown", true, PowerSource.Mains), ("Unknown", false, PowerSource.Battery)])
+fn aStatusIsASource(_ status: String, _ mains: Bool, _ expected: PowerSource) {
+    expect(LinuxPowerInfo.source(status: status, mainsOnline: mains) == expected)
+}
+
+@test
+fn theHottestZonePastItsTripPointIsTheState() {
+    let folder = try! Temp.directory()
+    write(folder.path, "sys/class/thermal/thermal_zone0/temp", "50000\n")
+    write(folder.path, "sys/class/thermal/thermal_zone0/trip_point_0_type", "passive\n")
+    write(folder.path, "sys/class/thermal/thermal_zone0/trip_point_0_temp", "45000\n")
+    write(folder.path, "sys/class/thermal/thermal_zone0/trip_point_1_type", "critical\n")
+    write(folder.path, "sys/class/thermal/thermal_zone0/trip_point_1_temp", "95000\n")
+    write(folder.path, "sys/class/thermal/cooling_device0/temp", "99000\n")
+    expect(LinuxPowerInfo.thermal(in: folder.path) == .Serious)
+    write(folder.path, "sys/class/thermal/thermal_zone1/temp", "90000\n")
+    write(folder.path, "sys/class/thermal/thermal_zone1/trip_point_0_type", "hot\n")
+    write(folder.path, "sys/class/thermal/thermal_zone1/trip_point_0_temp", "85000\n")
+    expect(LinuxPowerInfo.thermal(in: folder.path) == .Critical)
+}
+
+@test
+fn tripTypesAreStates() {
+    expect(LinuxPowerInfo.thermalState(tripType: "critical") == .Critical)
+    expect(LinuxPowerInfo.thermalState(tripType: "hot") == .Critical)
+    // The kernel slows the device down there (#673).
+    expect(LinuxPowerInfo.thermalState(tripType: "passive") == .Serious)
+    expect(LinuxPowerInfo.thermalState(tripType: "active") == .Fair)
+    expect(LinuxPowerInfo.thermalState(tripType: "other") == .Nominal)
+}
+
+@test
+fn aQuietOrLowPowerProfileIsTheLowPowerMode() {
+    let folder = try! Temp.directory()
+    expect(LinuxPowerInfo.lowPower(in: folder.path) == none && LinuxPowerInfo.thermal(in: folder.path) == none)
+    write(folder.path, "sys/firmware/acpi/platform_profile", "quiet\n")
+    expect(LinuxPowerInfo.lowPower(in: folder.path) == true)
+    write(folder.path, "sys/firmware/acpi/platform_profile", "performance\n")
+    expect(LinuxPowerInfo.lowPower(in: folder.path) == false)
+}
+
+@test
+fn theReadingIsSysfssOverTheFallbacks() {
+    let folder = try! Temp.directory()
+    write(folder.path, "sys/class/power_supply/BAT0/type", "Battery\n")
+    write(folder.path, "sys/class/power_supply/BAT0/capacity", "80\n")
+    write(folder.path, "sys/class/power_supply/BAT0/status", "Charging\n")
+    write(folder.path, "sys/firmware/acpi/platform_profile", "low-power\n")
+    let power = LinuxPowerInfo(Nothing(), root: folder.path)
+    expect(power.source == .Charging && power.batteryLevel == 0.8)
+    expect(power.thermal == none && power.isLowPowerMode == true)
+    expect(power.estimatedTimeRemaining == none)
+}
