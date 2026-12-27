@@ -417,6 +417,16 @@ static float4 composite(float4 s, float4 d, int mode) {
     return min(float4(made, s.a + d.a * (1.0 - s.a)), float4(1.0));
 }
 
+// What put over what is under it gives the two composited, which may be drawn
+// elsewhere. Its alpha is the source's, or as much more as the light added
+// takes: a color is no more than its alpha.
+static float4 mixed(float4 s, float4 d, int mode) {
+    float3 made = composite(s, d, mode).rgb;
+    float3 lighter = clamp((made - d.rgb) / max(float3(1.0) - d.rgb, float3(0.0001)), float3(0.0), float3(1.0));
+    float a = max(s.a, max(max(lighter.r, lighter.g), lighter.b));
+    return float4(clamp(made - d.rgb * (1.0 - a), float3(0.0), float3(a)), a);
+}
+
 static float3 linear(float3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4)), step(float3(0.04045), c));
 }
@@ -638,7 +648,8 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
 
         float4 under = texel(second.image, floor(pixel + in.inner_radii.xy));
         float4 over = eighth(texel(images.image, floor(pixel + in.inner.xy)) * in.color);
-        return mix(under, composite(over, under, int(in.params.y + 0.5)), c);
+        int mode = int(in.params.y + 0.5);
+        return in.params.w > 0.5 ? mixed(over, under, mode) * c : mix(under, composite(over, under, mode), c);
     }
 
     if (kind == 0) {

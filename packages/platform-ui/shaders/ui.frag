@@ -46,7 +46,9 @@
 //      (GpuEncoder.number): the layer the image at the pixel plus inner.xy,
 //      times color, what is under it the second image at the pixel plus
 //      inner_radii.xy, covered with the atlas as 3 is. What it gives takes
-//      the place of what is there
+//      the place of what is there; but where params.w is 1, it is what gives
+//      the same put over what is there, for a picture that has not all of
+//      what is under it
 //
 // Where lean.y is 1, outer, inner and an image's texel are not in the window's
 // pixels but in the quad's own, turned about a point of the window, turn.zw:
@@ -552,6 +554,16 @@ vec4 composite(vec4 s, vec4 d, int mode) {
     return min(vec4(made, s.a + d.a * (1.0 - s.a)), vec4(1.0));
 }
 
+// What put over what is under it gives the two composited, which may be drawn
+// elsewhere. Its alpha is the source's, or as much more as the light added
+// takes: a color is no more than its alpha.
+vec4 mixed(vec4 s, vec4 d, int mode) {
+    vec3 made = composite(s, d, mode).rgb;
+    vec3 lighter = clamp((made - d.rgb) / max(vec3(1.0) - d.rgb, vec3(0.0001)), vec3(0.0), vec3(1.0));
+    float a = max(s.a, max(max(lighter.r, lighter.g), lighter.b));
+    return vec4(clamp(made - d.rgb * (1.0 - a), vec3(0.0), vec3(a)), a);
+}
+
 vec3 linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
@@ -569,7 +581,8 @@ void main() {
 
         vec4 under = texelFetch(second, ivec2(floor(pixel + inner_radii.xy)), 0);
         vec4 over = eighth(texelFetch(image, ivec2(floor(pixel + inner.xy)), 0) * color);
-        target = mix(under, composite(over, under, int(params.y + 0.5)), c);
+        int mode = int(params.y + 0.5);
+        target = params.w > 0.5 ? mixed(over, under, mode) * c : mix(under, composite(over, under, mode), c);
         return;
     }
 

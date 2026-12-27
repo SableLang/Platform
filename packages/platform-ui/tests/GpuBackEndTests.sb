@@ -2553,7 +2553,7 @@ fn whatChangedDrawnOverThePictureOnMetalIsTheWholeFrame(_ scale: F32) throws {
 
 // Each frame drawn over the one before is compared with the same frame drawn
 // whole, into a picture of its own.
-fn changedIsWhole(_ device: any GraphicsDevice, _ scale: F32) throws {
+fn changedIsWhole(_ device: any GraphicsDevice, _ scale: F32, over ground: Color = ground) throws {
     let back = try GpuBackEnd(device)
     let kept = GpuPicture(device, surface: .nothing)
     let size = Int2(I32(200 * scale), I32(130 * scale))
@@ -2798,4 +2798,308 @@ fn aHoleIsFilledPastARoundCorner(_ radius: F32, _ isMasked: Bool) throws {
         expect(picture[13, 13].r == (isMasked ? 255 : 0), "\(picture[13, 13])")
         expect(most <= 40, "\(pixels) pixels differ, by up to \(most)")
     }
+}
+
+// ---- In a frame of the caller's ----------------------------------------------------
+
+@test
+fn aListIsRecordedInTheCallersFrameAndOnlyWhereItChanged() throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let back = try GpuBackEnd(device)
+    let target = GpuPicture(device, surface: .nothing)
+    expect(!target.view.isValid && !target.texture.isValid && target.size == .zero)
+    let size = Int2(200, 150)
+    device.recorder!.clear()
+    device.beginFrame()
+    let commands = device.beginCommandList(.Graphics, name: "game")
+    expect(try back.record(boxes { _ in false }, size, scale: 1, ground: .transparent, into: target, commands))
+    let recorded = device.recorder!.count
+    expect(!(try back.record(boxes { _ in false }, size, scale: 1, ground: .transparent, into: target, commands)))
+    expect(device.recorder!.count == recorded && back.unchangedFrames == 1)
+    expect(device.isFrameOpen && device.recorder!.countOf(.Submit) == 0)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    expect(device.frameCount == 1 && device.recorder!.countOf(.Submit) == 1)
+    expect(target.view.isValid && target.texture.isValid)
+    expect(target.size == size && target.textureSize == Int2(256, 256))
+    // Left to be read.
+    var left: ResourceState = .Undefined
+    for command in device.recorder!.ofKind(.Barrier) {
+        if case .Barrier(let group) = command.call {
+            for barrier in group.textures where barrier.texture == target.texture {
+                left = barrier.after
+            }
+        }
+    }
+
+    expect(left == .ShaderRead)
+
+    // One box changed is the ground in its place and the box, in the next
+    // frames too.
+    for step in 0..<4 {
+        device.beginFrame()
+        let next = device.beginCommandList(.Graphics, name: "game")
+        try back.record(boxes { $0 == 150 + step }, size, scale: 1, ground: .transparent, into: target, next)
+        expect(back.quadsDrawn <= 4, "\(back.quadsDrawn) quads")
+        next.finish()
+        device.graphicsQueue.submit([next])
+        device.endFrame()
+    }
+
+    target.dispose()
+    back.dispose()
+    expect(device.liveResourceCount == 0)
+}
+
+// A frame's own buffers: two pictures recorded in one do not write over each
+// other's quads, and no frame over one that may still be read.
+@test
+fn eachRecordingOfTheFramesInFlightHasItsOwnBuffer() throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let back = try GpuBackEnd(device)
+    let targets = [GpuPicture(device, surface: .nothing), GpuPicture(device, surface: .nothing)]
+    for step in 0..<6 {
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "game")
+        for (index, target) in targets.enumerated() {
+            try back.record(boxes { $0 == step + index }, Int2(200, 150), scale: 1, ground: .black, into: target, commands)
+        }
+
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+    }
+
+    var used: BufferHandle[] = []
+    for command in device.recorder!.ofKind(.BindVertexBuffer) {
+        if case .BindVertexBuffer(_, let buffer, _) = command.call, !used.contains(buffer) {
+            used.append(buffer)
+        }
+    }
+
+    expect(used.count == 2 * device.framesInFlight, "\(used.count) buffers")
+    for target in targets {
+        target.dispose()
+    }
+
+    back.dispose()
+}
+
+@test
+fn aRecordingOutsideAFrameTraps() throws {
+    let device = NullDevice()
+    let back = try GpuBackEnd(device)
+    let target = GpuPicture(device, surface: .nothing)
+    let commands = device.beginCommandList(.Graphics, name: "game")
+    expectPanic("outside a frame") { _ = try? back.record(shapes(), Int2(200, 130), scale: 1, ground: .black, into: target, commands) }
+}
+
+// A window's picture recorded is owed to its window, which the next drawing
+// gives it.
+@test
+fn aPictureRecordedIsStillShownByTheNextDrawing() throws {
+    let device = NullDevice()
+    let back = try GpuBackEnd(device)
+    let target = GpuPicture(device, surface: .windowless)
+    device.beginFrame()
+    let commands = device.beginCommandList(.Graphics, name: "game")
+    try back.record(shapes(), Int2(200, 130), scale: 1, ground: ground, into: target, commands)
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    expect(target.chain == none)
+    expect(try back.draw(shapes(), Int2(200, 130), scale: 1, ground: ground, into: target))
+    expect((target.chain as! NullSwapchain).presentCount == 1)
+    target.dispose()
+    back.dispose()
+}
+
+// What a game's scene is in these: stripes, one of them another color.
+fn scene(_ recorder: inout DrawRecorder, _ stripe: Color) {
+    let colors = [.red, .green, Color(r: 0.2, g: 0.3, b: 0.8), .white, Color(r: 0.9, g: 0.6, b: 0.1), .black]
+    recorder.fill(rect: RectF(x: 0, y: 0, width: 200, height: 130), with: .Solid(Color(r: 0.4, g: 0.5, b: 0.6)))
+    for index in 0..<20 {
+        recorder.fill(rect: RectF(x: F32(index * 10), y: 0, width: 5, height: 130), with: .Solid(index == 3 ? stripe : colors[index % colors.count]))
+    }
+}
+
+// An interface that reads what is under it: panels that invert and blur it,
+// one inside a circle, blend modes on what is drawn and on nothing, one in a
+// round clip in another, and both in a group of its own, where neither reads
+// the scene.
+fn overlay(_ recorder: inout DrawRecorder) {
+    let gray = Paint.Solid(Color(r: 0.5, g: 0.6, b: 0.4))
+    recorder.fill(rect: RectF(x: 12, y: 12, width: 40, height: 12), with: .Solid(Color(r: 0.9, g: 0.2, b: 0.3, a: 0.5)))
+    recorder.drawBackdrop(rect: RectF(x: 20, y: 8, width: 24, height: 40), filter: DrawFilter([.Invert(1)]))
+    recorder.drawBackdrop(roundedRect: RectF(x: 60, y: 8, width: 40, height: 40), radiusX: 8, radiusY: 8, filter: DrawFilter([.Blur(sigma: 3), .Saturate(1.5)]))
+    recorder.pushClip(.circle(center: PointF(x: 130, y: 30), radius: 20))
+    recorder.drawBackdrop(rect: RectF(x: 105, y: 5, width: 50, height: 30), filter: DrawFilter([.Invert(1)]))
+    recorder.popClip()
+    for (index, mode) in ([.Multiply, .Screen, .Difference, .Lighter, .Luminosity] as BlendMode[]).enumerated() {
+        let x = F32(5 + index * 38)
+        recorder.fill(rect: RectF(x: x, y: 60, width: 14, height: 14), with: .Solid(Color(r: 0.1, g: 0.4, b: 0.9, a: 0.6)))
+        recorder.pushLayer(opacity: 1, blend: mode)
+        recorder.fill(rect: RectF(x: x + 6, y: 56, width: 22, height: 26), with: gray)
+        recorder.popLayer()
+    }
+
+    recorder.pushClip(roundedRect: RectF(x: 10, y: 90, width: 50, height: 30), radiusX: 12, radiusY: 12)
+    recorder.pushClip(roundedRect: RectF(x: 14, y: 86, width: 50, height: 30), radiusX: 14, radiusY: 14)
+    recorder.pushLayer(opacity: 0.7, blend: .Multiply)
+    recorder.fill(rect: RectF(x: 0, y: 80, width: 80, height: 50), with: gray)
+    recorder.popLayer()
+    recorder.popClip()
+    recorder.popClip()
+    recorder.pushLayer(opacity: 0.8)
+    recorder.fill(rect: RectF(x: 100, y: 90, width: 60, height: 30), with: .Solid(.blue))
+    recorder.pushLayer(opacity: 1, blend: .Multiply)
+    recorder.fill(rect: RectF(x: 110, y: 95, width: 30, height: 20), with: gray)
+    recorder.popLayer()
+    recorder.drawBackdrop(rect: RectF(x: 140, y: 95, width: 15, height: 20), filter: DrawFilter([.Invert(1)]))
+    recorder.popLayer()
+}
+
+fn overlaid() -> DrawList {
+    var recorder = DrawRecorder()
+    overlay(&recorder)
+    return recorder.list
+}
+
+@test(arguments: [1.0, 1.5] as F32[])
+fn anInterfaceOverASceneReadsIt(_ scale: F32) throws {
+    try onVulkan { device in try overlayIsOneDocument(device, scale) }
+}
+
+@test(arguments: [1.0, 1.5] as F32[])
+fn anInterfaceOverASceneOnMetalReadsIt(_ scale: F32) throws {
+    try MetalTestDevice.run { device in try overlayIsOneDocument(device, scale) }
+}
+
+// The interface recorded over the scene, and then put on it, is the picture
+// of one document that draws both; and again once the scene is another,
+// though the interface is the same.
+fn overlayIsOneDocument(_ device: any GraphicsDevice, _ scale: F32) throws {
+    let back = try GpuBackEnd(device)
+    let under = GpuPicture(device, surface: .nothing)
+    let over = GpuPicture(device, surface: .nothing)
+    let size = Int2(I32(200 * scale), I32(130 * scale))
+    for stripe in [Color.white, .black] {
+        var alone = DrawRecorder()
+        scene(&alone, stripe)
+        var both = DrawRecorder()
+        scene(&both, stripe)
+        overlay(&both)
+        try back.draw(alone.list, size, scale: scale, ground: .black, into: under)
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "game")
+        try back.record(overlaid(), size, scale: scale, ground: .transparent, into: over, commands, beneath: GpuBeneath(under.view))
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        expect(back.softwareFrames == 0 && back.softwarePictures == 0)
+        let one = GpuPicture(device, surface: .nothing)
+        try back.draw(both.list, size, scale: scale, ground: .black, into: one)
+        let below = try under.read()!
+        var made = try over.read()!
+        // None of the scene is in it where the interface draws nothing.
+        expect(made[Int(size.x) - 1, Int(size.y) - 1].a == 0 && made[Int(F32(82) * scale), Int(F32(100) * scale)].a == 0)
+        for y in 0..<made.height {
+            for x in 0..<made.width {
+                let top = made[x, y]
+                let low = below[x, y]
+                let a = Int(top.a)
+                let r = (Int(top.r) * a + Int(low.r) * (255 - a) + 127) / 255
+                let g = (Int(top.g) * a + Int(low.g) * (255 - a) + 127) / 255
+                let b = (Int(top.b) * a + Int(low.b) * (255 - a) + 127) / 255
+                made[x, y] = Rgba8(r: r as U8, g: g as U8, b: b as U8, a: 255)
+            }
+        }
+
+        let (most, pixels) = apart(made, try one.read()!)
+        expect(pixels == 0, "\(pixels) pixels differ, by up to \(most)")
+        one.dispose()
+    }
+
+    under.dispose()
+    over.dispose()
+    back.dispose()
+}
+
+@test
+fn aPanelThatInvertsRedIsCyan() throws {
+    try MetalTestDevice.run { device in
+        let back = try GpuBackEnd(device)
+        let red = GpuPicture(device, surface: .nothing)
+        let over = GpuPicture(device, surface: .nothing)
+        try back.draw(DrawRecorder().list, Int2(64, 64), scale: 1, ground: .red, into: red)
+        var panel = DrawRecorder()
+        panel.drawBackdrop(rect: RectF(x: 16, y: 16, width: 32, height: 32), filter: DrawFilter([.Invert(1)]))
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "game")
+        try back.record(panel.list, Int2(64, 64), scale: 1, ground: .transparent, into: over, commands, beneath: GpuBeneath(red.view))
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        let made = try over.read()!
+        expect(made[32, 32] == Rgba8(r: 0, g: 255, b: 255, a: 255) && made[4, 4].a == 0)
+        red.dispose()
+        over.dispose()
+        back.dispose()
+    }
+}
+
+// Only what reads the scene is drawn again for another one, and nothing for
+// the same.
+@test
+fn aSceneThatChangesIsDrawnAgainWhereItIsRead() throws {
+    let device = NullDevice()
+    let back = try GpuBackEnd(device)
+    let under = GpuPicture(device, surface: .nothing)
+    let over = GpuPicture(device, surface: .nothing)
+    try back.draw(shapes(), Int2(200, 150), scale: 1, ground: .black, into: under)
+    var recorder = DrawRecorder()
+    for index in 0..<100 {
+        recorder.fill(rect: RectF(x: F32(index % 20 * 10), y: F32(60 + index / 20 * 10), width: 6, height: 6), with: .Solid(.red))
+    }
+
+    let plain = recorder.list
+    recorder.drawBackdrop(rect: RectF(x: 10, y: 10, width: 40, height: 30), filter: DrawFilter([.Invert(1)]))
+    let paneled = recorder.list
+    let ask = { (list: DrawList, beneath: GpuBeneath?) throws(GraphicsError) -> Bool in
+        device.beginFrame()
+        let commands = device.beginCommandList(.Graphics, name: "game")
+        let drew = try back.record(list, Int2(200, 150), scale: 1, ground: .transparent, into: over, commands, beneath: beneath)
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        device.endFrame()
+        return drew
+    }
+
+    expect(try ask(paneled, GpuBeneath(under.view)))
+    let whole = back.quadsDrawn
+    expect(try ask(paneled, GpuBeneath(under.view)))
+    expect(back.quadsDrawn < 10 && whole > 100, "\(back.quadsDrawn) quads of \(whole)")
+    expect(!(try ask(paneled, GpuBeneath(under.view, isChanged: false))))
+    // None there any more is another scene.
+    expect(try ask(paneled, none))
+    expect(!(try ask(paneled, none)))
+    // What reads nothing of it does not care.
+    expect(try ask(plain, GpuBeneath(under.view)))
+    expect(!(try ask(plain, GpuBeneath(under.view))))
+    under.dispose()
+    over.dispose()
+    back.dispose()
+    expect(device.liveResourceCount == 0)
+}
+
+// The see-through ground takes the place of what was there.
+@test(arguments: [1.0, 1.5] as F32[])
+fn whatChangedOverASeeThroughGroundIsTheWholeFrame(_ scale: F32) throws {
+    try onVulkan { device in try changedIsWhole(device, scale, over: Color(r: 0.2, g: 0.4, b: 0.6, a: 0.3)) }
+}
+
+@test(arguments: [1.0, 1.5] as F32[])
+fn whatChangedOverASeeThroughGroundOnMetalIsTheWholeFrame(_ scale: F32) throws {
+    try MetalTestDevice.run { device in try changedIsWhole(device, scale, over: Color(r: 0.2, g: 0.4, b: 0.6, a: 0.3)) }
 }

@@ -118,15 +118,20 @@ public final class GpuBackEnd {
         weak var picture: GpuPicture?
     }
 
+    // What the images under the interfaces are read through, and the frame
+    // each was last read in.
+    var beneaths: (view: TextureViewHandle, set: DescriptorSetHandle, used: Int)[] = []
+
     // The layers' textures, kept from frame to frame.
     var layers: GpuTexture[] = []
     var frames: GpuFrameBuffers[] = []
     var frame: Int = 0
 
-    // The device's frames begun, how many windows the one open has drawn,
-    // and whether the windows drawn are to share one (`beginFrame`) and
-    // whether the device's is begun.
+    // The device's frames drawn in, the one the last was by the device's own
+    // count, how many windows it has drawn, and whether the windows drawn are
+    // to share one (`beginFrame`) and whether the device's is begun.
     var turn: Int = 0
+    var turned: Int = -1
     var drawnInFrame: Int = 0
     var sharing: Bool = false
     var begun: Bool = false
@@ -212,15 +217,32 @@ public final class GpuBackEnd {
     // Gives a texture what it is sampled through, beside the atlas; nothing,
     // where the device refuses it.
     fn bind(_ texture: inout GpuTexture) throws(GraphicsError) {
+        texture.set = try set(of: texture.view)
+    }
+
+    fn set(of view: TextureViewHandle) throws(GraphicsError) -> DescriptorSetHandle {
         let set = try device.createDescriptorSet(setLayout, name: "ui image")
         do {
-            try device.updateDescriptorSet(set, [.texture(0, atlas!.view), .texture(1, texture.view), .sampler(2, sampler)])
+            try device.updateDescriptorSet(set, [.texture(0, atlas!.view), .texture(1, view), .sampler(2, sampler)])
         } catch {
             device.destroy(set)
             throw error
         }
 
-        texture.set = set
+        return set
+    }
+
+    // What an image under an interface is read through: kept, as a scene is
+    // drawn to a few images in turn.
+    fn set(beneath view: TextureViewHandle) throws(GraphicsError) -> DescriptorSetHandle {
+        for index in 0..<beneaths.count where beneaths[index].view == view {
+            beneaths[index].used = frame
+            return beneaths[index].set
+        }
+
+        let made = try set(of: view)
+        beneaths.append((view: view, set: made, used: frame))
+        return made
     }
 
     // Gives a texture what it is read through as a second image; nothing,
@@ -325,15 +347,102 @@ public final class GpuBackEnd {
     @discardable
     public fn draw(_ list: DrawList, _ size: Int2, scale: F32, ground: Color, into target: GpuPicture) throws(GraphicsError) -> Bool {
         try target.fit(size)
-        let parts = target.damage(list, scale: scale, ground: ground, faces: faces)
+        guard let (passes, kept) = passes(list, size, scale, ground, target, none, isOwed: !target.shown && target.chain != none) else {
+            return false
+        }
+
+        if !begun {
+            device.beginFrame()
+            begun = true
+        }
+
+        let commands = device.beginCommandList(.Graphics, name: "ui")
+        var view: TextureViewHandle? = none
+        do {
+            view = try record(passes, ground, target, size, kept, none, commands, shows: true)
+        } catch {
+            commands.finish()
+            endFrame()
+            throw error
+        }
+
+        commands.finish()
+        device.graphicsQueue.submit([commands])
+        if !sharing {
+            endFrame()
+        }
+
+        target.holds(list, scale: scale, ground: ground, faces: faces, beneath: false)
+        target.shown = try view != none && target.present()
+
+        return true
+    }
+
+    /// Records the drawing of a list into a picture as `draw` draws it, on a
+    /// command list of the caller's and in a frame of theirs: it begins no
+    /// frame, submits nothing and shows nothing. For an interface over a
+    /// game, or a document in an editor's viewport: the caller then draws
+    /// with the picture (`GpuPicture.view`), which is left in
+    /// `ResourceState.ShaderRead`. Says whether it recorded anything: not
+    /// where the picture holds that list already, whatever the ground, which
+    /// may be see-through (`Color.transparent`).
+    ///
+    /// It is called between the device's `beginFrame` and `endFrame`, outside
+    /// a render pass, and changes what the list has bound. The list is to be
+    /// submitted, and lists recorded into one after another in that order,
+    /// since each goes on from what the one before left.
+    ///
+    /// `beneath` is what the interface is over, for its backdrops and blend
+    /// modes to read. A frame drawn whole in software (`softwareFrames`) reads
+    /// none of it.
+    ///
+    /// ```sable
+    /// import Anbu.Draw
+    /// import Platform.Graphics
+    /// import Sable.Drawing
+    /// import Sable.Math.Geometry
+    ///
+    /// fn frame(_ device: any GraphicsDevice, _ back: GpuBackEnd, _ hud: DrawList, _ picture: GpuPicture) throws(GraphicsError) {
+    ///     device.beginFrame()
+    ///     let commands = device.beginCommandList(.Graphics, name: "frame")
+    ///     // The game's own passes, and then:
+    ///     try back.record(hud, Int2(640, 480), scale: 1, ground: .transparent, into: picture, commands)
+    ///     // A pass that draws `picture.view` over the scene.
+    ///     commands.finish()
+    ///     device.graphicsQueue.submit([commands])
+    ///     device.endFrame()
+    /// }
+    /// ```
+    @discardable
+    public fn record(_ list: DrawList, _ size: Int2, scale: F32, ground: Color, into target: GpuPicture, _ commands: any CommandList, beneath: GpuBeneath? = none) throws(GraphicsError) -> Bool {
+        precondition(device.isFrameOpen, "GpuBackEnd.record() was called outside a frame of the device. Call it between the device's beginFrame() and endFrame(), or draw(), which begins its own.")
+        try target.fit(size, shows: false)
+        guard let (passes, kept) = passes(list, size, scale, ground, target, beneath, isOwed: false) else {
+            return false
+        }
+
+        _ = try record(passes, ground, target, size, kept, beneath, commands, shows: false)
+        target.holds(list, scale: scale, ground: ground, faces: faces, beneath: beneath != none)
+        // Its window, where it has one, was not given it.
+        target.shown = false
+        return true
+    }
+
+    // The passes that bring a picture to a list, and whether they are drawn
+    // over it as it is; none where it holds the list and is not owed to its
+    // window. The picture is forgotten until it is drawn: a frame that throws
+    // leaves it as nothing to draw over.
+    fn passes(_ list: DrawList, _ size: Int2, _ scale: F32, _ ground: Color, _ target: GpuPicture, _ beneath: GpuBeneath?, isOwed: Bool) -> (passes: GpuPass[], kept: Bool)? {
+        let parts = target.damage(list, scale: scale, ground: ground, faces: faces, beneath: beneath)
         if let cuts = parts {
-            if cuts.isEmpty && (target.shown || target.chain == none) {
+            if cuts.isEmpty && !isOwed {
                 unchangedFrames += 1
-                return false
+                return none
             }
         }
 
         encoder.pictures.window = number(of: target)
+        encoder.hasBeneath = beneath != none
         var passes: GpuPass[] = []
         var kept = false
         if let encoded = encoder.encode(list, Int(size.x), Int(size.y), scale: scale, ground: ground, within: parts) {
@@ -350,42 +459,8 @@ public final class GpuBackEnd {
             quadsDrawn += pass.count
         }
 
-        // Forgotten until it is drawn: a frame that throws leaves the
-        // picture as nothing to draw over.
         target.drawn = none
-
-        if !begun {
-            device.beginFrame()
-            begun = true
-            turn += 1
-            drawnInFrame = 0
-        }
-
-        let commands = device.beginCommandList(.Graphics, name: "ui")
-        var view: TextureViewHandle? = none
-        do {
-            frame += 1
-            view = try record(passes, ground, target, size, kept, commands)
-        } catch {
-            commands.finish()
-            endFrame()
-            throw error
-        }
-
-        commands.finish()
-        device.graphicsQueue.submit([commands])
-        drawnInFrame += 1
-        if !sharing {
-            endFrame()
-        }
-
-        target.drawn = list
-        target.drawnScale = scale
-        target.drawnGround = ground
-        target.drawnFaces = faces
-        target.shown = try view != none && target.present()
-
-        return true
+        return (passes: passes, kept: kept)
     }
 
     // The number a window's picture goes by, given to it as it is first
@@ -419,10 +494,21 @@ public final class GpuBackEnd {
         return found!
     }
 
-    // Records a window's drawing, and where it has an image now, the
-    // picture put on it; gives that image. A drawing `kept` draws over the
+    // Records a window's drawing, and where it `shows` and has an image now,
+    // the picture put on it; gives that image. A drawing `kept` draws over the
     // picture as it is, rather than over the ground.
-    fn record(_ passes: GpuPass[], _ ground: Color, _ target: GpuPicture, _ size: Int2, _ kept: Bool, _ commands: any CommandList) throws(GraphicsError) -> TextureViewHandle? {
+    fn record(_ passes: GpuPass[], _ ground: Color, _ target: GpuPicture, _ size: Int2, _ kept: Bool, _ beneath: GpuBeneath?, _ commands: any CommandList, shows: Bool) throws(GraphicsError) -> TextureViewHandle? {
+        frame += 1
+        if device.frameCount != turned {
+            turned = device.frameCount
+            turn += 1
+            drawnInFrame = 0
+        }
+
+        defer {
+            drawnInFrame += 1
+        }
+
         // The buffers of this window in this frame: each window drawn in a
         // frame has its own, as each frame in flight has.
         let slot = turn % device.framesInFlight.max(other: 1) + device.framesInFlight.max(other: 1) * drawnInFrame
@@ -447,6 +533,7 @@ public final class GpuBackEnd {
             at = passes[index].onto
         }
 
+        let scene = beneath == none ? .null : try set(beneath: beneath!.view)
         let under = ground.rgba8.premultiplied()
         // The layer each pass draws in, -1 for the window's picture; and
         // what a pass after it reads that through, and as a second image.
@@ -471,11 +558,11 @@ public final class GpuBackEnd {
             seconds.append(into < 0 ? .null : layers[into].second)
             if into < 0 {
                 picture.ready(.ColorTarget, on: commands)
-                run(pass, picture.view, clear, sets, seconds, show.places[index], slot, commands)
+                run(pass, picture.view, clear, sets, seconds, scene, show.places[index], slot, commands)
                 picture.ready(.ShaderRead, on: commands)
             } else {
                 layers[into].ready(.ColorTarget, on: commands)
-                run(pass, layers[into].view, clear, sets, seconds, show.places[index], slot, commands)
+                run(pass, layers[into].view, clear, sets, seconds, scene, show.places[index], slot, commands)
                 layers[into].ready(.ShaderRead, on: commands)
             }
         }
@@ -483,7 +570,7 @@ public final class GpuBackEnd {
         target.picture = picture
         // Only now, with the rest recorded: an image is held from its
         // acquire to its present, and acquiring may wait for one.
-        let view = try target.next(size)
+        let view = shows ? try target.next(size) : none
         if let image = view {
             try present(picture, target.chain!, image, show.window, slot, commands)
         }
@@ -628,8 +715,9 @@ public final class GpuBackEnd {
 
     // Draws a pass's quads in its image, cleared first unless there is no
     // color to clear it to; `sets` are what each pass before it is read
-    // through, and `seconds` what it is as a second image.
-    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[], _ seconds: DescriptorSetHandle[], _ place: Place, _ slot: Int, _ commands: any CommandList) {
+    // through, `seconds` what it is as a second image and `scene` what is
+    // under the interface.
+    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[], _ seconds: DescriptorSetHandle[], _ scene: DescriptorSetHandle, _ place: Place, _ slot: Int, _ commands: any CommandList) {
         let attachment = ColorAttachment(view: view, load: clear == none ? .Load : .Clear, store: .Store, clearColor: clear ?? Vector4(repeating: 0))
         commands.beginRenderPass(RenderPassDescription(colorAttachments: [attachment], name: "ui"))
         if !pass.batches.isEmpty {
@@ -638,7 +726,7 @@ public final class GpuBackEnd {
             // Whose quads the buffer is bound at: none yet.
             var turned: Bool? = none
             for batch in pass.batches {
-                let wanted = batch.turned ? turning : (batch.source.isBlended ? replacing : drawing)
+                let wanted = batch.turned ? turning : (batch.source.replaces ? replacing : drawing)
                 if wanted != bound {
                     commands.bindPipeline(wanted)
                     bound = wanted
@@ -652,9 +740,10 @@ public final class GpuBackEnd {
                 var set = blank!.set
                 var second = blank!.second
                 match batch.source {
-                    case .Nothing         => { }
-                    case .Kept(let id)    => set = pictures[id]!.set
-                    case .Layer(let from) => set = sets[from]
+                    case .Nothing, .Ground => { }
+                    case .Beneath          => set = scene
+                    case .Kept(let id)     => set = pictures[id]!.set
+                    case .Layer(let from)  => set = sets[from]
                     case .Masked(let from, let other), .Blended(let from, let other) => {
                         set = sets[from]
                         second = seconds[other]
@@ -708,6 +797,15 @@ public final class GpuBackEnd {
             frames[slot].trim(frame: frame, device)
         }
 
+        var at = 0
+        while at < beneaths.count {
+            if beneaths[at].used + GpuPictures.patience < frame {
+                device.destroy(beneaths.remove(at: at).set)
+            } else {
+                at += 1
+            }
+        }
+
         var index = 0
         while index < layers.count {
             if layers[index].used + GpuPictures.patience < frame {
@@ -733,6 +831,11 @@ public final class GpuBackEnd {
         }
 
         layers.removeAll()
+        for each in beneaths {
+            device.destroy(each.set)
+        }
+
+        beneaths.removeAll()
         for buffers in frames {
             buffers.destroy(device)
         }
