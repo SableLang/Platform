@@ -20,24 +20,13 @@ There is no release yet, and the API may change at any time. See
 ## Your first window
 
 You need [Sable](https://github.com/Rikarin/Sable#install), at the version in
-[sable-toolchain](sable-toolchain). A Mac needs nothing else; on Linux and
-Windows the desktop windows use SDL 3:
+[sable-toolchain](sable-toolchain). A Mac needs nothing else. Linux needs a
+desktop with Wayland, whose libraries come with it; X11 is not supported.
+Windows needs SDL 3: put `SDL3.dll` from
+[SDL's releases](https://github.com/libsdl-org/SDL/releases) beside your program.
 
-| System | Install SDL 3 |
-|---|---|
-| Debian, Ubuntu | `apt install libsdl3-0` |
-| Fedora | `dnf install SDL3` |
-| Windows | put `SDL3.dll` from [SDL's releases](https://github.com/libsdl-org/SDL/releases) beside your program |
-
-On a Linux desktop with Wayland, an Anbu application runs without SDL too
-(`platform-wayland`). Where SDL is installed, `PLATFORM_WINDOWS=wayland` chooses
-it.
-
-**On Linux, a desktop with Wayland is what is supported.** X11 is not: a window
-opens there for as long as SDL is used on Linux, and there will be no backend
-for X11 after it.
-
-Add the packages to your `package.sb`. On a Mac, the second is `platform-macos`:
+Add the packages to your `package.sb`. The second is the one for Windows; on a
+Mac it is `platform-macos`, and on Linux `platform-wayland`:
 
 ```sable
 import Sable.Build
@@ -58,7 +47,8 @@ let manifest = Package {
 
 `sable.lock` keeps you on the commit you started with until you run
 `sable update`. Then, in `src/main.sb`, where on a Mac `Platform.Desktop` is
-`Platform.macOS` and `DesktopPlatform` is `MacPlatform`:
+`Platform.macOS` and `DesktopPlatform` is `MacPlatform`, and on Linux they are
+`Platform.Wayland` and `WaylandPlatform`:
 
 ```sable
 module MyWindow
@@ -193,7 +183,7 @@ install.
 
 | Package | Runs on | You need |
 |---|---|---|
-| `platform-desktop` | Linux, Windows | SDL 3 |
+| `platform-desktop` | Windows | SDL 3 |
 | `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop, Pango for its message boxes among them |
 | `platform-macos` | macOS | nothing |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |
@@ -310,7 +300,8 @@ simulator and in headless Chromium. These have not been tried:
 - **WebGPU:** `graphics-webgpu` has not run on Windows, and
   `graphics-webgpu-browser` has drawn only in Chromium on a Mac.
 - **`platform-ui`:** not on a phone or in a browser.
-- **`platform-wayland`:** only under Weston, not on GNOME or KDE, and with no
+- **`platform-wayland`:** in use on one Linux system, and in tests under Weston; not
+  tried on GNOME or KDE, and in the tests with no
   real touch screen, gamepad or input method. Its OpenGL has drawn only with
   Mesa's software driver, and its pickers have asked only a portal played for
   them, not a desktop's own or from inside a sandbox.
