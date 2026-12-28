@@ -1,0 +1,140 @@
+module Platform.Wayland
+
+import Platform
+import Platform.Gamepads
+import Sable.Interop
+import Sable.Time
+
+// One gamepad: its file, and which of its buttons and axes are which. SDL's
+// table says it of one that is in it; of another, the names the kernel's
+// gamepad drivers give them (Documentation/input/gamepad.rst).
+final class WaylandGamepad {
+    let file: CInt
+    let about: GamepadAbout
+    let pad: MobileGamepad
+    let axes: [Int: GamepadAxis]
+    let buttons: [Int: GamepadButton]
+    let numbers: GamepadNumbers
+    let reader: GamepadReader?
+
+    // Where the axes of each hat are, by their code.
+    var hats: [Int: Int] = [:]
+
+    init(_ file: CInt, _ about: GamepadAbout, _ pad: MobileGamepad) {
+        self.file = file
+        self.about = about
+        self.pad = pad
+        numbers = GamepadNumbers(about)
+        reader = GamepadLayouts.linux.layout(of: about.identity).map { GamepadReader($0, pad) }
+        // ABS_X and ABS_Y; then ABS_RX and ABS_RY with the triggers on ABS_Z
+        // and ABS_RZ, or, by a plain HID device, the right stick on those two
+        // and the triggers on ABS_BRAKE and ABS_GAS.
+        var sticks: [Int: GamepadAxis] = [0: .LeftStickX, 1: .LeftStickY]
+        if about.axes[3] != none {
+            sticks[3] = .RightStickX
+            sticks[4] = .RightStickY
+            sticks[2] = .LeftTrigger
+            sticks[5] = .RightTrigger
+        } else {
+            sticks[2] = .RightStickX
+            sticks[5] = .RightStickY
+            sticks[10] = .LeftTrigger
+            sticks[9] = .RightTrigger
+        }
+
+        for axis in sticks.keys.toArray() where about.axes[axis] == none {
+            sticks[axis] = none
+        }
+
+        axes = sticks
+        var named: [Int: GamepadButton] = [0x130: .South, 0x131: .East, 0x136: .LeftShoulder, 0x137: .RightShoulder, 0x13A: .Back, 0x13B: .Start, 0x13C: .Guide, 0x13D: .LeftStick, 0x13E: .RightStick, 0x220: .DPadUp, 0x221: .DPadDown, 0x222: .DPadLeft, 0x223: .DPadRight, 0x2C4: .RightPaddle1, 0x2C5: .RightPaddle2, 0x2C6: .LeftPaddle1, 0x2C7: .LeftPaddle2]
+        // The kernel names 0x133 for the north and 0x134 for the west, and the
+        // drivers of Sony's and Nintendo's do too. The Xbox one's has them by
+        // the letters on them, X and Y, which are the other way round, and so
+        // do those that copy it.
+        let vendor = about.identity.vendor
+        let isByPlace = vendor == 0x054C || vendor == 0x057E
+        named[0x133] = isByPlace ? .North : .West
+        named[0x134] = isByPlace ? .West : .North
+        buttons = named
+    }
+
+    static fn kind(_ about: GamepadAbout) -> GamepadKind {
+        return match about.identity.vendor {
+            case 0x045E                                                                                => .Xbox
+            case 0x054C                                                                                => .PlayStation
+            case 0x057E                                                                                => .Nintendo
+            case _ where about.identity.name.contains("Xbox") || about.identity.name.contains("X-Box") => .Xbox
+            case _                                                                                     => .Unknown
+        }
+    }
+
+    fn release(at now: Instant) -> PlatformEvent[] {
+        hats = [:]
+        return reader?.release(at: now) ?? pad.release(at: now)
+    }
+
+    fn press(_ button: Int, _ isDown: Bool, at now: Instant) -> PlatformEvent[] {
+        if let known = reader {
+            return numbers.buttons[button].map { known.press($0, isDown, at: now) } ?? []
+        }
+
+        // A trigger that is a button alone is one pulled all the way.
+        if button == 0x138 || button == 0x139 {
+            let axis = button == 0x138 ? GamepadAxis.LeftTrigger : .RightTrigger
+            return axes.values.contains(axis) ? [] : pad.move(axis, to: isDown ? 1 : 0, at: now).map { [$0] } ?? []
+        }
+
+        return pad.press(buttons[button] ?? .None, isDown, at: now).map { [$0] } ?? []
+    }
+
+    fn move(_ axis: Int, _ value: Int, at now: Instant) -> PlatformEvent[] {
+        if let known = reader {
+            if let hat = numbers.hats[axis & ~1] {
+                hats[axis] = value
+                return known.turn(hat, to: directions(axis & ~1), at: now)
+            }
+
+            guard let number = numbers.axes[axis], let part = place(axis, value) else {
+                return []
+            }
+
+            return known.move(number, to: part * 2 - 1, at: now)
+        }
+
+        // ABS_HAT0X and ABS_HAT0Y: a cross of buttons.
+        if axis == 0x10 || axis == 0x11 {
+            let (less, more) = axis == 0x10 ? (GamepadButton.DPadLeft, GamepadButton.DPadRight) : (.DPadUp, .DPadDown)
+            return [pad.press(less, value < 0, at: now), pad.press(more, value > 0, at: now)].compactMap { $0 }
+        }
+
+        guard let known = axes[axis], let held = place(axis, value) else {
+            return []
+        }
+
+        return pad.move(known, to: known == .LeftTrigger || known == .RightTrigger ? held : held * 2 - 1, at: now).map { [$0] } ?? []
+    }
+
+    // Where an axis is from its least to its most, 0 to 1.
+    fn place(_ axis: Int, _ value: Int) -> F32? {
+        guard let (least, most) = about.axes[axis], most > least else {
+            return none
+        }
+
+        let part = F32(value - least) / F32(most - least)
+        return part < 0 ? 0 : part > 1 ? 1 : part
+    }
+
+    // The directions a hat is pressed in: 1 for up, 2 for right, 4 for down and
+    // 8 for left. A third of the way is pressed.
+    fn directions(_ across: Int) -> Int {
+        var pressed = 0
+        for (axis, less, more) in [(across, 8, 2), (across + 1, 1, 4)] {
+            if let value = hats[axis], let (least, most) = about.axes[axis] {
+                pressed |= value < least / 3 ? less : value > most / 3 ? more : 0
+            }
+        }
+
+        return pressed
+    }
+}

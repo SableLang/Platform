@@ -10,9 +10,11 @@ commands; this file is what to hold to while changing things.
 - **One interface package, one package per backend.** `platform` holds the
   interfaces and depends on nothing but the toolchain. A backend depends on
   `platform`, and on its API's binding where that is a package of its own
-  (`vulkan`), and on nothing else here — never on another backend. The one
-  exception is `platform-linux`, a Linux desktop's services apart from its
-  windows, for the backends that make those windows. A
+  (`vulkan`), and on nothing else here — never on another backend. Two
+  packages are exceptions, for backends to share: `platform-linux`, a Linux
+  desktop's services apart from its windows, for those that make those windows;
+  and `platform-gamepads`, SDL's table of gamepad layouts and what applies it,
+  for those that read gamepads by number. A
   consumer builds only the backends it names. `platform-ui-desktop` is such a
   consumer, and not a backend: it names those a desktop application runs on.
 - **Each API is called through C** (`sable bindgen`, Rikarin/Sable#314), not
