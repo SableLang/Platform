@@ -14,7 +14,9 @@
 # WAYLAND_PROTOCOLS the directory of the other protocols (wayland-protocols),
 # else pkg-config is asked for them. WLR_LAYER_SHELL gives
 # wlr-layer-shell-unstable-v1.xml, which is not in wayland-protocols: wlroots'
-# source has it (protocol/), as has wlr-protocols. Python 3 reads them.
+# source has it (protocol/), as has wlr-protocols. JinX's jinx-menu-v1.xml is
+# beside this file, and so is ext-background-effect-v1.xml, which
+# wayland-protocols has from 1.47 on. Python 3 reads them.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1:-}" = check ]; then
@@ -24,13 +26,13 @@ sable=${SABLE:-sable}
 core=${WAYLAND_XML:-$(pkg-config --variable=pkgdatadir wayland-scanner)/wayland.xml}
 protocols=${WAYLAND_PROTOCOLS:-$(pkg-config --variable=pkgdatadir wayland-protocols)}
 layers=${WLR_LAYER_SHELL:-$(pkg-config --variable=pkgdatadir wlr-protocols)/unstable/wlr-layer-shell-unstable-v1.xml}
-python3 -I - "$core" "$protocols" "$layers" > "$here/ProtocolsBinding.sb.new" <<'END'
+python3 -I - "$core" "$protocols" "$layers" "$here/ext-background-effect-v1.xml" "$here/jinx-menu-v1.xml" > "$here/ProtocolsBinding.sb.new" <<'END'
 import os
 import re
 import sys
 import xml.etree.ElementTree as tree
 
-core, directory, layers = sys.argv[1:]
+core, directory, layers, effects, menus = sys.argv[1:]
 
 # Each file, and the interfaces of it that are called, with the newest version
 # the package knows: what a compositor has beyond that it is not asked for.
@@ -59,6 +61,8 @@ wanted = [
         "zwp_primary_selection_offer_v1": 1, "zwp_primary_selection_source_v1": 1,
     }),
     (layers, {"zwlr_layer_shell_v1": 4, "zwlr_layer_surface_v1": 4}),
+    (effects, {"ext_background_effect_manager_v1": 1, "ext_background_effect_surface_v1": 1}),
+    (menus, {"jinx_menu_manager_v1": 1, "jinx_menu_v1": 1}),
 ]
 
 letters = {"int": "i", "uint": "u", "fixed": "f", "string": "s", "object": "o", "new_id": "n", "array": "a", "fd": "h"}
