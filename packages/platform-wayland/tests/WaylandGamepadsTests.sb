@@ -10,6 +10,7 @@ import Platform.Gamepads
 import Platform.Headless
 import Platform.Wayland
 import Sable.Drawing
+import Sable.IO
 import Sable.Math.Geometry
 import Sable.Testing
 import Sable.Time
@@ -24,9 +25,18 @@ final class Kernel {
     var about: GamepadAbout = GamepadAbout(GamepadIdentity(bus: 3, vendor: 0x045E, product: 0, version: 0, name: "Pad"), buttons: [0x130, 0x133, 0x13B], axes: [0: (least: -32768, most: 32767), 1: (least: -32768, most: 32767), 2: (least: 0, most: 1023), 3: (least: -32768, most: 32767), 4: (least: -32768, most: 32767), 5: (least: 0, most: 1023), 0x10: (least: -1, most: 1)])
     var closed: Int = 0
 
+    // What was uploaded and written, and whether an upload is refused once.
+    var effects: U8[][] = []
+    var written: U8[][] = []
+    var isLost: Bool = false
+
+    // Where event5's six axes are, which are the pad's sensors.
+    var places: Int[]? = [0, 8192, 0, 0, 0, 1024 * 180]
+    var root: FilePath = FilePath("/none")
+
     init() { }
 
-    var devices: GamepadDevices => GamepadDevices(names: { self.names }, open: { self.isLocked ? none : $0 == "event3" ? 3 : 4 }, about: { $0 == 3 ? self.about : none }, state: { _, _ in (buttons: self.held, axes: [0: 0]) }, read: { _ in
+    var devices: GamepadDevices => GamepadDevices(names: { self.names }, open: { self.isLocked ? none : $0 == "event3" ? 3 : $0 == "event5" ? 5 : 4 }, about: { $0 == 3 ? self.about : none }, state: { _, _ in (buttons: self.held, axes: [0: 0]) }, read: { _ in
         if self.isGone {
             return none
         }
@@ -34,7 +44,18 @@ final class Kernel {
         let bytes = self.said
         self.said = []
         return bytes
-    }, close: { _ in self.closed += 1 })
+    }, close: { _ in self.closed += 1 }, upload: { _, bytes in
+        self.effects.append(bytes)
+        if self.isLost {
+            self.isLost = false
+            return none
+        }
+
+        return 7
+    }, write: { _, bytes in
+        self.written.append(bytes)
+        return true
+    }, sensors: { $0 == 5 ? [8192, 8192, 8192, 1024, 1024, 1024] : none }, places: { _ in self.places }, root: root)
 
     fn say(_ kind: Int, _ code: Int, _ value: Int) {
         for _ in 0..<16 {
@@ -56,7 +77,8 @@ final class Room {
     let start: Instant = .now()
     let surface: Int
 
-    init() {
+    init(_ root: FilePath = FilePath("/none")) {
+        kernel.root = root
         files = try! HeadlessFileSystemHost()
         var options = WaylandPlatformOptions()
         options.fileSystem = files
@@ -199,6 +221,129 @@ fn whatAPadBringsBesidesIsNoGamepad() {
     let other = GamepadIdentity(bus: 3, vendor: 1, product: 1, version: 1, name: "Pad")
     expect(GamepadDevices.isGamepad(known, buttons: [0x121], axes: []) && !GamepadDevices.isGamepad(known, buttons: [30, 0x110, 0x14A], axes: [0, 1]))
     expect(!GamepadDevices.isGamepad(other, buttons: [0x121], axes: [0, 1]) && GamepadDevices.isGamepad(other, buttons: [0x130], axes: [0, 1]) && !GamepadDevices.isGamepad(other, buttons: [0x130], axes: [0]))
+}
+
+// The kernel's files for event3, in a folder of the test's.
+fn files(_ under: FilePath, _ all: (String, String)[]) {
+    for (name, text) in all {
+        let path = under.appending("sys/class/input/event3/device/device/\(name)")
+        try! Directory.create(path.parent!, recursive: true)
+        try! File.write(path, text)
+    }
+}
+
+@test
+fn aPadRumbles() {
+    let room = Room()
+    room.kernel.about.hasRumble = true
+    room.kernel.names = ["event3"]
+    _ = room.pump(300)
+    let pad = room.platform.input.gamepads[0]
+    let motors = pad.haptics!
+    expect(motors.supportsRumble && !motors.supportsTriggerRumble)
+    motors.stopRumble()
+    expect(room.kernel.written.isEmpty)
+    motors.rumble(low: 1, high: 0.5, duration: .milliseconds(300))
+    // struct ff_effect: FF_RUMBLE, new, 300 ms, and 65535 and 32767.
+    let sent = room.kernel.effects[0]
+    expect(sent.count == 48 && sent[0..<4].toArray() == [0x50, 0, 0xFF, 0xFF] && sent[10..<12].toArray() == [0x2C, 1] && sent[16..<20].toArray() == [0xFF, 0xFF, 0xFF, 0x7F])
+    // struct input_event: EV_FF, 7, on.
+    expect(room.kernel.written[0].count == 24 && room.kernel.written[0][16...].toArray() == [0x15, 0, 7, 0, 1, 0, 0, 0])
+    // The same one again, for no longer than the kernel can.
+    motors.rumble(low: 0, high: 3, duration: .seconds(90))
+    expect(room.kernel.effects[1][2] == 7 && room.kernel.effects[1][10..<12].toArray() == [0xFF, 0x7F] && room.kernel.effects[1][16..<20].toArray() == [0, 0, 0xFF, 0xFF])
+    motors.rumble(low: 1, high: 1, duration: .zero)
+    expect(room.kernel.effects.count == 2 && room.kernel.written[2][20] == 0)
+    // One the kernel has lost is made anew.
+    room.kernel.isLost = true
+    motors.rumble(low: 1, high: 0, duration: .microseconds(1))
+    expect(room.kernel.effects.count == 4 && room.kernel.effects[3][2] == 0xFF && room.kernel.effects[3][10] == 1 && room.kernel.written[3][20] == 1)
+    motors.rumbleTriggers(left: 1, right: 1, duration: .seconds(1))
+    // It is stopped as it goes, and then takes nothing.
+    room.kernel.names = []
+    _ = room.pump(700)
+    expect(room.kernel.written.count == 5 && room.kernel.written[4][20] == 0 && !motors.supportsRumble)
+    motors.rumble(low: 1, high: 1, duration: .seconds(1))
+    expect(room.kernel.written.count == 5)
+    room.end()
+}
+
+@test
+fn aPlainPadHasNothingMore() {
+    let room = Room()
+    room.kernel.names = ["event3"]
+    _ = room.pump(300)
+    let pad = room.platform.input.gamepads[0]
+    expect(pad.haptics == none && pad.motion == none && pad.powerSource == .Unknown && pad.batteryLevel == none)
+    expect(!pad.setMotionEnabled(true) && !pad.setMotionEnabled(false) && !pad.setLight(.white))
+    // Its slot is only a number then.
+    expect(pad.playerIndex == -1 && pad.setPlayerIndex(2) && pad.playerIndex == 2 && !pad.setPlayerIndex(-2) && pad.playerIndex == 2)
+    room.kernel.names = []
+    _ = room.pump(700)
+    expect(!pad.setPlayerIndex(1) && !pad.setMotionEnabled(true) && !pad.setLight(.white))
+    room.end()
+}
+
+@test
+fn aPadIsMoved() {
+    let temp = try! Temp.directory()
+    files(temp.path, [("input/input7/event3/dev", ""), ("input/input8/event5/dev", ""), ("input/input8/js1/dev", "")])
+    let room = Room(temp.path)
+    room.kernel.names = ["event3", "event5"]
+    _ = room.pump(300)
+    let pad = room.platform.input.gamepads[0]
+    _ = room.pump(310)
+    expect(room.platform.input.gamepads.count == 1 && pad.motion == none && pad.setMotionEnabled(false))
+    expect(pad.setMotionEnabled(true) && pad.setMotionEnabled(true) && pad.motion == none)
+    _ = room.pump(320)
+    let motion = pad.motion!
+    expect((motion.acceleration.y - 9.80665).abs() < 0.001 && motion.acceleration.x == 0 && (motion.angularVelocity.z - F32.pi).abs() < 0.001)
+    // Behind another window it is not heard.
+    room.compositor.tell("wl_keyboard", "leave", [.Int(6), .Object(room.surface)])
+    _ = room.pump(330)
+    expect(pad.motion == none)
+    room.focus()
+    expect(pad.motion != none)
+    let closed = room.kernel.closed
+    expect(pad.setMotionEnabled(false) && pad.motion == none && room.kernel.closed == closed + 1)
+    room.end()
+}
+
+@test
+fn nintendosSensorsAreInAnotherOrder() {
+    let temp = try! Temp.directory()
+    files(temp.path, [("input/input8/event5/dev", "")])
+    let room = Room(temp.path)
+    room.kernel.about.identity.vendor = 0x057E
+    room.kernel.places = [8192, 16384, 24576, 0, 0, 0]
+    room.kernel.names = ["event3"]
+    _ = room.pump(300)
+    let pad = room.platform.input.gamepads[0]
+    expect(pad.setMotionEnabled(true))
+    _ = room.pump(310)
+    let pulled = pad.motion!.acceleration
+    expect((pulled.x + 19.6133).abs() < 0.001 && (pulled.y - 29.41995).abs() < 0.001 && (pulled.z + 9.80665).abs() < 0.001)
+    room.kernel.places = none
+    _ = room.pump(320)
+    expect(pad.motion == none)
+    room.end()
+}
+
+@test
+fn aBatteryIsReadNowAndThen() {
+    let temp = try! Temp.directory()
+    files(temp.path, [("power_supply/battery/type", "Battery\n"), ("power_supply/battery/capacity", "85\n"), ("power_supply/battery/status", "Discharging\n")])
+    let room = Room(temp.path)
+    room.kernel.names = ["event3"]
+    _ = room.pump(300)
+    let pad = room.platform.input.gamepads[0]
+    expect(pad.powerSource == .Battery && pad.batteryLevel == 0.85)
+    files(temp.path, [("power_supply/battery/capacity", "90\n"), ("power_supply/battery/status", "Charging\n")])
+    _ = room.pump(1000)
+    expect(pad.powerSource == .Battery)
+    _ = room.pump(6000)
+    expect(pad.powerSource == .Charging && pad.batteryLevel == 0.9)
+    room.end()
 }
 
 @test

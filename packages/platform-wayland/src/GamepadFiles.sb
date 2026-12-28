@@ -1,0 +1,176 @@
+module Platform.Wayland
+
+import Platform
+import Platform.Linux
+import Sable.Drawing
+import Sable.IO
+
+// What the kernel has of a gamepad besides its input device, in files under
+// `/sys`: its battery, its lights, and which other input devices are of the same
+// pad.
+package struct GamepadFiles {
+    // The pad itself: what its input device, its battery and its lights are
+    // parts of. It is not there for a pad a program made.
+    let pad: FilePath
+
+    // By the root of the files, and the input device's name: "event3".
+    package init(_ root: FilePath, _ name: String) {
+        pad = root.appending("sys/class/input/\(name)/device/device")
+    }
+
+    // The input devices of the pad.
+    package var devices: String[] => GamepadFiles.list(pad.appending("input")).flatMap { GamepadFiles.list(pad.appending("input/\($0)")) }.filter { $0.hasPrefix("event") }.toArray().sorted()
+
+    // Where its power is from, and how full its battery is. A pad with none, as
+    // one with a cable alone, does not say.
+    package var power: (source: PowerSource, level: F32?) {
+        get {
+            for name in GamepadFiles.list(pad.appending("power_supply")) {
+                let supply = pad.appending("power_supply/\(name)")
+                if GamepadFiles.text(supply, "type") != "Battery" {
+                    continue
+                }
+
+                let status = GamepadFiles.text(supply, "status") ?? "Unknown"
+                let source = status == "Unknown" ? .Unknown : LinuxPowerInfo.source(status: status, mainsOnline: false)
+                if let percent = GamepadFiles.number(supply, "capacity") {
+                    return (source: source, level: F32(percent.max(other: 0).min(other: 100)) / 100)
+                }
+
+                // Nintendo's say how full in words alone. The numbers for them
+                // are UPower's.
+                let level: F32? = match GamepadFiles.text(supply, "capacity_level") ?? "" {
+                    case "Critical" => 0.05
+                    case "Low"      => 0.1
+                    case "Normal"   => 0.55
+                    case "High"     => 0.7
+                    case "Full"     => 1
+                    case _          => none
+                }
+
+                return (source: source, level: level)
+            }
+
+            return (source: .Unknown, level: none)
+        }
+    }
+
+    // Gives the light a color. False where there is none, and where the user may
+    // not write it: without a rule of udev's only root may.
+    package fn setLight(_ color: Color) -> Bool {
+        let bytes = color.rgba8
+        let parts = [("red", Int(bytes.r)), ("green", Int(bytes.g)), ("blue", Int(bytes.b))]
+        let lights = pad.appending("leds")
+        let names = GamepadFiles.list(lights)
+        for name in names {
+            // One light of three colors, in an order it says.
+            let light = lights.appending(name)
+            guard let order = GamepadFiles.text(light, "multi_index")?.split(" ").map({ String($0) }).toArray() else {
+                continue
+            }
+
+            if parts.allSatisfy({ order.contains($0.0) }) {
+                let most = GamepadFiles.number(light, "max_brightness") ?? 255
+                let mix = order.map { part in
+                    "\((parts.first(where: { $0.0 == part })?.1 ?? 0) * most / 255)"
+                }
+
+                return GamepadFiles.write(light, "multi_intensity", mix.joined(separator: " ")) && GamepadFiles.write(light, "brightness", "\(most)")
+            }
+        }
+
+        // A light for each color, and at times one that turns all of them on.
+        let single = parts.compactMap { part, value in
+            names.first(where: { $0.hasSuffix(":\(part)") }).map { (light: lights.appending($0), value: value) }
+        }
+
+        if single.count != 3 {
+            return false
+        }
+
+        for (light, value) in single {
+            let most = GamepadFiles.number(light, "max_brightness") ?? 255
+            if !GamepadFiles.write(light, "brightness", "\(value * most / 255)") {
+                return false
+            }
+        }
+
+        if let whole = names.first(where: { $0.hasSuffix(":global") }) {
+            return GamepadFiles.write(lights.appending(whole), "brightness", "1")
+        }
+
+        return true
+    }
+
+    // Shows a player's slot, from 0, or none for less. None for a pad with no
+    // lights for it, and false where the user may not write them.
+    package fn setPlayer(_ index: Int) -> Bool? {
+        let lights = pad.appending("leds")
+        let names = GamepadFiles.list(lights)
+        let named = names.filter { GamepadFiles.isLamp($0) }.sorted(by: { GamepadFiles.last($0) < GamepadFiles.last($1) })
+        guard let first = named.first else {
+            return setRing(index)
+        }
+
+        // Those of one color: a Switch's home button is "player-5", in blue.
+        let row = first.trimmingSuffix(GamepadFiles.last(first))
+        let lamps = named.filter { $0.trimmingSuffix(GamepadFiles.last($0)) == row }
+
+        let lit = GamepadFiles.lit(index, of: lamps.count, isRow: GamepadFiles.last(lamps[0]).hasPrefix("player"))
+        for (place, name) in lamps.enumerated() {
+            let lamp = lights.appending(name)
+            if !GamepadFiles.write(lamp, "brightness", lit.contains(place) ? "\(GamepadFiles.number(lamp, "max_brightness") ?? 1)" : "0") {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // The kernel's Xbox driver has one light, of the whole USB device, which takes
+    // a number for each pattern: 6 to 9 for the four quarters of the ring. A
+    // wireless receiver has one for each of its four pads, and nothing says
+    // whose is which: false.
+    fn setRing(_ index: Int) -> Bool? {
+        let lights = pad.appending("../leds")
+        let rings = GamepadFiles.list(lights).filter { $0.hasPrefix("xpad") }
+        if rings.isEmpty {
+            return none
+        }
+
+        return rings.count == 1 && GamepadFiles.write(lights.appending(rings[0]), "brightness", "\(index < 0 ? 0 : 6 + index % 4)")
+    }
+
+    // "input5:white:player-1", "0005:054C:0268.0001::sony1" and, of a Wii
+    // Remote, "0005:057E:0306.0001:blue:p0".
+    static fn isLamp(_ name: String) -> Bool {
+        let end = last(name)
+        return ["player-", "sony", "p"].contains { start in end.hasPrefix(start) && (try? Int.parse(String(end.trimmingPrefix(start)))) != none }
+    }
+
+    static fn last(_ name: String) -> String => name.split(":").toArray().last.map { String($0) } ?? name
+
+    // Which of the lamps are on. Of five, those the PlayStation 5 has on for each
+    // player; of a Switch's row of four, as many as the player's number; and of
+    // others the one of that number.
+    static fn lit(_ index: Int, of count: Int, isRow: Bool) -> Int[] {
+        if index < 0 {
+            return []
+        }
+
+        let player = index % count
+        if isRow && count == 5 {
+            return [[2], [1, 3], [0, 2, 4], [0, 1, 3, 4], [0, 1, 2, 3, 4]][player]
+        }
+
+        return isRow ? (0...player).toArray() : [player]
+    }
+
+    static fn list(_ folder: FilePath) -> String[] => ((try? Directory.list(folder)) ?? []).sorted()
+
+    static fn text(_ folder: FilePath, _ name: String) -> String? => (try? File.read(folder.appending(name)))?.trimmed()
+
+    static fn number(_ folder: FilePath, _ name: String) -> Int? => text(folder, name).flatMap { try? Int.parse($0) }
+
+    static fn write(_ folder: FilePath, _ name: String, _ text: String) -> Bool => (try? File.write(folder.appending(name), text)) != none
+}
