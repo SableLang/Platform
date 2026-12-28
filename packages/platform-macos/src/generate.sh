@@ -65,8 +65,16 @@ messages="$messages,-[NSMenuItem initWithTitle:action:keyEquivalent:],-[NSMenuIt
 messages="$messages,+[NSMenuItem separatorItem],-[NSMenuItem setTarget:],-[NSMenuItem setTag:],-[NSMenuItem tag],-[NSMenuItem setEnabled:]"
 messages="$messages,-[NSMenuItem setState:],-[NSMenuItem title],-[NSMenuItem submenu],-[NSMenuItem keyEquivalent],-[NSMenuItem keyEquivalentModifierMask],-[NSMenuItem state],-[NSMenuItem isEnabled],-[NSMenu performActionForItemAtIndex:],-[NSEvent charactersByApplyingModifiers:],-[NSApplication isHidden]"
 
+# The items beside the clock.
+messages="$messages,+[NSStatusBar systemStatusBar],-[NSStatusBar statusItemWithLength:],-[NSStatusBar removeStatusItem:]"
+messages="$messages,-[NSStatusItem button],-[NSStatusItem setMenu:],-[NSStatusItem menu],-[NSButton setTitle:],-[NSButton title],-[NSButton setImage:],-[NSButton image]"
+messages="$messages,-[NSButton setImagePosition:],-[NSView setToolTip:],-[NSImage initWithData:],-[NSImage setSize:],-[NSImage setTemplate:]"
+messages="$messages,-[NSImage isTemplate],-[NSImage setAccessibilityDescription:],-[NSImage size]"
+messages="$messages,-[NSStatusBar thickness],-[NSControl setTarget:],-[NSControl setAction:],-[NSControl setTag:],-[NSControl tag]"
+messages="$messages,-[NSView effectiveAppearance],-[NSView window],-[NSButton performClick:],-[NSControl sendActionOn:],-[NSApplication currentEvent]"
+
 # A title bar the application draws in.
-messages="$messages,-[NSView frame],-[NSView superview],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
+messages="$messages,-[NSView frame],-[NSView superview],-[NSView setHidden:],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
 messages="$messages,-[NSWindow setToolbarStyle:],-[NSWindow setTitleVisibility:],-[NSWindow setTitlebarAppearsTransparent:]"
 messages="$messages,-[NSWindow setMovable:],-[NSWindow standardWindowButton:],-[NSWindow performWindowDragWithEvent:]"
 messages="$messages,-[NSWindow performZoom:],-[NSWindow performMiniaturize:],-[NSToolbar setVisible:],-[NSUserDefaults stringForKey:]"
