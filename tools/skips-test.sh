@@ -10,9 +10,9 @@ trap 'rm -rf "$folder"' EXIT
 unset AFFECTED
 failed=0
 
-ended='{"event":"ended"}'
-passed='{"event":"finished","name":"A.a","outcome":"passed"}'
-skipped='{"event":"finished","name":"A.b","outcome":"skipped","reason":"no driver"}'
+ended='{"type":"testRunEnded"}'
+passed='{"type":"testFinished","name":"A.a","outcome":"passed"}'
+skipped='{"type":"testFinished","name":"A.b","outcome":"skipped","reason":"no driver"}'
 
 printf '%s\n' "$ended" > "$folder/empty"
 printf '%s\n' "$passed" > "$folder/cut"

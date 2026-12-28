@@ -18,12 +18,12 @@
 #
 # It exits 1 for a skip that is not allowed and for missing records, and 2
 # where it cannot tell: records that are not whole (a run ends its own with an
-# "ended" event), no jq, or a pattern grep does not take.
+# "testRunEnded" event), no jq, or a pattern grep does not take.
 set -u
 
-needed='.event == "finished"'
+needed='.type == "testFinished"'
 if [ "${1:-}" = --passed ]; then
-    needed='.event == "finished" and .outcome == "passed"'
+    needed='.type == "testFinished" and .outcome == "passed"'
     shift
 fi
 
@@ -51,7 +51,7 @@ status=0
 skipped=""
 for records in "$@"; do
     if [ -f "$records" ]; then
-        if ! jq -e -s 'any(.[]; .event == "ended")' "$records" > /dev/null; then
+        if ! jq -e -s 'any(.[]; .type == "testRunEnded")' "$records" > /dev/null; then
             echo "::error::the test records at $records are not whole"
             exit 2
         fi
@@ -61,7 +61,7 @@ for records in "$@"; do
             status=1
         fi
 
-        if ! found=$(jq -r 'select(.event == "finished" and .outcome == "skipped") | "\(.name): \(.reason // .message // "")"' "$records"); then
+        if ! found=$(jq -r 'select(.type == "testFinished" and .outcome == "skipped") | "\(.name): \(.reason // .message // "")"' "$records"); then
             echo "::error::the test records at $records could not be read"
             exit 2
         fi

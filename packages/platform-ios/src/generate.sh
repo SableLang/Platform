@@ -123,5 +123,11 @@ messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferr
     "$frameworks/CoreGraphics.framework/Headers/CGDataProvider.h" "$frameworks/CoreGraphics.framework/Headers/CGImage.h" \
     --dynamic CoreGraphicsLibrary --internal --module Platform.iOS -o "$here/CoreGraphicsBinding.sb" \
     -- "$target" -isysroot "$sdk"
+# Core Graphics' own CGPoint, CGSize and CGRect are UIKitBinding.sb's too, and
+# one module declares them once.
+for type in CGPoint CGSize CGRect; do
+    sed -i.orig "/^struct $type {\$/,/^}\$/d" "$here/CoreGraphicsBinding.sb"
+done
+rm -f "$here/CoreGraphicsBinding.sb.orig"
 "$sable" fix "$here/UIKitBinding.sb" "$here/CoreGraphicsBinding.sb"
 exec "$sable" fmt "$here/UIKitBinding.sb" "$here/CoreGraphicsBinding.sb"

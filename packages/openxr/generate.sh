@@ -74,4 +74,6 @@ fi
 # Say which release it was made of.
 sed -i.orig '1s/from openxr_platform.h:/from openxr_platform.h (Vulkan) and openxr.h of OpenXR-SDK '"$version"':/' src/OpenXR.sb
 rm -f src/OpenXR.sb.orig
+# The types it writes and inference gives.
+"$sable" fix src/OpenXR.sb
 "$sable" fmt src/OpenXR.sb
