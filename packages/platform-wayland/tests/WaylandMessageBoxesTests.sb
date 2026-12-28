@@ -1,0 +1,266 @@
+module WaylandMessageBoxesTests
+
+// Message boxes (Platform.Wayland): what one shows, what answers it, and what
+// its owner is told meanwhile, on a compositor of the test's and with a painter
+// that notes what it was asked to draw.
+
+import Platform
+import Platform.Headless
+import Platform.Wayland
+import Sable.Concurrency
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Letters are half as wide as they are tall, and a line breaks anywhere.
+final class PlayedPainter: MessagePainter {
+    var texts: [String: Rect] = [:]
+    var grounds: [Rect: U32] = [:]
+    var width: Int = 0
+
+    fn measure(_ text: MessageText, width: Int?, scale: Int) -> Size {
+        let all = text.text.count * text.size / 2
+        guard let most = width, all > most else {
+            return Size(width: all, height: text.size)
+        }
+
+        return Size(width: most, height: (all + most - 1) / most * text.size)
+    }
+
+    fn fill(_ area: Rect, radius: Int, color: U32, on picture: MessagePicture) {
+        width = picture.width
+        grounds[area] = color
+    }
+
+    fn draw(_ text: MessageText, in area: Rect, isCentered: Bool, color: U32, on picture: MessagePicture) {
+        texts[text.text] = area
+    }
+
+    // The middle of a text.
+    fn middle(_ text: String) -> (WaylandValue, WaylandValue) {
+        guard let area = texts[text] else {
+            preconditionFailure("\(text) was not drawn")
+        }
+
+        return (.Fixed(F32(area.x + area.width / 2)), .Fixed(F32(area.y + area.height / 2)))
+    }
+}
+
+final class Stage {
+    let compositor: PlayedCompositor = PlayedCompositor()
+    let painter: PlayedPainter = PlayedPainter()
+    let folders: HeadlessFileSystemHost
+    let platform: WaylandPlatform
+    let owner: WaylandWindow
+
+    init(decorates: Bool = true) throws {
+        folders = try HeadlessFileSystemHost()
+        compositor.decorates = decorates
+        var options = WaylandPlatformOptions()
+        options.fileSystem = folders
+        platform = try compositor.platform(options, painter: painter)
+        owner = try platform.create(WindowOptions(title: "Owner", isVisible: true))
+        _ = platform.pumpEvents()
+    }
+
+    // Asks for a box, and pumps until it is there.
+    fn ask(_ options: MessageBoxOptions, owner: U32?) -> Task<MessageBoxResult> {
+        let dialogs = platform.dialogs
+        let before = compositor.all("xdg_toplevel").count
+        let asking = Task.detached { await dialogs.showMessage(options, owner: owner) }
+        while compositor.all("xdg_toplevel").count == before {
+            _ = platform.pumpEvents()
+            Thread.yield()
+        }
+
+        _ = platform.pumpEvents()
+        return asking
+    }
+
+    // The box's surface: the last window's.
+    var surface: Int => compositor.all("wl_surface").last!
+
+    fn focus(_ surface: Int) {
+        compositor.tell("wl_keyboard", "enter", [.Int(1), .Object(surface), .Numbers([])])
+    }
+
+    fn key(_ code: Int) {
+        for state in [1, 0] {
+            compositor.tell("wl_keyboard", "key", [.Int(2), .Int(0), .Int(code), .Int(state)])
+        }
+    }
+
+    fn point(_ surface: Int, _ place: (WaylandValue, WaylandValue)) {
+        compositor.tell("wl_pointer", "enter", [.Int(3), .Object(surface), place.0, place.1])
+        compositor.tell("wl_pointer", "frame")
+    }
+
+    fn button(isDown: Bool) {
+        compositor.tell("wl_pointer", "button", [.Int(4), .Int(0), .Int(0x110), .Int(isDown ? 1 : 0)])
+        compositor.tell("wl_pointer", "frame")
+    }
+
+    fn finish() throws {
+        platform.dispose()
+        expect(compositor.leftOver == [])
+        try folders.remove()
+    }
+}
+
+fn question() -> MessageBoxOptions {
+    var options = MessageBoxOptions()
+    options.title = "Unsaved"
+    options.message = "Save it?"
+    options.buttons = .YesNoCancel
+    options.labels = [.Yes: "Save"]
+    options.defaultButton = .No
+    options.severity = .Warning
+    return options
+}
+
+fn answer(_ asking: Task<MessageBoxResult>) -> MessageBoxResult => Thread.blockOn { await asking.value }
+
+@test
+fn aBoxShowsWhatItWasGivenOverItsOwner() throws {
+    let stage = try Stage()
+    expect(stage.platform.has(.MessageBoxes))
+    _ = stage.compositor.taken()
+    let asking = stage.ask(question(), owner: stage.owner.id)
+    let asked = stage.compositor.taken("xdg_toplevel.")
+    expect(asked.contains("xdg_toplevel.set_title('Unsaved')") && asked.contains("xdg_toplevel.set_parent(xdg_toplevel)"))
+    let texts = stage.painter.texts
+    // The compositor's title bar has the title.
+    expect(texts["Unsaved"] == none && texts["Save it?"] != none && texts["!"] != none)
+    expect(texts["Save"]!.x < texts["No"]!.x && texts["No"]!.x < texts["Cancel"]!.x)
+    // The application knows of its own window alone.
+    expect(stage.platform.windows.count == 1 && stage.platform.window(id: 0x8000_0000) == none)
+    stage.focus(stage.surface)
+    stage.key(28)
+    expect(!stage.platform.pumpEvents().contains(where: { $0.windowId >= 0x8000_0000 }))
+    expect(answer(asking) == .No && stage.compositor.all("xdg_toplevel").count == 1)
+    try stage.finish()
+}
+
+@test
+fn aBoxWithNoTitleBarShowsTheTitleItself() throws {
+    let stage = try Stage(decorates: false)
+    let asking = stage.ask(question(), owner: none)
+    expect(stage.painter.texts["Unsaved"]!.y < stage.painter.texts["Save it?"]!.y)
+    stage.focus(stage.compositor.all("wl_surface").first(where: { _ in true })!)
+    stage.compositor.tell("xdg_toplevel", "close")
+    expect(!stage.platform.pumpEvents().contains(where: { $0.kind == .Quit || $0.kind == .WindowCloseRequested }))
+    expect(answer(asking) == .None)
+    try stage.finish()
+}
+
+@test(arguments: [([1], .Cancel), ([57], .No), ([15, 28], .Cancel), ([15, 15, 96], .Yes), ([105, 28], .Yes), ([106, 28], .Cancel)])
+fn aKeyAnswers(_ keys: Int[], _ expected: MessageBoxResult) throws {
+    let stage = try Stage()
+    let asking = stage.ask(question(), owner: stage.owner.id)
+    stage.focus(stage.surface)
+    for code in keys {
+        stage.key(code)
+    }
+
+    _ = stage.platform.pumpEvents()
+    expect(answer(asking) == expected)
+    try stage.finish()
+}
+
+@test
+fn aPressAnswersWhereItIsLetGoOnItsButton() throws {
+    let stage = try Stage()
+    let asking = stage.ask(question(), owner: stage.owner.id)
+    let (surface, painter) = (stage.surface, stage.painter)
+    stage.point(surface, painter.middle("Save"))
+    stage.button(isDown: true)
+    let beside = painter.middle("Save it?")
+    stage.compositor.tell("wl_pointer", "motion", [.Int(0), beside.0, beside.1])
+    stage.button(isDown: false)
+    _ = stage.platform.pumpEvents()
+    expect(stage.compositor.all("xdg_toplevel").count == 2)
+    stage.point(surface, painter.middle("Cancel"))
+    stage.button(isDown: true)
+    stage.button(isDown: false)
+    _ = stage.platform.pumpEvents()
+    expect(answer(asking) == .Cancel)
+    try stage.finish()
+}
+
+@test
+fn aFingerAnswers() throws {
+    let stage = try Stage()
+    let asking = stage.ask(question(), owner: stage.owner.id)
+    let place = stage.painter.middle("Save")
+    stage.compositor.tell("wl_touch", "down", [.Int(5), .Int(0), .Object(stage.surface), .Int(1), place.0, place.1])
+    stage.compositor.tell("wl_touch", "cancel")
+    _ = stage.platform.pumpEvents()
+    expect(stage.compositor.all("xdg_toplevel").count == 2)
+    stage.compositor.tell("wl_touch", "down", [.Int(5), .Int(0), .Object(stage.surface), .Int(1), place.0, place.1])
+    stage.compositor.tell("wl_touch", "up", [.Int(6), .Int(0), .Int(1)])
+    _ = stage.platform.pumpEvents()
+    expect(answer(asking) == .Yes)
+    try stage.finish()
+}
+
+@test
+fn anOwnerIsToldNoPressUntilTheBoxIsAnswered() throws {
+    let stage = try Stage()
+    let (owner, top) = (stage.owner, stage.compositor.last("xdg_toplevel"))
+    let content = stage.owner.surface.handle.handle
+    let asking = stage.ask(question(), owner: owner.id)
+    stage.focus(content)
+    stage.key(30)
+    stage.point(content, (.Fixed(5), .Fixed(5)))
+    stage.button(isDown: true)
+    stage.button(isDown: false)
+    stage.compositor.tell(top, "close")
+    let held = stage.platform.pumpEvents()
+    expect(!held.contains(where: { [PlatformEventKind.KeyDown, .MouseButtonDown, .WindowCloseRequested, .Quit].contains($0.kind) }))
+    asking.cancel()
+    while stage.compositor.all("xdg_toplevel").count == 2 {
+        _ = stage.platform.pumpEvents()
+        Thread.yield()
+    }
+
+    expect(answer(asking) == .None)
+    stage.key(30)
+    stage.compositor.tell(top, "close")
+    let told = stage.platform.pumpEvents()
+    expect(told.contains(where: { $0.kind == .KeyDown }) && told.contains(where: { $0.kind == .WindowCloseRequested }))
+    try stage.finish()
+}
+
+@test
+fn aBoxGoesWithItsOwnerAndWithThePlatform() throws {
+    let stage = try Stage()
+    let first = stage.ask(question(), owner: stage.owner.id)
+    stage.owner.dispose()
+    _ = stage.platform.pumpEvents()
+    expect(answer(first) == .None)
+    let second = stage.ask(question(), owner: 99)
+    let dialogs = stage.platform.dialogs
+    try stage.finish()
+    expect(answer(second) == .None)
+    expect(Thread.blockOn { await dialogs.showMessage(question(), owner: none) } == .None)
+}
+
+@test
+fn aBoxIsDrawnAnewForAnotherScale() throws {
+    let stage = try Stage()
+    var options = question()
+    options.severity = .Error
+    // Longer than the display is tall: what fits is shown.
+    options.message = "a".repeated(20_000)
+    let asking = stage.ask(options, owner: stage.owner.id)
+    let before = stage.painter.width
+    let display = stage.platform.displays.displays[0].bounds
+    let last = stage.painter.texts["Cancel"]!
+    expect(F32(last.maxX) <= display.width && F32(last.maxY) <= display.height)
+    stage.compositor.tell("wp_fractional_scale_v1", "preferred_scale", [.Int(180)])
+    _ = stage.platform.pumpEvents()
+    expect(stage.painter.width == (before * 180 + 60) / 120)
+    asking.cancel()
+    _ = answer(asking)
+    try stage.finish()
+}

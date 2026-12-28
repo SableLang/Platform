@@ -1,0 +1,149 @@
+module Platform.Wayland
+
+import Sable.Drawing
+import Sable.Interop
+
+// Draws by Pango, which lays out the text of every script in the fonts the
+// system has, with Cairo. Both are opened as the program runs: nearly every
+// Linux desktop has them, for GTK.
+final class PangoPainter: MessagePainter {
+    let api: TextFunctions
+
+    // Read by nothing: held so that the libraries stay open for `api`.
+    // sable:allow unused_internal
+    let libraries: DynamicLibrary[]
+
+    init(_ api: TextFunctions, _ libraries: DynamicLibrary[]) {
+        self.api = api
+        self.libraries = libraries
+    }
+
+    // One, or why there is none.
+    static fn open() -> (painter: PangoPainter?, reason: String) {
+        unsafe {
+            do {
+                // GLib's types cannot be unloaded.
+                let names = ["libpangocairo-1.0.so.0", "libpango-1.0.so.0", "libcairo.so.2", "libgobject-2.0.so.0"]
+                var libraries: DynamicLibrary[] = []
+                for name in names {
+                    libraries.append(try DynamicLibrary.open(name, staysLoaded: true))
+                }
+
+                let opened = libraries
+                return (painter: PangoPainter(TextFunctions(loader: { LibWayland.find($0, in: opened) }), opened), reason: "")
+            } catch {
+                return (painter: none, reason: "Pango and Cairo could not be opened: \(error).")
+            }
+        }
+    }
+
+    fn measure(_ text: MessageText, width: Int?, scale: Int) -> Size {
+        var (wide, high): (CInt, CInt) = (0, 0)
+        unsafe {
+            let surface = api.cairo_image_surface_create(.CAIRO_FORMAT_ARGB32, 1, 1)
+            let context = api.cairo_create(surface)
+            let layout = lay(text, context, scale: scale, width: width, height: none)
+            Memory.withPointer(to: &wide) { across in
+                Memory.withPointer(to: &high) { down in
+                    unsafe {
+                        api.pango_layout_get_pixel_size(layout, across, down)
+                    }
+                }
+            }
+
+            api.g_object_unref(layout.cast(to: Opaque.self))
+            api.cairo_destroy(context)
+            api.cairo_surface_destroy(surface)
+        }
+
+        // Whole units that hold it.
+        return Size(width: (wide as Int * 120 + scale - 1) / scale, height: (high as Int * 120 + scale - 1) / scale)
+    }
+
+    fn fill(_ area: Rect, radius: Int, color: U32, on picture: MessagePicture) {
+        let unit = F64(picture.scale) / 120
+        let (left, top) = (F64(area.x) * unit, F64(area.y) * unit)
+        let (right, bottom, round) = (F64(area.maxX) * unit, F64(area.maxY) * unit, F64(radius) * unit)
+        let quarter = F64.pi / 2
+        on(picture, color) { context in
+            unsafe {
+                api.cairo_new_sub_path(context)
+                api.cairo_arc(context, right - round, top + round, round, -quarter, 0)
+                api.cairo_arc(context, right - round, bottom - round, round, 0, quarter)
+                api.cairo_arc(context, left + round, bottom - round, round, quarter, 2 * quarter)
+                api.cairo_arc(context, left + round, top + round, round, 2 * quarter, 3 * quarter)
+                api.cairo_close_path(context)
+                api.cairo_fill(context)
+            }
+        }
+    }
+
+    fn draw(_ text: MessageText, in area: Rect, isCentered: Bool, color: U32, on picture: MessagePicture) {
+        let unit = F64(picture.scale) / 120
+        // Never above the area, where the letters are taller than it.
+        let above = isCentered ? (area.height - measure(text, width: area.width, scale: picture.scale).height) / 2 : 0
+        on(picture, color) { context in
+            unsafe {
+                let layout = lay(text, context, scale: picture.scale, width: area.width, height: area.height)
+                if isCentered {
+                    api.pango_layout_set_alignment(layout, .PANGO_ALIGN_CENTER)
+                }
+
+                api.cairo_move_to(context, F64(area.x) * unit, F64(area.y + (above < 0 ? 0 : above)) * unit)
+                api.pango_cairo_show_layout(context, layout)
+                api.g_object_unref(layout.cast(to: Opaque.self))
+            }
+        }
+    }
+
+    // Draws on a picture in a color.
+    fn on(_ picture: MessagePicture, _ color: U32, _ draw: (RawPtr<cairo_t>) -> ()) {
+        unsafe {
+            let surface = api.cairo_image_surface_create_for_data(picture.pixels.cast(to: CUnsignedChar.self), .CAIRO_FORMAT_RGB24, picture.width as CInt, picture.height as CInt, (picture.width * 4) as CInt)
+            let context = api.cairo_create(surface)
+            api.cairo_set_source_rgb(context, F64((color >> 16) & 0xFF) / 255, F64((color >> 8) & 0xFF) / 255, F64(color & 0xFF) / 255)
+            draw(context)
+            api.cairo_destroy(context)
+            api.cairo_surface_flush(surface)
+            api.cairo_surface_destroy(surface)
+        }
+    }
+
+    // A text laid out in pixels, which whoever asked lets go of.
+    fn lay(_ text: MessageText, _ context: RawPtr<cairo_t>, scale: Int, width: Int?, height: Int?) -> RawPtr<PangoLayout> {
+        unsafe {
+            let layout = api.pango_cairo_create_layout(context)
+            let font = api.pango_font_description_new()
+            // The one the user has chosen for all that names none.
+            "Sans".withCString { name in
+                unsafe {
+                    api.pango_font_description_set_family(font, name.pointer)
+                }
+            }
+
+            // Pango counts in 1024ths.
+            let unit = 1024 * scale
+            api.pango_font_description_set_absolute_size(font, F64(text.size * unit) / 120)
+            api.pango_font_description_set_weight(font, text.isBold ? .PANGO_WEIGHT_BOLD : .PANGO_WEIGHT_NORMAL)
+            api.pango_layout_set_font_description(layout, font)
+            api.pango_font_description_free(font)
+            text.text.withCString { letters in
+                unsafe {
+                    api.pango_layout_set_text(layout, letters.pointer, -1)
+                }
+            }
+
+            api.pango_layout_set_wrap(layout, .PANGO_WRAP_WORD_CHAR)
+            if let most = width {
+                api.pango_layout_set_width(layout, (most * unit / 120) as CInt)
+            }
+
+            if let most = height {
+                api.pango_layout_set_height(layout, (most * unit / 120) as CInt)
+                api.pango_layout_set_ellipsize(layout, .PANGO_ELLIPSIZE_END)
+            }
+
+            return layout
+        }
+    }
+}

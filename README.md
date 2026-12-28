@@ -190,7 +190,7 @@ install.
 | Package | Runs on | You need |
 |---|---|---|
 | `platform-desktop` | Linux, Windows | SDL 3 |
-| `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop |
+| `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop, Pango for its message boxes among them |
 | `platform-macos` | macOS | nothing |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |
 | `platform-android` | Android 9 and later | the Android SDK and NDK, to build |
