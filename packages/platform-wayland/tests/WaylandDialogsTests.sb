@@ -1,53 +1,151 @@
 module WaylandDialogsTests
 
-// WaylandDialogs (Platform.Wayland): what zenity is asked and what its answers
-// are, with a zenity of the test's.
+// WaylandDialogs (Platform.Wayland): what the desktop portal is asked and what
+// its answers are, with a portal of the test's.
 
 import Platform
+import Platform.Headless
+import Platform.Linux
 import Platform.Wayland
 import Sable.Concurrency
 import Sable.IO
 import Sable.Testing
 
-fn dialogs(_ code: Int, _ output: String, _ asked: Mutex<String[]>) -> WaylandDialogs {
-    return WaylandDialogs { arguments in
-        asked.withLock { $0 = arguments }
-        return (code: code, output: output)
+// What the portals of a test were asked, whichever thread asked.
+@immutable
+final class Asked: Sendable {
+    let requests: Mutex<FilePortalRequest[]> = Mutex([])
+    let withdrawn: Mutex<String[]> = Mutex([])
+}
+
+// A portal whose user chooses at once, or never.
+final class PlayedPortal: FilePortalBus {
+    let asked: Asked
+    let files: FilePath[]?
+    var heard: FilePortalMessage[] = []
+
+    init(_ asked: Asked, _ files: FilePath[]?) {
+        self.asked = asked
+        self.files = files
+    }
+
+    fn askVersion() -> Bool {
+        heard.append(.Version(4))
+        return true
+    }
+
+    fn ask(_ request: FilePortalRequest) -> Bool {
+        heard.append(.Shown("/1"))
+        if let chosen = files {
+            heard.append(.Chosen("/1", chosen))
+        }
+
+        asked.requests.withLock { (all: inout FilePortalRequest[]) in all.append(request) }
+        return true
+    }
+
+    fn withdraw(_ object: String) {
+        asked.withdrawn.withLock { (all: inout String[]) in all.append(object) }
+    }
+
+    fn wait() {
+        Thread.sleep(.milliseconds(1))
+    }
+
+    fn next() -> FilePortalMessage? => heard.isEmpty ? none : heard.remove(at: 0)
+
+    fn close() { }
+}
+
+// A platform whose session has such a portal.
+fn stage(_ asked: Asked, _ files: FilePath[]?, exports: Bool = true) throws -> (compositor: PlayedCompositor, platform: WaylandPlatform, folders: HeadlessFileSystemHost) {
+    let compositor = PlayedCompositor()
+    compositor.portal = { PlayedPortal(asked, files) }
+    if !exports {
+        compositor.globals = compositor.globals.filter { $0.0 != "zxdg_exporter_v2" }
+    }
+
+    let folders = try HeadlessFileSystemHost()
+    var options = WaylandPlatformOptions()
+    options.fileSystem = folders
+    return (compositor: compositor, platform: try compositor.platform(options), folders: folders)
+}
+
+// Pumps until something is so, which another thread brings about.
+fn pump(_ platform: WaylandPlatform, until isSo: () -> Bool) {
+    while !isSo() {
+        _ = platform.pumpEvents()
+        Thread.sleep(.milliseconds(1))
     }
 }
 
 @test
-async fn aPickerGivesWhatWasChosen() {
-    let asked = Mutex<String[]>([])
-    var options = FileDialogOptions()
-    options.title = "Open"
-    options.initialDirectory = FilePath("/tmp")
-    options.suggestedFileName = "a.txt"
-    options.filters = [FileFilter(name: "Text", extensions: ["txt"]), FileFilter(name: "All", extensions: [])]
-    let many = await dialogs(0, "/tmp/a\n/tmp/b c\n", asked).openFiles(options, owner: none)
-    expect(many == [FilePath("/tmp/a"), FilePath("/tmp/b c")])
-    expect(asked.withLock { $0 } == ["--file-selection", "--multiple", "--separator=\n", "--title=Open", "--filename=/tmp/", "--file-filter=Text | *.txt", "--file-filter=All | *"])
-    let saved = await dialogs(0, "/tmp/x\n", asked).saveFile(options, owner: none)
-    expect(saved == FilePath("/tmp/x") && asked.withLock { $0.contains("--filename=/tmp/a.txt") })
-    let folder = await dialogs(1, "", asked).openFolder(options, owner: none)
-    expect(folder == none && asked.withLock { $0 } == ["--file-selection", "--directory", "--title=Open", "--filename=/tmp/"])
+fn aPickerBelongsToItsWindowAndGivesWhatWasChosen() throws {
+    let asked = Asked()
+    let (compositor, platform, folders) = try stage(asked, [FilePath("/a"), FilePath("/b")])
+    expect(platform.has(.NativeDialogs) && !platform.has(.MessageBoxes))
+    let window = try platform.create(WindowOptions())
+    window.show()
+    _ = platform.pumpEvents()
+    let owner = window.id
+    let dialogs = platform.dialogs
+    let options = FileDialogOptions(title: "Open")
+    let done = Mutex<FilePath[][]>([])
+    let task = Task.detached {
+        let one = await dialogs.openFile(options, owner: owner)
+        let many = await dialogs.openFiles(options, owner: 99)
+        let place = await dialogs.saveFile(options, owner: none)
+        let folder = await dialogs.openFolder(options, owner: none)
+        let message = await dialogs.showMessage(MessageBoxOptions(), owner: owner)
+        done.withLock { (all: inout FilePath[][]) in
+            all = [one.map { [$0] } ?? [], many, place.map { [$0] } ?? [], folder.map { [$0] } ?? [], message == .None ? [] : many]
+        }
+    }
+
+    pump(platform, until: { done.withLock { !$0.isEmpty } })
+    _ = task
+    let (a, b) = (FilePath("/a"), FilePath("/b"))
+    expect(done.withLock { $0 } == [[a], [a, b], [a], [a], []])
+    // The window of no id has no name.
+    expect(asked.requests.withLock { $0 } == [FilePortalRequest(.File, options, parent: "wayland:a window"), FilePortalRequest(.Files, options), FilePortalRequest(.Save, options), FilePortalRequest(.Folder, options)])
+    // Nothing is kept of a dialog that is over.
+    pump(platform, until: { compositor.all("zxdg_exported_v2").isEmpty })
+    platform.dispose()
+    expect(compositor.leftOver == [])
+    try folders.remove()
 }
 
 @test
-async fn aMessageGivesTheButtonPressed() {
-    let asked = Mutex<String[]>([])
-    var options = MessageBoxOptions()
-    options.message = "Save?"
-    options.buttons = .YesNoCancel
-    options.labels = [.No: "Discard"]
-    let yes = await dialogs(0, "", asked).showMessage(options, owner: none)
-    let no = await dialogs(1, "Discard\n", asked).showMessage(options, owner: none)
-    let canceled = await dialogs(1, "", asked).showMessage(options, owner: none)
-    let broken = await dialogs(255, "", asked).showMessage(options, owner: none)
-    expect(yes == .Yes && no == .No && canceled == .Cancel && broken == .None)
-    expect(asked.withLock { $0.contains("--question") && $0.contains("--extra-button=Discard") && $0.contains("--text=Save?") })
-    options.buttons = .Ok
-    options.severity = .Error
-    let closed = await dialogs(1, "", asked).showMessage(options, owner: none)
-    expect(closed == .Ok && asked.withLock { $0[0] == "--error" })
+fn aPickerGoesWithItsTaskAndWithThePlatform() throws {
+    let asked = Asked()
+    let (compositor, platform, folders) = try stage(asked, none, exports: false)
+    let window = try platform.create(WindowOptions())
+    window.show()
+    let owner = window.id
+    let dialogs = platform.dialogs
+    let first = Task.detached { await dialogs.openFiles(FileDialogOptions(), owner: owner) }
+    pump(platform, until: { asked.requests.withLock { $0.count == 1 } })
+    expect(asked.requests.withLock { $0[0].parent == "" })
+    first.cancel()
+    pump(platform, until: { asked.withdrawn.withLock { $0.count == 1 } })
+    let second = Task.detached { await dialogs.openFiles(FileDialogOptions(), owner: none) }
+    pump(platform, until: { asked.requests.withLock { $0.count == 2 } })
+    platform.dispose()
+    expect(Thread.blockOn { await second.value }.isEmpty)
+    expect(asked.withdrawn.withLock { $0.count } == 2 && compositor.leftOver == [])
+    expect(Thread.blockOn { await dialogs.openFile(FileDialogOptions(), owner: owner) } == none)
+    try folders.remove()
+}
+
+@test
+fn aSessionWithNoPortalHasNoPickers() throws {
+    let folders = try HeadlessFileSystemHost()
+    var options = WaylandPlatformOptions()
+    options.fileSystem = folders
+    let platform = try PlayedCompositor().platform(options)
+    let dialogs = platform.dialogs
+    expect(!platform.has(.NativeDialogs) && platform.pickers == none)
+    expect(Thread.blockOn { await dialogs.openFile(FileDialogOptions(), owner: none) } == none)
+    platform.dispose()
+    try folders.remove()
 }

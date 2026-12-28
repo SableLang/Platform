@@ -308,7 +308,8 @@ simulator and in headless Chromium. These have not been tried:
 - **`platform-ui`:** not on a phone or in a browser.
 - **`platform-wayland`:** only under Weston, not on GNOME or KDE, and with no
   real touch screen, gamepad or input method. Its OpenGL has drawn only with
-  Mesa's software driver.
+  Mesa's software driver, and its pickers have asked only a portal played for
+  them, not a desktop's own or from inside a sandbox.
 - **`platform-clipboard`:** not on Wayland or WSL.
 
 If something does not work for you,

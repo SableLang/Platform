@@ -2,155 +2,109 @@ module Platform.Wayland
 
 import Platform
 import Platform.Linux
+import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
-import Sable.Process
+import Sable.Time
 
-/// Pickers and message boxes, through `zenity` where it is installed: Wayland
-/// has none of its own. Where it is not, the answer is what Cancel answers,
-/// and the platform has neither `PlatformCapabilities.NativeDialogs` nor
-/// `MessageBoxes`.
+/// Pickers, through the desktop portal (`org.freedesktop.portal.FileChooser`):
+/// Wayland has none of its own. In a sandbox such as Flatpak it is the one way
+/// to a file. Where the session has no portal nothing is chosen, and the
+/// platform lacks `PlatformCapabilities.NativeDialogs`; why is logged.
 ///
-/// Each is a window of its own, which the owner's does not wait behind, and is
-/// closed where the task that asked is canceled.
+/// There are no message boxes: neither Wayland nor the portal has one, so
+/// `showMessage` answers `None` and the platform lacks `MessageBoxes`.
 ///
-/// ```sable
-/// let images = FileFilter(name: "Images", extensions: ["png", ".jpg"])
-/// assert(WaylandDialogs.pattern(of: images) == "Images | *.png *.jpg")
-/// ```
+/// A picker belongs to its owner's window where the compositor can name one to
+/// another program (`zxdg_exporter_v2`), which it does as the platform pumps.
+/// Without an owner, or where a second has passed with no pump, it is a window
+/// of its own. It is closed where the task that asked is canceled, and as the
+/// platform is disposed.
 @immutable
 public final class WaylandDialogs: NativeDialogs {
-    // Runs it with some arguments: the code it ended with, and what it said.
-    let run: @Sendable async (String[]) -> (code: Int, output: String)?
+    // How long a window's name is waited for.
+    static let patience: Duration = .seconds(1)
 
-    package init(run: @escaping @Sendable async (String[]) -> (code: Int, output: String)?) {
-        self.run = run
+    let owners: WaylandOwners
+    let logger: Logger?
+    let connect: @Sendable () -> (any FilePortalBus)?
+
+    init(_ owners: WaylandOwners, logger: Logger?, connect: @escaping @Sendable () -> (any FilePortalBus)?) {
+        self.owners = owners
+        self.logger = logger
+        self.connect = connect
     }
-
-    // The system's.
-    static fn zenity() -> WaylandDialogs {
-        return WaylandDialogs { arguments in
-            if !isAvailable {
-                return none
-            }
-
-            guard let done = try? await Command("zenity").arguments(arguments).output(), let code = done.status.code else {
-                return none
-            }
-
-            return (code: code, output: done.output)
-        }
-    }
-
-    static var isAvailable: Bool => ExternalTool.exists("zenity")
 
     /// One file to open, or none.
     public async fn openFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        let chosen = await pick(options, [])
+        let chosen = await pick(.File, options, owner)
         return chosen.first
     }
 
     /// Files to open, none chosen being an empty list.
-    public async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> FilePath[] {
-        return await pick(options, ["--multiple", "--separator=\n"])
-    }
+    public async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> FilePath[] => await pick(.Files, options, owner)
 
     /// Where to save, or none.
     public async fn saveFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        let chosen = await pick(options, ["--save", "--confirm-overwrite"])
+        let chosen = await pick(.Save, options, owner)
         return chosen.first
     }
 
     /// A folder, or none.
     public async fn openFolder(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        let chosen = await pick(options, ["--directory"])
+        let chosen = await pick(.Folder, options, owner)
         return chosen.first
     }
 
-    async fn pick(_ options: FileDialogOptions, _ kind: String[]) -> FilePath[] {
-        var arguments = ["--file-selection"]
-        arguments.append(contentsOf: kind)
-        if let title = options.title {
-            arguments.append("--title=\(WaylandDialogs.shown(title))")
+    /// `None`: there is no message box to show.
+    public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult => .None
+
+    // The portal is waited for on a thread of its own, for as long as the user
+    // takes.
+    async fn pick(_ kind: FilePortalKind, _ options: FileDialogOptions, _ owner: U32?) -> FilePath[] {
+        let answer = Promise<FilePath[], Never>()
+        let isCanceled = Atomic(false)
+        _ = Thread.spawn {
+            _ = answer.succeed(self.ask(kind, options, owner) { isCanceled.load() })
         }
 
-        if let place = WaylandDialogs.location(of: options, saving: kind.contains("--save")) {
-            arguments.append("--filename=\(WaylandDialogs.shown(place))")
-        }
+        return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: { isCanceled.store(true) })
+    }
 
-        if !kind.contains("--directory") {
-            for filter in options.filters {
-                arguments.append("--file-filter=\(WaylandDialogs.shown(WaylandDialogs.pattern(of: filter)))")
+    fn ask(_ kind: FilePortalKind, _ options: FileDialogOptions, _ owner: U32?, isCanceled: @escaping () -> Bool) -> FilePath[] {
+        let isStopped = { () in isCanceled() || !owners.isOpen }
+        let number = owner.map { owners.ask($0) }
+        defer {
+            if let asked = number {
+                owners.release(asked)
             }
         }
 
-        let answer = await run(arguments)
-        guard let done = answer, done.code == 0 else {
+        let name = number.map { named($0, isStopped: isStopped) } ?? ""
+        if isStopped() {
             return []
         }
 
-        return done.output.split(separator: '\n').filter { !$0.isEmpty }.map { FilePath(String($0)) }
+        let (chosen, failure) = FilePortal.choose(FilePortalRequest(kind, options, parent: name.isEmpty ? "" : "wayland:\(name)"), connect, isStopped: isStopped)
+        if let reason = failure {
+            logger?.warning("The file picker was not shown. \(reason)")
+        }
+
+        return chosen
     }
 
-    /// A message box. `None` where none could be shown.
-    public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
-        let results = options.buttons.results
-        let last = results[results.count - 1]
-        var arguments = [match options.severity {
-            case _ where results.count > 1 => "--question"
-            case .Warning                  => "--warning"
-            case .Error                    => "--error"
-            case _                         => "--info"
-        }, "--no-markup", "--title=\(WaylandDialogs.shown(options.title))", "--text=\(WaylandDialogs.shown(options.message))", "--ok-label=\(WaylandDialogs.shown(options.label(of: results[0])))"]
-
-        if results.count > 1 {
-            arguments.append("--cancel-label=\(WaylandDialogs.shown(options.label(of: last)))")
-            if options.defaultButton == last {
-                arguments.append("--default-cancel")
+    // What the compositor calls the window asked for, waiting for the pump that
+    // asks it.
+    fn named(_ number: Int, isStopped: () -> Bool) -> String {
+        let end = Instant.now() + WaylandDialogs.patience
+        while !isStopped() && Instant.now() < end {
+            if let name = owners.name(number) {
+                return name
             }
+
+            Thread.sleep(.milliseconds(5))
         }
 
-        // Those between, which it answers with their label.
-        for index in 1..<(results.count > 2 ? results.count - 1 : 1) {
-            arguments.append("--extra-button=\(WaylandDialogs.shown(options.label(of: results[index])))")
-        }
-
-        let answer = await run(arguments)
-        guard let done = answer, done.code == 0 || done.code == 1 else {
-            return .None
-        }
-
-        if done.code == 0 {
-            return results[0]
-        }
-
-        let said = done.output.trimmed()
-        return results.first(where: { !said.isEmpty && WaylandDialogs.shown(options.label(of: $0)) == said }) ?? last
+        return ""
     }
-
-    /// A filter as zenity has it: its name, and a pattern for each extension.
-    package static fn pattern(of filter: FileFilter) -> String {
-        var patterns: String[] = []
-        for given in filter.extensions {
-            let bare = given.trimmingPrefix("*.").trimmingPrefix(".")
-            patterns.append(bare.isEmpty || bare == "*" ? "*" : "*.\(bare)")
-        }
-
-        // What is before the bar is the name.
-        return "\(filter.name.replacing("|", with: "/")) | \(patterns.isEmpty ? "*" : patterns.joined(separator: " "))"
-    }
-
-    // Where a picker opens: a folder ends in '/', or its name is taken for a
-    // file's.
-    static fn location(of options: FileDialogOptions, saving: Bool) -> String? {
-        let name = saving ? options.suggestedFileName : none
-        guard let folder = options.initialDirectory, !folder.isEmpty else {
-            return name
-        }
-
-        let place = "\(folder)"
-        return "\(place.hasSuffix("/") ? place : "\(place)/")\(name ?? "")"
-    }
-
-    // No argument has a NUL in it.
-    static fn shown(_ text: String) -> String => text.replacing("\0", with: "")
 }
