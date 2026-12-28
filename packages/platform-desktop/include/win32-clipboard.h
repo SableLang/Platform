@@ -1,4 +1,4 @@
-/* What WindowsFileClipboard calls of Win32. Only src/generate-win32-clipboard.sh
+/* What WindowsFileClipboard and WindowsDropTargets call of Win32. Only src/generate-win32-clipboard.sh
    reads this; no C is compiled into the package.
 
    It stands in for the Windows SDK, as platform-clipboard's does (see its
@@ -12,6 +12,7 @@
 #ifdef PLATFORM_WINDOWS_SDK
 #include <windows.h>
 #include <shellapi.h>
+#include <ole2.h>
 #define CONSTANT(name, type, value) \
     static const type our##name = value; \
     _Static_assert((type)(name) == (type)(value), #name " is not " #value)
@@ -19,6 +20,7 @@
 #define CONSTANT(name, type, value) static const type name = value
 #define WINAPI
 typedef int BOOL;
+typedef long HRESULT;
 typedef unsigned short WCHAR;
 typedef unsigned int UINT;
 typedef void *HANDLE;
@@ -45,5 +47,8 @@ BOOL WINAPI GlobalUnlock(HGLOBAL memory);
 
 /* shell32 */
 UINT WINAPI DragQueryFileW(HDROP files, UINT index, LPWSTR path, UINT units);
+
+/* ole32 */
+HRESULT WINAPI RevokeDragDrop(HWND window);
 
 CONSTANT(CF_HDROP, UINT, 15u);
