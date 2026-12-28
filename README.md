@@ -20,20 +20,20 @@ There is no release yet, and the API may change at any time. See
 ## Your first window
 
 You need [Sable](https://github.com/Rikarin/Sable#install), at the version in
-[sable-toolchain](sable-toolchain), and SDL 3, which the desktop windows use:
+[sable-toolchain](sable-toolchain). A Mac needs nothing else; on Linux and
+Windows the desktop windows use SDL 3:
 
 | System | Install SDL 3 |
 |---|---|
-| macOS | `brew install sdl3` |
 | Debian, Ubuntu | `apt install libsdl3-0` |
 | Fedora | `dnf install SDL3` |
 | Windows | put `SDL3.dll` from [SDL's releases](https://github.com/libsdl-org/SDL/releases) beside your program |
 
 On a Linux desktop with Wayland, an Anbu application runs without SDL too
-(`platform-wayland`), and on macOS too (`platform-macos`). Where SDL is
-installed, `PLATFORM_WINDOWS=wayland` and `PLATFORM_WINDOWS=appkit` choose them.
+(`platform-wayland`). Where SDL is installed, `PLATFORM_WINDOWS=wayland` chooses
+it.
 
-Add the packages to your `package.sb`:
+Add the packages to your `package.sb`. On a Mac, the second is `platform-macos`:
 
 ```sable
 import Sable.Build
@@ -53,7 +53,8 @@ let manifest = Package {
 ```
 
 `sable.lock` keeps you on the commit you started with until you run
-`sable update`. Then, in `src/main.sb`:
+`sable update`. Then, in `src/main.sb`, where on a Mac `Platform.Desktop` is
+`Platform.macOS` and `DesktopPlatform` is `MacPlatform`:
 
 ```sable
 module MyWindow
@@ -188,7 +189,7 @@ install.
 
 | Package | Runs on | You need |
 |---|---|---|
-| `platform-desktop` | macOS, Linux, Windows | SDL 3 |
+| `platform-desktop` | Linux, Windows | SDL 3 |
 | `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop |
 | `platform-macos` | macOS | nothing |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |

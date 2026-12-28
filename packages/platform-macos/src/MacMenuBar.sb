@@ -1,0 +1,368 @@
+module Platform.macOS
+
+import Platform
+import Sable.Interop
+import Sable.Time
+
+/// An application's menus as the system's menu bar: an `NSMenu` made of a
+/// `SystemMenuBar`, and the one of an application that gives none.
+///
+/// AppKit looks for the item a key press is the key equivalent of before any
+/// window hears of the press, so what an item's shortcut chose is one
+/// `MenuItemChosen` with the key, and no `KeyDown`.
+///
+/// Objective-C stays inside this package: only its tests reach this
+/// (MacMenuBarTests).
+package final class MacMenuBar {
+    // Which holds this one until it is closed.
+    unowned let session: MacSession
+    let name: String
+    let shortcuts: MacMenuShortcuts
+    var appKit: AppKitFrameworks => session.appKit
+
+    // What was there before, held, and put back by `dispose`.
+    let previous: NSMenu?[]
+
+    // NSEventTypeKeyDown, and an event's modifiers.
+    static let keyDown: Int = 10
+    static let shift: Int = 1 << 17
+    static let control: Int = 1 << 18
+    static let option: Int = 1 << 19
+    static let command: Int = 1 << 20
+
+    init(_ session: MacSession, name: String, shortcuts: MacMenuShortcuts) {
+        self.session = session
+        self.name = name
+        self.shortcuts = shortcuts
+        unsafe {
+            previous = [session.app.mainMenu(), session.app.windowsMenu(), session.app.helpMenu()]
+            for menu in previous {
+                if let held = menu {
+                    _ = session.appKit.objc.retain(ObjCObject(raw: held.raw))
+                }
+            }
+        }
+    }
+
+    // Whether the application had menus before, which someone else made.
+    var isTaken: Bool => previous[0] != none
+
+    /// Shows the menus, in place of those there; the system's own alone with
+    /// none.
+    fn show(_ bar: SystemMenuBar?) {
+        appKit.objc.withAutoreleasePool {
+            unsafe {
+                let main = menu("")
+                add(own(bar ?? SystemMenuBar()), name, to: main)
+                var windows: NSMenu? = none
+                var help: NSMenu? = none
+                if bar == none {
+                    let made = ofWindows()
+                    windows = made
+                    add(made, "Window", to: main)
+                }
+
+                for entry in bar?.menus ?? [] where !MacMenuBar.isEmptied(entry) {
+                    let made = menu(entry.title)
+                    fill(made, entry)
+                    add(made, entry.title, isEnabled: entry.isEnabled, to: main)
+                    if entry.role == .Window {
+                        windows = made
+                    } else if entry.role == .Help {
+                        help = made
+                    }
+                }
+
+                session.app.setMainMenu(main)
+                session.app.setWindowsMenu(windows)
+                session.app.setHelpMenu(help)
+            }
+        }
+    }
+
+    /// Puts back what was there.
+    fn dispose() {
+        unsafe {
+            session.app.setMainMenu(previous[0])
+            session.app.setWindowsMenu(previous[1])
+            session.app.setHelpMenu(previous[2])
+        }
+
+        for menu in previous {
+            appKit.release(menu?.raw ?? .null)
+        }
+    }
+
+    // An item's action, sent while its event is handled.
+    fn heard(_ item: NSMenuItem) {
+        unsafe {
+            let id = Int(item.tag())
+            let window = session.focused?.id ?? 0
+            if let event = session.app.currentEvent(), Int(event.type()) == MacMenuBar.keyDown {
+                session.events.post(.menuItem(id, windowId: window, at: MacSession.instant(event.timestamp()), key: MacKeys.key(event.keyCode() as Int), modifiers: MacKeys.modifiers(event.modifierFlags() as Int), isRepeat: event.isARepeat()))
+            } else {
+                session.events.post(.menuItem(id, windowId: window, at: .now()))
+            }
+        }
+    }
+
+    // ---- The menus ---------------------------------------------------------
+
+    // The menu named for the application: what it put there, and what every
+    // Mac application has.
+    unsafe fn own(_ bar: SystemMenuBar) -> NSMenu {
+        unsafe {
+            let made = menu(name)
+            let about = MacMenuBar.items(.About, in: bar)
+            if about.isEmpty {
+                made.addItem(item(bar.aboutTitle ?? "About \(name)", "orderFrontStandardAboutPanel:", "", 0))
+            }
+
+            let groups = [about, MacMenuBar.items(.Settings, in: bar), MacMenuBar.items(.Application, in: bar)]
+            for group in groups {
+                if !group.isEmpty && Int(made.numberOfItems()) > 0 {
+                    made.addItem(.separatorItem())
+                }
+
+                for entry in group {
+                    made.addItem(standing(for: entry))
+                }
+            }
+
+            made.addItem(.separatorItem())
+            made.addItem(item(bar.hideTitle ?? "Hide \(name)", "hide:", chord(.Hide, "h"), MacMenuBar.command))
+            made.addItem(item(bar.hideOthersTitle ?? "Hide Others", "hideOtherApplications:", chord(.HideOthers, "h"), MacMenuBar.command | MacMenuBar.option))
+            made.addItem(item(bar.showAllTitle ?? "Show All", "unhideAllApplications:", "", 0))
+            made.addItem(.separatorItem())
+            let quit = MacMenuBar.items(.Quit, in: bar)
+            if quit.isEmpty {
+                made.addItem(item(bar.quitTitle ?? "Quit \(name)", "terminate:", chord(.Quit, "q"), MacMenuBar.command))
+            }
+
+            for entry in quit {
+                made.addItem(standing(for: entry))
+            }
+
+            return made
+        }
+    }
+
+    // What a Mac application's windows are told by a menu, where the application
+    // has no menus of its own: the one in front hears it.
+    unsafe fn ofWindows() -> NSMenu {
+        unsafe {
+            let made = menu("Window")
+            made.addItem(item("Close", "performClose:", chord(.Close, "w"), MacMenuBar.command))
+            made.addItem(item("Minimize", "performMiniaturize:", chord(.Minimize, "m"), MacMenuBar.command))
+            made.addItem(item("Zoom", "performZoom:", "", 0))
+            made.addItem(item("Toggle Full Screen", "toggleFullScreen:", chord(.Fullscreen, "f"), MacMenuBar.command | MacMenuBar.control))
+            return made
+        }
+    }
+
+    // The key of an item that is not the application's, none where its chord is.
+    fn chord(_ which: MacMenuShortcuts, _ key: String) -> String => shortcuts.contains(which) ? key : ""
+
+    // What a key types with nothing held, on the keyboard's layout; empty for one
+    // that types nothing.
+    fn characters(_ key: Key) -> String {
+        guard let code = MacKeys.keys.first(where: { $0.1 == key })?.0 else { return "" }
+        unsafe {
+            guard let event = NSEvent.keyEventWithType(MacMenuBar.keyDown as CUnsignedLong, location: CGPoint(), modifierFlags: 0, timestamp: 0, windowNumber: 0, context: .null, characters: AppKitFrameworks.string(""), charactersIgnoringModifiers: AppKitFrameworks.string(""), isARepeat: false, keyCode: code as CUnsignedShort) else { return "" }
+            return MacKeys.typed(AppKitFrameworks.text(event.charactersByApplyingModifiers(0)), .None)
+        }
+    }
+
+    // The items that go to a place in the application's menu, in the order
+    // they are written, whichever menus they are in.
+    static fn items(_ place: SystemMenuItemPlace, in bar: SystemMenuBar) -> SystemMenuItem[] {
+        var found: SystemMenuItem[] = []
+        for menu in bar.menus {
+            MacMenuBar.collect(place, menu, into: &found)
+        }
+
+        return found
+    }
+
+    static fn collect(_ place: SystemMenuItemPlace, _ menu: SystemMenu, into found: inout SystemMenuItem[]) {
+        for written in menu.entries {
+            let entry = menu.isEnabled ? written : MacMenuBar.disabled(written)
+            match entry {
+                case .Item(let item) => {
+                    if item.place == place {
+                        found.append(item)
+                    }
+                }
+                case .Submenu(let under) => { MacMenuBar.collect(place, under, into: &found) }
+                case _                   => { }
+            }
+        }
+    }
+
+    // Whether all that was in a menu went to the application's: it would open
+    // to nothing. The window and help menus macOS fills itself, and one
+    // written empty is the application's own choice.
+    static fn isEmptied(_ menu: SystemMenu) -> Bool {
+        let entries = menu.entries.filter { $0 != .Separator }
+        return menu.role != .Window && menu.role != .Help && !entries.isEmpty && entries.allSatisfy { MacMenuBar.isElsewhere($0) }
+    }
+
+    // Whether an entry is not in the menu it is written in.
+    static fn isElsewhere(_ entry: SystemMenuEntry) -> Bool {
+        return match entry {
+            case .Item(let item)     => item.place != .Menu
+            case .Submenu(let under) => MacMenuBar.isEmptied(under)
+            case _                   => false
+        }
+    }
+
+    // A rule is put in before what follows it, and only after something, so
+    // that none is at an end or doubled where what it was beside went to the
+    // application's menu.
+    unsafe fn fill(_ made: NSMenu, _ menu: SystemMenu) {
+        unsafe {
+            var rule = false
+            for written in menu.entries {
+                let entry = menu.isEnabled ? written : MacMenuBar.disabled(written)
+                if entry == .Separator {
+                    rule = true
+                    continue
+                }
+
+                if MacMenuBar.isElsewhere(entry) {
+                    continue
+                }
+
+                if rule && Int(made.numberOfItems()) > 0 {
+                    made.addItem(.separatorItem())
+                }
+
+                rule = false
+                match entry {
+                    case .Item(let item) => { made.addItem(standing(for: item)) }
+                    case .Submenu(let under) => {
+                        let inner = self.menu(under.title)
+                        fill(inner, under)
+                        add(inner, under.title, isEnabled: under.isEnabled, to: made)
+                    }
+                    case _ => { }
+                }
+            }
+        }
+    }
+
+    // An entry of a menu that does not open: AppKit is told of each item, so
+    // that no shortcut in it is one.
+    static fn disabled(_ entry: SystemMenuEntry) -> SystemMenuEntry {
+        match entry {
+            case .Item(let item) => {
+                var made = item
+                made.isEnabled = false
+                return .Item(made)
+            }
+            case .Submenu(let menu) => {
+                var made = menu
+                made.isEnabled = false
+                return .Submenu(made)
+            }
+            case _ => {
+                return entry
+            }
+        }
+    }
+
+    // An empty menu. What is enabled is said of each item, and not worked out
+    // by AppKit from what answers its action.
+    unsafe fn menu(_ title: String) -> NSMenu {
+        unsafe {
+            let made = NSMenu(raw: appKit.allocated("NSMenu")).initWithTitle(AppKitFrameworks.string(title))
+            made.setAutoenablesItems(false)
+            return NSMenu(raw: appKit.autoreleased(made.raw))
+        }
+    }
+
+    // A menu in another, or in the bar.
+    unsafe fn add(_ inner: NSMenu, _ title: String, isEnabled: Bool = true, to outer: NSMenu) {
+        unsafe {
+            let opening = item(title, "", "", 0)
+            opening.setSubmenu(inner)
+            opening.setEnabled(isEnabled)
+            outer.addItem(opening)
+        }
+    }
+
+    // One of the application's items.
+    unsafe fn standing(for given: SystemMenuItem) -> NSMenuItem {
+        unsafe {
+            let key = given.hasShortcut ? MacMenuBar.equivalent(of: given.key, characters) : ""
+            let made = item(given.title, AppKitClasses.menuAction, key, MacMenuBar.mask(given.modifiers))
+            made.setTarget(session.delegate)
+            made.setTag(given.id as CLong)
+            made.setEnabled(given.isEnabled)
+            // NSControlStateValueOn, Mixed and Off.
+            made.setState(given.mark == .Checked ? 1 : given.mark == .Mixed ? -1 : 0)
+            return made
+        }
+    }
+
+    unsafe fn item(_ title: String, _ action: String, _ key: String, _ modifiers: Int) -> NSMenuItem {
+        unsafe {
+            let selector = action.isEmpty ? RawPtr<Opaque>.null : appKit.objc.selector(action).raw
+            let made = NSMenuItem(raw: appKit.allocated("NSMenuItem")).initWithTitle(AppKitFrameworks.string(title), action: selector, keyEquivalent: AppKitFrameworks.string(key))
+            if !key.isEmpty {
+                made.setKeyEquivalentModifierMask(modifiers as CUnsignedLong)
+            }
+
+            return NSMenuItem(raw: appKit.autoreleased(made.raw))
+        }
+    }
+
+    /// The modifiers as AppKit's, either side of each being the one.
+    package static fn mask(_ modifiers: KeyModifiers) -> Int {
+        var mask = 0
+        for (held, flag) in [(KeyModifiers.Shift, shift), (.Control, control), (.Alt, option), (.Meta, command)] {
+            if (modifiers & held) != .None {
+                mask |= flag
+            }
+        }
+
+        return mask
+    }
+
+    /// A key as a key equivalent: the character AppKit has for one that types
+    /// none, else what the keyboard's layout types with it, and empty where
+    /// that is nothing.
+    package static fn equivalent(of key: Key, _ keyName: (Key) -> String) -> String {
+        let code = key as U16 as Int
+        // NSF1FunctionKey and those after it, to F24.
+        if code >= Key.F1 as U16 as Int && code <= Key.F12 as U16 as Int {
+            return MacMenuBar.character(0xF704 + code - Key.F1 as U16 as Int)
+        }
+
+        if code >= Key.F13 as U16 as Int && code <= Key.F24 as U16 as Int {
+            return MacMenuBar.character(0xF710 + code - Key.F13 as U16 as Int)
+        }
+
+        return match key {
+            case .Up          => "\u{F700}"
+            case .Down        => "\u{F701}"
+            case .Left        => "\u{F702}"
+            case .Right       => "\u{F703}"
+            case .Delete      => "\u{F728}"
+            case .Home        => "\u{F729}"
+            case .End         => "\u{F72B}"
+            case .PageUp      => "\u{F72C}"
+            case .PageDown    => "\u{F72D}"
+            case .Enter       => "\r"
+            case .KeypadEnter => "\u{3}"
+            case .Tab         => "\t"
+            case .Escape      => "\u{1B}"
+            case .Backspace   => "\u{8}"
+            case _            => keyName(key)
+        }
+    }
+
+    static fn character(_ code: Int) -> String {
+        return Char.fromCodePoint(value: code).map { "\($0)" } ?? ""
+    }
+}

@@ -117,7 +117,7 @@ their own on macOS; the test of the real clipboard, the only one there is on
 Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
 with a clipboard set it, and puts back the text that was there.
 `platform-desktop`'s test of files on Windows' clipboard does too, and leaves it
-empty. Its test of a word learned, on macOS and Windows, runs with
+empty. Its test of a word learned, and `platform-macos`'s, run with
 `PLATFORM_REQUIRE_SPELLING=1` alone, as the word stays in the user's dictionary.
 
 `platform-web`'s Sable tests run on a fake of the page everywhere. Its JavaScript
@@ -160,7 +160,7 @@ examples/xr-vulkan && sable test`, or `sable run`). It is not a member of the
 workspace, because no backend may depend on another; CI's openxr job runs it.
 
 `examples/vulkan-window` is where a desktop window and Vulkan meet, in the
-same way: a graphics-vulkan device made for a platform-desktop window's
+same way: a graphics-vulkan device made for a desktop window's
 surface, its swapchain cleared, presented and resized with the window (`cd
 examples/vulkan-window && sable test`, or `sable run`). CI's Vulkan job on
 Windows runs it.

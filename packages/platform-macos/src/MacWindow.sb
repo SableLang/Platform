@@ -20,9 +20,8 @@ import Sable.Time
 /// }
 /// ```
 ///
-/// A title bar the application draws in (`WindowOptions.titleBar`) is not here
-/// yet: the bar is the system's, and `titleBarArea` empty (#1143).
-/// `ExclusiveFullscreen` is the borderless one: no display is switched.
+/// Both full screens are AppKit's own, on a space of the window's;
+/// `ExclusiveFullscreen` switches the display once it is there.
 public final class MacWindow: Window, PixelPresenter {
     let session: MacSession
     let text: MacTextInput
@@ -36,6 +35,18 @@ public final class MacWindow: Window, PixelPresenter {
 
     // The layer a GPU presents to, once it was asked for.
     var metal: CAMetalLayer? = none
+
+    // The title bar the application draws, where it asked for one.
+    var titleBar: MacTitleBar? = none
+    var toldArea: TitleBarArea = .empty
+
+    // The mode asked for in exclusive full screen, and what the display was
+    // switched from and to.
+    var askedDisplay: DisplayMode? = none
+    var switched: MacDisplaySwitch? = none
+
+    // Whether the system has the button that is held, which drags the window.
+    var isDragging: Bool = false
     var shown: MacPicture = MacPicture()
 
     var name: String
@@ -91,10 +102,11 @@ public final class MacWindow: Window, PixelPresenter {
     static let miniaturizable: Int = 4
     static let resizable: Int = 8
     static let fullScreen: Int = 1 << 14
+    static let fullSizeContent: Int = 1 << 15
 
-    static fn style(isDecorated: Bool, isResizable: Bool) -> Int {
+    static fn style(isDecorated: Bool, isResizable: Bool, isDrawn: Bool = false) -> Int {
         let frame = isDecorated ? titled | closable : 0
-        return frame | miniaturizable | (isResizable ? resizable : 0)
+        return frame | miniaturizable | (isResizable ? resizable : 0) | (isDrawn ? fullSizeContent : 0)
     }
 
     init(_ session: MacSession, _ text: MacTextInput, _ options: WindowOptions) throws(WindowUnavailable) {
@@ -110,12 +122,14 @@ public final class MacWindow: Window, PixelPresenter {
         session.lastId += 1
         id = session.lastId
 
+        let isDrawn = options.titleBar != .System && options.isDecorated
+        askedDisplay = options.displayMode
         let kit = session.appKit
         let size = MacPlaces.held(options.size, options.minimumSize, options.maximumSize)
         let area = CGRect(origin: CGPoint(), size: CGSize(width: size.x as F64, height: size.y as F64))
         unsafe {
             // NSBackingStoreBuffered.
-            window = NSWindow(raw: kit.allocated(AppKitClasses.window)).initWithContentRect(area, styleMask: MacWindow.style(isDecorated: options.isDecorated, isResizable: options.isResizable) as CUnsignedLong, backing: 2, defer_: false)
+            window = NSWindow(raw: kit.allocated(AppKitClasses.window)).initWithContentRect(area, styleMask: MacWindow.style(isDecorated: options.isDecorated, isResizable: options.isResizable, isDrawn: isDrawn) as CUnsignedLong, backing: 2, defer_: false)
             view = NSView(raw: NSView(raw: kit.allocated(AppKitClasses.view)).initWithFrame(area).raw)
             root = .layer()
         }
@@ -146,6 +160,12 @@ public final class MacWindow: Window, PixelPresenter {
             _ = window.makeFirstResponder(NSResponder(raw: view.raw))
         }
 
+        if isDrawn {
+            titleBar = MacTitleBar(kit, window, options.titleBar)
+            // A toolbar moves the window's edge.
+            self.size = size
+        }
+
         tellFrame()
         tellLimits()
         tellLevel()
@@ -174,6 +194,7 @@ public final class MacWindow: Window, PixelPresenter {
         toldPixels = pixelSize
         toldPlace = position
         toldScale = dpiScale
+        toldArea = titleBarArea
         isMade = true
     }
 
@@ -213,7 +234,7 @@ public final class MacWindow: Window, PixelPresenter {
         }
         set {
             checkOpen()
-            if mode == .BorderlessFullscreen {
+            if isFullScreen {
                 return
             }
 
@@ -259,7 +280,7 @@ public final class MacWindow: Window, PixelPresenter {
         }
         set {
             checkOpen()
-            if mode != .BorderlessFullscreen {
+            if !isFullScreen {
                 setContent(newValue, size)
             }
         }
@@ -298,22 +319,31 @@ public final class MacWindow: Window, PixelPresenter {
         }
     }
 
+    var isFullScreen: Bool {
+        get {
+            checkOpen()
+            unsafe {
+                return (window.styleMask() as Int & MacWindow.fullScreen) != 0
+            }
+        }
+    }
+
+    var wantsFullScreen: Bool => wanted == .BorderlessFullscreen || wanted == .ExclusiveFullscreen
+
     /// How it relates to its display. AppKit's full screen has a space of its
     /// own and takes a moment to come: a `WindowModeChanged` says when.
     public var mode: WindowMode {
         get {
-            checkOpen()
+            if isFullScreen {
+                return wanted == .ExclusiveFullscreen ? .ExclusiveFullscreen : .BorderlessFullscreen
+            }
+
+            // One that cannot be resized says it is zoomed always.
+            if !canResize || !hasFrame || isAskingZoom {
+                return .Windowed
+            }
+
             unsafe {
-                let style = window.styleMask() as Int
-                if (style & MacWindow.fullScreen) != 0 {
-                    return .BorderlessFullscreen
-                }
-
-                // One that cannot be resized says it is zoomed always.
-                if !canResize || !hasFrame || isAskingZoom {
-                    return .Windowed
-                }
-
                 // Asked, AppKit may tell the window of a resize.
                 isAskingZoom = true
                 let isZoomed = window.isZoomed()
@@ -323,7 +353,7 @@ public final class MacWindow: Window, PixelPresenter {
         }
         set {
             checkOpen()
-            wanted = newValue == .ExclusiveFullscreen ? .BorderlessFullscreen : newValue
+            wanted = newValue
             isAsking = true
             tellMode()
         }
@@ -338,20 +368,89 @@ public final class MacWindow: Window, PixelPresenter {
         }
 
         pool {
-            let current = mode
             unsafe {
-                if (current == .BorderlessFullscreen) != (wanted == .BorderlessFullscreen) {
+                if isFullScreen != wantsFullScreen {
                     // NSWindowCollectionBehaviorFullScreenPrimary: one that cannot
                     // be resized has it not by itself.
                     window.setCollectionBehavior(1 << 7)
                     window.toggleFullScreen(.null)
-                } else if current != wanted && current != .BorderlessFullscreen {
+                    return
+                }
+
+                isAsking = false
+                if isFullScreen {
+                    switchDisplay()
+                    modeChanged()
+                } else if mode != wanted {
                     window.zoom(.null)
-                    isAsking = false
-                } else {
-                    isAsking = false
                 }
             }
+        }
+    }
+
+    /// The mode its display is switched to in exclusive full screen, and back
+    /// from as the window leaves it, is hidden or closes.
+    public var displayMode: DisplayMode? {
+        get {
+            checkOpen()
+            return switched?.mode ?? askedDisplay
+        }
+        set {
+            checkOpen()
+            askedDisplay = newValue
+            if mode == .ExclusiveFullscreen && !isMoving {
+                switchDisplay()
+            }
+        }
+    }
+
+    // Has the display be in the mode it is to be in, for this window in full
+    // screen.
+    fn switchDisplay() {
+        guard let asked = askedDisplay, isFullScreen && wanted == .ExclusiveFullscreen else {
+            switchBack()
+            return
+        }
+
+        let all = session.displays.displays
+        let index = displayIndex
+        if index >= all.count {
+            return
+        }
+
+        let chosen = all[index].closestMode(to: asked)
+        if chosen != switched?.mode {
+            switchBack()
+            if let mode = chosen, mode != all[index].currentMode {
+                switched = session.displays.change(all[index].id, to: mode)
+            }
+        }
+    }
+
+    fn switchBack() {
+        if let made = switched {
+            switched = none
+            session.displays.undo(made)
+        }
+    }
+
+    /// Where the title bar the application draws is, where it asked for one.
+    public var titleBarArea: TitleBarArea {
+        get {
+            checkOpen()
+            return titleBar.map { bar in
+                pool { bar.area }
+            } ?? .empty
+        }
+    }
+
+    /// What of that bar drags the window. The drag is the system's, and so is
+    /// what a double click does: zoom, minimize or nothing, as its setting says.
+    public var dragArea: ((Vector2) -> Bool)? {
+        get => titleBar?.dragArea
+        set {
+            checkOpen()
+            titleBar?.dragArea = newValue
         }
     }
 
@@ -379,7 +478,7 @@ public final class MacWindow: Window, PixelPresenter {
             let area = content()
             hasFrame = newValue
             tellStyle()
-            if mode != .BorderlessFullscreen {
+            if !isFullScreen {
                 // The client area stays where it is, and the frame goes round it.
                 setContent(Int2(area.x.rounded() as I32, area.y.rounded() as I32), Int2(area.width.rounded() as I32, area.height.rounded() as I32))
             }
@@ -390,7 +489,7 @@ public final class MacWindow: Window, PixelPresenter {
         pool {
             unsafe {
                 let kept = window.styleMask() as Int & MacWindow.fullScreen
-                window.setStyleMask((kept | MacWindow.style(isDecorated: hasFrame, isResizable: canResize)) as CUnsignedLong)
+                window.setStyleMask((kept | MacWindow.style(isDecorated: hasFrame, isResizable: canResize, isDrawn: titleBar != none)) as CUnsignedLong)
                 window.setTitle(AppKitFrameworks.string(name))
                 // AppKit lets go of the keyboard as the style changes.
                 _ = window.makeFirstResponder(NSResponder(raw: view.raw))
@@ -519,11 +618,7 @@ public final class MacWindow: Window, PixelPresenter {
             let scheme = askedScheme
             pool {
                 unsafe {
-                    window.setAppearance(scheme.flatMap { asked in
-                        unsafe {
-                            NSAppearance.appearanceNamed(AppKitFrameworks.string(asked == .Dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua"))
-                        }
-                    })
+                    window.setAppearance(scheme.flatMap { MacApplicationAppearance.named($0) })
                 }
             }
         }
@@ -852,6 +947,7 @@ public final class MacWindow: Window, PixelPresenter {
             return
         }
 
+        switchBack()
         pool {
             for child in owned where !child.isClosed && child.isShown {
                 child.leave()
@@ -911,7 +1007,7 @@ public final class MacWindow: Window, PixelPresenter {
         checkOpen()
         let all = session.displays.displays
         let index = displayIndex
-        if index < all.count && mode != .BorderlessFullscreen {
+        if index < all.count && !isFullScreen {
             center(on: all[index])
         }
     }

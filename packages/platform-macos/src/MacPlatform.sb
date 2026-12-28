@@ -6,6 +6,7 @@ import Sable.Diagnostics
 import Sable.Interop
 import Sable.IO
 import Sable.Time
+import UserNotifications
 
 /// macOS by AppKit itself, with no SDL between.
 ///
@@ -35,10 +36,15 @@ public final class MacPlatform: Platform {
     let owner: Int
     let text: MacTextInput
     let appearance: DesktopAppearance
+    let accessibilitySource: DesktopAccessibility = DesktopAccessibility(read: MacAccessibility.read, repeatable: true)
+    let powerWatch: PowerWatch
+    let center: UserNotificationCenter = UserNotificationCenter()
+    var lastFocused: U32 = 0
     let ringing: MacWaker = MacWaker()
     let macDialogs: MacDialogs
     let macClipboard: MacClipboard
     let inputs: MobileInputSource = MobileInputSource()
+    let pads: MacGamepads
     let instance: SingleInstance?
     var instancePolling: DesktopPolling = DesktopPolling()
     var clipboardPolling: DesktopPolling = DesktopPolling()
@@ -53,8 +59,18 @@ public final class MacPlatform: Platform {
     /// Where it keeps files.
     public let fileSystem: any FileSystemHost
 
-    /// Nothing reads the battery yet.
-    public let power: any PowerInfo = MacPower()
+    /// The battery, the heat and the power mode.
+    public let power: any PowerInfo = MacPowerInfo()
+
+    /// The Trash.
+    public let trash: (any Trash)? = MacTrash.make().map { $0 as any Trash }
+
+    /// AppKit's spelling checker.
+    public let spelling: (any SpellChecker)? = MacSpellChecker.make().map { $0 as any SpellChecker }
+
+    /// Notification Center, which takes notifications only from an application
+    /// bundle: `NotificationError.Unavailable` says so.
+    public let notifications: Notifications?
 
     /// The platform; the reason in the error where there is none to be had.
     public init(_ options: MacPlatformOptions = MacPlatformOptions()) throws(MacUnavailable) {
@@ -93,15 +109,23 @@ public final class MacPlatform: Platform {
         }
 
         clipboardCount = macClipboard.count
+        pads = MacGamepads(appKit, inputs)
+        powerWatch = PowerWatch(power)
+        MacPowerNotice.listen()
+        let bell = ringing
+        notifications = Notifications(waker: PlatformWaker { bell.wake() })
         let shared = session
-        appearance = DesktopAppearance(scheme: { MacPlatform.scheme(shared) }, accent: none, semanticColors: none, repeatable: true)
+        appearance = DesktopAppearance(scheme: { MacPlatform.scheme(shared) }, accent: MacAccent.read, semanticColors: MacSemanticColors.read, repeatable: true)
+        // Before the launch is finished: a notification whose press started the
+        // application is told of then.
+        UserNotificationCenter.hearPresses()
         appKit.objc.withAutoreleasePool {
-            MacPlatform.start(shared, named: application, isInDock: options.isInDock)
+            MacPlatform.start(shared, named: application, options)
         }
     }
 
     // Has the application be one with windows, with this as its delegate.
-    static fn start(_ session: MacSession, named name: String, isInDock: Bool) {
+    static fn start(_ session: MacSession, named name: String, _ options: MacPlatformOptions) {
         let appKit = session.appKit
         unsafe {
             let app = session.app
@@ -109,13 +133,15 @@ public final class MacPlatform: Platform {
             appKit.objc.attach(session, to: ObjCObject(raw: session.delegate))
             app.setDelegate(session.delegate)
             // NSApplicationActivationPolicyRegular and Accessory.
-            _ = app.setActivationPolicy(isInDock ? 0 : 1)
+            _ = app.setActivationPolicy(options.isInDock ? 0 : 1)
             // A key held down is told of again, where AppKit would show the
             // letter's accents to pick from.
             let no = AppKitFrameworks.string("NO")
             NSUserDefaults.standardUserDefaults().registerDefaults(NSDictionary.dictionaryWithObject(no.raw, forKey: AppKitFrameworks.string("ApplePressAndHoldEnabled").raw).raw)
-            if app.mainMenu() == none {
-                giveMenu(appKit, app, name)
+            let menus = MacMenuBar(session, name: name, shortcuts: options.menuShortcuts)
+            session.menus = menus
+            if !menus.isTaken {
+                menus.show(none)
             }
 
             // Once in a process.
@@ -128,28 +154,6 @@ public final class MacPlatform: Platform {
 
     // The main thread's alone, as every AppKit call here is.
     unsafe static var isLaunched: Bool = false
-
-    // The menu of an application with none of its own: Hide and Quit, whose
-    // keys a Mac's user has in every one.
-    unsafe static fn giveMenu(_ appKit: AppKitFrameworks, _ app: NSApplication, _ name: String) {
-        unsafe {
-            let bar = NSMenu(raw: appKit.allocated("NSMenu")).initWithTitle(AppKitFrameworks.string(""))
-            let menu = NSMenu(raw: appKit.allocated("NSMenu")).initWithTitle(AppKitFrameworks.string(name))
-            for (title, action, key) in [("Hide \(name)", "hide:", "h"), ("Quit \(name)", "terminate:", "q")] {
-                let item = NSMenuItem(raw: appKit.allocated("NSMenuItem")).initWithTitle(AppKitFrameworks.string(title), action: appKit.objc.selector(action).raw, keyEquivalent: AppKitFrameworks.string(key))
-                menu.addItem(item)
-                appKit.release(item.raw)
-            }
-
-            let head = NSMenuItem(raw: appKit.allocated("NSMenuItem")).initWithTitle(AppKitFrameworks.string(name), action: .null, keyEquivalent: AppKitFrameworks.string(""))
-            head.setSubmenu(menu)
-            bar.addItem(head)
-            app.setMainMenu(bar)
-            appKit.release(head.raw)
-            appKit.release(menu.raw)
-            appKit.release(bar.raw)
-        }
-    }
 
     static fn scheme(_ session: MacSession) -> SystemColorScheme {
         return session.appKit.objc.withAutoreleasePool {
@@ -184,8 +188,8 @@ public final class MacPlatform: Platform {
     /// Its name.
     public var name: String => "Desktop (AppKit)"
 
-    /// What it does. The rest is `platform-desktop`'s yet.
-    public var capabilities: PlatformCapabilities => [.Windowing, .MultiWindow, .WindowPositioning, .DisplayEnumeration, .Cursor, .Clipboard, .NativeDialogs, .MessageBoxes, .TextInput, .DragAndDrop, .HideApplication]
+    /// What it does.
+    public var capabilities: PlatformCapabilities => [.Windowing, .MultiWindow, .WindowPositioning, .DisplayEnumeration, .Cursor, .Clipboard, .NativeDialogs, .MessageBoxes, .TextInput, .DragAndDrop, .PowerInfo, .MenuBar, .HideApplication, .FileManager, .RecentFiles, .SpellChecking, .GameControllers, .Haptics]
 
     /// The open windows, in the order they were made.
     public var windows: (any Window)[] => session.windows.map { $0 as any Window }
@@ -196,11 +200,14 @@ public final class MacPlatform: Platform {
     /// Light or dark.
     public var colorScheme: SystemColorScheme => appearance.scheme
 
-    /// Not read yet.
-    public var accessibility: SystemAccessibility => .unknown
+    /// The accessibility settings, as they were last read.
+    public var accessibility: SystemAccessibility => accessibilitySource.current
 
-    /// Not read yet.
-    public var accent: SystemAccent => .unknown
+    /// The accent, as it was last read.
+    public var accent: SystemAccent => appearance.accent
+
+    /// The semantic palette, as it was last read.
+    public var semanticColors: SystemSemanticColors => appearance.semanticColors
 
     /// The clipboard.
     public var clipboard: any Clipboard => macClipboard
@@ -211,8 +218,9 @@ public final class MacPlatform: Platform {
     /// The process's lifecycle.
     public var lifecycle: any Lifecycle => session.lifecycle
 
-    /// The keyboard and the mouse, as the events told have them.
-    public var input: any InputSource => inputs
+    /// The keyboard, the mouse and the gamepads, as the events told have them.
+    /// The gamepads are those Game Controller knows.
+    public var input: any InputSource => pads
 
     /// Text entry.
     public var textInput: any TextInput => text
@@ -264,6 +272,23 @@ public final class MacPlatform: Platform {
             events.post(.application(.SystemColorSchemeChanged, at: now))
         }
 
+        if accessibilitySource.pump(at: now) {
+            events.post(.application(.SystemAccessibilityChanged, at: now))
+        }
+
+        if powerWatch.pump(at: now, asked: MacPowerNotice.take()) {
+            events.post(.application(.PowerChanged, at: now))
+        }
+
+        session.appKit.objc.withAutoreleasePool {
+            unsafe {
+                for told in pads.read(at: now, isInFront: session.windows.isEmpty || session.app.isActive()) {
+                    events.post(told)
+                }
+            }
+        }
+
+        pumpNotifications()
         if let first = instance, instancePolling.isDue(at: now) {
             for start in first.handed() {
                 if start.opened.isEmpty {
@@ -295,6 +320,24 @@ public final class MacPlatform: Platform {
         }
 
         return told
+    }
+
+    fn pumpNotifications() {
+        lastFocused = session.focused?.id ?? lastFocused
+        guard let requests = notifications else {
+            return
+        }
+
+        for id in requests.serve(center) {
+            // Hidden with Command-H, none of its windows can come forward.
+            unsafe {
+                if session.app.isHidden() {
+                    showApplication()
+                }
+            }
+
+            events.post(.notificationPressed(id, windowId: Notifications.bringForward(windows, preferring: lastFocused), at: .now()))
+        }
     }
 
     // NSDefaultRunLoopMode.
@@ -428,6 +471,43 @@ public final class MacPlatform: Platform {
         return true
     }
 
+    /// Shows the menus at the top of the screen, with the application's own
+    /// first, named for `MacPlatformOptions.application`; with none, those every
+    /// Mac application has.
+    @discardable
+    public fn showMenuBar(_ bar: SystemMenuBar?) -> Bool {
+        checkUsable()
+        session.menus?.show(bar)
+        return true
+    }
+
+    /// Selects them in the Finder.
+    @discardable
+    public fn showInFileManager(_ paths: FilePath[:]) -> Bool {
+        checkUsable()
+        if paths.isEmpty || paths.contains(where: { (try? File.metadata($0, followLinks: false)) == none }) {
+            return false
+        }
+
+        return MacFiles.show(paths)
+    }
+
+    /// Tells the system of a document that was opened, which it shows in the
+    /// Dock's menu where the application is a bundle.
+    @discardable
+    public fn addRecent(_ path: FilePath) -> Bool {
+        checkUsable()
+        // No file has one in its name.
+        return !"\(path)".contains("\0") && MacFiles.addRecent(path)
+    }
+
+    /// Takes the application's out of that list.
+    @discardable
+    public fn clearRecents() -> Bool {
+        checkUsable()
+        return MacFiles.clearRecents()
+    }
+
     /// Closes the windows and lets go of AppKit. Doing it twice does nothing.
     public fn dispose() {
         if disposed {
@@ -444,6 +524,9 @@ public final class MacPlatform: Platform {
         }
 
         macDialogs.close()
+        pads.close()
+        notifications?.close()
+        center.dispose()
         instance?.release()
         session.windows = []
         session.close()

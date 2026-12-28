@@ -1,8 +1,9 @@
 #!/bin/sh
 # Regenerates AppKitBinding.sb, beside it, the binding of the messages the
 # backend sends to AppKit, Foundation and QuartzCore, with `sable bindgen
-# --objc`, and CoreGraphicsBinding.sb, of the C functions that move the pointer
-# and hold it.
+# --objc`, CoreGraphicsBinding.sb, of the C functions that move the pointer and
+# hold it and switch a display, and PowerSourcesBinding.sb, of those that read
+# the battery.
 #
 #     packages/platform-macos/src/generate.sh
 #     packages/platform-macos/src/generate.sh check
@@ -24,7 +25,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1:-}" = check ]; then
-    exec "$here/../../../tools/check-generated.sh" packages/platform-macos/src/generate.sh packages/platform-macos/src/AppKitBinding.sb packages/platform-macos/src/CoreGraphicsBinding.sb
+    exec "$here/../../../tools/check-generated.sh" packages/platform-macos/src/generate.sh packages/platform-macos/src/AppKitBinding.sb packages/platform-macos/src/CoreGraphicsBinding.sb packages/platform-macos/src/PowerSourcesBinding.sb
 fi
 sable=${SABLE:-sable}
 frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
@@ -56,9 +57,43 @@ messages="$messages,+[NSEvent mouseEventWithType:location:modifierFlags:timestam
 messages="$messages,-[NSResponder interpretKeyEvents:],-[NSWindow windowNumber],+[NSUserDefaults standardUserDefaults],-[NSUserDefaults registerDefaults:]"
 messages="$messages,+[NSDictionary dictionaryWithObject:forKey:],-[NSDictionary count]"
 
-# The menu every application has.
-messages="$messages,-[NSApplication setMainMenu:],-[NSApplication mainMenu],-[NSMenu addItem:],-[NSMenu initWithTitle:]"
+# The menu bar.
+messages="$messages,-[NSApplication setMainMenu:],-[NSApplication mainMenu],-[NSApplication windowsMenu],-[NSApplication setWindowsMenu:]"
+messages="$messages,-[NSApplication helpMenu],-[NSApplication setHelpMenu:],-[NSApplication currentEvent]"
+messages="$messages,-[NSMenu addItem:],-[NSMenu initWithTitle:],-[NSMenu numberOfItems],-[NSMenu itemAtIndex:],-[NSMenu setAutoenablesItems:]"
 messages="$messages,-[NSMenuItem initWithTitle:action:keyEquivalent:],-[NSMenuItem setSubmenu:],-[NSMenuItem setKeyEquivalentModifierMask:]"
+messages="$messages,+[NSMenuItem separatorItem],-[NSMenuItem setTarget:],-[NSMenuItem setTag:],-[NSMenuItem tag],-[NSMenuItem setEnabled:]"
+messages="$messages,-[NSMenuItem setState:],-[NSMenuItem title],-[NSMenuItem submenu],-[NSMenuItem keyEquivalent],-[NSMenuItem keyEquivalentModifierMask],-[NSMenuItem state],-[NSMenuItem isEnabled],-[NSMenu performActionForItemAtIndex:],-[NSEvent charactersByApplyingModifiers:],-[NSApplication isHidden]"
+
+# A title bar the application draws in.
+messages="$messages,-[NSView frame],-[NSView superview],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
+messages="$messages,-[NSWindow setToolbarStyle:],-[NSWindow setTitleVisibility:],-[NSWindow setTitlebarAppearsTransparent:]"
+messages="$messages,-[NSWindow setMovable:],-[NSWindow standardWindowButton:],-[NSWindow performWindowDragWithEvent:]"
+messages="$messages,-[NSWindow performZoom:],-[NSWindow performMiniaturize:],-[NSToolbar setVisible:],-[NSUserDefaults stringForKey:]"
+
+# The Trash, the Finder and the recent items.
+messages="$messages,+[NSFileManager defaultManager],-[NSFileManager trashItemAtURL:resultingItemURL:error:]"
+messages="$messages,-[NSError code],-[NSError localizedDescription],-[NSWorkspace activateFileViewerSelectingURLs:]"
+messages="$messages,+[NSDocumentController sharedDocumentController],-[NSDocumentController noteNewRecentDocumentURL:]"
+messages="$messages,-[NSDocumentController clearRecentDocuments:],-[NSDocumentController recentDocumentURLs]"
+
+# What the system is set to: its colors, the accessibility settings, its heat
+# and power mode.
+for color in controlAccentColor alternateSelectedControlTextColor windowBackgroundColor labelColor linkColor controlColor controlTextColor separatorColor \
+    textBackgroundColor textColor selectedContentBackgroundColor disabledControlTextColor; do
+    messages="$messages,+[NSColor $color]"
+done
+messages="$messages,-[NSColor colorUsingColorSpace:],-[NSColor redComponent],-[NSColor greenComponent],-[NSColor blueComponent],-[NSColor alphaComponent]"
+messages="$messages,+[NSAppearance currentAppearance],+[NSAppearance setCurrentAppearance:],-[NSApplication setAppearance:]"
+messages="$messages,-[NSUserDefaults persistentDomainForName:],-[NSNumber boolValue],-[NSNumber intValue]"
+messages="$messages,-[NSProcessInfo thermalState],-[NSProcessInfo isLowPowerModeEnabled]"
+
+# The spelling checker.
+messages="$messages,+[NSSpellChecker sharedSpellChecker],+[NSSpellChecker uniqueSpellDocumentTag]"
+messages="$messages,-[NSSpellChecker checkSpellingOfString:startingAt:language:wrap:inSpellDocumentWithTag:wordCount:]"
+messages="$messages,-[NSSpellChecker guessesForWordRange:inString:language:inSpellDocumentWithTag:]"
+messages="$messages,-[NSSpellChecker availableLanguages],-[NSSpellChecker learnWord:]"
+messages="$messages,-[NSSpellChecker ignoreWord:inSpellDocumentWithTag:],-[NSSpellChecker closeSpellDocumentWithTag:]"
 
 # Windows.
 messages="$messages,-[NSWindow initWithContentRect:styleMask:backing:defer:],-[NSWindow setReleasedWhenClosed:],-[NSWindow setDelegate:]"
@@ -118,17 +153,44 @@ messages="$messages,+[UTType typeWithFilenameExtension:],-[NSSavePanel setCanCre
 messages="$messages,-[NSAlert setMessageText:],-[NSAlert setInformativeText:],-[NSAlert setAlertStyle:],-[NSAlert addButtonWithTitle:]"
 messages="$messages,-[NSButton setKeyEquivalent:],-[NSAlert runModal],-[NSSavePanel runModal],-[NSSavePanel setTitle:]"
 
+# Gamepads, and what shakes them.
+messages="$messages,+[GCController controllers],+[GCController setShouldMonitorBackgroundEvents:],+[GCController controllerWithExtendedGamepad]"
+messages="$messages,-[GCController extendedGamepad],-[GCController vendorName],-[GCController productCategory],-[GCController playerIndex],-[GCController setPlayerIndex:]"
+messages="$messages,-[GCController battery],-[GCController light],-[GCController haptics],-[GCController motion],-[GCController physicalInputProfile],-[GCPhysicalInputProfile buttons]"
+messages="$messages,-[GCExtendedGamepad leftThumbstick],-[GCExtendedGamepad rightThumbstick],-[GCExtendedGamepad dpad],-[GCExtendedGamepad leftTrigger],-[GCExtendedGamepad rightTrigger]"
+messages="$messages,-[GCExtendedGamepad buttonA],-[GCExtendedGamepad buttonB],-[GCExtendedGamepad buttonX],-[GCExtendedGamepad buttonY],-[GCExtendedGamepad leftShoulder],-[GCExtendedGamepad rightShoulder]"
+messages="$messages,-[GCExtendedGamepad leftThumbstickButton],-[GCExtendedGamepad rightThumbstickButton],-[GCExtendedGamepad buttonMenu],-[GCExtendedGamepad buttonOptions],-[GCExtendedGamepad buttonHome]"
+messages="$messages,-[GCControllerDirectionPad xAxis],-[GCControllerDirectionPad yAxis],-[GCControllerDirectionPad up],-[GCControllerDirectionPad down],-[GCControllerDirectionPad left],-[GCControllerDirectionPad right]"
+messages="$messages,-[GCControllerDirectionPad setValueForXAxis:yAxis:],-[GCControllerButtonInput setValue:],-[GCControllerAxisInput value],-[GCControllerButtonInput value],-[GCControllerButtonInput isPressed]"
+messages="$messages,-[GCControllerElement isBoundToSystemGesture],-[GCControllerElement setPreferredSystemGestureState:],-[GCDeviceBattery batteryLevel],-[GCDeviceBattery batteryState]"
+messages="$messages,-[GCDeviceLight setColor:],-[GCColor initWithRed:green:blue:],-[GCMotion hasRotationRate],-[GCMotion sensorsRequireManualActivation],-[GCMotion setSensorsActive:],-[GCMotion rotationRate],-[GCMotion acceleration]"
+messages="$messages,-[GCMotion setAcceleration:],-[GCMotion setRotationRate:],-[GCDeviceHaptics supportedLocalities],-[GCDeviceHaptics createEngineWithLocality:],-[NSSet containsObject:]"
+messages="$messages,-[CHHapticEngine startAndReturnError:],-[CHHapticEngine createPlayerWithPattern:error:],-[CHHapticEngine setPlaysHapticsOnly:],-[CHHapticEventParameter initWithParameterID:value:]"
+messages="$messages,-[CHHapticEvent initWithEventType:parameters:relativeTime:duration:],-[CHHapticPattern initWithEvents:parameters:error:],-[CHHapticPatternPlayer startAtTime:error:],-[CHHapticPatternPlayer stopAtTime:error:]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/Foundation.framework/Headers/NSRange.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
     "$frameworks/QuartzCore.framework/Headers/QuartzCore.h" \
     "$frameworks/UniformTypeIdentifiers.framework/Headers/UniformTypeIdentifiers.h" \
+    "$frameworks/GameController.framework/Headers/GameController.h" \
+    "$frameworks/GameController.framework/Headers/GCMotion.h" \
+    "$frameworks/CoreHaptics.framework/Headers/CoreHaptics.h" \
     --bind "$messages" --internal --module Platform.macOS -o "$here/AppKitBinding.sb"
 # What Core Graphics declares of these is AppKitBinding.sb's too, and one module
 # declares them once.
-"$sable" bindgen "$frameworks/CoreGraphics.framework/Headers/CGRemoteOperation.h" \
+"$sable" bindgen "$frameworks/CoreGraphics.framework/Headers/CGRemoteOperation.h" "$frameworks/CoreGraphics.framework/Headers/CGDirectDisplay.h" \
     --dynamic CoreGraphicsLibrary --internal --module Platform.macOS -o "$here/CoreGraphicsBinding.sb"
-sed -i.orig -e '/^struct CGPoint {$/,/^}$/d' -e '/^enum CGRect { }$/d' "$here/CoreGraphicsBinding.sb"
+for type in CGPoint CGSize CGRect; do
+    sed -i.orig "/^struct $type {\$/,/^}\$/d" "$here/CoreGraphicsBinding.sb"
+done
 rm -f "$here/CoreGraphicsBinding.sb.orig"
-"$sable" fix "$here/AppKitBinding.sb" "$here/CoreGraphicsBinding.sb"
-exec "$sable" fmt "$here/AppKitBinding.sb" "$here/CoreGraphicsBinding.sb"
+"$sable" bindgen "$frameworks/IOKit.framework/Headers/ps/IOPowerSources.h" \
+    --dynamic PowerSourcesLibrary --internal --module Platform.macOS -o "$here/PowerSourcesBinding.sb"
+# Nor what is opaque in more than one of them.
+perl -0pi -e 's{(?:///[^\n]*\n)*enum CGImage \{ \}\n\n}{}' "$here/CoreGraphicsBinding.sb"
+for type in __CFArray __CFDictionary __CFString; do
+    perl -0pi -e "s{(?:///[^\n]*\n)*enum $type \{ \}\n\n}{}" "$here/PowerSourcesBinding.sb"
+done
+"$sable" fix "$here/AppKitBinding.sb" "$here/CoreGraphicsBinding.sb" "$here/PowerSourcesBinding.sb"
+exec "$sable" fmt "$here/AppKitBinding.sb" "$here/CoreGraphicsBinding.sb" "$here/PowerSourcesBinding.sb"
