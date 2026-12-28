@@ -44,6 +44,9 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
     let buffers: WaylandBuffers?
     let drawn: WaylandSurface
 
+    // Where it is, for a part of the desktop; none for a window.
+    let layer: WaylandLayer?
+
     // Its role, while it is shown.
     var role: WaylandObject? = none
     var toplevel: WaylandObject? = none
@@ -128,8 +131,9 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
     // Called as it goes, or is hidden, for those that point to it.
     var left: ((WaylandWindow) -> ())? = none
 
-    init(_ session: WaylandSession, _ options: WindowOptions) throws(WindowUnavailable) {
+    init(_ session: WaylandSession, _ options: WindowOptions, _ layer: WaylandLayer? = none) throws(WindowUnavailable) {
         self.session = session
+        self.layer = layer
         guard let surface = session.compositor?.make(WlCompositor.createSurface, "wl_surface") else {
             throw WindowUnavailable(reason: "The compositor would not make a surface.")
         }
@@ -230,7 +234,10 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
         }
 
         let top = frame?.top ?? 0
-        role?.send(XdgSurface.setWindowGeometry, [.Int(0), .Int(-top), .Int(extent.x as Int), .Int(extent.y as Int + top)])
+        if layer == none {
+            role?.send(XdgSurface.setWindowGeometry, [.Int(0), .Int(-top), .Int(extent.x as Int), .Int(extent.y as Int + top)])
+        }
+
         frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), isActive: isFocused, painted: painted)
     }
 
@@ -256,6 +263,22 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
         }
 
         role?.send(XdgSurface.ackConfigure, [values[0]])
+        take()
+    }
+
+    // The same for a part of the desktop, which is told its size at once.
+    fn hearLayer(_ opcode: U32, _ values: WaylandValue[]) {
+        if opcode == ZwlrLayerSurfaceV1.Event.configure {
+            role?.send(ZwlrLayerSurfaceV1.ackConfigure, [values[0]])
+            pendingSize = Int2(values[1].integer as I32, values[2].integer as I32)
+            take()
+        } else if opcode == ZwlrLayerSurfaceV1.Event.closed {
+            askToClose()
+        }
+    }
+
+    // Is what the compositor said last.
+    fn take() {
         let before = (mode: isConfigured ? mode : .Windowed, isOccluded: isOccluded, isFirst: !isConfigured)
         states = pendingStates
         isConfigured = true
@@ -408,6 +431,17 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
             checkOpen()
             let wanted = held(newValue)
             floating = wanted
+            if layer != none {
+                // The compositor answers with the size it has then.
+                tellLayerSize()
+                content.send(WlSurface.commit)
+                if role == none {
+                    resize(to: wanted)
+                }
+
+                return
+            }
+
             if !canResize {
                 tellLimits()
             }
@@ -719,6 +753,11 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
         // A surface that has a picture may be given no role.
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
         content.send(WlSurface.commit)
+        if let place = layer {
+            showLayer(place)
+            return
+        }
+
         guard let base = session.windowBase, let made = base.make(XdgWmBase.getXdgSurface, "xdg_surface", [.New, .Object(content.address)]) else {
             return
         }
@@ -754,6 +793,13 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
             tellMode()
         }
 
+        appear()
+        for child in owned where !child.isClosed {
+            child.toplevel?.send(XdgToplevel.setParent, [.Object(top.address)])
+        }
+    }
+
+    fn appear() {
         keepAwake(session.isKeptAwake)
         content.send(WlSurface.commit)
         session.events.post(.window(.WindowShown, windowId: id, at: session.now))
@@ -763,9 +809,34 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
         for _ in 0..<2 where !isConfigured {
             _ = session.wire.roundTrip()
         }
+    }
 
-        for child in owned where !child.isClosed {
-            child.toplevel?.send(XdgToplevel.setParent, [.Object(top.address)])
+    fn showLayer(_ place: WaylandLayer) {
+        var output = 0
+        if let index = displayWanted, index >= 0 && index < session.displays.outputs.count {
+            output = session.displays.outputs[index].output.address
+        }
+
+        guard let made = session.layers?.make(ZwlrLayerShellV1.getLayerSurface, "zwlr_layer_surface_v1", [.New, .Object(content.address), .Object(output), .Int(place.level.number), .Text(name)]) else {
+            return
+        }
+
+        role = made
+        made.hear { opcode, values in self.hearLayer(opcode, values) }
+        tellLayerSize()
+        made.send(ZwlrLayerSurfaceV1.setAnchor, [.Int((place.edges as U32) as Int)])
+        made.send(ZwlrLayerSurfaceV1.setExclusiveZone, [.Int(place.reserved)])
+        made.send(ZwlrLayerSurfaceV1.setMargin, [.Int(place.margins.top), .Int(place.margins.right), .Int(place.margins.bottom), .Int(place.margins.left)])
+        made.send(ZwlrLayerSurfaceV1.setKeyboardInteractivity, [.Int(place.keyboard.number)])
+        appear()
+    }
+
+    // Its size, but for the sides that the edges it is held to say.
+    fn tellLayerSize() {
+        if let place = layer {
+            let width = place.edges.contains(WaylandLayer.Edges.Left | .Right) ? 0 : floating.x as Int
+            let height = place.edges.contains(WaylandLayer.Edges.Top | .Bottom) ? 0 : floating.y as Int
+            role?.send(ZwlrLayerSurfaceV1.setSize, [.Int(width), .Int(height)])
         }
     }
 
@@ -797,7 +868,7 @@ public final class WaylandWindow: Window, PixelPresenter, TitleBarPresenter {
         decoration = none
         toplevel?.end(XdgToplevel.destroy)
         toplevel = none
-        role?.end(XdgSurface.destroy)
+        role?.end(layer == none ? XdgSurface.destroy : ZwlrLayerSurfaceV1.destroy)
         role = none
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
         content.send(WlSurface.commit)
