@@ -93,7 +93,7 @@ export const limitNames = [
     "maxUniformBufferBindingSize", "minUniformBufferOffsetAlignment", "minStorageBufferOffsetAlignment",
     "maxVertexBuffers", "maxBufferSize", "maxVertexAttributes", "maxColorAttachments",
     "maxDynamicUniformBuffersPerPipelineLayout", "maxComputeWorkgroupSizeX", "maxComputeWorkgroupSizeY",
-    "maxComputeWorkgroupSizeZ"
+    "maxComputeWorkgroupSizeZ", "maxStorageBufferBindingSize"
 ];
 
 /** How many errors are kept for the program to take; the console has them all. */
