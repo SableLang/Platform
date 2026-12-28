@@ -1,0 +1,192 @@
+module Platform.Wayland
+
+import Platform
+import Platform.Linux
+import Sable.Drawing
+
+// The application's items at the right of a desktop's bar, by
+// `jinx_status_manager_v1` (JinX's).
+final class WaylandStatusItems {
+    let manager: WaylandObject
+    let events: PlatformEventBuffer
+    unowned let session: WaylandSession
+    var all: WaylandStatusItem[] = []
+
+    // A desktop refuses more, and the connection with them.
+    static let most: Int = 8
+
+    init(_ manager: WaylandObject, events: PlatformEventBuffer, in session: WaylandSession) {
+        self.manager = manager
+        self.session = session
+        self.events = events
+    }
+
+    // Shows these, and takes away what is not among them.
+    fn show(_ items: SystemStatusItem[]) {
+        let items = items.prefix(WaylandStatusItems.most).toArray()
+        for item in all where !items.contains(where: { $0.id == item.shown?.id }) {
+            item.close()
+        }
+
+        let before = all
+        all = []
+        for item in items {
+            if let made = before.first(where: { $0.shown?.id == item.id }) ?? make() {
+                made.show(item)
+                all.append(made)
+            }
+        }
+    }
+
+    fn make() -> WaylandStatusItem? => manager.make(JinxStatusManagerV1.getStatusItem, "jinx_status_item_v1").map { WaylandStatusItem($0, events: events, in: session) }
+
+    fn item(_ id: Int) -> WaylandStatusItem? => all.first { $0.shown?.id == id }
+
+    fn close() {
+        show([])
+        manager.end(JinxStatusManagerV1.destroy)
+    }
+}
+
+// One of them, with its menu.
+final class WaylandStatusItem {
+    // sable:allow reference_cycle
+    let object: WaylandObject
+    let menu: WaylandMenuBar
+    var shown: SystemStatusItem? = none
+    let events: PlatformEventBuffer
+    unowned let session: WaylandSession
+
+    // What the application draws, once it has drawn something.
+    var surface: WaylandObject? = none
+    var viewport: WaylandObject? = none
+    var fractional: WaylandObject? = none
+    var buffers: WaylandBuffers? = none
+
+    // The bar's height and its text's color, and the scale in 120ths.
+    var look: (height: Int, color: U32)? = none
+    var scale: Int
+
+    // A message is 4096 bytes at most, and one beyond it ends the connection.
+    static let longest: Int = 3500
+
+    init(_ object: WaylandObject, events: PlatformEventBuffer, in session: WaylandSession) {
+        self.object = object
+        self.events = events
+        self.session = session
+        scale = session.displays.largestScale * 120
+        menu = WaylandMenuBar(object, events: events, request: JinxStatusItemV1.getMenu)
+        object.hear { opcode, values in
+            if opcode == JinxStatusItemV1.Event.pressed {
+                if let id = self.shown?.id {
+                    events.post(.statusItem(id, at: .now()))
+                }
+            } else if opcode == JinxStatusItemV1.Event.style {
+                self.look = (values[0].integer, U32.truncating(values[1].integer))
+                events.post(.application(.StatusStyleChanged, at: .now()))
+            }
+        }
+    }
+
+    fn show(_ item: SystemStatusItem) {
+        if shown == item {
+            return
+        }
+
+        menu.show(under: item.menu)
+        if shown?.icon != item.icon {
+            object.send(JinxStatusItemV1.setIcon, [.Text(WaylandStatusItem.fitting(item.icon))])
+        }
+
+        if shown?.text != item.text {
+            object.send(JinxStatusItemV1.setText, [.Text(WaylandStatusItem.fitting(item.text))])
+        }
+
+        if shown?.description != item.description {
+            object.send(JinxStatusItemV1.setDescription, [.Text(WaylandStatusItem.fitting(item.description))])
+        }
+
+        if !item.isDrawn && surface != none {
+            object.send(JinxStatusItemV1.setSurface, [.Object(0)])
+            forgetSurface()
+        }
+
+        if item.isPressTold != (shown?.isPressTold ?? false) {
+            object.send(JinxStatusItemV1.setPress, [.Int(item.isPressTold ? JinxStatusItemV1.Press.told : JinxStatusItemV1.Press.menu)])
+        }
+
+        object.send(JinxStatusItemV1.commit)
+        shown = item
+    }
+
+    var style: SystemStatusStyle? => look.map { look in
+        SystemStatusStyle(height: look.height, color: Rgba8(r: U8.truncating(look.color >> 16), g: U8.truncating(look.color >> 8), b: U8.truncating(look.color), a: 255), scale: F32(scale) / 120)
+    }
+
+    fn rescale(_ next: Int) {
+        if next > 0 && next != scale {
+            scale = next
+            events.post(.application(.StatusStyleChanged, at: .now()))
+        }
+    }
+
+    fn present(_ image: Image<Rgba8>) -> Bool {
+        guard shown?.isDrawn ?? false, let look, image.width > 0, image.height * 120 <= (look.height + 1) * scale else { return false }
+        let isFirst = surface == none
+        if isFirst {
+            guard let shm = session.shm, let memory = session.memory, let made = session.compositor?.make(WlCompositor.createSurface, "wl_surface") else { return false }
+            surface = made
+            buffers = WaylandBuffers(shm, memory, hasAlpha: true)
+            viewport = session.viewporter?.make(WpViewporter.getViewport, "wp_viewport", [.New, .Object(made.address)])
+            fractional = session.fractionalScales?.make(WpFractionalScaleManagerV1.getFractionalScale, "wp_fractional_scale_v1", [.New, .Object(made.address)])
+            fractional?.hear { opcode, values in
+                if opcode == WpFractionalScaleV1.Event.preferredScale {
+                    self.rescale(values[0].integer)
+                }
+            }
+
+            made.hear { opcode, values in
+                if opcode == WlSurface.Event.preferredBufferScale && self.fractional == none {
+                    self.rescale(values[0].integer * 120)
+                }
+            }
+        }
+
+        guard let surface, let picture = buffers?.take(image.width, image.height) else { return false }
+        WaylandPixels.draw(image, into: picture, x: 0, y: 0)
+        if let viewport {
+            let units: (Int) -> Int = { (($0 * 120 + self.scale / 2) / self.scale).max(other: 1) }
+            viewport.send(WpViewport.setDestination, [.Int(units(image.width)), .Int(units(image.height))])
+        } else if surface.version >= 3 {
+            surface.send(WlSurface.setBufferScale, [.Int(scale / 120)])
+        }
+
+        picture.show(on: surface)
+        if isFirst {
+            object.send(JinxStatusItemV1.setSurface, [.Object(surface.address)])
+            object.send(JinxStatusItemV1.commit)
+        }
+
+        return true
+    }
+
+    fn forgetSurface() {
+        fractional?.end(WpFractionalScaleV1.destroy)
+        viewport?.end(WpViewport.destroy)
+        surface?.end(WlSurface.destroy)
+        buffers?.close()
+        fractional = none
+        viewport = none
+        surface = none
+        buffers = none
+    }
+
+    // None of what is too long: half a path is another picture.
+    static fn fitting(_ text: String) -> String => text.utf8.count > longest ? "" : text
+
+    fn close() {
+        menu.show(none)
+        object.end(JinxStatusItemV1.destroy)
+        forgetSurface()
+    }
+}
