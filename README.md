@@ -33,6 +33,10 @@ On a Linux desktop with Wayland, an Anbu application runs without SDL too
 (`platform-wayland`). Where SDL is installed, `PLATFORM_WINDOWS=wayland` chooses
 it.
 
+**On Linux, a desktop with Wayland is what is supported.** X11 is not: a window
+opens there for as long as SDL is used on Linux, and there will be no backend
+for X11 after it.
+
 Add the packages to your `package.sb`. On a Mac, the second is `platform-macos`:
 
 ```sable
