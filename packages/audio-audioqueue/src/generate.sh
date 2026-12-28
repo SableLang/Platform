@@ -28,7 +28,7 @@ frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
 
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSArray count],-[NSArray objectAtIndex:],-[NSError localizedDescription]"
-messages="$messages,+[AVCaptureDevice authorizationStatusForMediaType:]"
+messages="$messages,+[AVCaptureDevice authorizationStatusForMediaType:],+[NSBundle mainBundle],-[NSBundle objectForInfoDictionaryKey:]"
 messages="$messages,+[AVAudioSession sharedInstance],-[AVAudioSession setCategory:withOptions:error:],-[AVAudioSession setActive:error:]"
 messages="$messages,-[AVAudioSession sampleRate],-[AVAudioSession currentRoute],-[AVAudioSessionRouteDescription inputs],-[AVAudioSessionRouteDescription outputs]"
 messages="$messages,-[AVAudioSessionPortDescription portName]"
