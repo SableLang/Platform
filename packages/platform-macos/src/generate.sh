@@ -66,7 +66,7 @@ messages="$messages,+[NSMenuItem separatorItem],-[NSMenuItem setTarget:],-[NSMen
 messages="$messages,-[NSMenuItem setState:],-[NSMenuItem title],-[NSMenuItem submenu],-[NSMenuItem keyEquivalent],-[NSMenuItem keyEquivalentModifierMask],-[NSMenuItem state],-[NSMenuItem isEnabled],-[NSMenu performActionForItemAtIndex:],-[NSEvent charactersByApplyingModifiers:],-[NSApplication isHidden]"
 
 # A title bar the application draws in.
-messages="$messages,-[NSView frame],-[NSView superview],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
+messages="$messages,-[NSView frame],-[NSView superview],-[NSView setHidden:],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
 messages="$messages,-[NSWindow setToolbarStyle:],-[NSWindow setTitleVisibility:],-[NSWindow setTitlebarAppearsTransparent:]"
 messages="$messages,-[NSWindow setMovable:],-[NSWindow standardWindowButton:],-[NSWindow performWindowDragWithEvent:]"
 messages="$messages,-[NSWindow performZoom:],-[NSWindow performMiniaturize:],-[NSToolbar setVisible:],-[NSUserDefaults stringForKey:]"
