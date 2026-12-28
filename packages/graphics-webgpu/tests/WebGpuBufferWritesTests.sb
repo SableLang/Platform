@@ -1,0 +1,170 @@
+module WebGpuBufferWritesTests
+
+// WebGpuBufferWrites (Platform.Graphics.WebGPU): the host's writes, kept until
+// what may see them, as the device uses it.
+
+import Sable.Testing
+import Platform.Graphics
+import Platform.Graphics.WebGPU
+import Platform.Graphics.WebGPU.Testing
+
+fn buffer(_ device: WebGpuDevice, size: Int = 1 << 20) -> BufferHandle => try! device.createBuffer(BufferDescription(size: size, usage: [.Uniform, .Storage], access: .HostUpload, name: "Values"))
+
+fn submit(_ device: WebGpuDevice) {
+    let list = device.beginCommandList()
+    list.finish()
+    device.graphicsQueue.submit([list])
+}
+
+fn words(_ value: U8, _ count: Int) -> U8[] => U8[](repeating: value, count: count * 4)
+
+// Where each write went and how long it was.
+fn places(_ binding: FakeWebGpuBinding) -> (Int, Int)[] => binding.ofName("WriteBuffer").map { (Int($0.values[1]), Int($0.values[2])) }
+
+// A call each cost far more than the bytes (#1130).
+@test
+fn writesSideBySideAreOne() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    for write in 0..<1000 {
+        try device.write(values, offset: 256 + write * 64, words(U8(write % 251), 16))
+    }
+
+    expect(places(binding).isEmpty)
+    submit(device)
+    expect(places(binding) == [(256, 64_000)])
+    for write in 0..<1000 {
+        expect(binding.lastWrite[write * 64] == U8(write % 251) && binding.lastWrite[write * 64 + 63] == U8(write % 251))
+    }
+
+    let names = binding.names()
+    expect(require(names.firstIndex(of: "WriteBuffer")) < require(names.firstIndex(of: "Submit")))
+
+    // Nothing is left of them.
+    submit(device)
+    expect(places(binding).count == 1)
+}
+
+@test
+fn eachBufferHasRunsOfItsOwn() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let buffers = [buffer(device), buffer(device), buffer(device)]
+    for write in 0..<30 {
+        try device.write(buffers[write % 3], offset: write / 3 * 4, words(1, 1))
+    }
+
+    submit(device)
+    expect(places(binding) == [(0, 40), (0, 40), (0, 40)])
+}
+
+// Each submit has what was written before it, and not what is after.
+@test
+fn aSubmitSeesWhatWasWrittenBeforeIt() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    binding.clear()
+    for value in 1...3 {
+        try device.write(values, offset: 0, words(U8(value), 1))
+        submit(device)
+        expect(binding.lastWrite == words(U8(value), 1))
+    }
+
+    expect(binding.names().filter { $0 == "WriteBuffer" || $0 == "Submit" } == ["WriteBuffer", "Submit", "WriteBuffer", "Submit", "WriteBuffer", "Submit"])
+}
+
+// Any writes, over one another or not, leave the bytes that writing each at
+// once does.
+@test(arguments: [1, 2, 3, 5, 8, 13, 21, 34, 55, 89])
+fn whatIsWrittenLastIsWhatIsThere(_ seed: Int) throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device, size: 256)
+    var right = U8[](repeating: 0, count: 256)
+    var there = right
+    var drawn = seed
+    for write in 1...60 {
+        drawn = (drawn * 1103515245 + 12345) % 2147483648
+        let offset = drawn / 65536 % 48 * 4
+        drawn = (drawn * 1103515245 + 12345) % 2147483648
+        let bytes = words(U8(write), drawn / 65536 % 16 + 1)
+        try device.write(values, offset: offset, bytes)
+        for each in 0..<bytes.count {
+            right[offset + each] = bytes[each]
+        }
+    }
+
+    submit(device)
+    for (place, bytes) in zip(places(binding), binding.writes) {
+        for each in 0..<bytes.count {
+            there[place.0 + each] = bytes[each]
+        }
+    }
+
+    expect(there == right && binding.writes.count < 60)
+}
+
+// A large one is not copied twice, and stays behind those before it.
+@test
+fn aLargeWriteIsGivenAsItIsAfterThoseBeforeIt() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    try device.write(values, offset: 0, words(1, 2))
+    try device.write(values, offset: 4, words(2, 8192))
+    expect(places(binding) == [(0, 8), (4, 32_768)])
+    submit(device)
+    expect(places(binding).count == 2)
+}
+
+// A program that writes and never submits keeps no more than so much.
+@test(arguments: [(16, 5000), (1024, 300)])
+fn whatIsKeptHasABound(_ count: Int, _ writes: Int) throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    for write in 0..<writes {
+        // Apart, so that each is a run.
+        try device.write(values, offset: write % 200 * (count * 4 + 4), words(1, count))
+    }
+
+    let given = places(binding).count
+    expect(given > 0 && writes - given <= 256)
+    submit(device)
+    expect(places(binding).count == writes)
+}
+
+@test
+fn aReadComesAfterTheWritesBeforeIt() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let readback = try device.createBuffer(BufferDescription(size: 16, usage: .CopyDestination, access: .HostReadback, name: "Readback"))
+    try device.write(readback, offset: 0, words(1, 4))
+    var bytes = U8[](repeating: 0, count: 16)
+    try device.read(readback, offset: 0, into: &bytes)
+    let names = binding.names()
+    expect(require(names.firstIndex(of: "WriteBuffer")) < require(names.firstIndex(of: "ReadBuffer")))
+}
+
+// A list recorded before may read a buffer destroyed since, and its object may
+// be released with nothing submitted.
+@test
+fn aBufferThatIsDestroyedHasItsWrites() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    try device.write(values, offset: 0, words(1, 1))
+    device.destroy(values)
+    expect(places(binding) == [(0, 4)])
+}
+
+@test
+fn whatIsKeptGoesWithTheDevice() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    try device.write(buffer(device), offset: 0, words(1, 1))
+    device.dispose()
+    expect(places(binding).isEmpty && binding.liveObjects == 0)
+}

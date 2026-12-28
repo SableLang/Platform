@@ -1,0 +1,117 @@
+module Platform.Graphics.WebGPU
+
+import Sable.Interop
+
+// The host's writes to buffers that the queue has not been given yet. A
+// `wgpuQueueWriteBuffer` each costs far more than the bytes it writes, so
+// small ones are kept, and those that touch are written as one.
+//
+// The device flushes them before whatever may see them: a submit, a read, and
+// the destruction of a buffer, which a list recorded before may still use.
+// What was submitted before a write never sees it, as with the queue's own.
+//
+// A write joins the newest run of its buffer or starts another. An older run
+// is left as it is, since the newer may have written over it: runs are written
+// in the order they began, and so each byte ends as the last write had it.
+//
+// Under the device's lock.
+final class WebGpuBufferWrites {
+    // Bytes to be written at one place. Its room is kept, and may be longer
+    // than what is used.
+    struct Run {
+        var buffer: WebGpuObject
+        var offset: Int
+        var count: Int = 0
+        var bytes: U8[] = []
+    }
+
+    // A write this large is given to the queue as it is: the call is little
+    // beside its bytes, which are then not copied twice.
+    static let largest: Int = 16 * 1024
+
+    // With this many bytes or runs kept, all are written.
+    static let mostBytes: Int = 256 * 1024
+    static let mostRuns: Int = 256
+
+    // The room a run keeps from one flush to the next.
+    static let keptRoom: Int = 64 * 1024
+
+    let binding: any WebGpuBinding
+
+    // The first `used` of them are to be written; the rest is room.
+    var runs: Run[] = []
+    var used: Int = 0
+    var total: Int = 0
+
+    init(_ binding: any WebGpuBinding) {
+        self.binding = binding
+    }
+
+    // Takes a write of whole words.
+    fn write(_ buffer: WebGpuObject, offset: Int, _ data: U8[:]) {
+        if data.count >= WebGpuBufferWrites.largest {
+            flush()
+            binding.writeBuffer(buffer, offset: offset, data)
+            return
+        }
+
+        if total + data.count > WebGpuBufferWrites.mostBytes {
+            flush()
+        }
+
+        var at = used - 1
+        while at >= 0 && runs[at].buffer != buffer {
+            at -= 1
+        }
+
+        // Within the run or straight after it, or across its end.
+        if at < 0 || offset < runs[at].offset || offset > runs[at].offset + runs[at].count {
+            if used == WebGpuBufferWrites.mostRuns {
+                flush()
+            }
+
+            at = used
+            if at == runs.count {
+                runs.append(Run(buffer: buffer, offset: offset))
+            } else {
+                runs[at].buffer = buffer
+                runs[at].offset = offset
+                runs[at].count = 0
+            }
+
+            used += 1
+        }
+
+        let place = offset - runs[at].offset
+        let end = place + data.count
+        if end > runs[at].bytes.count {
+            // Twice as much each time, so that a long run seldom asks.
+            let more = U8[](repeating: 0, count: end.max(other: runs[at].bytes.count))
+            runs[at].bytes.append(contentsOf: more)
+        }
+
+        runs[at].bytes.withMutablePointer { start in
+            unsafe {
+                NativeMemory.copy(from: data, to: start.advanced(by: place))
+            }
+        }
+
+        if end > runs[at].count {
+            total += end - runs[at].count
+            runs[at].count = end
+        }
+    }
+
+    // Gives the queue all that is kept.
+    fn flush() {
+        for at in 0..<used {
+            binding.writeBuffer(runs[at].buffer, offset: runs[at].offset, runs[at].bytes[0..<runs[at].count])
+            if runs[at].bytes.count > WebGpuBufferWrites.keptRoom {
+                runs[at].bytes = []
+            }
+        }
+
+        used = 0
+        total = 0
+    }
+}
