@@ -153,29 +153,11 @@ messages="$messages,+[UTType typeWithFilenameExtension:],-[NSSavePanel setCanCre
 messages="$messages,-[NSAlert setMessageText:],-[NSAlert setInformativeText:],-[NSAlert setAlertStyle:],-[NSAlert addButtonWithTitle:]"
 messages="$messages,-[NSButton setKeyEquivalent:],-[NSAlert runModal],-[NSSavePanel runModal],-[NSSavePanel setTitle:]"
 
-# Gamepads, and what shakes them.
-messages="$messages,+[GCController controllers],+[GCController setShouldMonitorBackgroundEvents:],+[GCController controllerWithExtendedGamepad]"
-messages="$messages,-[GCController extendedGamepad],-[GCController vendorName],-[GCController productCategory],-[GCController playerIndex],-[GCController setPlayerIndex:]"
-messages="$messages,-[GCController battery],-[GCController light],-[GCController haptics],-[GCController motion],-[GCController physicalInputProfile],-[GCPhysicalInputProfile buttons]"
-messages="$messages,-[GCExtendedGamepad leftThumbstick],-[GCExtendedGamepad rightThumbstick],-[GCExtendedGamepad dpad],-[GCExtendedGamepad leftTrigger],-[GCExtendedGamepad rightTrigger]"
-messages="$messages,-[GCExtendedGamepad buttonA],-[GCExtendedGamepad buttonB],-[GCExtendedGamepad buttonX],-[GCExtendedGamepad buttonY],-[GCExtendedGamepad leftShoulder],-[GCExtendedGamepad rightShoulder]"
-messages="$messages,-[GCExtendedGamepad leftThumbstickButton],-[GCExtendedGamepad rightThumbstickButton],-[GCExtendedGamepad buttonMenu],-[GCExtendedGamepad buttonOptions],-[GCExtendedGamepad buttonHome]"
-messages="$messages,-[GCControllerDirectionPad xAxis],-[GCControllerDirectionPad yAxis],-[GCControllerDirectionPad up],-[GCControllerDirectionPad down],-[GCControllerDirectionPad left],-[GCControllerDirectionPad right]"
-messages="$messages,-[GCControllerDirectionPad setValueForXAxis:yAxis:],-[GCControllerButtonInput setValue:],-[GCControllerAxisInput value],-[GCControllerButtonInput value],-[GCControllerButtonInput isPressed]"
-messages="$messages,-[GCControllerElement isBoundToSystemGesture],-[GCControllerElement setPreferredSystemGestureState:],-[GCDeviceBattery batteryLevel],-[GCDeviceBattery batteryState]"
-messages="$messages,-[GCDeviceLight setColor:],-[GCColor initWithRed:green:blue:],-[GCMotion hasRotationRate],-[GCMotion sensorsRequireManualActivation],-[GCMotion setSensorsActive:],-[GCMotion rotationRate],-[GCMotion acceleration]"
-messages="$messages,-[GCMotion setAcceleration:],-[GCMotion setRotationRate:],-[GCDeviceHaptics supportedLocalities],-[GCDeviceHaptics createEngineWithLocality:],-[NSSet containsObject:]"
-messages="$messages,-[CHHapticEngine startAndReturnError:],-[CHHapticEngine createPlayerWithPattern:error:],-[CHHapticEngine setPlaysHapticsOnly:],-[CHHapticEventParameter initWithParameterID:value:]"
-messages="$messages,-[CHHapticEvent initWithEventType:parameters:relativeTime:duration:],-[CHHapticPattern initWithEvents:parameters:error:],-[CHHapticPatternPlayer startAtTime:error:],-[CHHapticPatternPlayer stopAtTime:error:]"
-
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/Foundation.framework/Headers/NSRange.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \
     "$frameworks/QuartzCore.framework/Headers/QuartzCore.h" \
     "$frameworks/UniformTypeIdentifiers.framework/Headers/UniformTypeIdentifiers.h" \
-    "$frameworks/GameController.framework/Headers/GameController.h" \
-    "$frameworks/GameController.framework/Headers/GCMotion.h" \
-    "$frameworks/CoreHaptics.framework/Headers/CoreHaptics.h" \
     --bind "$messages" --internal --module Platform.macOS -o "$here/AppKitBinding.sb"
 # What Core Graphics declares of these is AppKitBinding.sb's too, and one module
 # declares them once.

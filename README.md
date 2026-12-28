@@ -264,8 +264,8 @@ Windows, Linux, Android or browsers.
 ### Bindings
 
 The C and Objective-C interfaces the backends call are packages too, if you
-want to call one yourself: `vulkan`, `opengl`, `metal`, `webgpu`, `openxr` and
-`user-notifications`.
+want to call one yourself: `vulkan`, `opengl`, `metal`, `webgpu`, `openxr`,
+`user-notifications` and `game-controller`.
 
 ## Examples
 
