@@ -1,0 +1,995 @@
+module Platform.macOS
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Time
+
+/// An `NSWindow`, with a view of the backend's own in it (`AppKitClasses`).
+///
+/// ```sable
+/// import Platform
+/// import Platform.macOS
+///
+/// fn open(on platform: MacPlatform) throws(WindowUnavailable) -> MacWindow {
+///     var options = WindowOptions(title: "Editor")
+///     options.isVisible = true
+///     return try platform.create(options)
+/// }
+/// ```
+///
+/// A title bar the application draws in (`WindowOptions.titleBar`) is not here
+/// yet: the bar is the system's, and `titleBarArea` empty (#1143).
+/// `ExclusiveFullscreen` is the borderless one: no display is switched.
+public final class MacWindow: Window, PixelPresenter {
+    let session: MacSession
+    let text: MacTextInput
+    var appKit: AppKitFrameworks => session.appKit
+
+    // AppKit's, this one's to release as it closes. The view is the window's
+    // delegate too, and holds this one until it is let go of.
+    let window: NSWindow
+    let view: NSView
+    let root: CALayer
+
+    // The layer a GPU presents to, once it was asked for.
+    var metal: CAMetalLayer? = none
+    var shown: MacPicture = MacPicture()
+
+    var name: String
+    var least: Int2?
+    var most: Int2?
+    var canResize: Bool
+    var hasFrame: Bool
+    var staysOnTop: Bool
+    var takesDrops: Bool = false
+    var isShown: Bool = false
+    var isHiddenBehind: Bool = false
+    var askedScheme: SystemColorScheme? = none
+
+    // The mode asked for, the one last told of, and whether AppKit is on its
+    // way in or out of full screen, when it hears no other.
+    var wanted: WindowMode
+    var toldMode: WindowMode = .Windowed
+    var isMoving: Bool = false
+
+    // Whether the application asked for a mode that is not there yet: a move the
+    // user made else is what is wanted.
+    var isAsking: Bool = false
+    var isAskingZoom: Bool = false
+
+    // What was last told of, once it is made: how it was to begin with is no
+    // change.
+    var isMade: Bool = false
+    var toldSize: Int2 = .zero
+    var toldPixels: Int2 = .zero
+    var toldPlace: Int2 = .zero
+    var toldScale: F32 = 1
+
+    var pointer: Vector2 = .zero
+    var askedCursor: CursorMode = .Normal
+    var shape: CursorShape = .Arrow
+    var ownCursor: NSCursor? = none
+
+    weak var owner: MacWindow? = none
+    var owned: MacWindow[] = []
+
+    // Where something is dragged over it, if anything is.
+    var draggedAt: Vector2? = none
+
+    /// Its id.
+    public let id: U32
+
+    /// Whether it has been closed.
+    public private(set) var isClosed: Bool = false
+
+    // NSWindowStyleMask.
+    static let titled: Int = 1
+    static let closable: Int = 2
+    static let miniaturizable: Int = 4
+    static let resizable: Int = 8
+    static let fullScreen: Int = 1 << 14
+
+    static fn style(isDecorated: Bool, isResizable: Bool) -> Int {
+        let frame = isDecorated ? titled | closable : 0
+        return frame | miniaturizable | (isResizable ? resizable : 0)
+    }
+
+    init(_ session: MacSession, _ text: MacTextInput, _ options: WindowOptions) throws(WindowUnavailable) {
+        self.session = session
+        self.text = text
+        name = options.title.replacing("\0", with: "")
+        least = options.minimumSize
+        most = options.maximumSize
+        canResize = options.isResizable
+        hasFrame = options.isDecorated
+        staysOnTop = options.isAlwaysOnTop
+        wanted = options.mode
+        session.lastId += 1
+        id = session.lastId
+
+        let kit = session.appKit
+        let size = MacPlaces.held(options.size, options.minimumSize, options.maximumSize)
+        let area = CGRect(origin: CGPoint(), size: CGSize(width: size.x as F64, height: size.y as F64))
+        unsafe {
+            // NSBackingStoreBuffered.
+            window = NSWindow(raw: kit.allocated(AppKitClasses.window)).initWithContentRect(area, styleMask: MacWindow.style(isDecorated: options.isDecorated, isResizable: options.isResizable) as CUnsignedLong, backing: 2, defer_: false)
+            view = NSView(raw: NSView(raw: kit.allocated(AppKitClasses.view)).initWithFrame(area).raw)
+            root = .layer()
+        }
+
+        if window.isNull || view.isNull {
+            throw WindowUnavailable(reason: "AppKit would not make a window.")
+        }
+
+        kit.objc.attach(self, to: ObjCObject(raw: view.raw))
+        unsafe {
+            window.setReleasedWhenClosed(false)
+            window.setTitle(AppKitFrameworks.string(name))
+            // NSWindowTabbingModeDisallowed: a tab's bar would take the
+            // application's own space.
+            window.setTabbingMode(2)
+            // A layer of this one's own, set before the view wants one, is
+            // nobody else's to draw in.
+            root.setContentsGravity(AppKitFrameworks.string("topLeft"))
+            view.setLayer(root)
+            view.setWantsLayer(true)
+            // NSTrackingMouseEnteredAndExited, MouseMoved, ActiveAlways and
+            // InVisibleRect.
+            let tracking = NSTrackingArea(raw: kit.allocated("NSTrackingArea")).initWithRect(CGRect(), options: 0x1 | 0x2 | 0x80 | 0x200, owner: view.raw, userInfo: none)
+            view.addTrackingArea(tracking)
+            kit.release(tracking.raw)
+            window.setContentView(view)
+            window.setDelegate(view.raw)
+            _ = window.makeFirstResponder(NSResponder(raw: view.raw))
+        }
+
+        tellFrame()
+        tellLimits()
+        tellLevel()
+        place(options)
+        scaleLayers()
+        settle()
+        acceptsDrops = options.acceptsDrops
+    }
+
+    // Puts a new window where the options say, or in the middle of a display.
+    fn place(_ options: WindowOptions) {
+        if let position = options.position {
+            self.position = position
+        } else {
+            let all = session.displays.displays
+            let index = options.displayIndex ?? 0
+            if !all.isEmpty {
+                center(on: all[index >= 0 && index < all.count ? index : 0])
+            }
+        }
+    }
+
+    // What is so already is no news.
+    fn settle() {
+        toldSize = size
+        toldPixels = pixelSize
+        toldPlace = position
+        toldScale = dpiScale
+        isMade = true
+    }
+
+    fn checkOpen() {
+        precondition(!isClosed, "the window has been disposed")
+    }
+
+    fn pool<T>(_ body: () -> T) -> T {
+        checkOpen()
+        return appKit.objc.withAutoreleasePool(body)
+    }
+
+    /// The title bar's text.
+    public var title: String {
+        get {
+            checkOpen()
+            return name
+        }
+        set {
+            name = newValue.replacing("\0", with: "")
+            pool {
+                unsafe {
+                    window.setTitle(AppKitFrameworks.string(name))
+                }
+            }
+        }
+    }
+
+    /// The client area's size, in points.
+    public var size: Int2 {
+        get {
+            checkOpen()
+            unsafe {
+                let area = view.bounds().size
+                return Int2(max(area.width.rounded() as I32, 1), max(area.height.rounded() as I32, 1))
+            }
+        }
+        set {
+            checkOpen()
+            if mode == .BorderlessFullscreen {
+                return
+            }
+
+            // Its top left corner stays.
+            let place = position
+            setContent(place, MacPlaces.held(newValue, least, most))
+        }
+    }
+
+    // Makes the client area so large at a place of its top left corner.
+    fn setContent(_ place: Int2, _ size: Int2) {
+        pool {
+            let area = MacPlaces.fromAppKit(RectF(x: F32(place.x), y: F32(place.y), width: F32(size.x), height: F32(size.y)), under: MacDisplays.height)
+            unsafe {
+                window.setFrame(window.frameRectForContentRect(CGRect(origin: CGPoint(x: area.x as F64, y: area.y as F64), size: CGSize(width: area.width as F64, height: area.height as F64))), display: true)
+            }
+        }
+    }
+
+    // The client area on the desktop.
+    fn content() -> RectF {
+        return pool {
+            unsafe {
+                return MacPlaces.fromAppKit(MacDisplays.rect(window.contentRectForFrameRect(window.frame())), under: MacDisplays.height)
+            }
+        }
+    }
+
+    /// The framebuffer's size.
+    public var pixelSize: Int2 {
+        get {
+            let points = size
+            let scale = dpiScale
+            return Int2((F32(points.x) * scale).rounded() as I32, (F32(points.y) * scale).rounded() as I32)
+        }
+    }
+
+    /// Where the client area's top left corner is on the desktop.
+    public var position: Int2 {
+        get {
+            let area = content()
+            return Int2(area.x.rounded() as I32, area.y.rounded() as I32)
+        }
+        set {
+            checkOpen()
+            if mode != .BorderlessFullscreen {
+                setContent(newValue, size)
+            }
+        }
+    }
+
+    /// Pixels to a point: 2 on a Retina display.
+    public var dpiScale: F32 {
+        get {
+            checkOpen()
+            unsafe {
+                return F32(window.backingScaleFactor())
+            }
+        }
+    }
+
+    /// 1: a point is the interface's unit already.
+    public var contentScale: F32 {
+        get {
+            checkOpen()
+            return 1
+        }
+    }
+
+    /// How much brighter than white its display goes now.
+    public var hdrHeadroom: F32 {
+        get {
+            return pool {
+                unsafe {
+                    return window.screen().map { screen in
+                        unsafe {
+                            max(F32(screen.maximumExtendedDynamicRangeColorComponentValue()), 1)
+                        }
+                    } ?? 1
+                }
+            }
+        }
+    }
+
+    /// How it relates to its display. AppKit's full screen has a space of its
+    /// own and takes a moment to come: a `WindowModeChanged` says when.
+    public var mode: WindowMode {
+        get {
+            checkOpen()
+            unsafe {
+                let style = window.styleMask() as Int
+                if (style & MacWindow.fullScreen) != 0 {
+                    return .BorderlessFullscreen
+                }
+
+                // One that cannot be resized says it is zoomed always.
+                if !canResize || !hasFrame || isAskingZoom {
+                    return .Windowed
+                }
+
+                // Asked, AppKit may tell the window of a resize.
+                isAskingZoom = true
+                let isZoomed = window.isZoomed()
+                isAskingZoom = false
+                return isZoomed ? .Maximized : .Windowed
+            }
+        }
+        set {
+            checkOpen()
+            wanted = newValue == .ExclusiveFullscreen ? .BorderlessFullscreen : newValue
+            isAsking = true
+            tellMode()
+        }
+    }
+
+    // Asks AppKit for the mode that is wanted, a step at a time: it hears
+    // nothing while it moves in or out of full screen, and only a window that is
+    // shown moves there.
+    fn tellMode() {
+        if isMoving || !isShown {
+            return
+        }
+
+        pool {
+            let current = mode
+            unsafe {
+                if (current == .BorderlessFullscreen) != (wanted == .BorderlessFullscreen) {
+                    // NSWindowCollectionBehaviorFullScreenPrimary: one that cannot
+                    // be resized has it not by itself.
+                    window.setCollectionBehavior(1 << 7)
+                    window.toggleFullScreen(.null)
+                } else if current != wanted && current != .BorderlessFullscreen {
+                    window.zoom(.null)
+                    isAsking = false
+                } else {
+                    isAsking = false
+                }
+            }
+        }
+    }
+
+    /// Whether the user may resize it.
+    public var isResizable: Bool {
+        get {
+            checkOpen()
+            return canResize
+        }
+        set {
+            checkOpen()
+            canResize = newValue
+            tellStyle()
+        }
+    }
+
+    /// Whether it has a title bar and a border.
+    public var isDecorated: Bool {
+        get {
+            checkOpen()
+            return hasFrame
+        }
+        set {
+            checkOpen()
+            let area = content()
+            hasFrame = newValue
+            tellStyle()
+            if mode != .BorderlessFullscreen {
+                // The client area stays where it is, and the frame goes round it.
+                setContent(Int2(area.x.rounded() as I32, area.y.rounded() as I32), Int2(area.width.rounded() as I32, area.height.rounded() as I32))
+            }
+        }
+    }
+
+    fn tellStyle() {
+        pool {
+            unsafe {
+                let kept = window.styleMask() as Int & MacWindow.fullScreen
+                window.setStyleMask((kept | MacWindow.style(isDecorated: hasFrame, isResizable: canResize)) as CUnsignedLong)
+                window.setTitle(AppKitFrameworks.string(name))
+                // AppKit lets go of the keyboard as the style changes.
+                _ = window.makeFirstResponder(NSResponder(raw: view.raw))
+            }
+        }
+
+        tellFrame()
+    }
+
+    // What of the frame is not the style's: the shadow of one without any.
+    fn tellFrame() {
+        unsafe {
+            window.setAcceptsMouseMovedEvents(true)
+        }
+    }
+
+    /// The smallest the user may make it.
+    public var minimumSize: Int2? {
+        get {
+            checkOpen()
+            return least
+        }
+        set {
+            checkOpen()
+            least = newValue
+            limitsChanged()
+        }
+    }
+
+    /// The largest the user may make it.
+    public var maximumSize: Int2? {
+        get {
+            checkOpen()
+            return most
+        }
+        set {
+            checkOpen()
+            most = newValue
+            limitsChanged()
+        }
+    }
+
+    fn limitsChanged() {
+        tellLimits()
+        let current = size
+        if MacPlaces.held(current, least, most) != current {
+            size = current
+        }
+    }
+
+    fn tellLimits() {
+        let low = MacPlaces.held(Int2(1, 1), least, none)
+        let high = most.map { MacPlaces.held($0, least, none) }
+        unsafe {
+            window.setContentMinSize(CGSize(width: low.x as F64, height: low.y as F64))
+            window.setContentMaxSize(high.map { CGSize(width: $0.x as F64, height: $0.y as F64) } ?? CGSize(width: F64(F32.greatestFiniteMagnitude), height: F64(F32.greatestFiniteMagnitude)))
+        }
+    }
+
+    /// Whether it stays above other windows.
+    public var isAlwaysOnTop: Bool {
+        get {
+            checkOpen()
+            return staysOnTop
+        }
+        set {
+            checkOpen()
+            staysOnTop = newValue
+            tellLevel()
+        }
+    }
+
+    // NSFloatingWindowLevel.
+    fn tellLevel() {
+        unsafe {
+            window.setLevel(staysOnTop ? 3 : 0)
+        }
+    }
+
+    /// Whether files and text dropped on it are reported.
+    public var acceptsDrops: Bool {
+        get {
+            checkOpen()
+            return takesDrops
+        }
+        set {
+            checkOpen()
+            takesDrops = newValue
+            pool {
+                unsafe {
+                    if newValue {
+                        view.registerForDraggedTypes(AppKitFrameworks.array([AppKitFrameworks.string(MacClipboard.file).raw, AppKitFrameworks.string(MacClipboard.text).raw]))
+                    } else {
+                        view.unregisterDraggedTypes()
+                    }
+                }
+            }
+        }
+    }
+
+    /// How opaque it is, its title bar and all.
+    public var opacity: F32 {
+        get {
+            checkOpen()
+            unsafe {
+                return F32(window.alphaValue())
+            }
+        }
+        set {
+            checkOpen()
+            precondition(!newValue.isNaN, "an opacity must be a number")
+            unsafe {
+                window.setAlphaValue(min(max(newValue, 0), 1) as F64)
+            }
+        }
+    }
+
+    /// Whether AppKit draws it light or dark; none for as the system is.
+    public var colorScheme: SystemColorScheme? {
+        get {
+            checkOpen()
+            return askedScheme
+        }
+        set {
+            askedScheme = newValue == .Unknown ? none : newValue
+            let scheme = askedScheme
+            pool {
+                unsafe {
+                    window.setAppearance(scheme.flatMap { asked in
+                        unsafe {
+                            NSAppearance.appearanceNamed(AppKitFrameworks.string(asked == .Dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua"))
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    /// Whether it is shown. A minimized one is.
+    public var isVisible: Bool {
+        get {
+            checkOpen()
+            return isShown
+        }
+    }
+
+    /// Whether it is wholly behind others, or on a space that is not the one
+    /// shown.
+    public var isOccluded: Bool {
+        get {
+            checkOpen()
+            return isShown && isHiddenBehind
+        }
+    }
+
+    /// Whether it has the keyboard.
+    public var isFocused: Bool {
+        get {
+            checkOpen()
+            return session.focused === self
+        }
+    }
+
+    /// Whether it is in the Dock.
+    public var isMinimized: Bool {
+        get {
+            checkOpen()
+            unsafe {
+                return window.isMiniaturized()
+            }
+        }
+    }
+
+    /// Which display it is on; the first where it is on none.
+    public var displayIndex: Int {
+        get {
+            return pool {
+                unsafe {
+                    guard let screen = window.screen() else { return 0 }
+                    let number = MacDisplays.number(screen)
+                    return session.displays.displays.firstIndex(where: { $0.id == number }) ?? 0
+                }
+            }
+        }
+    }
+
+    /// What the pointer does over it. A confined one is put back as it leaves.
+    public var cursorMode: CursorMode {
+        get {
+            checkOpen()
+            return askedCursor
+        }
+        set {
+            checkOpen()
+            if newValue != askedCursor {
+                askedCursor = newValue
+                holdPointer()
+                redrawCursor()
+            }
+        }
+    }
+
+    // Lets the mouse move the pointer, or only this window: while it has the
+    // keyboard, so that another application's pointer is its own.
+    fn holdPointer() {
+        let isFree = askedCursor != .Relative || !(session.focused === self)
+        unsafe {
+            if !isFree {
+                // Where a press is this window's.
+                let middle = size
+                _ = appKit.graphics.CGWarpMouseCursorPosition(global(Vector2(F32(middle.x) / 2, F32(middle.y) / 2)))
+            }
+
+            _ = appKit.graphics.CGAssociateMouseAndMouseCursorPosition(isFree ? 1 : 0)
+        }
+    }
+
+    // A place in the window on the desktop, as Core Graphics has it: from the
+    // top left.
+    fn global(_ place: Vector2) -> CGPoint {
+        let area = content()
+        return CGPoint(x: (area.x + place.x) as F64, y: (area.y + place.y) as F64)
+    }
+
+    /// Puts the pointer at a place in it.
+    @discardable
+    public fn movePointer(to position: Vector2) -> Bool {
+        checkOpen()
+        if askedCursor == .Relative || !position.x.isFinite || !position.y.isFinite {
+            return false
+        }
+
+        unsafe {
+            if appKit.graphics.CGWarpMouseCursorPosition(global(position)) as Int != 0 {
+                return false
+            }
+
+            // Else the mouse is not heard for a quarter of a second.
+            _ = appKit.graphics.CGAssociateMouseAndMouseCursorPosition(1)
+        }
+
+        session.now = .now()
+        pointerMoved(to: position, modifiers: session.modifiers)
+        return true
+    }
+
+    // Tells of a move; nothing where there is none.
+    fn pointerMoved(to place: Vector2, modifiers: KeyModifiers) {
+        if place != pointer {
+            session.events.post(.mouseMoved(windowId: id, at: session.now, position: place, delta: place - pointer, modifiers: modifiers))
+            pointer = place
+        }
+    }
+
+    /// The stock cursor over it.
+    public var cursorShape: CursorShape {
+        get {
+            checkOpen()
+            return shape
+        }
+        set {
+            checkOpen()
+            if newValue != shape || ownCursor != none {
+                shape = newValue
+                dropCursor()
+                redrawCursor()
+            }
+        }
+    }
+
+    /// A cursor of the application's own.
+    public fn setCursor(_ image: Image<Rgba8>, hotspot: Int2) {
+        checkOpen()
+        let picture = CursorImage.checked(image, hotspot: hotspot)
+        dropCursor()
+        pool {
+            ownCursor = MacCursors.made(picture, hotspot: hotspot, appKit)
+            redrawCursor()
+        }
+    }
+
+    fn dropCursor() {
+        if let cursor = ownCursor {
+            appKit.release(cursor.raw)
+            ownCursor = none
+        }
+    }
+
+    // Has AppKit ask for the cursor's area again, which cursorAreas answers.
+    fn redrawCursor() {
+        unsafe {
+            window.invalidateCursorRectsForView(view)
+        }
+    }
+
+    // -[NSView resetCursorRects]
+    fn cursorAreas() {
+        unsafe {
+            view.addCursorRect(view.bounds(), cursor: cursor())
+        }
+    }
+
+    fn cursor() -> NSCursor {
+        if !askedCursor.hidesPointer {
+            return ownCursor ?? MacCursors.stock(shape, appKit)
+        }
+
+        if session.noCursor == none {
+            session.noCursor = MacCursors.made(Image(width: 1, height: 1, fill: Rgba8(r: 0, g: 0, b: 0, a: 0)), hotspot: .zero, appKit)
+        }
+
+        return session.noCursor ?? MacCursors.stock(shape, appKit)
+    }
+
+    /// What a graphics backend presents to: a `CAMetalLayer`.
+    public var surface: any Surface {
+        get {
+            checkOpen()
+            return MacSurface(self)
+        }
+    }
+
+    // The layer a GPU presents to, over what the CPU drew.
+    fn metalLayer() -> Int {
+        return pool {
+            unsafe {
+                if metal == none {
+                    let layer = CAMetalLayer(raw: appKit.made("CAMetalLayer"))
+                    metal = layer
+                    root.addSublayer(CALayer(raw: layer.raw))
+                    scaleLayers()
+                }
+
+                CALayer(raw: metal!.raw).setHidden(false)
+                return metal!.raw.address
+            }
+        }
+    }
+
+    // Has the layers be as large as the view and as fine as its display, at
+    // once and not as an animation.
+    fn scaleLayers() {
+        pool {
+            let scale = dpiScale as F64
+            unsafe {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                root.setContentsScale(scale)
+                if let layer = metal {
+                    CALayer(raw: layer.raw).setContentsScale(scale)
+                    CALayer(raw: layer.raw).setFrame(view.bounds())
+                }
+
+                CATransaction.commit()
+            }
+        }
+    }
+
+    /// Shows an image drawn on the CPU, from the top left corner.
+    @discardable
+    public fn present(_ image: Image<Rgba8>) -> Bool {
+        checkOpen()
+        if image.pixelCount == 0 {
+            return true
+        }
+
+        shown.take(image, in: pixelSize)
+        guard let whole = shown.image else { return false }
+        return pool {
+            guard let plain = appKit.bitmap(whole) else { return false }
+            defer {
+                appKit.release(plain.raw)
+            }
+
+            unsafe {
+                let rep = plain.bitmapImageRepByRetaggingWithColorSpace(.sRGBColorSpace()) ?? plain
+                let picture = rep.CGImage()
+                if picture.isNull {
+                    return false
+                }
+
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                root.setContents(picture.cast(to: Opaque.self))
+                if let layer = metal {
+                    CALayer(raw: layer.raw).setHidden(true)
+                }
+
+                CATransaction.commit()
+            }
+
+            return true
+        }
+    }
+
+    /// Shows it, over the window it belongs to where it has one, and gives it
+    /// the keyboard. The first window shown brings an application that is in the
+    /// Dock to the front (`MacPlatformOptions.isInDock`); another asks with
+    /// `focus`.
+    public fn show() {
+        checkOpen()
+        if isShown {
+            return
+        }
+
+        isShown = true
+        session.now = .now()
+        session.events.post(.window(.WindowShown, windowId: id, at: session.now))
+        pool {
+            unsafe {
+                if !session.isActivated && session.isInDock {
+                    session.isActivated = true
+                    session.app.activateIgnoringOtherApps(true)
+                }
+
+                join()
+                if owner == none || owner!.isShown {
+                    window.makeKeyAndOrderFront(.null)
+                }
+            }
+        }
+
+        for child in owned where !child.isClosed && child.isShown {
+            child.pool {
+                child.join()
+                unsafe {
+                    child.window.orderFront(.null)
+                }
+            }
+        }
+
+        if wanted != .Windowed {
+            mode = wanted
+        }
+    }
+
+    // Has AppKit keep it over the window it belongs to, and move it along.
+    fn join() {
+        if let above = owner, !above.isClosed && above.isShown && isShown {
+            unsafe {
+                // NSWindowAbove.
+                above.window.addChildWindow(window, ordered: 1)
+            }
+        }
+    }
+
+    fn leave() {
+        if let above = owner, !above.isClosed {
+            unsafe {
+                above.window.removeChildWindow(window)
+            }
+        }
+    }
+
+    /// Hides it, and the windows that belong to it.
+    public fn hide() {
+        checkOpen()
+        if !isShown {
+            return
+        }
+
+        pool {
+            for child in owned where !child.isClosed && child.isShown {
+                child.leave()
+                unsafe {
+                    child.window.orderOut(.null)
+                }
+            }
+
+            leave()
+            unsafe {
+                window.orderOut(.null)
+            }
+        }
+
+        isShown = false
+        isHiddenBehind = false
+        session.now = .now()
+        lostFocus()
+        session.events.post(.window(.WindowHidden, windowId: id, at: session.now))
+    }
+
+    /// Puts it in the Dock.
+    public fn minimize() {
+        pool {
+            unsafe {
+                window.miniaturize(.null)
+            }
+        }
+    }
+
+    /// Takes it out of the Dock.
+    public fn restore() {
+        if isMinimized {
+            pool {
+                unsafe {
+                    window.deminiaturize(.null)
+                }
+            }
+        }
+    }
+
+    /// Asks for the keyboard, and for the application to be in front.
+    public fn focus() {
+        checkOpen()
+        if isShown {
+            pool {
+                unsafe {
+                    session.app.activateIgnoringOtherApps(true)
+                    window.makeKeyAndOrderFront(.null)
+                }
+            }
+        }
+    }
+
+    /// Puts it in the middle of its display.
+    public fn center() {
+        checkOpen()
+        let all = session.displays.displays
+        let index = displayIndex
+        if index < all.count && mode != .BorderlessFullscreen {
+            center(on: all[index])
+        }
+    }
+
+    fn center(on display: DisplayInfo) {
+        let own = size
+        let area = display.workArea
+        position = Int2((area.x + (area.width - F32(own.x)) / 2).rounded() as I32, (area.y + (area.height - F32(own.y)) / 2).rounded() as I32)
+    }
+
+    /// Bounces the icon in the Dock, once, where another application is in
+    /// front.
+    public fn requestAttention() {
+        pool {
+            unsafe {
+                // NSInformationalRequest.
+                _ = session.app.requestUserAttention(10)
+            }
+        }
+    }
+
+    /// The application's icon in the Dock: a Mac's windows have none.
+    public fn setIcon(_ image: Image<Rgba8>) {
+        let icon = WindowIcon.checked(image)
+        pool {
+            if let picture = appKit.picture(icon) {
+                unsafe {
+                    session.app.setApplicationIconImage(picture)
+                }
+
+                appKit.release(picture.raw)
+            }
+        }
+    }
+
+    /// Asks for it to be closed, as its close button does.
+    public fn requestClose() {
+        checkOpen()
+        session.askToClose(self)
+    }
+
+    /// Closes it, and the windows that belong to it.
+    public fn dispose() {
+        if isClosed {
+            return
+        }
+
+        let closing = owned
+        owned = []
+        for child in closing {
+            child.dispose()
+        }
+
+        text.closed(self)
+        if askedCursor == .Relative {
+            cursorMode = .Normal
+        }
+
+        hide()
+        dropCursor()
+        appKit.objc.withAutoreleasePool {
+            unsafe {
+                window.setDelegate(.null)
+                view.unregisterDraggedTypes()
+                window.close()
+                window.setContentView(none)
+            }
+        }
+
+        isClosed = true
+        if let layer = metal {
+            appKit.release(layer.raw)
+            metal = none
+        }
+
+        shown = MacPicture()
+        appKit.release(view.raw)
+        appKit.release(window.raw)
+        session.windows = session.windows.filter { $0.id != id }
+    }
+}

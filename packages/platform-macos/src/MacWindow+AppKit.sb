@@ -1,0 +1,334 @@
+module Platform.macOS
+
+import Platform
+import Sable.Interop
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Time
+
+// What AppKit tells the window: as its delegate, and as the view that input
+// comes to. AppKitClasses' functions call these.
+extension MacWindow {
+    // --- the window
+
+    fn sizeChanged() {
+        if isClosed || !isMade || isAskingZoom {
+            return
+        }
+
+        scaleLayers()
+        let points = size
+        let pixels = pixelSize
+        session.now = .now()
+        if points != toldSize || pixels != toldPixels {
+            toldSize = points
+            toldPixels = pixels
+            session.events.post(.windowResized(windowId: id, at: session.now, size: points, pixelSize: pixels))
+        }
+
+        placeChanged()
+        modeChanged()
+        session.step()
+    }
+
+    fn placeChanged() {
+        if isClosed || !isMade {
+            return
+        }
+
+        let place = position
+        if place != toldPlace {
+            toldPlace = place
+            session.events.post(.windowMoved(windowId: id, at: .now(), position: place))
+        }
+    }
+
+    // Tells of another mode, once it is there, and goes on to the one wanted.
+    fn modeChanged() {
+        if isMoving || isAskingZoom || isClosed {
+            return
+        }
+
+        let current = mode
+        if current != toldMode {
+            let before = toldMode
+            toldMode = current
+            if current == .Maximized {
+                session.events.post(.window(.WindowMaximized, windowId: id, at: .now()))
+            } else if before == .Maximized && current == .Windowed {
+                session.events.post(.window(.WindowRestored, windowId: id, at: .now()))
+            }
+
+            session.events.post(.window(.WindowModeChanged, windowId: id, at: .now()))
+        }
+    }
+
+    // On its way in or out of full screen.
+    fn beganMoving() {
+        isMoving = true
+    }
+
+    // There, or not: AppKit may refuse. The application's next mode is asked for
+    // now, and a move the user made is what is wanted.
+    fn endedMoving(hasFailed: Bool) {
+        isMoving = false
+        if hasFailed || !isAsking {
+            wanted = mode
+        }
+
+        sizeChanged()
+        tellMode()
+    }
+
+    fn scaleChanged() {
+        if isClosed || !isMade {
+            return
+        }
+
+        let scale = dpiScale
+        scaleLayers()
+        if scale != toldScale {
+            toldScale = scale
+            session.events.post(.windowDpiChanged(windowId: id, at: .now(), dpiScale: scale, contentScale: 1))
+        }
+
+        sizeChanged()
+    }
+
+    fn occlusionChanged() {
+        if isClosed || !isShown {
+            return
+        }
+
+        unsafe {
+            // NSWindowOcclusionStateVisible.
+            let isHidden = (window.occlusionState() as Int & 2) == 0 && !window.isMiniaturized()
+            if isHidden != isHiddenBehind {
+                isHiddenBehind = isHidden
+                session.events.post(.window(isHidden ? .WindowOccluded : .WindowExposed, windowId: id, at: .now()))
+            }
+        }
+    }
+
+    fn minimizedChanged(_ isMinimized: Bool) {
+        if !isClosed {
+            session.events.post(.window(isMinimized ? .WindowMinimized : .WindowRestored, windowId: id, at: .now()))
+        }
+    }
+
+    fn gotFocus() {
+        if isClosed || session.focused === self {
+            return
+        }
+
+        session.focused = self
+        session.events.post(.window(.WindowFocusGained, windowId: id, at: .now()))
+        if askedCursor == .Relative {
+            holdPointer()
+        }
+    }
+
+    fn lostFocus() {
+        if session.focused === self {
+            session.focused = none
+            if text.active === self {
+                text.abandon()
+            }
+
+            session.events.post(.window(.WindowFocusLost, windowId: id, at: .now()))
+            if askedCursor == .Relative {
+                holdPointer()
+            }
+        }
+    }
+
+    // --- the pointer
+
+    // Where an event is in the view, from its top left.
+    unsafe fn place(_ inWindow: CGPoint) -> Vector2 {
+        unsafe {
+            let point = view.convertPoint(inWindow, fromView: none)
+            return Vector2(F32(point.x), F32(view.bounds().size.height - point.y))
+        }
+    }
+
+    fn heard(_ event: NSEvent) {
+        unsafe {
+            session.now = MacSession.instant(event.timestamp())
+            session.modifiers = MacKeys.modifiers(event.modifierFlags() as Int)
+        }
+    }
+
+    fn mouseMoved(_ event: NSEvent) {
+        heard(event)
+        unsafe {
+            if askedCursor == .Relative {
+                let delta = Vector2(F32(event.deltaX()), F32(event.deltaY()))
+                if session.focused === self && delta != .zero {
+                    session.events.post(.mouseMoved(windowId: id, at: session.now, position: pointer, delta: delta, modifiers: session.modifiers))
+                }
+
+                return
+            }
+
+            let there = place(event.locationInWindow())
+            pointerMoved(to: there, modifiers: session.modifiers)
+            confine(there)
+        }
+    }
+
+    // Puts a confined pointer that left back at the edge.
+    fn confine(_ there: Vector2) {
+        if !askedCursor.confinesPointer || !(session.focused === self) {
+            return
+        }
+
+        let own = size
+        let kept = Vector2(min(max(there.x, 0), F32(own.x) - 1), min(max(there.y, 0), F32(own.y) - 1))
+        if kept != there {
+            movePointer(to: kept)
+        }
+    }
+
+    fn mouseCrossed(_ event: NSEvent, isIn: Bool) {
+        heard(event)
+        session.events.post(.window(isIn ? .WindowMouseEntered : .WindowMouseLeft, windowId: id, at: session.now))
+        if !isIn {
+            unsafe {
+                confine(place(event.locationInWindow()))
+            }
+        }
+    }
+
+    fn mousePressed(_ event: NSEvent, isDown: Bool) {
+        heard(event)
+        unsafe {
+            let button = match event.buttonNumber() as Int {
+                case 0 => MouseButton.Primary
+                case 1 => .Secondary
+                case 2 => .Middle
+                case 3 => .Extra1
+                case 4 => .Extra2
+                case _ => .None
+            }
+
+            if button == .None {
+                return
+            }
+
+            let there = askedCursor == .Relative ? pointer : place(event.locationInWindow())
+            pointerMoved(to: there, modifiers: session.modifiers)
+            // AppKit counts 0 for the release of a press that was moved.
+            session.events.post(.mouseButton(isDown ? .MouseButtonDown : .MouseButtonUp, windowId: id, at: session.now, button: button, position: there, clickCount: max(event.clickCount() as Int, 1), modifiers: session.modifiers))
+        }
+    }
+
+    fn mouseScrolled(_ event: NSEvent) {
+        heard(event)
+        unsafe {
+            let isPrecise = event.hasPreciseScrollingDeltas()
+            let delta = MacPlaces.notches(event.scrollingDeltaX(), event.scrollingDeltaY(), isPrecise: isPrecise)
+            if delta != .zero {
+                let there = askedCursor == .Relative ? pointer : place(event.locationInWindow())
+                session.events.post(.mouseWheel(windowId: id, at: session.now, position: there, delta: delta, modifiers: session.modifiers, isNotched: !isPrecise))
+            }
+        }
+    }
+
+    // --- the keyboard
+
+    fn keyPressed(_ event: NSEvent) {
+        heard(event)
+        unsafe {
+            let characters = AppKitFrameworks.text(event.characters())
+            let down = PlatformEvent.keyboard(.KeyDown, windowId: id, at: session.now, key: MacKeys.key(event.keyCode() as Int), modifiers: session.modifiers, isRepeat: event.isARepeat(), character: MacKeys.typed(characters, session.modifiers))
+            // A chord with Command is a command and types nothing.
+            if text.active !== self || session.modifiers.hasAny(.Meta) {
+                session.events.post(down)
+                return
+            }
+
+            let (isKept, told) = text.take(event, self)
+            if !isKept {
+                session.events.post(down)
+            }
+
+            for typed in told {
+                session.events.post(typed)
+            }
+        }
+    }
+
+    fn keyReleased(_ event: NSEvent) {
+        heard(event)
+        unsafe {
+            session.events.post(.keyboard(.KeyUp, windowId: id, at: session.now, key: MacKeys.key(event.keyCode() as Int), modifiers: session.modifiers))
+        }
+    }
+
+    // A modifier key moved. Caps Lock tells of its light alone: a press and a
+    // release each time it changes.
+    fn modifiersChanged(_ event: NSEvent) {
+        heard(event)
+        unsafe {
+            let key = MacKeys.key(event.keyCode() as Int)
+            let kinds: PlatformEventKind[] = key == .CapsLock ? [.KeyDown, .KeyUp] : MacKeys.isDown(key, event.modifierFlags() as Int).map { [$0 ? PlatformEventKind.KeyDown : .KeyUp] } ?? []
+            for kind in kinds {
+                session.events.post(.keyboard(kind, windowId: id, at: session.now, key: key, modifiers: session.modifiers))
+            }
+        }
+    }
+
+    // Where the input method puts its candidates: the caret, on the desktop as
+    // AppKit has it.
+    fn caretOnScreen() -> CGRect {
+        let area = text.candidateArea
+        unsafe {
+            let height = view.bounds().size.height
+            let inView = CGRect(origin: CGPoint(x: area.x as F64, y: height - (area.y + area.height) as F64), size: CGSize(width: area.width as F64, height: area.height as F64))
+            return window.convertRectToScreen(view.convertRect(inView, toView: none))
+        }
+    }
+
+    // --- what is dragged over it
+
+    fn dragged(_ info: NSDraggingInfo, _ kind: PlatformEventKind) {
+        unsafe {
+            // AppKit says again and again where it is held still.
+            let there = place(info.draggingLocation())
+            if kind == .DropBegin || draggedAt != there {
+                draggedAt = there
+                session.events.post(.drop(kind, windowId: id, at: .now(), text: "", position: there))
+            }
+        }
+    }
+
+    fn dragLeft() {
+        if let last = draggedAt, !isClosed {
+            draggedAt = none
+            session.events.post(.drop(.DropCanceled, windowId: id, at: .now(), text: "", position: last))
+        }
+    }
+
+    // Let go: the files, or the text where there are none.
+    fn dropped(_ info: NSDraggingInfo) -> Bool {
+        unsafe {
+            let there = place(info.draggingLocation())
+            let board = info.draggingPasteboard()
+            let files = MacClipboard.files(on: board)
+            for file in files {
+                session.events.post(.drop(file: file, windowId: id, at: .now(), position: there))
+            }
+
+            var hasAny = !files.isEmpty
+            if files.isEmpty, let text = board.stringForType(AppKitFrameworks.string(MacClipboard.text)).map({ AppKitFrameworks.text($0) }), !text.isEmpty {
+                session.events.post(.drop(.DropText, windowId: id, at: .now(), text: text, position: there))
+                hasAny = true
+            }
+
+            draggedAt = none
+            session.events.post(.drop(hasAny ? .DropComplete : .DropCanceled, windowId: id, at: .now(), text: "", position: there))
+            return hasAny
+        }
+    }
+}

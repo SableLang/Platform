@@ -1,0 +1,457 @@
+module Platform.macOS
+
+import Platform
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.IO
+import Sable.Time
+
+/// macOS by AppKit itself, with no SDL between.
+///
+/// ```sable
+/// import Platform
+/// import Platform.macOS
+/// import Sable.Time
+///
+/// fn run() throws {
+///     let platform = try MacPlatform()
+///     defer { platform.dispose() }
+///     var options = WindowOptions(title: "Hello")
+///     options.isVisible = true
+///     _ = try platform.create(options)
+///     while !platform.lifecycle.isQuitRequested {
+///         platform.waitForEvents(timeout: .milliseconds(16))
+///         _ = platform.pumpEvents()
+///     }
+/// }
+/// ```
+///
+/// Made on the process's main thread and used from it alone: AppKit works on no
+/// other. There is one at a time, as there is one application to a process.
+public final class MacPlatform: Platform {
+    let session: MacSession
+    let events: PlatformEventBuffer
+    let owner: Int
+    let text: MacTextInput
+    let appearance: DesktopAppearance
+    let ringing: MacWaker = MacWaker()
+    let macDialogs: MacDialogs
+    let macClipboard: MacClipboard
+    let inputs: MobileInputSource = MobileInputSource()
+    let instance: SingleInstance?
+    var instancePolling: DesktopPolling = DesktopPolling()
+    var clipboardPolling: DesktopPolling = DesktopPolling()
+    var clipboardCount: Int
+    var toldDropped: Int = 0
+    var disposed: Bool = false
+
+    // What keeps the display from sleeping, while something does; this one's
+    // to release.
+    var activity: RawPtr<Opaque> = .null
+
+    /// Where it keeps files.
+    public let fileSystem: any FileSystemHost
+
+    /// Nothing reads the battery yet.
+    public let power: any PowerInfo = MacPower()
+
+    /// The platform; the reason in the error where there is none to be had.
+    public init(_ options: MacPlatformOptions = MacPlatformOptions()) throws(MacUnavailable) {
+        guard let appKit = AppKitFrameworks.shared else {
+            throw MacUnavailable(reason: MacPlatform.unavailableReason ?? "AppKit would not open.")
+        }
+
+        if let reason = MacPlatform.unavailableReason {
+            throw MacUnavailable(reason: reason)
+        }
+
+        owner = Thread.current.id
+        let organization = options.organization.trimmed().isEmpty ? "Platform" : options.organization
+        let application = options.application.trimmed().isEmpty ? "Desktop" : options.application
+        if let folders = options.fileSystem {
+            fileSystem = folders
+        } else {
+            do {
+                fileSystem = try StandardFileSystemHost(organization: organization, application: application)
+            } catch {
+                throw MacUnavailable(reason: "The platform's folders could not be made: \(error).")
+            }
+        }
+
+        instance = options.instance
+        events = PlatformEventBuffer()
+        session = MacSession(appKit, events: events, logger: options.logger)
+        session.quitsWithLastWindow = options.quitsWithLastWindow
+        session.isInDock = options.isInDock
+        text = MacTextInput(session)
+        macDialogs = MacDialogs(ringing)
+        macClipboard = appKit.objc.withAutoreleasePool {
+            unsafe {
+                MacClipboard(appKit, .generalPasteboard())
+            }
+        }
+
+        clipboardCount = macClipboard.count
+        let shared = session
+        appearance = DesktopAppearance(scheme: { MacPlatform.scheme(shared) }, accent: none, semanticColors: none, repeatable: true)
+        appKit.objc.withAutoreleasePool {
+            MacPlatform.start(shared, named: application, isInDock: options.isInDock)
+        }
+    }
+
+    // Has the application be one with windows, with this as its delegate.
+    static fn start(_ session: MacSession, named name: String, isInDock: Bool) {
+        let appKit = session.appKit
+        unsafe {
+            let app = session.app
+            session.delegate = appKit.made(AppKitClasses.delegate)
+            appKit.objc.attach(session, to: ObjCObject(raw: session.delegate))
+            app.setDelegate(session.delegate)
+            // NSApplicationActivationPolicyRegular and Accessory.
+            _ = app.setActivationPolicy(isInDock ? 0 : 1)
+            // A key held down is told of again, where AppKit would show the
+            // letter's accents to pick from.
+            let no = AppKitFrameworks.string("NO")
+            NSUserDefaults.standardUserDefaults().registerDefaults(NSDictionary.dictionaryWithObject(no.raw, forKey: AppKitFrameworks.string("ApplePressAndHoldEnabled").raw).raw)
+            if app.mainMenu() == none {
+                giveMenu(appKit, app, name)
+            }
+
+            // Once in a process.
+            if !isLaunched {
+                isLaunched = true
+                app.finishLaunching()
+            }
+        }
+    }
+
+    // The main thread's alone, as every AppKit call here is.
+    unsafe static var isLaunched: Bool = false
+
+    // The menu of an application with none of its own: Hide and Quit, whose
+    // keys a Mac's user has in every one.
+    unsafe static fn giveMenu(_ appKit: AppKitFrameworks, _ app: NSApplication, _ name: String) {
+        unsafe {
+            let bar = NSMenu(raw: appKit.allocated("NSMenu")).initWithTitle(AppKitFrameworks.string(""))
+            let menu = NSMenu(raw: appKit.allocated("NSMenu")).initWithTitle(AppKitFrameworks.string(name))
+            for (title, action, key) in [("Hide \(name)", "hide:", "h"), ("Quit \(name)", "terminate:", "q")] {
+                let item = NSMenuItem(raw: appKit.allocated("NSMenuItem")).initWithTitle(AppKitFrameworks.string(title), action: appKit.objc.selector(action).raw, keyEquivalent: AppKitFrameworks.string(key))
+                menu.addItem(item)
+                appKit.release(item.raw)
+            }
+
+            let head = NSMenuItem(raw: appKit.allocated("NSMenuItem")).initWithTitle(AppKitFrameworks.string(name), action: .null, keyEquivalent: AppKitFrameworks.string(""))
+            head.setSubmenu(menu)
+            bar.addItem(head)
+            app.setMainMenu(bar)
+            appKit.release(head.raw)
+            appKit.release(menu.raw)
+            appKit.release(bar.raw)
+        }
+    }
+
+    static fn scheme(_ session: MacSession) -> SystemColorScheme {
+        return session.appKit.objc.withAutoreleasePool {
+            unsafe {
+                return AppKitFrameworks.text(session.app.effectiveAppearance().name()).contains("Dark") ? .Dark : .Light
+            }
+        }
+    }
+
+    /// Whether there is one to be had here, on this thread.
+    public static var isAvailable: Bool => unavailableReason == none
+
+    /// Why there is none, in a sentence; none where there is.
+    public static var unavailableReason: String? {
+        get {
+            if Sable.Core.Platform.operatingSystem != .MacOS {
+                return "AppKit is macOS's."
+            }
+
+            guard let appKit = AppKitFrameworks.shared else {
+                return "AppKit would not open."
+            }
+
+            if !appKit.isMainThread {
+                return "AppKit works on the process's main thread alone, and this is another."
+            }
+
+            return AppKitClasses.isDefined ? none : "Another part of the program has classes of this backend's names."
+        }
+    }
+
+    /// Its name.
+    public var name: String => "Desktop (AppKit)"
+
+    /// What it does. The rest is `platform-desktop`'s yet.
+    public var capabilities: PlatformCapabilities => [.Windowing, .MultiWindow, .WindowPositioning, .DisplayEnumeration, .Cursor, .Clipboard, .NativeDialogs, .MessageBoxes, .TextInput, .DragAndDrop, .HideApplication]
+
+    /// The open windows, in the order they were made.
+    public var windows: (any Window)[] => session.windows.map { $0 as any Window }
+
+    /// The displays.
+    public var displays: any Displays => session.displays
+
+    /// Light or dark.
+    public var colorScheme: SystemColorScheme => appearance.scheme
+
+    /// Not read yet.
+    public var accessibility: SystemAccessibility => .unknown
+
+    /// Not read yet.
+    public var accent: SystemAccent => .unknown
+
+    /// The clipboard.
+    public var clipboard: any Clipboard => macClipboard
+
+    /// Pickers and message boxes.
+    public var dialogs: any NativeDialogs => macDialogs
+
+    /// The process's lifecycle.
+    public var lifecycle: any Lifecycle => session.lifecycle
+
+    /// The keyboard and the mouse, as the events told have them.
+    public var input: any InputSource => inputs
+
+    /// Text entry.
+    public var textInput: any TextInput => text
+
+    /// Makes a window.
+    public fn createWindow(_ options: WindowOptions) throws(WindowUnavailable) -> any Window {
+        return try create(options)
+    }
+
+    /// `createWindow`, as a `MacWindow`.
+    public fn create(_ options: WindowOptions) throws(WindowUnavailable) -> MacWindow {
+        checkUsable()
+        let window = try session.appKit.objc.withAutoreleasePool { () throws(WindowUnavailable) in try MacWindow(session, text, options) }
+        session.windows.append(window)
+        if let above = options.owner.flatMap({ session.window(id: $0) }) {
+            above.owned = above.owned.filter { !$0.isClosed }
+            above.owned.append(window)
+            window.owner = above
+        }
+
+        if options.isVisible {
+            window.show()
+        }
+
+        return window
+    }
+
+    /// The open window of an id.
+    public fn window(id: U32) -> (any Window)? => session.window(id: id).map { $0 as any Window }
+
+    /// How many events were lost to a full queue.
+    public var droppedEventCount: Int => events.droppedCount
+
+    /// Collects what happened.
+    public fn pumpEvents() -> PlatformEvent[] {
+        checkUsable()
+        precondition(!session.isPumping, "pumpEvents was called from inside it")
+        session.isPumping = true
+        defer {
+            session.isPumping = false
+        }
+
+        ringing.pumped()
+        session.now = .now()
+        session.appKit.objc.withAutoreleasePool { collect() }
+        session.appKit.objc.withAutoreleasePool { macDialogs.serve() }
+        let now = Instant.now()
+        if appearance.pump(at: now) {
+            events.post(.application(.SystemColorSchemeChanged, at: now))
+        }
+
+        if let first = instance, instancePolling.isDue(at: now) {
+            for start in first.handed() {
+                if start.opened.isEmpty {
+                    events.post(.application(.ReopenRequested, at: now))
+                }
+
+                for target in start.opened {
+                    events.post(.open(target, at: now))
+                }
+            }
+        }
+
+        if clipboardPolling.isDue(at: now) {
+            let count = macClipboard.count
+            if count != clipboardCount {
+                clipboardCount = count
+                events.post(.application(.ClipboardChanged, at: now))
+            }
+        }
+
+        if events.droppedCount > toldDropped {
+            session.logger?.warning("\(events.droppedCount - toldDropped) events were lost: nobody pumped them for so long that the queue was full.")
+            toldDropped = events.droppedCount
+        }
+
+        let told = events.drain()
+        for event in told {
+            inputs.observe(event)
+        }
+
+        return told
+    }
+
+    // NSDefaultRunLoopMode.
+    static let mode: String = "kCFRunLoopDefaultMode"
+
+    // NSEventTypeKeyUp.
+    static let keyUp: Int = 11
+
+    // Gives AppKit its events, whose classes tell the session what they were.
+    fn collect() {
+        unsafe {
+            let app = session.app
+            let past = NSDate.distantPast()
+            let mode = AppKitFrameworks.string(MacPlatform.mode)
+            while let event = app.nextEventMatchingMask(.max, untilDate: past, inMode: mode, dequeue: true) {
+                // AppKit gives the release of a key to nobody while Command is
+                // held.
+                if event.type() as Int == MacPlatform.keyUp && MacKeys.modifiers(event.modifierFlags() as Int).hasAny(.Meta), let window = app.keyWindow() {
+                    window.sendEvent(event)
+                } else {
+                    app.sendEvent(event)
+                }
+            }
+        }
+    }
+
+    /// The longest `waitForEvents` waits: the appearance and the clipboard are
+    /// looked at that often.
+    public static let longestWait: Duration = .milliseconds(250)
+
+    /// Waits for an event, `timeout` at most.
+    public fn waitForEvents(timeout: Duration?) {
+        checkUsable()
+        precondition(!session.isPumping, "waitForEvents was called from inside pumpEvents")
+        var wait = timeout ?? MacPlatform.longestWait
+        if wait > MacPlatform.longestWait {
+            wait = MacPlatform.longestWait
+        }
+
+        if events.pendingCount > 0 || macDialogs.isWaiting || wait <= .zero {
+            return
+        }
+
+        session.appKit.objc.withAutoreleasePool {
+            unsafe {
+                _ = session.app.nextEventMatchingMask(.max, untilDate: .dateWithTimeIntervalSinceNow(F64(wait.totalNanoseconds) / 1e9), inMode: AppKitFrameworks.string(MacPlatform.mode), dequeue: false)
+            }
+        }
+    }
+
+    /// Sets what draws while AppKit keeps the thread, as it does while a
+    /// window's edge is held.
+    public fn drawWhileHeld(_ draw: (() -> ())?) {
+        checkUsable()
+        session.draw = draw
+    }
+
+    /// Ends a `waitForEvents`, from any thread.
+    public var waker: PlatformWaker {
+        get {
+            let ours = ringing
+            return PlatformWaker { ours.wake() }
+        }
+    }
+
+    /// Whether the display is kept from sleeping.
+    public var keepsDisplayAwake: Bool {
+        get {
+            return !activity.isNull
+        }
+        set {
+            checkUsable()
+            if newValue == !activity.isNull {
+                return
+            }
+
+            session.appKit.objc.withAutoreleasePool {
+                unsafe {
+                    let process = NSProcessInfo.processInfo()
+                    if newValue {
+                        // NSActivityIdleDisplaySleepDisabled and UserInitiated.
+                        let begun = process.beginActivityWithOptions((1 << 40) | 0x00FF_FFFF, reason: AppKitFrameworks.string("The application keeps the display awake."))
+                        activity = session.appKit.objc.retain(ObjCObject(raw: begun)).raw
+                    } else {
+                        process.endActivity(activity)
+                        session.appKit.release(activity)
+                        activity = .null
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens a URL in the application the user has for it.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        checkUsable()
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        if url.contains("\0") {
+            return false
+        }
+
+        return session.appKit.objc.withAutoreleasePool {
+            unsafe {
+                guard let address = NSURL.URLWithString(AppKitFrameworks.string(url)) else { return false }
+                return NSWorkspace.sharedWorkspace().openURL(address)
+            }
+        }
+    }
+
+    /// Hides the application with all its windows, as Command-H does.
+    @discardable
+    public fn hideApplication() -> Bool {
+        checkUsable()
+        unsafe {
+            session.app.hide(.null)
+        }
+
+        return true
+    }
+
+    /// Shows what `hideApplication` hid, in front.
+    @discardable
+    public fn showApplication() -> Bool {
+        checkUsable()
+        unsafe {
+            session.app.unhide(.null)
+            session.app.activateIgnoringOtherApps(true)
+        }
+
+        return true
+    }
+
+    /// Closes the windows and lets go of AppKit. Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        checkUsable()
+        keepsDisplayAwake = false
+        disposed = true
+        session.lifecycle.stopping()
+        text.deactivate()
+        for window in session.windows {
+            window.dispose()
+        }
+
+        macDialogs.close()
+        instance?.release()
+        session.windows = []
+        session.close()
+        events.clear()
+    }
+
+    fn checkUsable() {
+        precondition(!disposed, "the platform has been disposed")
+        precondition(Thread.current.id == owner, "a MacPlatform was used from a thread that did not make it")
+    }
+}

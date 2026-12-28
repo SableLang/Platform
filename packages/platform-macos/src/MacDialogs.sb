@@ -1,0 +1,245 @@
+module Platform.macOS
+
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+
+/// AppKit's pickers (`NSOpenPanel`, `NSSavePanel`) and message boxes
+/// (`NSAlert`).
+///
+/// Asked from any thread; shown by the platform's own, the next time it pumps.
+/// While one is on screen AppKit keeps that thread inside `pumpEvents`: the
+/// windows are drawn as `Platform.drawWhileHeld` says as they are resized, and
+/// the program's own loop waits. One belongs to the application and not to its
+/// owner's window, since a sheet needs an Objective-C block, which Sable has
+/// not.
+@immutable
+public final class MacDialogs: NativeDialogs {
+    let waker: MacWaker
+
+    // What waits to be shown: each gives its own answer, or with false none.
+    // A withLock in `unsafe` takes closures out, which are each called once, by
+    // the platform's thread, with the lock let go.
+    let queue: Mutex<((Bool) -> ())[]?> = Mutex([])
+
+    init(_ waker: MacWaker) {
+        self.waker = waker
+    }
+
+    /// One file, or none.
+    public async fn openFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
+        let chosen = await ask(none as FilePath[]?) { MacDialogs.open(options, isFolder: false, many: false) }
+        return chosen?.first
+    }
+
+    /// Any number of files.
+    public async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> FilePath[] {
+        return await ask([]) { MacDialogs.open(options, isFolder: false, many: true) }
+    }
+
+    /// Where to save a file, or none.
+    public async fn saveFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
+        return await ask(none) { MacDialogs.save(options) }
+    }
+
+    /// A folder, or none.
+    public async fn openFolder(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
+        let chosen = await ask(none as FilePath[]?) { MacDialogs.open(options, isFolder: true, many: false) }
+        return chosen?.first
+    }
+
+    /// The button pressed.
+    public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
+        return await ask(.None) { MacDialogs.message(options) }
+    }
+
+    async fn ask<T: Sendable>(_ nothing: T, _ show: @escaping @Sendable () -> T) -> T {
+        let answer = Promise<T, Never>()
+        let isTaken = unsafe {
+            queue.withLock { (waiting: inout ((Bool) -> ())[]?) in
+                if waiting == none {
+                    return false
+                }
+
+                waiting!.append({ isShown in _ = answer.succeed(isShown ? show() : nothing) })
+                return true
+            }
+        }
+
+        if !isTaken {
+            return nothing
+        }
+
+        waker.wake()
+        return await answer.value()
+    }
+
+    var isWaiting: Bool => queue.withLock { $0 != none && !$0!.isEmpty }
+
+    // Shows what waits, one after the other, on the platform's thread.
+    fn serve() {
+        while true {
+            let next: ((Bool) -> ())? = unsafe {
+                queue.withLock { (waiting: inout ((Bool) -> ())[]?) in
+                    return waiting == none || waiting!.isEmpty ? none : waiting!.remove(at: 0)
+                }
+            }
+
+            guard let show = next else { return }
+            show(true)
+        }
+    }
+
+    // Answers what waits with nothing, and all that is asked after.
+    fn close() {
+        let left: ((Bool) -> ())[] = unsafe {
+            queue.withLock { (waiting: inout ((Bool) -> ())[]?) in
+                let all = waiting ?? []
+                waiting = none
+                return all
+            }
+        }
+
+        for show in left {
+            show(false)
+        }
+    }
+
+    // NSModalResponseOK.
+    static let chosen: Int = 1
+
+    static fn open(_ options: FileDialogOptions, isFolder: Bool, many: Bool) -> FilePath[] {
+        unsafe {
+            let panel = NSOpenPanel.openPanel()
+            panel.setCanChooseFiles(!isFolder)
+            panel.setCanChooseDirectories(isFolder)
+            panel.setAllowsMultipleSelection(many)
+            prepare(NSSavePanel(raw: panel.raw), options)
+            if NSSavePanel(raw: panel.raw).runModal() as Int != chosen {
+                return []
+            }
+
+            return AppKitFrameworks.elements(panel.URLs()).map { raw in
+                unsafe {
+                    FilePath(AppKitFrameworks.text(NSURL(raw: raw).path()))
+                }
+            }
+        }
+    }
+
+    static fn save(_ options: FileDialogOptions) -> FilePath? {
+        unsafe {
+            let panel = NSSavePanel.savePanel()
+            prepare(panel, options)
+            panel.setCanCreateDirectories(true)
+            if let name = options.suggestedFileName {
+                panel.setNameFieldStringValue(AppKitFrameworks.string(name))
+            }
+
+            if panel.runModal() as Int != chosen {
+                return none
+            }
+
+            return panel.URL().map { url in
+                unsafe {
+                    FilePath(AppKitFrameworks.text(url.path()))
+                }
+            }
+        }
+    }
+
+    // What an open and a save panel share. AppKit draws an open panel's title
+    // nowhere: its message is what is read.
+    unsafe static fn prepare(_ panel: NSSavePanel, _ options: FileDialogOptions) {
+        unsafe {
+            if let title = options.title {
+                panel.setMessage(AppKitFrameworks.string(title))
+            }
+
+            if let folder = options.initialDirectory {
+                panel.setDirectoryURL(.fileURLWithPath(AppKitFrameworks.string("\(folder)")))
+            }
+
+            let types = extensions(of: options.filters).flatMap { name in
+                unsafe {
+                    UTType.typeWithFilenameExtension(AppKitFrameworks.string(name)).map { [$0.raw] } ?? []
+                }
+            }
+
+            if !types.isEmpty {
+                panel.setAllowedContentTypes(AppKitFrameworks.array(types).raw)
+            }
+        }
+    }
+
+    /// Every extension the filters let through, bare; none where one lets
+    /// everything. AppKit has no list of filters to pick from.
+    ///
+    /// ```sable
+    /// import Platform
+    ///
+    /// assert(MacDialogs.extensions(of: [FileFilter(name: "Images", extensions: ["png", "*.jpg"])]) == ["png", "jpg"])
+    /// assert(MacDialogs.extensions(of: [FileFilter(name: "All", extensions: ["*"])]).isEmpty)
+    /// ```
+    package static fn extensions(of filters: FileFilter[]) -> String[] {
+        var all: String[] = []
+        for filter in filters {
+            if filter.extensions.isEmpty {
+                return []
+            }
+
+            for given in filter.extensions {
+                let bare = given.trimmingPrefix("*.").trimmingPrefix(".")
+                if bare.isEmpty || bare == "*" || bare == "*.*" {
+                    return []
+                }
+
+                if !all.contains("\(bare)") {
+                    all.append("\(bare)")
+                }
+            }
+        }
+
+        return all
+    }
+
+    static fn message(_ options: MessageBoxOptions) -> MessageBoxResult {
+        guard let appKit = AppKitFrameworks.shared else { return .None }
+        // AppKit has Return press the first button.
+        var results = options.buttons.results
+        if let preferred = options.defaultButton, let index = results.firstIndex(where: { $0 == preferred }) {
+            results.remove(at: index)
+            results.insert(preferred, at: 0)
+        }
+
+        unsafe {
+            let alert = NSAlert(raw: appKit.made("NSAlert"))
+            defer {
+                appKit.release(alert.raw)
+            }
+
+            alert.setMessageText(AppKitFrameworks.string(options.title))
+            alert.setInformativeText(AppKitFrameworks.string(options.message))
+            // NSAlertStyleWarning, Informational and Critical.
+            let style = match options.severity {
+                case .Warning => 0 as CUnsignedLong
+                case .Error   => 2 as CUnsignedLong
+                case _        => 1 as CUnsignedLong
+            }
+
+            alert.setAlertStyle(style)
+            for (index, result) in results.enumerated() {
+                let button = alert.addButtonWithTitle(AppKitFrameworks.string(options.label(of: result)))
+                if index > 0 && result == .Cancel {
+                    // Escape: AppKit gives it to a button named Cancel alone.
+                    button.setKeyEquivalent(AppKitFrameworks.string("\u{1B}"))
+                }
+            }
+
+            // NSAlertFirstButtonReturn.
+            let index = alert.runModal() as Int - 1000
+            return index >= 0 && index < results.count ? results[index] : .None
+        }
+    }
+}

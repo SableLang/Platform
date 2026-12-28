@@ -30,8 +30,8 @@ You need [Sable](https://github.com/Rikarin/Sable#install), at the version in
 | Windows | put `SDL3.dll` from [SDL's releases](https://github.com/libsdl-org/SDL/releases) beside your program |
 
 On a Linux desktop with Wayland, an Anbu application runs without SDL too
-(`platform-wayland`). Where SDL is installed, `PLATFORM_WINDOWS=wayland`
-chooses it.
+(`platform-wayland`), and on macOS too (`platform-macos`). Where SDL is
+installed, `PLATFORM_WINDOWS=wayland` and `PLATFORM_WINDOWS=appkit` choose them.
 
 Add the packages to your `package.sb`:
 
@@ -190,6 +190,7 @@ install.
 |---|---|---|
 | `platform-desktop` | macOS, Linux, Windows | SDL 3 |
 | `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop |
+| `platform-macos` | macOS | nothing |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |
 | `platform-android` | Android 9 and later | the Android SDK and NDK, to build |
 | `platform-ios` | iPhone and iPad | Xcode, to build |
