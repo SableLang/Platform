@@ -92,6 +92,7 @@ expect() {
 # The first launch after a simulator boots can take minutes.
 expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Metal$' 300
 expect '^clipboard copied 🎈$'
+expect '^spelling misspeled, which may be misspelled$'
 expect '^first frame$'
 expect '^WindowFocusGained$'
 xcrun simctl io "$simulator" screenshot "$out/before.png" >/dev/null 2>&1

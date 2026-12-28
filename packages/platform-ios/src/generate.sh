@@ -15,7 +15,8 @@
 #
 # --bind names the messages one by one, so that nothing else of the
 # frameworks' classes is bound; CFCGTypes.h is named for CGRect and CGPoint,
-# whose names come only from a header that is named. The four messages that
+# whose names come only from a header that is named, and NSRange.h for
+# _NSRange. The four messages that
 # take a block, bindgen does not bind: they are UIKitBlocks.sb's. A message is
 # sent through Sable.Interop's ObjCRuntime, which opens libobjc as the program
 # runs, and UIKitFrameworks opens the frameworks: nothing links with either, and the
@@ -104,7 +105,12 @@ messages="$messages,-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGes
 messages="$messages,-[UIPanGestureRecognizer translationInView:],-[UIPanGestureRecognizer setTranslation:inView:]"
 messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
 
+# The spelling checker.
+messages="$messages,-[NSString length],+[UITextChecker availableLanguages],+[UITextChecker learnWord:],-[UITextChecker ignoreWord:]"
+messages="$messages,-[UITextChecker rangeOfMisspelledWordInString:range:startingAt:wrap:language:],-[UITextChecker guessesForWordRange:inString:language:]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
+    "$frameworks/Foundation.framework/Headers/NSRange.h" \
     "$frameworks/UIKit.framework/Headers/UIKit.h" \
     "$frameworks/QuartzCore.framework/Headers/QuartzCore.h" \
     "$frameworks/UniformTypeIdentifiers.framework/Headers/UniformTypeIdentifiers.h" \
