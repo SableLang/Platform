@@ -2,8 +2,8 @@
 # Regenerates LibrariesBinding.sb, beside it, the binding of the C libraries a
 # Wayland window needs, with `sable bindgen`: libwayland-client, which speaks to
 # the compositor and which Vulkan is given the connection of, libwayland-cursor,
-# which reads the user's cursors, and libxkbcommon, which reads the keyboard's
-# layout.
+# which reads the user's cursors, libwayland-egl, which EGL draws to a window
+# through, and libxkbcommon, which reads the keyboard's layout.
 #
 #     packages/platform-wayland/src/generate-libraries.sh
 #     packages/platform-wayland/src/generate-libraries.sh check
@@ -12,7 +12,7 @@
 # would write (tools/check-generated.sh).
 #
 # WAYLAND_INCLUDE gives the directory of wayland-client-core.h,
-# wayland-cursor.h and xkbcommon/ (else pkg-config is asked for it: Debian's are
+# wayland-cursor.h, wayland-egl-core.h and xkbcommon/ (else pkg-config is asked for it: Debian's are
 # in libwayland-dev and libxkbcommon-dev); SABLE names the sable to run. The
 # headers of Wayland have to be of the version pinned here.
 #
@@ -42,7 +42,7 @@ fi
 headers=$(mktemp -d)
 trap 'rm -rf "$headers"' EXIT
 mkdir "$headers/xkbcommon"
-for name in wayland-client-core.h wayland-util.h wayland-version.h wayland-cursor.h xkbcommon/xkbcommon.h xkbcommon/xkbcommon-names.h xkbcommon/xkbcommon-compose.h xkbcommon/xkbcommon-compat.h; do
+for name in wayland-client-core.h wayland-util.h wayland-version.h wayland-cursor.h wayland-egl-core.h xkbcommon/xkbcommon.h xkbcommon/xkbcommon-names.h xkbcommon/xkbcommon-compose.h xkbcommon/xkbcommon-compat.h; do
     cp "$include/$name" "$headers/$name"
 done
 
@@ -51,6 +51,7 @@ done
 cat > "$headers/libraries.h" <<'END'
 #include <wayland-client-core.h>
 #include <wayland-cursor.h>
+#include <wayland-egl-core.h>
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
 END

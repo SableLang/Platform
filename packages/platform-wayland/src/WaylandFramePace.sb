@@ -1,0 +1,139 @@
+module Platform.Wayland
+
+import Sable.Interop
+import Sable.Time
+
+// When the compositor wants a surface's next picture, for one that draws on a
+// thread of its own.
+//
+// Not left to the driver's swap interval: that waits for the compositor for
+// ever, and one says nothing of a window that nobody sees. The application
+// would stop with it.
+final class WaylandFramePace {
+    // How long it is waited for: 20 pictures a second go on being drawn for a
+    // window that nobody sees.
+    static let patience: Duration = .milliseconds(50)
+
+    let wire: LibWayland
+    let queue: RawPtr<wl_event_queue>
+
+    // The surface, whose new objects are told on the queue.
+    let surface: RawPtr<Opaque>
+    let version: Int
+
+    // Where C says that the picture was shown.
+    let isTold: RawPtr<CInt>
+    var callback: RawPtr<wl_proxy> = .null
+
+    init(_ wire: LibWayland, queue: RawPtr<wl_event_queue>, surface: RawPtr<Opaque>, version: Int) {
+        self.wire = wire
+        self.queue = queue
+        self.surface = surface
+        self.version = version
+        unsafe {
+            isTold = .allocate(count: 1)
+            isTold.initialize(to: 0)
+        }
+    }
+
+    // None where there is no memory for it.
+    static fn of(_ surface: WaylandObject, _ wire: LibWayland) -> WaylandFramePace? {
+        unsafe {
+            let queue = wire.api.wl_display_create_queue(wire.connection)
+            if queue.isNull {
+                return none
+            }
+
+            let wrapper = wire.api.wl_proxy_create_wrapper(RawPtr(address: surface.address))
+            if wrapper.isNull {
+                wire.api.wl_event_queue_destroy(queue)
+                return none
+            }
+
+            wire.api.wl_proxy_set_queue(wrapper.cast(to: wl_proxy.self), queue)
+            return WaylandFramePace(wire, queue: queue, surface: wrapper, version: surface.version)
+        }
+    }
+
+    // Has the compositor say when the picture given next was shown.
+    fn ask() {
+        unsafe {
+            guard callback.isNull, let described = LibWayland.descriptions["wl_callback"] else {
+                return
+            }
+
+            isTold.store(0)
+            let made = wire.withArguments([.New]) { arguments in
+                unsafe {
+                    wire.api.wl_proxy_marshal_array_constructor_versioned(surface.cast(to: wl_proxy.self), WlSurface.frame, arguments, RawPtr(address: described), version as U32)
+                }
+            }
+
+            if !made.isNull {
+                _ = wire.api.wl_proxy_add_dispatcher(made, cFunction(platformWaylandFrame), isTold.cast(to: Opaque.self), .null)
+                callback = made
+            }
+        }
+    }
+
+    // Waits until it did, or for as long as is waited.
+    fn wait() {
+        if callback.isNull {
+            return
+        }
+
+        let start = Instant.now()
+        unsafe {
+            while isTold.load() == 0 {
+                while wire.api.wl_display_prepare_read_queue(wire.connection, queue) != 0 {
+                    if wire.api.wl_display_dispatch_queue_pending(wire.connection, queue) < 0 {
+                        return
+                    }
+                }
+
+                _ = wire.api.wl_display_flush(wire.connection)
+                let left = (WaylandFramePace.patience - (Instant.now() - start)).totalMilliseconds
+                if isTold.load() != 0 || left <= 0 || !SystemCalls.poll([wire.api.wl_display_get_fd(wire.connection)], milliseconds: left)[0] {
+                    wire.api.wl_display_cancel_read(wire.connection)
+                    break
+                }
+
+                if wire.api.wl_display_read_events(wire.connection) < 0 || wire.api.wl_display_dispatch_queue_pending(wire.connection, queue) < 0 {
+                    return
+                }
+            }
+
+            // One that has not come stays asked for.
+            if isTold.load() != 0 {
+                forget()
+            }
+        }
+    }
+
+    fn forget() {
+        unsafe {
+            if !callback.isNull {
+                wire.api.wl_proxy_destroy(callback)
+                callback = .null
+            }
+        }
+    }
+
+    fn close() {
+        forget()
+        unsafe {
+            wire.api.wl_proxy_wrapper_destroy(surface)
+            wire.api.wl_event_queue_destroy(queue)
+            isTold.deallocate()
+        }
+    }
+}
+
+// `wl_callback.done`, its one event.
+fn platformWaylandFrame(_ place: RawPtr<Opaque>, _ _proxy: RawPtr<Opaque>, _ _opcode: U32, _ _message: RawPtr<wl_message>, _ _arguments: RawPtr<wl_argument>) -> CInt {
+    unsafe {
+        place.cast(to: CInt.self).store(1)
+    }
+
+    return 0
+}

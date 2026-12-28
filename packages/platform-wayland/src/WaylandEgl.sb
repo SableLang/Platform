@@ -1,0 +1,151 @@
+module Platform.Wayland
+
+import OpenGL.EGL
+import Platform
+import Platform.Native
+import Sable.Interop
+
+// EGL on a compositor's connection: what the contexts of its windows are made
+// through. Opened as the first is asked for, and ended before the connection.
+final class WaylandEgl {
+    let egl: EGLDispatch
+
+    // Of libwayland-egl alone, whose functions no other library has.
+    let windows: LibraryFunctions
+    let display: Int
+    let version: (major: Int, minor: Int)
+    var isEnded: Bool = false
+
+    init(_ connection: RawPtr<wl_display>) throws(GlContextUnavailable) {
+        let (library, windowLibrary) = try WaylandEgl.open()
+        unsafe {
+            egl = EGLDispatch(library)
+            windows = LibraryFunctions(windowLibrary)
+            // EGL 1.5's: one that is older has to guess whose display it is.
+            let given = egl.PFN_eglGetPlatformDisplay == none ? egl.eglGetDisplay(connection.cast(to: Opaque.self)) : egl.eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR as CUnsignedInt, connection.cast(to: Opaque.self), RawPtr<CSignedSize>.null)
+            display = given.address
+            var major: CInt = 0
+            var minor: CInt = 0
+            let functions = egl
+            let isReady = !given.isNull && Memory.withPointer(to: &major) { first in
+                Memory.withPointer(to: &minor) { second in
+                    unsafe {
+                        functions.eglInitialize(given, first, second) != 0
+                    }
+                }
+            }
+
+            version = (major: major as Int, minor: minor as Int)
+            if !isReady {
+                throw GlContextUnavailable(reason: "EGL has no driver for this compositor's windows (error 0x\(functions.eglGetError() as Int:04X)).")
+            }
+        }
+    }
+
+    // libEGL and libwayland-egl, or which there is none of.
+    static fn open() throws(GlContextUnavailable) -> (DynamicLibrary, DynamicLibrary) {
+        let library: DynamicLibrary
+        do {
+            unsafe {
+                library = try NativeLibraries.open(.egl())
+            }
+        } catch {
+            throw GlContextUnavailable(reason: "EGL could not be opened: \(error.description())")
+        }
+
+        do {
+            unsafe {
+                return (library, try .open("libwayland-egl.so.1"))
+            }
+        } catch {
+            throw GlContextUnavailable(reason: "Wayland's library for EGL could not be opened (apt install libwayland-egl1, dnf install libwayland-egl): \(error).")
+        }
+    }
+
+    // Whether a context is worth asking for. That a driver is there shows only
+    // as one is.
+    static var isAvailable: Bool => (try? WaylandEgl.open()) != none
+
+    // Of the call just made.
+    var error: String {
+        get {
+            unsafe {
+                return "EGL error 0x\(egl.eglGetError() as Int:04X)"
+            }
+        }
+    }
+
+    // A config a window of eight bits a color can be drawn by. The compositor
+    // blends a window whose config has alpha with what is behind it, so one
+    // that is not to be seen through has none, where the driver has such.
+    fn config(renderable: Int, isTransparent: Bool) -> Int? {
+        let asked = [EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, renderable, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE].map { $0 as CInt }
+        let room = 256
+        var count: CInt = 0
+        unsafe {
+            let places = RawPtr<RawPtr<Opaque>>.allocate(count: room)
+            defer {
+                places.deallocate()
+            }
+
+            places.initialize(repeating: RawPtr<Opaque>.null, count: room)
+            let isDone = asked.withPointer { list in
+                Memory.withPointer(to: &count) { found in
+                    unsafe {
+                        egl.eglChooseConfig(RawPtr(address: display), list, places, room as CInt, found) != 0
+                    }
+                }
+            }
+
+            if !isDone {
+                return none
+            }
+
+            // Those of ten bits come first.
+            let configs = (0..<(count as Int)).map { index in
+                unsafe {
+                    places.load(at: index).address
+                }
+            }.filter { attribute(EGL_RED_SIZE, of: $0) == 8 }
+
+            return configs.first { attribute(EGL_ALPHA_SIZE, of: $0) == (isTransparent ? 8 : 0) } ?? configs.first
+        }
+    }
+
+    fn attribute(_ name: Int, of config: Int) -> Int {
+        var value: CInt = 0
+        _ = Memory.withPointer(to: &value) { place in
+            unsafe {
+                egl.eglGetConfigAttrib(RawPtr(address: display), RawPtr(address: config), name as CInt, place)
+            }
+        }
+
+        return value as Int
+    }
+
+    // What a context is made of, the making backwards; what is null was not made.
+    fn release(window: RawPtr<wl_egl_window>, surface: Int, context: Int) {
+        unsafe {
+            if surface != 0 {
+                _ = egl.eglDestroySurface(RawPtr(address: display), RawPtr(address: surface))
+            }
+
+            if !window.isNull {
+                windows.wl_egl_window_destroy(window)
+            }
+
+            _ = egl.eglDestroyContext(RawPtr(address: display), RawPtr(address: context))
+        }
+    }
+
+    fn end() {
+        if isEnded {
+            return
+        }
+
+        isEnded = true
+        unsafe {
+            _ = egl.eglTerminate(RawPtr(address: display))
+        }
+    }
+}

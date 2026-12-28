@@ -1,0 +1,262 @@
+module Platform.Wayland
+
+import OpenGL.EGL
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Math.Geometry
+
+// An OpenGL or OpenGL ES context over a window, by EGL, current on the thread
+// that made it.
+final class WaylandGlContext: GlContext {
+    let egl: WaylandEgl
+    let pace: WaylandFramePace
+
+    // The window as EGL knows it, which has a size of its own.
+    let window: RawPtr<wl_egl_window>
+    let surface: Int
+    var context: Int
+
+    let isEmbedded: Bool
+    var majorVersion: Int
+    var minorVersion: Int
+    var interval: Int = 1
+
+    // Held while a picture is given to the compositor: the window may be
+    // hidden on another thread, and one that comes then ends the connection.
+    let target: Mutex<WaylandGlTarget>
+
+    init(_ egl: WaylandEgl, _ pace: WaylandFramePace, window: RawPtr<wl_egl_window>, surface: Int, context: Int, _ request: GlContextRequest, _ target: WaylandGlTarget) {
+        self.egl = egl
+        self.pace = pace
+        self.window = window
+        self.surface = surface
+        self.context = context
+        self.target = Mutex(target)
+        isEmbedded = request.useEmbedded
+        majorVersion = request.majorVersion
+        minorVersion = request.minorVersion
+    }
+
+    var isDisposed: Bool => context == 0
+
+    // Makes one for a surface, of the version asked for or a later one that has
+    // all of it.
+    static fn create(_ wire: LibWayland, _ content: WaylandObject, _ target: WaylandGlTarget, isTransparent: Bool, _ request: GlContextRequest) throws(GlContextUnavailable) -> WaylandGlContext {
+        let egl = try wire.egl()
+        let api = "\(request.useEmbedded ? "OpenGL ES" : "OpenGL") \(request.majorVersion).\(request.minorVersion)"
+        unsafe {
+            let display = RawPtr<Opaque>(address: egl.display)
+            // The thread's own, and what is made next is of it.
+            if egl.egl.eglBindAPI((request.useEmbedded ? EGL_OPENGL_ES_API : EGL_OPENGL_API) as CUnsignedInt) == 0 {
+                throw GlContextUnavailable(reason: "The driver has no \(api) (\(egl.error)).")
+            }
+
+            let renderable = !request.useEmbedded ? EGL_OPENGL_BIT : request.majorVersion >= 3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT
+            guard let config = egl.config(renderable: renderable, isTransparent: isTransparent) else {
+                throw GlContextUnavailable(reason: "The driver has no way to draw a window of 8 bits a color by \(api).")
+            }
+
+            let list = WaylandGlContext.attributes(request, egl.version).map { $0 as CInt }
+            let made = list.withPointer { start in
+                unsafe {
+                    egl.egl.eglCreateContext(display, RawPtr(address: config), RawPtr<Opaque>.null, start)
+                }
+            }
+
+            if made.isNull {
+                throw GlContextUnavailable(reason: "The driver would not make a context of \(api) (\(egl.error)).")
+            }
+
+            let window = egl.windows.wl_egl_window_create(RawPtr(address: content.address), target.size.x, target.size.y)
+            let nothing = [EGL_NONE as CInt]
+            let surface = window.isNull ? RawPtr<Opaque>.null : nothing.withPointer { start in
+                unsafe {
+                    egl.egl.eglCreateWindowSurface(display, RawPtr(address: config), window.cast(to: Opaque.self), start)
+                }
+            }
+
+            let pace = surface.isNull ? none : WaylandFramePace.of(content, wire)
+            guard let paced = pace, egl.egl.eglMakeCurrent(display, surface, surface, made) != 0 else {
+                let reason = egl.error
+                pace?.close()
+                egl.release(window: window, surface: surface.address, context: made.address)
+                throw GlContextUnavailable(reason: "The window could not be made one that \(api) draws to (\(reason)).")
+            }
+
+            // The compositor is waited for here (WaylandFramePace), and not by
+            // the driver.
+            _ = egl.egl.eglSwapInterval(display, 0)
+            let context = WaylandGlContext(egl, paced, window: window, surface: surface.address, context: made.address, request, target)
+            context.readVersion()
+            return context
+        }
+    }
+
+    static fn attributes(_ request: GlContextRequest, _ egl: (major: Int, minor: Int)) -> Int[] {
+        var list = [EGL_CONTEXT_MAJOR_VERSION, request.majorVersion, EGL_CONTEXT_MINOR_VERSION, request.minorVersion]
+        // OpenGL has had profiles since 3.2.
+        if !request.useEmbedded && (request.majorVersion > 3 || request.majorVersion == 3 && request.minorVersion >= 2) {
+            list.append(contentsOf: [EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT])
+        }
+
+        if request.debug && (egl.major > 1 || egl.minor >= 5) {
+            list.append(contentsOf: [EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE])
+        }
+
+        list.append(EGL_NONE)
+        return list
+    }
+
+    // What the driver gave, which may be past what was asked for. OpenGL has
+    // said it by these names since 3.0.
+    fn readVersion() {
+        let place = procAddress("glGetIntegerv")
+        if place == 0 || majorVersion < 3 {
+            return
+        }
+
+        unsafe {
+            let ask = CFunction<(CUnsignedInt, RawPtr<CInt>) -> ()>(pointer: RawPtr(address: place)).function()
+            // GL_MAJOR_VERSION and GL_MINOR_VERSION.
+            let said = [0x821B, 0x821C].map { name in
+                var value: CInt = 0
+                Memory.withPointer(to: &value) { at in ask(name as CUnsignedInt, at) }
+                return value as Int
+            }
+
+            if said[0] != 0 {
+                majorVersion = said[0]
+                minorVersion = said[1]
+            }
+        }
+    }
+
+    // 1, or 0 for not waiting: no compositor is waited for longer.
+    var swapInterval: Int {
+        get {
+            checkCurrent()
+            return interval
+        }
+        set {
+            checkCurrent()
+            interval = newValue > 0 ? 1 : 0
+        }
+    }
+
+    fn procAddress(_ name: String) -> Int {
+        return name.withCString { text in
+            unsafe {
+                egl.egl.eglGetProcAddress(text.pointer).pointer.address
+            }
+        }
+    }
+
+    fn bindApi() {
+        unsafe {
+            _ = egl.egl.eglBindAPI((isEmbedded ? EGL_OPENGL_ES_API : EGL_OPENGL_API) as CUnsignedInt)
+        }
+    }
+
+    var isCurrent: Bool {
+        get {
+            // Of the API that is the thread's.
+            bindApi()
+            unsafe {
+                return egl.egl.eglGetCurrentContext().address == context
+            }
+        }
+    }
+
+    fn makeCurrent() {
+        checkAlive()
+        bindApi()
+        unsafe {
+            if egl.egl.eglMakeCurrent(RawPtr(address: egl.display), RawPtr(address: surface), RawPtr(address: surface), RawPtr(address: context)) == 0 {
+                preconditionFailure("The GL context could not be made current (\(egl.error)).")
+            }
+        }
+    }
+
+    fn clearCurrent() {
+        checkAlive()
+        if isCurrent {
+            unsafe {
+                _ = egl.egl.eglMakeCurrent(RawPtr(address: egl.display), .null, .null, .null)
+            }
+        }
+    }
+
+    // A window that is hidden has nowhere to put the picture, which is no
+    // failure: it is drawn again as the window shows (`WindowExposed`). Until
+    // then a swap takes about as long as it would, so that a loop of them does
+    // not take all of a processor.
+    @discardable
+    fn swapBuffers() -> GlSwapStatus {
+        checkCurrent()
+        if interval > 0 {
+            pace.wait()
+        }
+
+        let swapped = target.withLock { (target: inout WaylandGlTarget) -> GlSwapStatus? in
+            if !target.isShown {
+                return none
+            }
+
+            if interval > 0 {
+                pace.ask()
+            }
+
+            unsafe {
+                if egl.egl.eglSwapBuffers(RawPtr(address: egl.display), RawPtr(address: surface)) != 0 {
+                    return .Presented
+                }
+
+                return egl.egl.eglGetError() as Int == EGL_CONTEXT_LOST ? .ContextLost : .SurfaceLost
+            }
+        }
+
+        if swapped == none && interval > 0 {
+            Thread.sleep(.milliseconds(16))
+        }
+
+        return swapped ?? .Presented
+    }
+
+    // The window is of another size, or shown, or hidden.
+    fn follow(_ next: WaylandGlTarget) {
+        if isDisposed {
+            return
+        }
+
+        target.withLock { (target: inout WaylandGlTarget) in
+            if target.size != next.size {
+                unsafe {
+                    egl.windows.wl_egl_window_resize(window, next.size.x, next.size.y, 0, 0)
+                }
+            }
+
+            target = next
+        }
+    }
+
+    fn checkAlive() {
+        precondition(!isDisposed, "the GL context has been disposed")
+    }
+
+    fn checkCurrent() {
+        checkAlive()
+        precondition(isCurrent, "the GL context is not current on this thread: call makeCurrent first")
+    }
+
+    fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        clearCurrent()
+        pace.close()
+        egl.release(window: window, surface: surface, context: context)
+        context = 0
+    }
+}

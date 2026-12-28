@@ -307,7 +307,8 @@ simulator and in headless Chromium. These have not been tried:
   `graphics-webgpu-browser` has drawn only in Chromium on a Mac.
 - **`platform-ui`:** not on a phone or in a browser.
 - **`platform-wayland`:** only under Weston, not on GNOME or KDE, and with no
-  real touch screen, gamepad or input method.
+  real touch screen, gamepad or input method. Its OpenGL has drawn only with
+  Mesa's software driver.
 - **`platform-clipboard`:** not on Wayland or WSL.
 
 If something does not work for you,
