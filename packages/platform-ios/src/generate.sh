@@ -57,7 +57,7 @@ messages="$messages,-[UIView initWithFrame:],-[UIView setMultipleTouchEnabled:],
 messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection]"
 messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle]"
 messages="$messages,+[UIColor blackColor],-[UIResponder becomeFirstResponder],-[UIResponder resignFirstResponder]"
-messages="$messages,-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:],-[CALayer setFrame:],-[CALayer setContents:]"
+messages="$messages,-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:],-[CALayer setFrame:],-[CALayer setContents:],-[CALayer setContentsRect:]"
 messages="$messages,+[CATransaction begin],+[CATransaction setDisableActions:],+[CATransaction commit]"
 
 # The frame loop.
