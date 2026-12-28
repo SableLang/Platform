@@ -21,6 +21,41 @@ fn words(_ value: U8, _ count: Int) -> U8[] => U8[](repeating: value, count: cou
 // Where each write went and how long it was.
 fn places(_ binding: FakeWebGpuBinding) -> (Int, Int)[] => binding.ofName("WriteBuffer").map { (Int($0.values[1]), Int($0.values[2])) }
 
+// The first bytes of a buffer as the queue leaves them: each write where it
+// comes, and each copy at the submit after it.
+fn contents(_ binding: FakeWebGpuBinding, of target: Int, _ size: Int) -> U8[] {
+    var memory: [Int: U8[]] = [:]
+    var copies: WebGpuCall[] = []
+    var write = 0
+    for call in binding.calls {
+        if call.name == "WriteBuffer" {
+            var bytes = memory[call.values[0]] ?? U8[](repeating: 0, count: 1 << 20)
+            for (at, byte) in binding.writes[write].enumerated() {
+                bytes[call.values[1] + at] = byte
+            }
+
+            memory[call.values[0]] = bytes
+            write += 1
+        } else if call.name == "CopyBufferToBuffer" {
+            copies.append(call)
+        } else if call.name == "Submit" {
+            for copy in copies {
+                let from = memory[copy.values[0]] ?? []
+                var bytes = memory[copy.values[2]] ?? U8[](repeating: 0, count: 1 << 20)
+                for at in 0..<copy.values[4] {
+                    bytes[copy.values[3] + at] = from[copy.values[1] + at]
+                }
+
+                memory[copy.values[2]] = bytes
+            }
+
+            copies = []
+        }
+    }
+
+    return (memory[target] ?? [])[0..<size].toArray()
+}
+
 // A call each cost far more than the bytes (#1130).
 @test
 fn writesSideBySideAreOne() throws {
@@ -83,9 +118,8 @@ fn whatIsWrittenLastIsWhatIsThere(_ seed: Int) throws {
     let device = WebGpuDevice(binding)
     let values = buffer(device, size: 256)
     var right = U8[](repeating: 0, count: 256)
-    var there = right
     var drawn = seed
-    for write in 1...60 {
+    for write in 1...200 {
         drawn = (drawn * 1103515245 + 12345) % 2147483648
         let offset = drawn / 65536 % 48 * 4
         drawn = (drawn * 1103515245 + 12345) % 2147483648
@@ -97,13 +131,9 @@ fn whatIsWrittenLastIsWhatIsThere(_ seed: Int) throws {
     }
 
     submit(device)
-    for (place, bytes) in zip(places(binding), binding.writes) {
-        for each in 0..<bytes.count {
-            there[place.0 + each] = bytes[each]
-        }
-    }
-
-    expect(there == right && binding.writes.count < 60)
+    // So many runs are copied.
+    let into = require(binding.ofName("CopyBufferToBuffer").last).values[2]
+    expect(contents(binding, of: into, 256) == right && binding.writes.count == 1)
 }
 
 // A large one is not copied twice, and stays behind those before it.
@@ -130,10 +160,14 @@ fn whatIsKeptHasABound(_ count: Int, _ writes: Int) throws {
         try device.write(values, offset: write % 200 * (count * 4 + 4), words(1, count))
     }
 
-    let given = places(binding).count
+    // Copied from a staging buffer, which has them in fewer writes than there
+    // were, but for those of the last flush.
+    let given = binding.ofName("CopyBufferToBuffer").count
     expect(given > 0 && writes - given <= 256)
     submit(device)
-    expect(places(binding).count == writes)
+    // One write of the staging buffer for each submit but the test's own.
+    let staged = binding.ofName("Submit").count - 1
+    expect(binding.ofName("CopyBufferToBuffer").count + places(binding).count - staged == writes)
 }
 
 @test
@@ -167,4 +201,77 @@ fn whatIsKeptGoesWithTheDevice() throws {
     try device.write(buffer(device), offset: 0, words(1, 1))
     device.dispose()
     expect(places(binding).isEmpty && binding.liveObjects == 0)
+}
+
+// Each was a call of its own, as the bytes between them are not known (#1133).
+@test
+fn manyWritesApartAreOneWriteAndACopyEach() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    for write in 0..<200 {
+        try device.write(values, offset: write * 256, words(U8(write), 16))
+    }
+
+    submit(device)
+    expect(places(binding) == [(0, 200 * 64)])
+    let copies = binding.ofName("CopyBufferToBuffer")
+    require(copies.count == 200)
+    for (at, copy) in copies.enumerated() {
+        expect(copy.values[1] == at * 64 && copy.values[3] == at * 256 && copy.values[4] == 64)
+    }
+
+    // The copies are submitted before the list that may read what they write.
+    expect(binding.names().filter { $0 == "WriteBuffer" || $0 == "Submit" } == ["WriteBuffer", "Submit", "Submit"])
+    let there = contents(binding, of: copies[0].values[2], 200 * 256)
+    for write in 0..<200 {
+        expect(there[write * 256] == U8(write) && there[write * 256 + 63] == U8(write) && there[write * 256 + 64] == 0)
+    }
+
+    // The staging buffer is made once.
+    let made = binding.ofName("CreateBuffer").count
+    for write in 0..<200 {
+        try device.write(values, offset: write * 256, words(1, 16))
+    }
+
+    submit(device)
+    expect(binding.ofName("CreateBuffer").count == made)
+    device.dispose()
+    expect(binding.liveObjects == 0)
+}
+
+@test
+fn aFewWritesApartAreWritten() throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    for write in 0..<31 {
+        try device.write(values, offset: write * 256, words(1, 16))
+    }
+
+    submit(device)
+    expect(places(binding).count == 31 && binding.ofName("CopyBufferToBuffer").isEmpty)
+}
+
+// Nothing is lost where there is no staging buffer to be had, or the copies are
+// refused.
+@test(arguments: [true, false])
+fn writesThatCannotBeCopiedAreWritten(_ noBuffer: Bool) throws {
+    let binding = FakeWebGpuBinding()
+    let device = WebGpuDevice(binding)
+    let values = buffer(device)
+    let other = buffer(device)
+    for write in 0..<40 {
+        try device.write(values, offset: write * 256, words(1, 16))
+    }
+
+    if noBuffer {
+        binding.refusal = "out of memory"
+    } else {
+        binding.refusesNextList = true
+    }
+
+    // Which has what is kept written.
+    device.destroy(other)
+    expect(places(binding).count == 40 && binding.ofName("Submit").isEmpty)
 }

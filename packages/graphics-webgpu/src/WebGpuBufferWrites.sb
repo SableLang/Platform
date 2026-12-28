@@ -14,6 +14,10 @@ import Sable.Interop
 // is left as it is, since the newer may have written over it: runs are written
 // in the order they began, and so each byte ends as the last write had it.
 //
+// Where many runs are left, their bytes go to a staging buffer as one write, and
+// a copy takes each to its place: on wgpu-native a copy costs an eighth of a
+// write. What lies between them is not touched, so it need not be known.
+//
 // Under the device's lock.
 final class WebGpuBufferWrites {
     // Bytes to be written at one place. Its room is kept, and may be longer
@@ -36,7 +40,16 @@ final class WebGpuBufferWrites {
     // The room a run keeps from one flush to the next.
     static let keptRoom: Int = 64 * 1024
 
+    // With this many runs they are copied from the staging buffer; with fewer,
+    // its write and submit cost as much as they save.
+    static let copiedFrom: Int = 32
+
     let binding: any WebGpuBinding
+
+    // Made the first time there are so many runs; it has room for all the bytes
+    // that are kept.
+    var staging: WebGpuObject = .null
+    var staged: U8[] = []
 
     // The first `used` of them are to be written; the rest is room.
     var runs: Run[] = []
@@ -104,8 +117,12 @@ final class WebGpuBufferWrites {
 
     // Gives the queue all that is kept.
     fn flush() {
+        let copied = used >= WebGpuBufferWrites.copiedFrom && copy()
         for at in 0..<used {
-            binding.writeBuffer(runs[at].buffer, offset: runs[at].offset, runs[at].bytes[0..<runs[at].count])
+            if !copied {
+                binding.writeBuffer(runs[at].buffer, offset: runs[at].offset, runs[at].bytes[0..<runs[at].count])
+            }
+
             if runs[at].bytes.count > WebGpuBufferWrites.keptRoom {
                 runs[at].bytes = []
             }
@@ -113,5 +130,45 @@ final class WebGpuBufferWrites {
 
         used = 0
         total = 0
+    }
+
+    // Has the runs copied to their places, in order; false where the
+    // implementation refuses, with nothing submitted.
+    fn copy() -> Bool {
+        if !staging.isValid {
+            do {
+                staging = try binding.createBuffer(WgpuBufferDescriptor(size: WebGpuBufferWrites.mostBytes, usage: [.CopySrc, .CopyDst], label: "Writes"))
+            } catch {
+                return false
+            }
+        }
+
+        staged.removeAll()
+        let encoder = binding.createCommandEncoder(label: "Writes")
+        for at in 0..<used {
+            binding.copyBufferToBuffer(encoder, source: staging, sourceOffset: staged.count, destination: runs[at].buffer, destinationOffset: runs[at].offset, size: runs[at].count)
+            staged.append(contentsOf: runs[at].bytes[0..<runs[at].count])
+        }
+
+        let commands = binding.finishCommandEncoder(encoder, label: "Writes")
+        if !commands.isValid {
+            return false
+        }
+
+        // The queue writes it after the copies of the flush before.
+        binding.writeBuffer(staging, offset: 0, staged[0..<staged.count])
+        binding.submit([commands])
+        binding.release(.CommandBuffer, commands)
+        return true
+    }
+
+    // Lets go of the staging buffer, and of what is kept, which is not written.
+    fn dispose() {
+        used = 0
+        total = 0
+        if staging.isValid {
+            binding.release(.Buffer, staging)
+            staging = .null
+        }
     }
 }
