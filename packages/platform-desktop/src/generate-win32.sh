@@ -17,7 +17,8 @@
 # SystemParametersInfoW (winuser.h), RegGetValueW (winreg.h),
 # GetSystemPowerStatus (winbase.h), COM's functions (combaseapi.h), FOF_...
 # (shellapi.h), the shell's functions and interfaces (shobjidl_core.h,
-# shlobj_core.h), and DwmSetWindowAttribute (dwmapi.h). bindgen binds a C header whole (--bind
+# shlobj_core.h), DwmSetWindowAttribute (dwmapi.h), and GUID (guiddef.h),
+# without which a struct that holds one is left out. bindgen binds a C header whole (--bind
 # narrows Objective-C and C++ alone), so they are cut down with windows.h's
 # own switches: the NO... that leave out what is not asked for, and Windows 7
 # as the oldest Windows to run on, whose functions are all that are declared.
@@ -74,6 +75,7 @@ done
 
 "$sable" bindgen "$include/winuser.h" "$include/winreg.h" "$include/winbase.h" "$include/combaseapi.h" \
     "$include/shellapi.h" "$include/shobjidl_core.h" "$include/shlobj_core.h" "$include/dwmapi.h" \
+    "$include/../shared/guiddef.h" \
     --dynamic Win32Functions --internal --module Platform.Desktop -o "$here/Win32Binding.sb" -- \
     "$@" -include windows.h -include objbase.h
 "$sable" fix "$here/Win32Binding.sb"
