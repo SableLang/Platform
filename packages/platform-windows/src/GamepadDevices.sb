@@ -1,0 +1,305 @@
+module Platform.Windows
+
+import Platform.Gamepads
+import Sable.Interop
+import Sable.Text
+
+// The gamepads Windows has: XInput's four slots, and HID devices. In a test
+// they are the test's own.
+package struct GamepadDevices {
+    // How the pad in a slot of XInput's is; none for an empty one.
+    package var slot: (Int) -> XInputState?
+
+    // A slot's battery: XInput's numbers for its type and its level.
+    package var battery: (Int) -> (kind: Int, level: Int)?
+
+    // Runs a slot's two motors, the heavy one first, each up to 65535.
+    package var rumble: (Int, Int, Int) -> ()
+
+    // The paths of the HID devices that are there, of any kind.
+    package var names: () -> String[]
+
+    // None for one that is no gamepad.
+    package var about: (String) -> HidAbout?
+
+    // None where it may not be opened, as one just plugged in may not yet.
+    package var open: (String) -> (any HidLine)?
+
+    package init(slot: @escaping (Int) -> XInputState?, battery: @escaping (Int) -> (kind: Int, level: Int)?, rumble: @escaping (Int, Int, Int) -> (), names: @escaping () -> String[], about: @escaping (String) -> HidAbout?, open: @escaping (String) -> (any HidLine)?) {
+        self.slot = slot
+        self.battery = battery
+        self.rumble = rumble
+        self.names = names
+        self.about = about
+        self.open = open
+    }
+
+    // None where Windows lacks a library of it.
+    package static var system: GamepadDevices? {
+        get {
+            guard let calls = GamepadCalls.shared else {
+                return none
+            }
+
+            return GamepadDevices(
+                slot: { GamepadDevices.state(calls, $0) },
+                battery: { slot in
+                    var battery = WinPadBattery()
+                    let isRead = Memory.withPointer(to: &battery) { place in
+                        unsafe {
+                            // BATTERY_DEVTYPE_GAMEPAD.
+                            return calls.api.XInputGetBatteryInformation(slot as CUnsignedLong, 0, place) == 0
+                        }
+                    }
+
+                    return isRead ? (kind: battery.type as Int, level: battery.level as Int) : none
+                },
+                rumble: { slot, low, high in
+                    var motors = WinPadMotors()
+                    motors.left = low as CUnsignedShort
+                    motors.right = high as CUnsignedShort
+                    Memory.withPointer(to: &motors) { place in
+                        unsafe {
+                            _ = calls.api.XInputSetState(slot as CUnsignedLong, place)
+                        }
+                    }
+                },
+                names: { GamepadDevices.list(calls) },
+                about: { GamepadDevices.describe($0) },
+                open: { HidFile.open(calls, $0).map { $0 as any HidLine } })
+        }
+    }
+
+    static fn state(_ calls: GamepadCalls, _ slot: Int) -> XInputState? {
+        var given = WinPadState()
+        let isThere = Memory.withPointer(to: &given) { place in
+            unsafe {
+                return (calls.stateWithGuide.map { $0(slot as CUnsignedLong, place) } ?? calls.api.XInputGetState(slot as CUnsignedLong, place)) == 0
+            }
+        }
+
+        if !isThere {
+            return none
+        }
+
+        var state = XInputState()
+        state.packet = given.packet as Int
+        state.buttons = given.buttons as Int
+        state.leftTrigger = given.leftTrigger as Int
+        state.rightTrigger = given.rightTrigger as Int
+        state.left = (x: given.leftX as Int, y: given.leftY as Int)
+        state.right = (x: given.rightX as Int, y: given.rightY as Int)
+        return state
+    }
+
+    // GUID_DEVINTERFACE_HID.
+    static let kind: WinGuid = WinGuid(first: 0x4D1E_55B2, second: 0xF16F, third: 0x11CF, rest: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30])
+
+    static fn list(_ calls: GamepadCalls) -> String[] {
+        var kind = GamepadDevices.kind
+        // One may come between the two questions: asked again then.
+        for _ in 0..<3 {
+            var count: CUnsignedLong = 0
+            let isCounted = Memory.withPointer(to: &kind) { kind in
+                Memory.withPointer(to: &count) { place in
+                    unsafe {
+                        // CM_GET_DEVICE_INTERFACE_LIST_PRESENT.
+                        return calls.api.CM_Get_Device_Interface_List_SizeW(place, kind, .null, 0) == 0
+                    }
+                }
+            }
+
+            if !isCounted || count == 0 {
+                return []
+            }
+
+            let room = count as Int
+            unsafe {
+                let text = RawPtr<CUnsignedShort>.allocate(count: room)
+                defer {
+                    text.deallocate()
+                }
+
+                let isRead = Memory.withPointer(to: &kind) { kind in
+                    unsafe {
+                        return calls.api.CM_Get_Device_Interface_ListW(kind, .null, text, room as CUnsignedLong, 0) == 0
+                    }
+                }
+
+                if isRead {
+                    let units = (0..<room).map { index in
+                        unsafe {
+                            (text + index).load() as U16
+                        }
+                    }.toArray()
+
+                    return split(units)
+                }
+            }
+        }
+
+        return []
+    }
+
+    // Texts one after the other, each with a NUL at its end.
+    package static fn split(_ units: U16[]) -> String[] {
+        var names: String[] = []
+        var one: U16[] = []
+        for unit in units {
+            if unit != 0 {
+                one.append(unit)
+            } else if !one.isEmpty {
+                names.append(.fromUtf16Lossy(one))
+                one = []
+            }
+        }
+
+        return names
+    }
+
+    // None for one that is no joystick and no gamepad, but where any will do,
+    // as a test's on a machine without either.
+    package static fn describe(_ name: String, ofAnyKind: Bool = false) -> HidAbout? {
+        guard let calls = GamepadCalls.shared else {
+            return none
+        }
+
+        // To ask what it is wants no right to it, and a keyboard gives none.
+        guard let file = HidFile.handle(calls, name, access: 0) else {
+            return none
+        }
+
+        defer {
+            unsafe {
+                _ = calls.api.CloseHandle(file)
+            }
+        }
+
+        guard let (described, caps) = HidFile.describe(calls, file) else {
+            return none
+        }
+
+        defer {
+            unsafe {
+                _ = calls.api.HidD_FreePreparsedData(described)
+            }
+        }
+
+        // A joystick or a gamepad.
+        if !ofAnyKind && (caps.page != 1 || caps.usage != 4 && caps.usage != 5) {
+            return none
+        }
+
+        var said = WinHidAttributes()
+        said.size = MemoryLayout<WinHidAttributes>.size as CUnsignedInt
+        let isSaid = Memory.withPointer(to: &said) { place in
+            unsafe {
+                return calls.api.HidD_GetAttributes(file, place) != 0
+            }
+        }
+
+        if !isSaid {
+            return none
+        }
+
+        let product = text { place, size in
+            unsafe {
+                calls.api.HidD_GetProductString(file, place, size) != 0
+            }
+        }
+
+        let serial = text { place, size in
+            unsafe {
+                calls.api.HidD_GetSerialNumberString(file, place, size) != 0
+            }
+        }
+
+        // SDL leaves the version out on Windows, so its table has none.
+        let identity = GamepadIdentity(bus: said.vendor == 0 || said.product == 0 ? 5 : 3, vendor: said.vendor as Int, product: said.product as Int, version: 0, name: product)
+        return HidAbout(identity, controls: controls(calls, described, caps), isBluetooth: isBluetooth(name), serial: serial)
+    }
+
+    // The path of one on Bluetooth has the number of the service it is by: the
+    // Human Interface Device's, or HID over GATT.
+    package static fn isBluetooth(_ name: String) -> Bool {
+        let path = name.uppercased()
+        return path.contains("{00001124-0000-1000-8000-00805F9B34FB}") || path.contains("{00001812-0000-1000-8000-00805F9B34FB}")
+    }
+
+    static fn text(_ ask: (RawPtr<Opaque>, CUnsignedLong) -> Bool) -> String {
+        // The most a USB device's text has, and its NUL.
+        let room = 127
+        unsafe {
+            let units = RawPtr<U16>.allocate(count: room)
+            defer {
+                units.deallocate()
+            }
+
+            for index in 0..<room {
+                (units + index).initialize(to: 0)
+            }
+
+            if !ask(units.cast(to: Opaque.self), (room * 2 - 2) as CUnsignedLong) {
+                return ""
+            }
+
+            let all = (0..<room).map { index in
+                unsafe {
+                    (units + index).load()
+                }
+            }.toArray()
+
+            return split(all).first?.trimmed() ?? ""
+        }
+    }
+
+    static fn controls(_ calls: GamepadCalls, _ described: RawPtr<Opaque>, _ caps: WinHidCaps) -> HidControl[] {
+        var all: HidControl[] = []
+        unsafe {
+            let buttons = RawPtr<WinHidButtons>.allocate(count: (caps.buttons as Int).max(other: 1))
+            let values = RawPtr<WinHidValues>.allocate(count: (caps.values as Int).max(other: 1))
+            var count = caps.buttons
+            let hasButtons = count > 0 && Memory.withPointer(to: &count) { place in
+                unsafe {
+                    return calls.api.HidP_GetButtonCaps(0, buttons, place, described) as Int == HIDP_STATUS_SUCCESS as Int
+                }
+            }
+
+            for index in 0..<(hasButtons ? count as Int : 0) {
+                let one = (buttons + index).load()
+                let last = one.isRange != 0 ? one.lastUsage : one.firstUsage
+                if one.isAlias != 0 || last < one.firstUsage {
+                    continue
+                }
+
+                for step in 0...(last - one.firstUsage) as Int {
+                    all.append(HidControl(index: one.firstIndex as Int + step, page: one.page as Int, usage: one.firstUsage as Int + step, report: one.report as Int, isButton: true))
+                }
+            }
+
+            count = caps.values
+            let hasValues = count > 0 && Memory.withPointer(to: &count) { place in
+                unsafe {
+                    return calls.api.HidP_GetValueCaps(0, values, place, described) as Int == HIDP_STATUS_SUCCESS as Int
+                }
+            }
+
+            for index in 0..<(hasValues ? count as Int : 0) {
+                let one = (values + index).load()
+                let last = one.isRange != 0 ? one.lastUsage : one.firstUsage
+                if one.isAlias != 0 || last < one.firstUsage {
+                    continue
+                }
+
+                for step in 0...(last - one.firstUsage) as Int {
+                    all.append(HidControl(index: one.firstIndex as Int + step, page: one.page as Int, usage: one.firstUsage as Int + step, report: one.report as Int, least: one.least as Int, most: one.most as Int, bits: one.bitSize as Int))
+                }
+            }
+
+            values.deallocate()
+            buttons.deallocate()
+        }
+
+        return all
+    }
+}

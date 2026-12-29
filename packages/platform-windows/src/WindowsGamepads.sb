@@ -1,0 +1,167 @@
+module Platform.Windows
+
+import Platform
+import Platform.Gamepads
+import Sable.Collections
+import Sable.Time
+
+// The gamepads: those XInput has, and of the others each that is in the table
+// of layouts, read as a HID device. They are heard while a window of the
+// application's has the keyboard.
+package final class WindowsGamepads {
+    // How often a device that may not be opened yet is tried.
+    static let tries: Int = 20
+
+    // How often all is looked over again after Windows said that a device came
+    // or went, a quarter of a second apart: it says so before one may be used.
+    static let looks: Int = 8
+
+    // How often an empty slot of XInput's is asked besides, which takes it long.
+    static let slotInterval: Duration = .seconds(3)
+
+    let devices: GamepadDevices
+    let input: MobileInputSource
+    let events: PlatformEventBuffer
+    var polling: DesktopPolling = DesktopPolling()
+    var looksLeft: Int = 1
+    var slotsDue: Instant? = none
+
+    // By the device's path, and "XInput" and its slot.
+    var pads: [String: WindowsGamepad] = [:]
+
+    // Those looked at that are none, and how often one could not be.
+    var others: Set<String> = Set()
+    var refused: [String: Int] = [:]
+    var isHeard: Bool = false
+
+    package init(_ devices: GamepadDevices, input: MobileInputSource, events: PlatformEventBuffer) {
+        self.devices = devices
+        self.input = input
+        self.events = events
+    }
+
+    // In the order they came.
+    package var connected: (any Gamepad)[] => pads.values.toArray().sorted(by: { $0.deviceId < $1.deviceId }).map { $0 as any Gamepad }.toArray()
+
+    // Windows said that a device came or went.
+    package fn changed() {
+        looksLeft = WindowsGamepads.looks
+        slotsDue = none
+    }
+
+    package fn pump(at now: Instant, isInFront: Bool) {
+        if polling.isDue(at: now) {
+            if looksLeft > 0 {
+                looksLeft -= 1
+                look(at: now)
+            }
+
+            if looksLeft > 0 || (slotsDue.map { now >= $0 } ?? true) {
+                slotsDue = now + WindowsGamepads.slotInterval
+                lookAtSlots(at: now)
+            }
+        }
+
+        let wasHeard = isHeard
+        isHeard = isInFront
+        for name in pads.keys.toArray().sorted() {
+            guard let pad = pads[name] else {
+                continue
+            }
+
+            if !isInFront && wasHeard {
+                post(pad.link.release(at: now))
+            }
+
+            guard let said = pad.link.pump(isHeard: isInFront && wasHeard, at: now) else {
+                forget(name, at: now)
+                continue
+            }
+
+            post(isInFront && !wasHeard ? pad.link.resume(at: now) : said)
+            pad.motors?.pump(at: now)
+        }
+    }
+
+    fn lookAtSlots(at now: Instant) {
+        for slot in 0..<4 where pads["XInput\(slot)"] == none {
+            if let state = devices.slot(slot) {
+                let pad = input.connect("Xbox Controller", .Xbox)
+                add("XInput\(slot)", WindowsGamepad(XInputLink(devices, slot: slot, state, pad), pad), at: now)
+            }
+        }
+    }
+
+    // Which HID devices there are.
+    fn look(at now: Instant) {
+        // One that XInput has is there by a name with this in it, as Microsoft
+        // says to tell them.
+        let names = devices.names().filter { !$0.uppercased().contains("IG_") }
+        for name in pads.keys.toArray() where !name.hasPrefix("XInput") && !names.contains(name) {
+            forget(name, at: now)
+        }
+
+        for name in others.toArray() where !names.contains(name) {
+            others.remove(name)
+        }
+
+        for name in refused.keys.toArray() where !names.contains(name) {
+            refused[name] = none
+        }
+
+        for name in names.sorted() where pads[name] == none && !others.contains(name) && (refused[name] ?? 0) < WindowsGamepads.tries {
+            guard let about = devices.about(name), let layout = GamepadLayouts.windows.layout(of: about.identity) else {
+                others.insert(name)
+                continue
+            }
+
+            guard let line = devices.open(name) else {
+                refused[name] = (refused[name] ?? 0) + 1
+                // Another look, for this one.
+                looksLeft = looksLeft.max(other: 1)
+                continue
+            }
+
+            let pad = input.connect(about.identity.name.isEmpty ? "Gamepad" : about.identity.name, WindowsGamepads.kind(about.identity.vendor))
+            add(name, WindowsGamepad(HidLink(line, about, layout, pad), pad), at: now)
+        }
+    }
+
+    static fn kind(_ vendor: Int) -> GamepadKind {
+        return match vendor {
+            case 0x045E => .Xbox
+            case 0x054C => .PlayStation
+            case 0x057E => .Nintendo
+            case _      => .Unknown
+        }
+    }
+
+    fn add(_ name: String, _ pad: WindowsGamepad, at now: Instant) {
+        pads[name] = pad
+        events.post(.gamepadConnection(.GamepadConnected, at: now, deviceId: pad.deviceId))
+        if isHeard {
+            post(pad.link.resume(at: now))
+        }
+    }
+
+    fn post(_ all: PlatformEvent[]) {
+        for event in all {
+            events.post(event)
+        }
+    }
+
+    fn forget(_ name: String, at now: Instant) {
+        if let pad = pads.remove(name) {
+            pad.close()
+            post(input.disconnect(pad.pad, at: now))
+        }
+    }
+
+    package fn close() {
+        for pad in pads.values {
+            pad.close()
+        }
+
+        pads = [:]
+    }
+}

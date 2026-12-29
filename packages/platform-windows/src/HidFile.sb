@@ -1,0 +1,231 @@
+module Platform.Windows
+
+import Sable.Interop
+
+// A HID device's file. Neither reading nor writing waits: Windows is given a
+// buffer for each and asked whether it is done.
+final class HidFile: HidLine {
+    // The most reports that wait to be written: a pad that takes none is gone,
+    // or as good as.
+    static let mostWaiting: Int = 32
+
+    let calls: GamepadCalls
+    let file: RawPtr<Opaque>
+
+    // The device's own description of its reports (PHIDP_PREPARSED_DATA).
+    let described: RawPtr<Opaque>
+    let lengths: (input: Int, output: Int, data: Int)
+
+    let incoming: HidTransfer
+    let outgoing: HidTransfer
+    var waiting: (report: U8[], kind: Int)[] = []
+    var isGone: Bool = false
+    var isClosed: Bool = false
+
+    init(_ calls: GamepadCalls, _ file: RawPtr<Opaque>, _ described: RawPtr<Opaque>, input: Int, output: Int, data: Int) {
+        self.calls = calls
+        self.file = file
+        self.described = described
+        lengths = (input: input, output: output, data: data)
+        incoming = HidTransfer(calls, file, input)
+        // Some of a pad's reports are longer than it says any is.
+        outgoing = HidTransfer(calls, file, output.max(other: 1024))
+        unsafe {
+            _ = calls.api.HidD_SetNumInputBuffers(file, 64)
+        }
+    }
+
+    // None where it may not be opened, or is no HID device any more.
+    static fn open(_ calls: GamepadCalls, _ name: String) -> HidFile? {
+        // GENERIC_READ and GENERIC_WRITE; and to read alone, where the device
+        // takes nothing.
+        guard let file = handle(calls, name, access: 0xC000_0000) ?? handle(calls, name, access: 0x8000_0000) else {
+            return none
+        }
+
+        guard let (described, caps) = describe(calls, file) else {
+            unsafe {
+                _ = calls.api.CloseHandle(file)
+            }
+
+            return none
+        }
+
+        return HidFile(calls, file, described, input: caps.inputLength as Int, output: caps.outputLength as Int, data: caps.data as Int)
+    }
+
+    // An overlapped file that others may have open too.
+    static fn handle(_ calls: GamepadCalls, _ name: String, access: Int) -> RawPtr<Opaque>? {
+        return Win32.wide(name).withPointer { text in
+            unsafe {
+                let made = calls.api.CreateFileW(text, .truncating(access), 3, .null, 3, 0x4000_0000, .null)
+                return made.isNull || made.address == -1 ? none : made
+            }
+        }
+    }
+
+    static fn describe(_ calls: GamepadCalls, _ file: RawPtr<Opaque>) -> (described: RawPtr<Opaque>, caps: WinHidCaps)? {
+        var described: RawPtr<Opaque> = .null
+        let isGiven = Memory.withPointer(to: &described) { place in
+            unsafe {
+                return calls.api.HidD_GetPreparsedData(file, place) != 0
+            }
+        }
+
+        if !isGiven || described.isNull {
+            return none
+        }
+
+        var caps = WinHidCaps()
+        let kept = described
+        let isRead = Memory.withPointer(to: &caps) { place in
+            unsafe {
+                return calls.api.HidP_GetCaps(kept, place) as Int == HIDP_STATUS_SUCCESS as Int
+            }
+        }
+
+        if !isRead {
+            unsafe {
+                _ = calls.api.HidD_FreePreparsedData(kept)
+            }
+
+            return none
+        }
+
+        return (described: kept, caps: caps)
+    }
+
+    fn read() -> U8[]? {
+        if isGone || isClosed {
+            return none
+        }
+
+        flush()
+        if !incoming.isRunning && !incoming.read() {
+            isGone = true
+            return none
+        }
+
+        guard let count = incoming.finished() else {
+            isGone = true
+            return none
+        }
+
+        return count < 0 ? [] : incoming.bytes(count)
+    }
+
+    fn data(_ report: U8[]) -> (index: Int, value: Int)[] {
+        if isClosed || lengths.data == 0 || report.count < lengths.input {
+            return []
+        }
+
+        var found: (index: Int, value: Int)[] = []
+        unsafe {
+            let room = RawPtr<WinHidData>.allocate(count: lengths.data)
+            let given = RawPtr<CChar>.allocate(count: report.count)
+            for index in 0..<report.count {
+                (given + index).initialize(to: .truncating(report[index]))
+            }
+
+            var count = lengths.data as CUnsignedLong
+            let described = self.described
+            let size = report.count as CUnsignedLong
+            let isRead = Memory.withPointer(to: &count) { place in
+                unsafe {
+                    // HidP_Input.
+                    return calls.api.HidP_GetData(0, room, place, described, given, size) as Int == HIDP_STATUS_SUCCESS as Int
+                }
+            }
+
+            if isRead {
+                for index in 0..<count as Int {
+                    let one = (room + index).load()
+                    found.append((index: one.index as Int, value: one.value as Int))
+                }
+            }
+
+            given.deallocate()
+            room.deallocate()
+        }
+
+        return found
+    }
+
+    fn write(_ report: U8[], kind: Int) {
+        if isGone || isClosed || lengths.output == 0 {
+            return
+        }
+
+        // Windows wants the whole of the longest report.
+        var whole = report
+        while whole.count < lengths.output {
+            whole.append(0)
+        }
+
+        if let place = waiting.firstIndex(where: { $0.kind == kind }) {
+            waiting[place] = (report: whole, kind: kind)
+        } else if waiting.count < HidFile.mostWaiting {
+            waiting.append((report: whole, kind: kind))
+        }
+
+        flush()
+    }
+
+    // Writes the next that waits, where the one before is done.
+    fn flush() {
+        while !waiting.isEmpty {
+            // One that failed says nothing of the next: a pad on its way out is
+            // found by reading.
+            if outgoing.isRunning, let count = outgoing.finished(), count < 0 {
+                return
+            }
+
+            let next = waiting.remove(at: 0)
+            _ = outgoing.write(next.report)
+        }
+    }
+
+    fn feature(_ number: Int, count: Int) -> U8[]? {
+        if isGone || isClosed {
+            return none
+        }
+
+        unsafe {
+            let room = RawPtr<U8>.allocate(count: count)
+            defer {
+                room.deallocate()
+            }
+
+            for index in 0..<count {
+                (room + index).initialize(to: index == 0 ? .truncating(number) : 0)
+            }
+
+            if calls.api.HidD_GetFeature(file, room.cast(to: Opaque.self), count as CUnsignedLong) == 0 {
+                return none
+            }
+
+            return (0..<count).map { index in
+                unsafe {
+                    (room + index).load()
+                }
+            }.toArray()
+        }
+    }
+
+    fn close() {
+        if isClosed {
+            return
+        }
+
+        isClosed = true
+        // What stops its motors goes out before it closes, but for one that
+        // takes too long.
+        incoming.close()
+        outgoing.finish(waiting.map { $0.report }.toArray())
+        outgoing.close()
+        unsafe {
+            _ = calls.api.HidD_FreePreparsedData(described)
+            _ = calls.api.CloseHandle(file)
+        }
+    }
+}

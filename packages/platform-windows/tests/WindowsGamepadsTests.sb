@@ -1,0 +1,244 @@
+module WindowsGamepadsTests
+
+// Gamepads by XInput and as HID devices, with devices of the test's: what a
+// real one says has not been read here.
+
+import Platform
+import Platform.Gamepads
+import Platform.Windows
+import Sable.Drawing
+import Sable.Interop
+import Sable.Testing
+import Sable.Time
+
+// A HID device whose reports are a byte of buttons, a hat and two axes, after
+// their number.
+final class Line: HidLine {
+    var said: U8[][] = []
+    var isGone: Bool = false
+    var isClosed: Bool = false
+
+    init() { }
+
+    fn read() -> U8[]? => isGone ? none : said.isEmpty ? [] : said.remove(at: 0)
+
+    fn data(_ report: U8[]) -> (index: Int, value: Int)[] {
+        var data = (0..<8).filter { ((report[1] >> $0) & 1) == 1 }.map { (index: $0, value: 1) }.toArray()
+        data.append((index: 8, value: report[2] as Int))
+        data.append((index: 9, value: report[3] as Int))
+        data.append((index: 10, value: report[4] as Int))
+        return data
+    }
+
+    fn write(_ report: U8[], kind: Int) { }
+
+    fn feature(_ number: Int, count: Int) -> U8[]? => none
+
+    fn close() {
+        isClosed = true
+    }
+}
+
+final class Machine {
+    var slots: [Int: XInputState] = [:]
+    var battery: (kind: Int, level: Int)? = none
+    var motors: (slot: Int, low: Int, high: Int)[] = []
+    var names: String[] = []
+    var isLocked: Bool = false
+    var asked: Int = 0
+    let line: Line = Line()
+
+    // The 8BitDo M30, by the table: a:b0, b:b1, leftx:a0, lefty:a1, back:b10.
+    var identity: GamepadIdentity = GamepadIdentity(bus: 3, vendor: 0x2DC8, product: 0x5006, version: 0, name: "Pad")
+
+    let input: MobileInputSource = MobileInputSource()
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let start: Instant = .now()
+
+    init() { }
+
+    var devices: GamepadDevices => GamepadDevices(slot: { self.slots[$0] }, battery: { _ in self.battery }, rumble: { slot, low, high in self.motors.append((slot: slot, low: low, high: high)) }, names: { self.names }, about: { name in
+        self.asked += 1
+        if name.contains("keyboard") {
+            return none
+        }
+
+        var controls = (0..<8).map { HidControl(index: $0, page: 9, usage: $0 + 1, report: 1, isButton: true) }.toArray()
+        controls.append(HidControl(index: 8, page: 1, usage: 0x39, report: 1, least: 0, most: 7, bits: 4))
+        controls.append(HidControl(index: 9, page: 1, usage: 0x30, report: 1))
+        controls.append(HidControl(index: 10, page: 1, usage: 0x31, report: 1))
+        return HidAbout(self.identity, controls: controls)
+    }, open: { _ in self.isLocked ? none : self.line as any HidLine })
+}
+
+fn pumped(_ machine: Machine, _ pads: WindowsGamepads, _ milliseconds: Int, isInFront: Bool = true) -> PlatformEvent[] {
+    pads.pump(at: machine.start + .milliseconds(milliseconds), isInFront: isInFront)
+    return machine.events.drain()
+}
+
+@test
+fn anXboxPadComesIsHeardAndGoes() {
+    let machine = Machine()
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    expect(pumped(machine, pads, 0).isEmpty)
+    machine.slots[1] = XInputState()
+    pads.changed()
+    expect(pumped(machine, pads, 300).map { $0.kind } == [.GamepadConnected])
+    let pad = pads.connected[0]
+    expect(pad.name == "Xbox Controller" && pad.kind == .Xbox && pad.playerIndex == 1 && pad.isConnected)
+    var state = XInputState()
+    state.buttons = 0x1000 | 0x0400 | 0x0001
+    state.leftTrigger = 255
+    state.left = (x: -32768, y: 32767)
+    machine.slots[1] = state
+    let events = pumped(machine, pads, 310)
+    expect(events.map { $0.kind } == [.GamepadButtonDown, .GamepadButtonDown, .GamepadButtonDown, .GamepadAxisMoved, .GamepadAxisMoved, .GamepadAxisMoved])
+    expect(pad.isButtonDown(.South) && pad.isButtonDown(.Guide) && pad.isButtonDown(.DPadUp))
+    // Up is more to XInput, and less here.
+    expect(pad.axis(.LeftStickX) == -1 && pad.axis(.LeftStickY) == -1 && pad.axis(.LeftTrigger) == 1)
+    machine.slots = [:]
+    let gone = pumped(machine, pads, 320)
+    expect(gone.last?.kind == .GamepadDisconnected && gone.contains { $0.kind == .GamepadButtonUp })
+    expect(pads.connected.isEmpty && !pad.isConnected && pad.axis(.LeftStickX) == 0)
+}
+
+@test
+fn everyXInputButtonHasItsOwn() {
+    let named: (bit: Int, button: GamepadButton)[] = [(bit: 2, button: .DPadDown), (bit: 4, button: .DPadLeft), (bit: 8, button: .DPadRight), (bit: 0x10, button: .Start), (bit: 0x20, button: .Back), (bit: 0x40, button: .LeftStick), (bit: 0x80, button: .RightStick), (bit: 0x100, button: .LeftShoulder), (bit: 0x200, button: .RightShoulder), (bit: 0x2000, button: .East), (bit: 0x4000, button: .West), (bit: 0x8000, button: .North)]
+    for one in named {
+        var state = XInputState()
+        state.buttons = one.bit
+        expect(state.state.buttons.toArray() == [one.button])
+    }
+}
+
+@test
+fn aRumbleEndsByItself() {
+    let machine = Machine()
+    machine.slots[0] = XInputState()
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    _ = pumped(machine, pads, 0)
+    let haptics = pads.connected[0].haptics!
+    expect(haptics.supportsRumble && !haptics.supportsTriggerRumble)
+    haptics.rumble(low: 1, high: 0.5, duration: .milliseconds(500))
+    expect(machine.motors.count == 1 && machine.motors[0].low == 65535 && machine.motors[0].high == 32767)
+    _ = pumped(machine, pads, 100)
+    expect(machine.motors.count == 1)
+    // Long after, however late the rumble began by the clock.
+    _ = pumped(machine, pads, 3_600_000)
+    expect(machine.motors.count == 2 && machine.motors[1].low == 0 && machine.motors[1].high == 0)
+    haptics.stopRumble()
+    haptics.rumbleTriggers(left: 1, right: 1, duration: .seconds(1))
+    expect(machine.motors.count == 2)
+    pads.close()
+    expect(machine.motors.count == 3 && !haptics.supportsRumble)
+    haptics.rumble(low: 1, high: 1, duration: .seconds(1))
+    expect(machine.motors.count == 3)
+}
+
+@test
+fn anXboxPadsBatteryIsToldInFourSteps() {
+    for (given, source, level) in [((kind: 1, level: 3), PowerSource.Mains, -1), ((kind: 2, level: 0), .Battery, 0.1), ((kind: 3, level: 1), .Battery, 0.4), ((kind: 3, level: 2), .Battery, 0.7), ((kind: 2, level: 3), .Battery, 1), ((kind: 255, level: 0), .Unknown, -1)] as ((kind: Int, level: Int), PowerSource, F32)[] {
+        let machine = Machine()
+        machine.slots[0] = XInputState()
+        machine.battery = given
+        let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+        _ = pumped(machine, pads, 0)
+        expect(pads.connected[0].powerSource == source && (pads.connected[0].batteryLevel ?? -1) == level)
+    }
+}
+
+@test
+fn anotherPadIsReadByTheTable() {
+    let machine = Machine()
+    machine.names = ["\\\\?\\HID#VID_2DC8", "\\\\?\\HID#keyboard"]
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    expect(pumped(machine, pads, 0).map { $0.kind } == [.GamepadConnected])
+    let pad = pads.connected[0]
+    expect(pad.name == "Pad" && pad.haptics == none && pad.batteryLevel == none && pad.motion == none && !pad.setMotionEnabled(true) && !pad.setLight(.white))
+    machine.line.said = [[1, 0b11, 15, 255, 128], [1, 0b10, 15, 255, 128]]
+    let events = pumped(machine, pads, 10)
+    expect(pad.isButtonDown(.East) && !pad.isButtonDown(.South) && pad.axis(.LeftStickX) == 1)
+    // Both reports were heard, and not the last alone.
+    expect(events.contains { $0.kind == .GamepadButtonDown && $0.gamepadButton == .South } && events.contains { $0.kind == .GamepadButtonUp && $0.gamepadButton == .South })
+    // One that is no gamepad is not asked again.
+    let asked = machine.asked
+    pads.changed()
+    _ = pumped(machine, pads, 300)
+    expect(machine.asked == asked && pad.setPlayerIndex(2) && pad.playerIndex == 2 && !pad.setPlayerIndex(-2))
+    machine.line.isGone = true
+    machine.names = []
+    expect(pumped(machine, pads, 310).last?.kind == .GamepadDisconnected && machine.line.isClosed)
+}
+
+@test
+fn onePadIsNotReportedTwice() {
+    let machine = Machine()
+    machine.slots[0] = XInputState()
+    machine.names = ["\\\\?\\hid#vid_045e&pid_028e&ig_00#7", "\\\\?\\HID#VID_045E&PID_02FF&IG_00#8"]
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    expect(pumped(machine, pads, 0).map { $0.kind } == [.GamepadConnected] && machine.asked == 0)
+}
+
+@test
+fn onePadOutsideTheTableIsNoGamepad() {
+    let machine = Machine()
+    machine.identity.product = 0xFFFF
+    machine.names = ["\\\\?\\HID#VID_2DC8"]
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    expect(pumped(machine, pads, 0).isEmpty && pads.connected.isEmpty)
+}
+
+@test
+fn aPadThatMayNotBeOpenedYetIsTriedAgain() {
+    let machine = Machine()
+    machine.names = ["\\\\?\\HID#VID_2DC8"]
+    machine.isLocked = true
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    expect(pumped(machine, pads, 0).isEmpty && pumped(machine, pads, 300).isEmpty)
+    machine.isLocked = false
+    expect(pumped(machine, pads, 600).map { $0.kind } == [.GamepadConnected])
+}
+
+@test
+fn aPadIsNotHeardBehindAnotherWindow() {
+    let machine = Machine()
+    machine.names = ["\\\\?\\HID#VID_2DC8"]
+    let pads = WindowsGamepads(machine.devices, input: machine.input, events: machine.events)
+    _ = pumped(machine, pads, 0)
+    machine.line.said = [[1, 1, 15, 128, 128]]
+    _ = pumped(machine, pads, 10)
+    let pad = pads.connected[0]
+    expect(pad.isButtonDown(.South))
+    expect(pumped(machine, pads, 20, isInFront: false).contains { $0.kind == .GamepadButtonUp } && !pad.isButtonDown(.South))
+    machine.line.said = [[1, 2, 15, 128, 128]]
+    expect(pumped(machine, pads, 30, isInFront: false).isEmpty)
+    // What is held as it comes back is told then.
+    expect(pumped(machine, pads, 40).contains { $0.kind == .GamepadButtonDown && $0.gamepadButton == .East })
+}
+
+@test(skip(if: Sable.Core.Platform.operatingSystem != .Windows, "every Mac has AppKit and every Windows Win32"))
+fn thePlatformListsItsGamepadsAndWakesForThem() {
+    let machine = Machine()
+    machine.slots[0] = XInputState()
+    let platform = try! WindowsPlatform(WindowsPlatformOptions(), devices: machine.devices)
+    expect(platform.has(.GameControllers) && platform.has(.Haptics))
+    let came = platform.pumpEvents().filter { $0.kind == .GamepadConnected }
+    expect(came.count == 1)
+    let pad = platform.input.gamepad(id: came[0].deviceId)
+    expect(platform.input.gamepads.count == 1 && pad?.haptics != none)
+    // Gone while it waits: heard without a message of Windows'.
+    machine.slots = [:]
+    for _ in 0..<50 where platform.input.gamepads.count == 1 {
+        platform.waitForEvents(timeout: .seconds(1))
+        _ = platform.pumpEvents()
+    }
+
+    expect(platform.input.gamepads.isEmpty && pad?.isConnected == false)
+    platform.dispose()
+    var options = WindowsPlatformOptions()
+    options.enableGameControllers = false
+    let without = try! WindowsPlatform(options)
+    expect(!without.has(.GameControllers) && without.input.gamepads.isEmpty)
+    without.dispose()
+}

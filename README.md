@@ -304,6 +304,9 @@ simulator and in headless Chromium. These have not been tried:
   real touch screen, gamepad or input method. Its OpenGL has drawn only with
   Mesa's software driver, and its pickers have asked only a portal played for
   them, not a desktop's own or from inside a sandbox.
+- **`platform-windows`:** run on one Windows 11 machine with one display, and in
+  tests; not tried with a real gamepad, touch screen, pen or input method, or on
+  displays of differing scale.
 - **`platform-clipboard`:** not on Wayland or WSL.
 
 If something does not work for you,
