@@ -1,0 +1,178 @@
+module Platform.Linux
+
+import Platform
+import Platform.Native
+import Sable.Concurrency
+import Sable.Interop
+
+/// Enchant's dictionaries: those of whichever checkers the system has
+/// (Hunspell's, in `/usr/share/hunspell`, mostly), and the user's own words.
+/// Enchant 2 is opened as the program runs: nothing here links with it.
+///
+/// Enchant is not to be called by two threads at once, so one is let in at a
+/// time.
+@immutable
+package final class EnchantDictionaries: SpellingDictionaries {
+    // The library's functions, and the library, held so that it stays open.
+    struct Loaded {
+        let api: EnchantFunctions
+
+        // sable:allow unused_internal
+        let library: DynamicLibrary?
+    }
+
+    // Used under the lock alone.
+    struct Opened {
+        // Behind a pointer, as a closure is not to be shared by threads, for
+        // what it may capture. These capture nothing.
+        let loaded: RawPtr<Loaded>
+
+        let broker: RawPtr<EnchantBroker>
+        var byLanguage: Dictionary<String, RawPtr<EnchantDict>> = [:]
+    }
+
+    let opened: Mutex<Opened>
+
+    /// Those there were as it was opened, in order.
+    package let languages: String[]
+
+    init(_ api: EnchantFunctions, library: DynamicLibrary?, broker: RawPtr<EnchantBroker>) {
+        unsafe {
+            let loaded = RawPtr<Loaded>.allocate(count: 1)
+            loaded.initialize(to: Loaded(api: api, library: library))
+            opened = Mutex(Opened(loaded: loaded, broker: broker))
+            languages = EnchantDictionaries.languages(of: broker, api)
+        }
+    }
+
+    deinit {
+        opened.withLock { opened in
+            unsafe {
+                let api = opened.loaded.load().api
+                for (_, dictionary) in opened.byLanguage {
+                    api.enchant_broker_free_dict(opened.broker, dictionary)
+                }
+
+                api.enchant_broker_free(opened.broker)
+                _ = opened.loaded.move()
+                opened.loaded.deallocate()
+            }
+        }
+    }
+
+    /// The system's; none without Enchant.
+    package static fn open() -> EnchantDictionaries? {
+        guard let library = unsafe { try? NativeLibraries.open(.enchant()) } else {
+            return none
+        }
+
+        return unsafe { over(EnchantFunctions(library), library: library) }
+    }
+
+    /// One over the functions given, or none where they make no broker.
+    static fn over(_ api: EnchantFunctions, library: DynamicLibrary? = none) -> EnchantDictionaries? {
+        let broker = unsafe { api.enchant_broker_init() }
+        return broker.isNull ? none : EnchantDictionaries(api, library: library, broker: broker)
+    }
+
+    unsafe static fn languages(of broker: RawPtr<EnchantBroker>, _ api: EnchantFunctions) -> String[] {
+        let found = RawPtr<String[]>.allocate(count: 1)
+        found.initialize(to: [])
+        api.enchant_broker_list_dicts(broker, cFunction(platformEnchantListed), found.cast(to: Opaque.self))
+        let languages = found.move()
+        found.deallocate()
+        return languages.filter { !$0.isEmpty }.sorted()
+    }
+
+    // Runs the body with the language's dictionary, made the first time.
+    fn withDictionary<R>(_ language: String, _ body: (EnchantFunctions, RawPtr<EnchantDict>) -> R) throws(SpellingError) -> R {
+        let answer: R? = opened.withLock { opened in
+            unsafe {
+                let api = opened.loaded.load().api
+                if let known = opened.byLanguage[language] {
+                    return body(api, known)
+                }
+
+                let broker = opened.broker
+                let made = language.withCString { tag in
+                    unsafe {
+                        return api.enchant_broker_request_dict(broker, tag.pointer)
+                    }
+                }
+
+                if made.isNull {
+                    return none
+                }
+
+                opened.byLanguage[language] = made
+                return body(api, made)
+            }
+        }
+
+        guard let said = answer else {
+            throw .NoDictionary(language: SpellingText.tag(language))
+        }
+
+        return said
+    }
+
+    package fn isRight(_ word: String, in language: String) throws(SpellingError) -> Bool {
+        let answer = try withDictionary(language) { api, dictionary in
+            return word.withCString { text in
+                unsafe {
+                    return api.enchant_dict_check(dictionary, text.pointer, word.utf8Count as CLong)
+                }
+            }
+        }
+
+        if answer < 0 {
+            throw .Failed(reason: "Enchant could not check '\(word)'")
+        }
+
+        return answer == 0
+    }
+
+    package fn suggestions(for word: String, in language: String) throws(SpellingError) -> String[] {
+        return try withDictionary(language) { api, dictionary in
+            return word.withCString { text in
+                unsafe {
+                    let arena = CArena()
+                    let count = arena.put(0 as CSize)
+                    let list = api.enchant_dict_suggest(dictionary, text.pointer, word.utf8Count as CLong, count)
+                    if list.isNull {
+                        return []
+                    }
+
+                    var found: String[] = []
+                    for i in 0..<Int(count.load()) {
+                        found.append(CText.string(list.load(at: i)))
+                    }
+
+                    api.enchant_dict_free_string_list(dictionary, list)
+                    return found
+                }
+            }
+        }
+    }
+
+    package fn learn(_ word: String, in language: String) throws(SpellingError) {
+        try withDictionary(language) { api, dictionary in
+            word.withCString { text in
+                unsafe {
+                    api.enchant_dict_add(dictionary, text.pointer, word.utf8Count as CLong)
+                }
+            }
+        }
+    }
+}
+
+// EnchantDictDescribeFn: one of the dictionaries, by its language, put in the
+// list the last argument points at.
+fn platformEnchantListed(_ language: RawPtr<CChar>, _ _provider: RawPtr<CChar>, _ _description: RawPtr<CChar>, _ _file: RawPtr<CChar>, _ list: RawPtr<Opaque>) {
+    unsafe {
+        let found = list.cast(to: String[].self)
+        var languages = found.load()
+        languages.append(CText.string(language))
+        found.store(languages)
+    }
+}

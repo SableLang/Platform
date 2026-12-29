@@ -1,0 +1,165 @@
+module LinuxSpellCheckerTests
+
+// LinuxSpellChecker (Platform.Linux): which words of a text are looked up, on
+// dictionaries of a few words, and Enchant's own answers in English where it
+// is installed.
+
+import Platform
+import Platform.Linux
+import Platform.Testing
+import Sable.Concurrency
+import Sable.Testing
+
+// Those that have only the words they are given.
+@immutable
+final class FewWords: SpellingDictionaries {
+    let languages: String[]
+    let right: String[]
+    let asked: Mutex<String[]> = Mutex([])
+    let learned: Mutex<String[]> = Mutex([])
+
+    init(_ right: String[], languages: String[] = ["de_DE", "en_US"]) {
+        self.right = right
+        self.languages = languages
+    }
+
+    fn isRight(_ word: String, in language: String) throws(SpellingError) -> Bool {
+        asked.withLock { $0.append("\(language) \(word)") }
+        return right.contains(word)
+    }
+
+    fn suggestions(for word: String, in _language: String) throws(SpellingError) -> String[] => ["\(word)s"]
+
+    fn learn(_ word: String, in language: String) throws(SpellingError) {
+        learned.withLock { $0.append("\(language) \(word)") }
+    }
+}
+
+fn words(_ checker: any SpellChecker, _ text: String, _ language: String? = "en-US") throws -> String[] => (try checker.misspellings(in: text, language: language)).map { String(text[$0]) }
+
+@test
+fn theWordsAreFoundWhereTheyAre() throws {
+    let few = FewWords(["The", "café", "has", "isn't"])
+    let checker = LinuxSpellChecker(few, usual: "en-US")
+    // After letters of two, three and four bytes, and a NUL.
+    expect((try words(checker, "The café 中 🎈 has wrod\0anothr, isn't")) == ["wrod", "anothr"])
+    expect((try words(checker, "")).isEmpty && (try words(checker, " 1, 2! ")).isEmpty)
+    expect(checker.languages == ["de-DE", "en-US"])
+}
+
+@test
+fn whatIsNoWordIsLeftAlone() throws {
+    let few = FewWords([])
+    let checker = LinuxSpellChecker(few, usual: "en-US")
+    expect((try words(checker, "x11 3rd example.com 中文 かな カナ ไทย -- 🎈")).isEmpty)
+    expect(few.asked.withLock { $0 }.isEmpty)
+    expect((try words(checker, "naïve слово can’t")) == ["naïve", "слово", "can’t"])
+}
+
+@test
+fn aWordIsLookedUpOnce() throws {
+    let few = FewWords(["right"])
+    let checker = LinuxSpellChecker(few, usual: "en-US")
+    expect((try words(checker, "wrod right wrod right wrod")).count == 3)
+    expect(few.asked.withLock { $0 } == ["en_US wrod", "en_US right"])
+}
+
+@test
+fn theLanguageIsTheUsersOrTheNearest() throws {
+    let few = FewWords([])
+    let checker = LinuxSpellChecker(few, usual: "de")
+    _ = try words(checker, "a", none)
+    _ = try words(checker, "a", "en-GB")
+    expect(few.asked.withLock { $0 } == ["de_DE a", "en_US a"])
+    expect(expectThrows(SpellingError.self) { _ = try checker.misspellings(in: "a", language: "tlh") } == .NoDictionary(language: "tlh"))
+    expect(expectThrows(SpellingError.self) { _ = try LinuxSpellChecker(few, usual: "tlh").misspellings(in: "a") } == .NoDictionary(language: "tlh"))
+}
+
+@test
+fn whatIsIgnoredIsRightForThatCheckerAlone() throws {
+    let few = FewWords([])
+    let checker = LinuxSpellChecker(few, usual: "en-US")
+    checker.ignore("wrod")
+    checker.ignore("")
+    expect((try words(checker, "wrod anothr")) == ["anothr"])
+    expect((try words(LinuxSpellChecker(few, usual: "en-US"), "wrod")) == ["wrod"])
+}
+
+@test
+fn onlyAWrongWordHasSuggestions() throws {
+    let checker = LinuxSpellChecker(FewWords(["right"]), usual: "en-US")
+    expect((try checker.suggestions(for: "wrod")) == ["wrods"])
+    expect((try checker.suggestions(for: "right")).isEmpty && (try checker.suggestions(for: " ")).isEmpty)
+}
+
+@test
+fn aWordIsLearnedInItsLanguage() throws {
+    let few = FewWords([])
+    let checker = LinuxSpellChecker(few, usual: "en-US")
+    try checker.learn("wrod", language: "de")
+    try checker.learn("")
+    expect(few.learned.withLock { $0 } == ["de_DE wrod"])
+}
+
+fn system() throws(TestSkip) -> LinuxSpellChecker {
+    guard let checker = LinuxSpellChecker.make() else {
+        try skip("Enchant is not installed, or has no dictionary")
+    }
+
+    try skip(if: !checker.languages.contains(where: { $0.hasPrefix("en") }), "Enchant has no English dictionary")
+    return checker
+}
+
+@test
+fn theSystemsFindsMisspelledWords() throws {
+    let checker = try system()
+    expect(!checker.languages.contains(where: { $0.contains("_") }))
+    expect((try words(checker, "The café 中 🎈 has a misspeled\0word and anothr one, isn't it?")) == ["misspeled", "anothr"])
+    expect((try words(checker, "This is is right.")).isEmpty)
+}
+
+@test
+fn theSystemsHasSuggestions() throws {
+    let checker = try system()
+    expect((try checker.suggestions(for: "misspeled", language: "en")).contains("misspelled"))
+    expect((try checker.suggestions(for: "misspelled", language: "en")).isEmpty)
+}
+
+@test
+fn theSystemsRefusesALanguageItHasNot() throws {
+    let checker = try system()
+    expect(expectThrows(SpellingError.self) { _ = try checker.misspellings(in: "a", language: "tlh") } == .NoDictionary(language: "tlh"))
+}
+
+@test
+fn severalThreadsAskTheSystemsAtOnce() throws {
+    let checker = try system()
+    let right = Atomic(0)
+    var threads: JoinHandle<Void, Never>[] = []
+    for _ in 0..<4 {
+        threads.append(Thread.spawn {
+            for _ in 0..<5 {
+                let found = try? checker.misspellings(in: "a misspeled word and anothr", language: "en")
+                if found?.count == 2 && (try? checker.suggestions(for: "anothr", language: "en"))?.contains("another") == true {
+                    right.add(1)
+                }
+            }
+        })
+    }
+
+    for thread in threads {
+        thread.join()
+    }
+
+    expect(right.load() == 20)
+}
+
+// Among the user's own words, which every program goes by: only where
+// PLATFORM_REQUIRE_SPELLING is 1, as CI's display job says.
+@test
+fn aWordTheSystemsLearnedIsRight() throws {
+    let checker = try system()
+    try skip(if: !DriverRequirement(variable: "PLATFORM_REQUIRE_SPELLING", missing: "The words are the user's own").isDemanded, "the user's words are not touched unless PLATFORM_REQUIRE_SPELLING is 1")
+    try checker.learn("platformspelingtest", language: "en-US")
+    expect((try words(checker, "platformspelingtest anothr")) == ["anothr"])
+}
