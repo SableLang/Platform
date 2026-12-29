@@ -504,7 +504,7 @@ equal(buffer[9], 1, "…and lines are a notched wheel");
 near(buffer[RECORD + 7], 1, "a hundred pixels up is one notch (Chrome, trackpad)");
 equal(buffer[RECORD + 9], 0, "…and pixels are no evidence of notches");
 near(buffer[2 * RECORD + 7], 1, "one page up is one notch");
-near(buffer[3 * RECORD + 6], 1, "three lines right is one notch, positive right, as desktop's SDL gives it");
+near(buffer[3 * RECORD + 6], 1, "three lines right is one notch, positive right, as the desktop's backends give it");
 near(buffer[3 * RECORD + 7], 0, "…and no vertical scroll");
 
 // ── Mouse: role, not side; offset, not a layout read ─────────────────────────────────────────
