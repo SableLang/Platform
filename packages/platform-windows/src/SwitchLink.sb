@@ -1,0 +1,215 @@
+module Platform.Windows
+
+import Platform
+import Sable.Time
+
+// A Switch Pro Controller, or a Joy-Con by itself, by Nintendo's own reports
+// (SwitchReport, SwitchCommand). It is set up by commands sent one after the
+// other as it answers, in the pumps, so that none waits for it.
+final class SwitchLink: GamepadLink {
+    // How long an answer is waited for, and how often one is asked for.
+    static let patience: Duration = .milliseconds(100)
+    static let tries: Int = 5
+
+    // Its motors stop by themselves, and are to be told again; and told more
+    // often than that, a pad on Bluetooth may turn itself off.
+    static let motorsLast: Duration = .milliseconds(50)
+    static let motorsRest: Duration = .milliseconds(30)
+
+    // How long one on the cable may say nothing before it is asked to speak:
+    // another program may have told it not to.
+    static let silence: Duration = .milliseconds(100)
+
+    // How often its sensors are turned on again, where they say nothing.
+    static let sensorsInterval: Duration = .seconds(3)
+
+    let line: any HidLine
+    let model: SwitchModel
+    let isBluetooth: Bool
+    let pad: MobileGamepad
+    var address: String
+
+    var waiting: SwitchCommand[]
+    var asked: (command: SwitchCommand, until: Instant, tries: Int)? = none
+    var count: Int = 0
+    var memory: [Int: U8[]] = [:]
+    var isReady: Bool = false
+    var calibration: SwitchCalibration = SwitchCalibration()
+    var last: SwitchReport? = none
+    var heard: Instant? = none
+
+    var motors: U8[] = SwitchCommand.still
+    var areMotorsNew: Bool = false
+    var motorsTold: Instant? = none
+    var isMoving: Bool = false
+    var sensorsTold: Instant? = none
+
+    init(_ line: any HidLine, _ model: SwitchModel, _ about: HidAbout, address: String, _ pad: MobileGamepad) {
+        self.line = line
+        self.model = model
+        isBluetooth = about.isBluetooth
+        self.pad = pad
+        self.address = address
+        waiting = about.isBluetooth ? [] : [.state, .greeting, .faster, .greeting, .stayOnCable]
+        for part in [SwitchCalibration.userSticks, SwitchCalibration.madeSticks, SwitchCalibration.madeSensors, SwitchCalibration.userSensors] {
+            waiting.append(.read(part))
+        }
+
+        waiting.append(contentsOf: [.motorsOn, .wholeReports, .lights(-1)])
+        if !about.isBluetooth {
+            waiting.append(.stayOnCable)
+        }
+    }
+
+    // On Bluetooth, Windows has it; on the cable the pad tells it when asked.
+    static fn address(_ about: HidAbout) -> String => about.isBluetooth ? about.serial.replacing(":", with: "").replacing("-", with: "").lowercased() : ""
+
+    fn pump(isHeard: Bool, at now: Instant) -> PlatformEvent[]? {
+        var events: PlatformEvent[] = []
+        while true {
+            guard let bytes = line.read() else {
+                return none
+            }
+
+            if bytes.isEmpty {
+                break
+            }
+
+            heard = now
+            if let (command, _, _) = asked, let answer = command.answer(bytes) {
+                asked = none
+                take(command, answer)
+            } else if let report = SwitchReport.read(bytes), isReady {
+                last = report
+                if isHeard {
+                    events.append(contentsOf: report.state(model, &calibration).fold(into: pad, at: now))
+                }
+            } else if bytes[0] == 0x3F && isReady && waiting.isEmpty && asked == none {
+                // The short report: another program asked for it.
+                waiting.append(.wholeReports)
+            }
+        }
+
+        speak(at: now)
+        return events
+    }
+
+    fn take(_ command: SwitchCommand, _ answer: U8[]) {
+        match command {
+            // Its address is the last six bytes, the last first.
+            case .Cable(0x01) => {
+                if answer.count >= 8 {
+                    address = ReportBytes.hexadecimal((0..<6).map { answer[7 - $0] }.toArray())
+                }
+            }
+            case .Order(0x10, let data) => { memory[ReportBytes.word(data, 0)] = answer }
+            case _                      => { }
+        }
+    }
+
+    // Says the next of what it is to be told.
+    fn speak(at now: Instant) {
+        if let (command, until, tries) = asked, now >= until {
+            asked = none
+            // One that has not answered by then does without.
+            if tries > 1 {
+                ask(command, tries - 1, at: now)
+            }
+        }
+
+        while asked == none && !waiting.isEmpty {
+            ask(waiting.remove(at: 0), SwitchLink.tries, at: now)
+        }
+
+        if asked == none && !isReady {
+            calibration.takeSticks(user: memory[SwitchCalibration.userSticks.address], made: memory[SwitchCalibration.madeSticks.address])
+            calibration.takeSensors(user: memory[SwitchCalibration.userSensors.address], made: memory[SwitchCalibration.madeSensors.address])
+            memory = [:]
+            isReady = true
+        }
+
+        if !isReady {
+            return
+        }
+
+        if !isBluetooth && (heard.map({ now >= $0 + SwitchLink.silence }) ?? true) {
+            heard = now
+            waiting.append(.stayOnCable)
+        }
+
+        if isMoving && last?.sensors == none && (sensorsTold.map({ now >= $0 + SwitchLink.sensorsInterval }) ?? true) {
+            sensorsTold = now
+            waiting.append(.sensors(true))
+        }
+
+        let isRunning = motors != SwitchCommand.still
+        if (areMotorsNew || isRunning) && (motorsTold.map({ now >= $0 + (areMotorsNew ? SwitchLink.motorsRest : SwitchLink.motorsLast) }) ?? true) {
+            tellMotors()
+            motorsTold = now
+        }
+    }
+
+    fn ask(_ command: SwitchCommand, _ tries: Int, at now: Instant) {
+        send(command)
+        if command.isAnswered {
+            asked = (command: command, until: now + SwitchLink.patience, tries: tries)
+        }
+    }
+
+    fn send(_ command: SwitchCommand) {
+        line.write(command.report(count: count, motors: motors, isBluetooth: isBluetooth), kind: command.number)
+        if case .Order(_, _) = command {
+            count += 1
+        }
+    }
+
+    fn tellMotors() {
+        areMotorsNew = false
+        line.write(SwitchCommand.motors(motors, count: count, isBluetooth: isBluetooth), kind: 0)
+        count += 1
+    }
+
+    fn resume(at now: Instant) -> PlatformEvent[] => last?.state(model, &calibration).fold(into: pad, at: now) ?? []
+
+    fn release(at now: Instant) -> PlatformEvent[] => pad.release(at: now)
+
+    var hasRumble: Bool => true
+
+    fn rumble(low: F32, high: F32) {
+        motors = SwitchCommand.tones(low: WindowsHaptics.scaled(low, 65535), high: WindowsHaptics.scaled(high, 65535))
+        areMotorsNew = true
+    }
+
+    var motion: GamepadMotion? => isMoving ? last?.sensors.map { calibration.motion($0, model) } : none
+
+    fn setMotionEnabled(_ enabled: Bool) -> Bool {
+        if enabled != isMoving {
+            isMoving = enabled
+            sensorsTold = none
+            if !enabled {
+                waiting.append(.sensors(false))
+            }
+        }
+
+        return true
+    }
+
+    var power: (source: PowerSource, level: F32?) => last?.power ?? (source: .Unknown, level: none)
+
+    fn setPlayer(_ index: Int) -> Bool {
+        waiting.append(.lights(index))
+        return true
+    }
+
+    // Leaves it as it was found.
+    fn close() {
+        motors = SwitchCommand.still
+        tellMotors()
+        if isMoving {
+            send(.sensors(false))
+        }
+
+        send(isBluetooth ? .shortReports : .leaveCable)
+        line.close()
+    }
+}

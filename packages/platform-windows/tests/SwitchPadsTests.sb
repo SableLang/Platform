@@ -1,0 +1,201 @@
+module SwitchPadsTests
+
+// A Switch Pro Controller from the device to the events and back, with a pad of
+// the test's that answers its commands.
+
+import Platform
+import Platform.Gamepads
+import Platform.Windows
+import Sable.Testing
+import Sable.Time
+
+final class Line: HidLine {
+    var said: U8[][] = []
+    var written: U8[][] = []
+    var isSilent: Bool = false
+    var isClosed: Bool = false
+
+    init() { }
+
+    fn read() -> U8[]? => said.isEmpty ? [] : said.remove(at: 0)
+
+    fn data(_ report: U8[]) -> (index: Int, value: Int)[] => []
+
+    fn write(_ report: U8[], kind: Int) {
+        written.append(report)
+        if isSilent {
+            return
+        }
+
+        var answer = U8[](repeating: 0, count: 64)
+        if report[0] == 0x80 && report[1] < 4 {
+            answer[0] = 0x81
+            answer[1] = report[1]
+            // Its address, the last byte first.
+            for (index, byte) in ([0x0F, 0xE4, 0xD3, 0xC2, 0xB1, 0xA0] as U8[]).enumerated() {
+                answer[4 + index] = byte
+            }
+
+            said.append(answer)
+        } else if report[0] == 1 {
+            answer[0] = 0x21
+            answer[13] = 0x80
+            answer[14] = report[10]
+            for index in 15..<20 {
+                answer[index] = report[index - 4]
+            }
+
+            // Its memory, which nobody wrote.
+            for index in 20..<49 {
+                answer[index] = 0xFF
+            }
+
+            said.append(answer)
+        }
+    }
+
+    fn feature(_ number: Int, count: Int) -> U8[]? => none
+
+    fn close() {
+        isClosed = true
+    }
+
+    // The commands' numbers, in the order they came.
+    var orders: U8[] => written.filter { $0[0] == 1 }.map { $0[10] }.toArray()
+    var motors: U8[][] => written.filter { $0[0] == 0x10 }.map { $0[2..<6].toArray() }.toArray()
+
+    // A whole report with its sticks at rest.
+    fn say(_ places: [Int: U8]) {
+        var report = U8[](repeating: 0, count: 64)
+        report[0] = 0x30
+        for start in [6, 9] {
+            report[start + 1] = 0x08
+            report[start + 2] = 0x80
+        }
+
+        for (place, byte) in places {
+            report[place] = byte
+        }
+
+        said.append(report)
+    }
+}
+
+final class Desk {
+    var lines: [String: Line] = [:]
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let input: MobileInputSource = MobileInputSource()
+    let start: Instant = .now()
+
+    init() { }
+
+    // One named "air" is on Bluetooth.
+    lazy var pads: WindowsGamepads = WindowsGamepads(GamepadDevices(slot: { _ in none }, battery: { _ in none }, rumble: { _, _, _ in }, names: { self.lines.keys.toArray() }, about: { HidAbout(GamepadIdentity(bus: 3, vendor: 0x057E, product: 0x2009, version: 0, name: "Pro Controller"), controls: [], isBluetooth: $0 == "air", serial: $0 == "air" ? "a0b1c2d3e40f" : "000000000001") }, open: { self.lines[$0].map { $0 as any HidLine } }), input: input, events: events)
+
+    fn pump(_ milliseconds: Int) -> PlatformEvent[] {
+        pads.pump(at: start + .milliseconds(milliseconds), isInFront: true)
+        return events.drain()
+    }
+
+    // Until it is set up, a millisecond a pump.
+    fn settle(from begin: Int = 0) -> PlatformEvent[] {
+        var all: PlatformEvent[] = []
+        for step in 0..<20 {
+            all.append(contentsOf: pump(begin + step))
+        }
+
+        return all
+    }
+}
+
+@test
+fn aPadOnTheCableIsSetUpAndHeard() {
+    let desk = Desk()
+    let line = Line()
+    desk.lines["cable"] = line
+    expect(desk.settle().map { $0.kind } == [.GamepadConnected])
+    expect(line.written.filter { $0[0] == 0x80 }.map { $0[1] }.toArray() == [1, 2, 3, 2, 4, 4])
+    expect(line.orders == [0x10, 0x10, 0x10, 0x10, 0x48, 0x03, 0x30])
+    // The commands are counted.
+    expect(line.written.filter { $0[0] == 1 }.map { $0[1] }.toArray() == [0, 1, 2, 3, 4, 5, 6])
+    let pad = desk.pads.connected[0]
+    expect(pad.kind == .Nintendo && pad.batteryLevel == none)
+    line.say([2: 0x60, 3: 0x08])
+    expect(desk.pump(30).map { $0.kind } == [.GamepadButtonDown] && pad.isButtonDown(.East) && pad.powerSource == .Battery && pad.batteryLevel == 0.75)
+    expect(!pad.setLight(.white) && pad.setPlayerIndex(2))
+    _ = desk.pump(31)
+    expect(line.written.last![10] == 0x30 && line.written.last![11] == 7)
+}
+
+@test
+fn itsSensorsAreOnWhileTheyAreAskedFor() {
+    let desk = Desk()
+    let line = Line()
+    desk.lines["air"] = line
+    _ = desk.settle()
+    let pad = desk.pads.connected[0]
+    expect(line.written.allSatisfy { $0.count == 49 && $0[0] == 1 } && pad.setMotionEnabled(true) && pad.motion == none)
+    _ = desk.pump(20)
+    _ = desk.pump(21)
+    expect(line.orders.last == 0x40 && line.written.last![11] == 1)
+    line.say([18: 0x10])
+    _ = desk.pump(30)
+    expect((pad.motion!.acceleration.y - 9.80665).abs() < 0.001)
+    expect(pad.setMotionEnabled(false) && pad.motion == none)
+    _ = desk.pump(40)
+    expect(line.orders.last == 0x40 && line.written.last![11] == 0)
+}
+
+@test
+fn itsMotorsAreToldAgainWhileTheyRun() {
+    let desk = Desk()
+    let line = Line()
+    desk.lines["air"] = line
+    _ = desk.settle()
+    let haptics = desk.pads.connected[0].haptics!
+    haptics.rumble(low: 1, high: 1, duration: .seconds(100))
+    for time in [100, 110, 140, 151, 160] {
+        _ = desk.pump(time)
+    }
+
+    expect(line.motors == [[0x74, 0xC8, 0x3D, 0x72], [0x74, 0xC8, 0x3D, 0x72]])
+    haptics.stopRumble()
+    // Not sooner than 30 ms after the last, and once.
+    for time in [170, 182, 240, 300] {
+        _ = desk.pump(time)
+    }
+
+    expect(line.motors.count == 3 && line.motors[2] == [0, 1, 0x40, 0x40])
+}
+
+@test
+fn aPadThatDoesNotAnswerIsHeardAllTheSame() {
+    let desk = Desk()
+    let line = Line()
+    line.isSilent = true
+    desk.lines["air"] = line
+    // Seven commands, five times each and a tenth of a second for each.
+    for step in 0...40 {
+        _ = desk.pump(step * 100)
+    }
+
+    expect(line.orders.count == 35)
+    line.say([3: 0x04])
+    _ = desk.pump(4100)
+    expect(desk.pads.connected[0].isButtonDown(.South))
+}
+
+@test
+fn onePadOnBluetoothAndOnTheCableIsOne() {
+    let desk = Desk()
+    let (air, cable) = (Line(), Line())
+    desk.lines["air"] = air
+    _ = desk.settle()
+    desk.lines["cable"] = cable
+    desk.pads.changed()
+    // Known once the pad has told its address.
+    let events = desk.settle(from: 300)
+    expect(events.map { $0.kind } == [.GamepadConnected, .GamepadDisconnected] && air.isClosed && !cable.isClosed && desk.pads.connected.count == 1)
+    // The motors at rest, and the short reports again.
+    expect(air.motors.last == [0, 1, 0x40, 0x40] && air.orders.last == 0x03 && air.written.last![11] == 0x3F)
+}
