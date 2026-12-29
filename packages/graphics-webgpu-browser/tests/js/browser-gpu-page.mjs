@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) Rikarin
 // SPDX-License-Identifier: Apache-2.0
 //
-// examples/web-gpu, built for the browser, run in headless Chromium: the
-// browser gives a device, a triangle is drawn on the page's canvas through
-// GraphicsDevice, and drawn again at the size the canvas then has.
+// examples/web-gpu or examples/web-ui, built for the browser, run in headless
+// Chromium. Of web-gpu: the browser gives a device, a triangle is drawn on the
+// page's canvas through GraphicsDevice, and drawn again at the size the canvas
+// then has. Of web-ui: an Anbu document is drawn there by platform-ui's GPU
+// back end, and again once it is clicked.
 //
 //     cd examples/web-gpu && sable build --target wasm32-browser
 //     node packages/graphics-webgpu-browser/tests/js/browser-gpu-page.mjs <the directory of web-gpu.wasm>
+//
+// Which of the two it is, the directory says.
 //
 // Served, driven and waited for as platform-web's browser-page.mjs has it,
 // --serve and CHROME too. It needs a GPU, a virtual machine's at least: without
@@ -14,7 +18,7 @@
 
 import { createServer } from "node:http";
 import { readFile, mkdtemp } from "node:fs/promises";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -61,16 +65,18 @@ const serveOnly = given.includes("--serve");
 const build = given.find(argument => !argument.startsWith("--"));
 
 if (!build) {
-    console.error("usage: node browser-gpu-page.mjs [--serve] <the directory of web-gpu.wasm>");
+    console.error("usage: node browser-gpu-page.mjs [--serve] <the directory of web-gpu.wasm or web-ui.wasm>");
     process.exit(2);
 }
 
 // ── The page, and what it loads ──────────────────────────────────────────────────────────────
 
+const example = existsSync(join(resolve(build), "web-ui.wasm")) ? "web-ui" : "web-gpu";
+
 const files = {
-    "/": join(root, "examples/web-gpu/index.html"),
-    "/index.html": join(root, "examples/web-gpu/index.html"),
-    "/web-gpu.wasm": join(resolve(build), "web-gpu.wasm"),
+    "/": join(root, `examples/${example}/index.html`),
+    "/index.html": join(root, `examples/${example}/index.html`),
+    [`/${example}.wasm`]: join(resolve(build), `${example}.wasm`),
     "/sable.mjs": join(resolve(build), "sable.mjs"),
     "/platform-web.js": join(root, "packages/platform-web/www/platform-web.js"),
     "/browser-web-host.js": join(root, "packages/platform-web/www/browser-web-host.js"),
@@ -101,7 +107,7 @@ await new Promise(started => server.listen(0, "127.0.0.1", started));
 const address = `http://127.0.0.1:${server.address().port}/`;
 
 if (serveOnly) {
-    console.log(`web-gpu at ${address} (Ctrl-C stops it)`);
+    console.log(`${example} at ${address} (Ctrl-C stops it)`);
     await new Promise(() => { });
 }
 
@@ -109,7 +115,7 @@ for (const [path, file] of Object.entries(files)) {
     try {
         await readFile(file);
     } catch {
-        fail(`${file}, served as ${path}, is not there: was web-gpu built for wasm32-browser into ${build}?`);
+        fail(`${file}, served as ${path}, is not there: was ${example} built for wasm32-browser into ${build}?`);
     }
 }
 
@@ -238,19 +244,59 @@ function check(condition, what) {
 }
 
 // What a canvas shows can be read in the frame it was drawn in, after the program's own callback:
-// one asked for between frames runs after it.
-const pixels = `new Promise(done => requestAnimationFrame(() => {
+// one asked for between frames runs after it. `places` are of the canvas's size, by name.
+const read = places => `new Promise(done => requestAnimationFrame(() => {
     const canvas = document.getElementById("canvas");
     const copy = new OffscreenCanvas(canvas.width, canvas.height).getContext("2d");
     copy.drawImage(canvas, 0, 0);
-    const at = (x, y) => [...copy.getImageData(Math.floor(canvas.width * x), Math.floor(canvas.height * y), 1, 1).data];
-    done({ width: canvas.width, height: canvas.height, center: at(0.5, 0.5), corner: at(0.05, 0.05), left: at(0.1, 0.5) });
+    const colors = { width: canvas.width, height: canvas.height };
+    for (const [name, [x, y]] of Object.entries(${JSON.stringify(places)})) {
+        colors[name] = [...copy.getImageData(Math.floor(canvas.width * x), Math.floor(canvas.height * y), 1, 1).data];
+    }
+
+    done(colors);
 }))`;
 
-const near = (color, expected) => expected.every((channel, index) => Math.abs(color[index] - channel) <= 2);
+const near = (color, expected, by = 2) => expected.every((channel, index) => Math.abs(color[index] - channel) <= by);
 const orange = [255, 128, 0, 255];
 const blue = [0, 0, 128, 255];
-const drawn = value => near(value.center, orange) && near(value.corner, blue) && near(value.left, blue);
+
+/** web-gpu's: the triangle, at the canvas's size and at another. */
+async function triangle() {
+    const pixels = read({ center: [0.5, 0.5], corner: [0.05, 0.05], left: [0.1, 0.5] });
+    const drawn = value => near(value.center, orange) && near(value.corner, blue) && near(value.left, blue);
+    const first = await until(pixels, drawn, "the triangle was drawn");
+    check(true, `the triangle is orange in the middle, over blue (${first.width}x${first.height})`);
+    check(first.width === Math.round(320 * await evaluate("devicePixelRatio")), "at the canvas's size in pixels");
+
+    await evaluate(`document.getElementById("canvas").style.width = "200px"`);
+    const second = await until(pixels, value => value.width !== first.width && drawn(value), "the triangle was drawn at the canvas's new size");
+    check(second.width === Math.round(200 * await evaluate("devicePixelRatio")), `the swapchain followed the canvas (${second.width}x${second.height})`);
+}
+
+/** web-ui's: three panels of 80 by 80 in a row, 20 from the edges and one another, in a page of 320 by 240. */
+async function anbuDocument() {
+    check(/drawn by the GPU/.test(await evaluate(output)), "the GPU draws the document");
+    const at = (x, y) => [x / 320, y / 240];
+    const pixels = read({
+        ground: at(160, 200), plain: at(60, 60), corner: at(22, 22), edge: at(60, 22),
+        start: at(122, 60), middle: at(160, 60), end: at(198, 60), faded: at(260, 60)
+    });
+    const drawn = value => near(value.ground, blue) && near(value.plain, orange);
+    const first = await until(pixels, drawn, "the document was drawn");
+    check(true, `the first panel is orange, over blue (${first.width}x${first.height})`);
+    check(near(first.corner, blue) && near(first.edge, orange), `its corners are round (${first.corner}; ${first.edge})`);
+    check(first.start[0] > 230 && first.end[2] > 230 && first.middle[0] > 90 && first.middle[2] > 90, `the second is a gradient from red to blue (${first.start}; ${first.middle}; ${first.end})`);
+    check(near(first.faded, [128, 128, 192, 255], 4), `the third is white, half seen through (${first.faded})`);
+
+    const where = await evaluate(`(() => { const box = document.getElementById("canvas").getBoundingClientRect(); return { x: box.x + 60, y: box.y + 60 }; })()`);
+    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+        await page("Input.dispatchMouseEvent", { type, ...where, button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
+    }
+
+    await until(pixels, value => near(value.plain, [0, 255, 0, 255]) && near(value.ground, blue), "the panel turned green as it was clicked");
+    check(true, "the first panel is green once it is clicked");
+}
 
 // ── The run ──────────────────────────────────────────────────────────────────────────────────
 
@@ -264,13 +310,7 @@ const output = "window.webGpu.output";
 const said = await until(output, text => /device: |no device: |failed: /.test(text), "the browser answered");
 check(/device: /.test(said) && !/no device: /.test(said), `there is a device (${said.trim()})`);
 
-const first = await until(pixels, drawn, "the triangle was drawn");
-check(true, `the triangle is orange in the middle, over blue (${first.width}x${first.height})`);
-check(first.width === Math.round(320 * await evaluate("devicePixelRatio")), "at the canvas's size in pixels");
-
-await evaluate(`document.getElementById("canvas").style.width = "200px"`);
-const second = await until(pixels, value => value.width !== first.width && drawn(value), "the triangle was drawn at the canvas's new size");
-check(second.width === Math.round(200 * await evaluate("devicePixelRatio")), `the swapchain followed the canvas (${second.width}x${second.height})`);
+await (example === "web-ui" ? anbuDocument() : triangle());
 
 const end = await evaluate(output);
 check(!/failed: |WebGPU: /.test(end), "nothing was logged against it");

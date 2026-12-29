@@ -280,6 +280,7 @@ cd examples/ui-window && sable run
 | [web-canvas](examples/web-canvas) | a canvas in a browser that answers clicks and keys |
 | [web-audio](examples/web-audio) | a tone and a microphone in a browser |
 | [web-gpu](examples/web-gpu) | a triangle through a browser's WebGPU |
+| [web-ui](examples/web-ui) | an Anbu document in a browser, drawn through WebGPU |
 
 How to build and open a web example is at the top of its `package.sb`.
 
