@@ -1,0 +1,107 @@
+module Platform.Graphics.Vulkan
+
+import Platform.Graphics
+import Platform.Native
+import Sable.Interop
+import Vulkan
+
+// Pictures of a video decoder's, taken in from another API.
+extension VulkanDevice {
+    // A texture over a Direct3D 11 texture that is one plane of a picture, by
+    // its shared handle. Not over a texture of both: Vulkan can take one in,
+    // but NVIDIA's driver then has the colors elsewhere than Direct3D put them.
+    fn adoptVideoPlane(_ shared: Int, plane: Int, _ description: TextureDescription, whenFreed: @escaping @Sendable () -> Void) throws(GraphicsError) -> TextureHandle {
+        checkOpen()
+        try description.validate()
+        let formats: PixelFormat[] = [.R8UNorm, .Rg8UNorm, .R16UNorm, .Rg16UNorm]
+        guard let which = formats.firstIndex(of: description.format), plane == which % 2 && description.usage == .Sampled else {
+            throw .Invalid("Texture '\(description.name)' was to be plane \(plane) of a video's picture, as \(description.format) for \(description.usage). A picture has a plane 0 of one channel and a plane 1 of two, and both are only sampled.")
+        }
+
+        if !vulkanAdapter.extensions.contains(VulkanFeatures.externalMemoryWin32) {
+            throw .Unsupported("'\(vulkanAdapter.name)' cannot take in a picture of another API's: it has no \(VulkanFeatures.externalMemoryWin32), which Windows' drivers have.")
+        }
+
+        let format = VulkanFormats.toVulkan(description.format)
+        let arena = CArena()
+        let usage: VkImageUsageFlags = [.VK_IMAGE_USAGE_SAMPLED_BIT]
+        let kind: VkExternalMemoryHandleTypeFlagBits = [.VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT]
+        var asked = VkPhysicalDeviceImageFormatInfo2(format: format, type: .VK_IMAGE_TYPE_2D, tiling: .VK_IMAGE_TILING_OPTIMAL, usage: usage)
+        asked.chain(arena.put(VkPhysicalDeviceExternalImageFormatInfo(handleType: kind)))
+        let external = arena.put(VkExternalImageFormatProperties())
+        var answer = VkImageFormatProperties2()
+        answer.chain(external)
+        unsafe {
+            let result = instance.api.vkGetPhysicalDeviceImageFormatProperties2(vulkanAdapter.handle, arena.put(asked), arena.put(answer))
+            if result != .VK_SUCCESS || !external.load().externalMemoryProperties.externalMemoryFeatures.contains(.VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) {
+                throw .Unsupported("'\(vulkanAdapter.name)' cannot take in the picture of '\(description.name)', a Direct3D 11 texture of \(description.format) (\(result.name)).")
+            }
+        }
+
+        var info = VkImageCreateInfo(imageType: .VK_IMAGE_TYPE_2D, format: format, extent: VkExtent3D(width: U32(description.width), height: U32(description.height), depth: 1), mipLevels: 1, arrayLayers: 1,
+            samples: .VK_SAMPLE_COUNT_1_BIT, tiling: .VK_IMAGE_TILING_OPTIMAL, usage: usage, sharingMode: .VK_SHARING_MODE_EXCLUSIVE, initialLayout: .VK_IMAGE_LAYOUT_UNDEFINED)
+        info.chain(arena.put(VkExternalMemoryImageCreateInfo(handleTypes: kind)))
+        let written = arena.put(VkImage.null)
+        unsafe {
+            try check(api.vkCreateImage(handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, written), "vkCreateImage")
+        }
+
+        let image = unsafe { written.load() }
+        var memory = VulkanAllocation.empty
+        do {
+            memory = try importMemory(shared, kind, of: image, description.name)
+            unsafe {
+                try check(api.vkBindImageMemory(handle, image, memory.memory, 0), "vkBindImageMemory")
+            }
+        } catch {
+            free([.Image(image, memory)])
+            throw error
+        }
+
+        name(.VK_OBJECT_TYPE_IMAGE, image.raw.address, description.name)
+        takeIn(image, description)
+        let record = VulkanTexture(handle: image, memory: memory, description: description, owned: true, viewsTwin: false, last: .Told(whenFreed))
+        return state.withLock { TextureHandle($0.textures.insert(record)) }
+    }
+
+    // The texture's memory, for that image alone.
+    fn importMemory(_ shared: Int, _ kind: VkExternalMemoryHandleTypeFlagBits, of image: VkImage, _ name: String) throws(GraphicsError) -> VulkanAllocation {
+        let arena = CArena()
+        let requirements = arena.put(VkMemoryRequirements())
+        let properties = arena.put(VkMemoryWin32HandlePropertiesKHR())
+        let made = arena.put(VkDeviceMemory.null)
+        unsafe {
+            let texture = RawPtr<Opaque>(address: shared)
+            api.vkGetImageMemoryRequirements(handle, image, requirements)
+            try check(api.vkGetMemoryWin32HandlePropertiesKHR(handle, kind, texture, properties), "vkGetMemoryWin32HandlePropertiesKHR")
+            let needed = requirements.load()
+            guard let type = MemoryTypeSelection.select(vulkanAdapter.memory, typeBits: needed.memoryTypeBits & properties.load().memoryTypeBits, needing: [], preferring: [.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT]) else {
+                throw .Unsupported("'\(vulkanAdapter.name)' has no type of memory for the picture of '\(name)'.")
+            }
+
+            var taken = VkImportMemoryWin32HandleInfoKHR(handleType: kind, handle: texture)
+            taken.chain(arena.put(VkMemoryDedicatedAllocateInfo(image: image)))
+            var info = VkMemoryAllocateInfo(allocationSize: needed.size, memoryTypeIndex: U32(type))
+            info.chain(arena.put(taken))
+            try check(api.vkAllocateMemory(handle, arena.put(info), RawPtr<VkAllocationCallbacks>.null, made), "vkAllocateMemory")
+            return VulkanAllocation(memory: made.load(), offset: 0, size: Int(needed.size), typeIndex: type, blockIndex: -1, mapped: .null)
+        }
+    }
+
+    // Makes the image one that shaders read, keeping what is in it: it comes
+    // from an API that Vulkan knows nothing of, which is what the queue family
+    // says. Submitted now, and so before whatever samples it.
+    fn takeIn(_ image: VkImage, _ description: TextureDescription) {
+        let list = beginCommandList(.Graphics, name: "take in \(description.name)") as! VulkanCommandList
+        let arena = CArena()
+        let range = VkImageSubresourceRange(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 1)
+        let barrier = VkImageMemoryBarrier(srcAccessMask: [], dstAccessMask: [.VK_ACCESS_SHADER_READ_BIT], oldLayout: .VK_IMAGE_LAYOUT_UNDEFINED, newLayout: VulkanBarriers.layout(of: .ShaderRead, for: description),
+            srcQueueFamilyIndex: VK_QUEUE_FAMILY_EXTERNAL, dstQueueFamilyIndex: queue(for: .Graphics).family, image: image, subresourceRange: range)
+        unsafe {
+            api.vkCmdPipelineBarrier(list.buffer, [.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT], [.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT], [], 0, RawPtr<VkMemoryBarrier>.null, 0, RawPtr<VkBufferMemoryBarrier>.null, 1, arena.put(barrier))
+        }
+
+        list.finish()
+        graphicsQueue.submit([list])
+    }
+}
