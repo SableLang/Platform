@@ -230,13 +230,14 @@ here.
 | Package | Runs on | You need |
 |---|---|---|
 | `video-videotoolbox` | macOS, iOS | nothing |
+| `video-mediafoundation` | Windows | a GPU that decodes; for H.265, VP9 and AV1 also Windows' extension for it |
 | `video-null` | anywhere, with pictures made up: for tests | nothing |
 
 You give a decoder the compressed packets of a film (H.264, H.265, VP9 or AV1,
 where the machine decodes it), and it gives the pictures in the order they are
-shown. With `graphics-metal` a picture is a texture without being copied.
-Reading files, sound and timing are not here. There is no decoder yet for
-Windows, Linux, Android or browsers.
+shown. A picture is a texture without leaving the GPU: with `graphics-metal` on
+macOS and iOS, and with `graphics-vulkan` on Windows. Reading files, sound and
+timing are not here. There is no decoder yet for Linux, Android or browsers.
 
 ### XR
 

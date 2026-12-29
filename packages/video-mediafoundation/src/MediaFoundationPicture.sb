@@ -1,0 +1,194 @@
+module Platform.Video.MediaFoundation
+
+import Platform.Graphics
+import Platform.Native
+import Platform.Video
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A picture of Media Foundation's: a Direct3D 11 texture of each plane, which
+/// a graphics device samples where they are. `MediaFoundationDecoder` gives them.
+public final class MediaFoundationPicture: VideoPicture {
+    /// Its packet's time.
+    public let time: Duration
+
+    /// Its packet's duration.
+    public let duration: Duration?
+
+    /// Its size, as the decoder gave it.
+    public let size: Int2
+
+    /// 8 or 10.
+    public let bitDepth: Int
+
+    /// The colors the video says it has.
+    public let color: VideoColor
+
+    let machine: VideoMachine
+    let shape: PictureShape
+    let importer: (any VideoImageImporter)?
+
+    // None once it is released.
+    var memory: PictureMemory?
+    var made: VideoTextures? = none
+
+    // Of memory counted for it, which it lets go of.
+    init(_ machine: VideoMachine, _ memory: PictureMemory, _ shape: PictureShape, time: Duration, duration: Duration?, _ color: VideoColor, _ importer: (any VideoImageImporter)?) {
+        self.machine = machine
+        self.memory = memory
+        self.shape = shape
+        self.time = time
+        self.duration = duration
+        self.color = color
+        self.importer = importer
+        size = Int2(shape.width as I32, shape.height as I32)
+        bitDepth = shape.bitDepth
+    }
+
+    deinit {
+        release()
+    }
+
+    /// Its planes as textures of the importer's device, over its own. The
+    /// first time it waits until the GPU has decoded it, which it mostly has.
+    public fn planes() throws(GraphicsError) -> VideoPlanes {
+        guard let memory = memory else {
+            throw .Invalid("The planes of a released picture were asked for.")
+        }
+
+        if let held = made {
+            return held.planes
+        }
+
+        guard let importer = importer else {
+            throw .Unsupported("The decoder was made with no importer, so its pictures are no textures. Give makeDecoder() a VulkanVideoImageImporter.")
+        }
+
+        // The other API knows nothing of what this one has still to do.
+        try wait(for: memory)
+        let luma = try share(memory.textures.planes.0)
+        defer {
+            close(luma)
+        }
+
+        let chroma = try share(memory.textures.planes.1)
+        defer {
+            close(chroma)
+        }
+
+        let textures = try VideoTextures(luma: luma.address, chroma: chroma.address, size: size, bitDepth: bitDepth, importer, keep: { memory.keep() }, whenFreed: { memory.letGo() })
+        made = textures
+        return textures.planes
+    }
+
+    fn wait(for memory: PictureMemory) throws(GraphicsError) {
+        unsafe {
+            let context = machine.context
+            let calls = context.load().calls.load()
+            let query = RawPtr<ComObject>(address: memory.textures.query)
+            while true {
+                // 0 is done, and 1 not yet.
+                let status = calls.GetData.function()(context, query, .null, 0, 0)
+                if status == 0 {
+                    return
+                }
+
+                if status < 0 {
+                    throw .Unsupported("The GPU lost the picture (\(MediaLibrary.code(status))).")
+                }
+
+                Thread.yield()
+            }
+        }
+    }
+
+    // A handle another API opens the texture by, to be closed.
+    fn share(_ texture: Int) throws(GraphicsError) -> RawPtr<Opaque> {
+        let arena = CArena()
+        unsafe {
+            let resource = MediaLibrary.query(RawPtr<ComObject>(address: texture), MediaIds.sharedResource, of: SharedResource.self)
+            if resource.isNull {
+                throw .Unsupported("Windows does not share the picture's textures.")
+            }
+
+            defer {
+                MediaLibrary.release(resource)
+            }
+
+            let made = arena.put(RawPtr<Opaque>.null)
+            let status = resource.load().calls.load().CreateSharedHandle.function()(resource, .null, DXGI_SHARED_RESOURCE_READ, .null, made)
+            if status < 0 {
+                throw .Unsupported("Windows does not share the picture's textures (\(MediaLibrary.code(status))).")
+            }
+
+            return made.load()
+        }
+    }
+
+    fn close(_ handle: RawPtr<Opaque>) {
+        unsafe {
+            _ = machine.library.calls.CloseHandle(handle)
+        }
+    }
+
+    /// Its bytes, copied row by row, by way of memory the processor reads.
+    public fn copy() throws(VideoError) -> VideoPixels {
+        guard let memory = memory else {
+            throw .Refused("A released picture was copied.")
+        }
+
+        return VideoPixels(size: size, bitDepth: bitDepth, luma: try read(memory.textures.planes.0, 0), chroma: try read(memory.textures.planes.1, 1))
+    }
+
+    // The bytes of a plane's texture, without what is between its rows.
+    fn read(_ texture: Int, _ plane: Int) throws(VideoError) -> U8[] {
+        let height = shape.height(ofPlane: plane)
+        let staging = machine.makeTexture(width: shape.width(ofPlane: plane), height: height, shape.format(ofPlane: plane), bind: 0)
+        if staging.isNull {
+            throw .Refused("The system has no memory for a copy of the picture.")
+        }
+
+        defer {
+            MediaLibrary.release(staging)
+        }
+
+        let arena = CArena()
+        let width = shape.rowBytes(ofPlane: plane)
+        var made = U8[](repeating: 0, count: width * height)
+        unsafe {
+            let context = machine.context
+            let calls = context.load().calls.load()
+            calls.CopySubresourceRegion.function()(context, staging, 0, 0, 0, 0, RawPtr(address: texture), 0, .null)
+            let mapped = arena.put(MappedTexture())
+            let status = calls.Map.function()(context, staging, 0, D3D11_MAP_READ, 0, mapped)
+            if status < 0 {
+                throw .Refused("The GPU did not let the picture be read (\(MediaLibrary.code(status))).")
+            }
+
+            let place = mapped.load()
+            let from = place.bytes.cast(to: U8.self)
+            made.withMutablePointer { into in
+                unsafe {
+                    for row in 0..<height {
+                        into.advanced(by: row * width).moveInitialize(from: from.advanced(by: row * Int(place.rowPitch)), count: width)
+                    }
+                }
+            }
+
+            calls.Unmap.function()(context, staging, 0)
+        }
+
+        return made
+    }
+
+    /// Gives it back. Its memory is used again once the graphics device is done
+    /// with the textures.
+    public fn release() {
+        made?.release()
+        made = none
+        memory?.letGo()
+        memory = none
+    }
+}

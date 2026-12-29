@@ -1,0 +1,469 @@
+module Platform.Video.MediaFoundation
+
+import Platform.Native
+import Platform.Video
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// A decoder of Media Foundation's: `MediaFoundationBackend` makes them.
+///
+/// Windows shows what it can of a packet that is damaged inside, and says
+/// nothing of it: `decode` throws for one whose units do not fit in it, and
+/// for what Windows refuses. Where the GPU was reset, or its driver updated,
+/// the packet it is found at throws `VideoError.Refused`, and the decoder goes
+/// on from the next key frame.
+public final class MediaFoundationDecoder: VideoDecoder {
+    /// What it was made for.
+    public let configuration: VideoConfiguration
+
+    /// Always: a video the GPU does not decode has no decoder here.
+    public var isHardware: Bool => true
+
+    let library: MediaLibrary
+    let importer: (any VideoImageImporter)?
+    let setup: VideoSetup
+    let stream: PacketStream
+
+    // The GPU and Windows' decoder on it; none and null until the first
+    // packet after they were lost.
+    var machine: VideoMachine? = none
+    var transform: RawPtr<Transform> = .null
+    var pool: PicturePool? = none
+    var splitter: PlaneSplitter? = none
+
+    // What the decoder gives now, and where in its textures.
+    var shape: PictureShape = PictureShape(width: 0, height: 0, bitDepth: 8)
+    var left: Int = 0
+    var top: Int = 0
+
+    // The packets whose pictures are to come, by the time Windows gives back,
+    // which is in units of 100 ns.
+    var awaited: (ticks: I64, time: Duration, duration: Duration?)[] = []
+    var ready: MediaFoundationPicture[] = []
+
+    // The time of the key frame begun with; none where one is to come.
+    var began: Duration? = none
+    var isEnded: Bool = false
+    var isDisposed: Bool = false
+
+    init(_ library: MediaLibrary, _ configuration: VideoConfiguration, _ importer: (any VideoImageImporter)?) throws(VideoError) {
+        self.library = library
+        self.configuration = configuration
+        self.importer = importer
+        setup = try .read(configuration)
+        stream = try PacketStream(setup)
+        try open()
+    }
+
+    deinit {
+        dispose()
+    }
+
+    // Whether its colors are kept as every GPU's decoder has them, one for
+    // four pixels, as far as its profile says.
+    static fn isUsual(_ video: VideoConfiguration) -> Bool {
+        let setup = video.setup
+        let said = match video.codec {
+            case .H264 => setup.count > 1 ? Int(setup[1]) : none
+            case .H265 => setup.count > 1 ? Int(setup[1] & 31) : none
+            case .Av1  => setup.count > 1 ? Int(setup[1] >> 5) : none
+            case .Vp9  => setup.count > 4 ? Int(setup[4]) : none
+        }
+
+        guard let profile = said ?? video.profile else {
+            return true
+        }
+
+        let usual = match video.codec {
+            case .H264 => [66, 77, 100]
+            case .H265 => [1, 2, 3]
+            case .Av1  => [0]
+            case .Vp9  => [0, 2]
+        }
+
+        return usual.contains(profile)
+    }
+
+    fn open() throws(VideoError) {
+        let made = try VideoMachine(library, adapter: importer?.adapter)
+        let size = configuration.size
+        let what = "\(configuration.codec) of \(size.x)×\(size.y) pixels and \(setup.bitDepth) bits a channel"
+        if !MediaFoundationDecoder.isUsual(configuration) || !made.decodes(configuration.codec, bitDepth: setup.bitDepth, width: Int(size.x), height: Int(size.y)) {
+            throw .Unsupported("This GPU does not decode the video, which is \(what).")
+        }
+
+        let decoder = made.makeTransform(configuration.codec)
+        if decoder.isNull {
+            throw .Unsupported("Windows has no decoder for the video, which is \(what). Those of H.265, VP9 and AV1 are extensions in its store.")
+        }
+
+        machine = made
+        transform = decoder
+        do {
+            try begin()
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    // Tells Windows' decoder what it is given, and that it begins.
+    fn begin() throws(VideoError) {
+        let arena = CArena()
+        unsafe {
+            let calls = transform.load().calls.load()
+            // VP9 and AV1 have no pictures out of their order, and need not
+            // be waited for. The others are put in order by holding back.
+            if setup.lengthSize == 0 {
+                let attributes = arena.put(RawPtr<Attributes>.null)
+                if calls.GetAttributes.function()(transform, attributes) >= 0 {
+                    let held = attributes.load()
+                    _ = held.load().calls.load().SetUINT32.function()(held, arena.put(MediaIds.lowLatency), 1)
+                    MediaLibrary.release(held)
+                }
+            }
+
+            let made = arena.put(RawPtr<Attributes>.null)
+            try accept(library.calls.MFCreateMediaType(made), "describe the video")
+            let type = made.load()
+            defer {
+                MediaLibrary.release(type)
+            }
+
+            let set = type.load().calls.load()
+            _ = set.SetGUID.function()(type, arena.put(MediaIds.majorType), arena.put(MediaIds.video))
+            _ = set.SetGUID.function()(type, arena.put(MediaIds.subtype), arena.put(VideoMachine.subtype(configuration.codec)))
+            _ = set.SetUINT64.function()(type, arena.put(MediaIds.frameSize), UINT64(configuration.size.x) << 32 | UINT64(configuration.size.y))
+            _ = set.SetUINT32.function()(type, arena.put(MediaIds.interlacing), MFVideoInterlace_MixedInterlaceOrProgressive)
+            try accept(calls.SetInputType.function()(transform, 0, type, 0), "take the video")
+            try chooseOutput()
+            try accept(calls.ProcessMessage.function()(transform, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "begin")
+            try accept(calls.ProcessMessage.function()(transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "begin")
+        }
+    }
+
+    // Has pictures of the video's depth given. Before a packet was read
+    // Windows may offer eight bits alone: those then, until it says that what
+    // it gives has changed.
+    fn chooseOutput() throws(VideoError) {
+        let wanted = setup.bitDepth > 8 ? MediaIds.p010 : MediaIds.nv12
+        let arena = CArena()
+        unsafe {
+            let calls = transform.load().calls.load()
+            let found = arena.put(RawPtr<Attributes>.null)
+            let subtype = arena.put(_GUID())
+            var first: RawPtr<Attributes> = .null
+            var chosen: RawPtr<Attributes> = .null
+            defer {
+                MediaLibrary.release(first)
+                MediaLibrary.release(chosen)
+            }
+
+            var index: DWORD = 0
+            while chosen.isNull && calls.GetOutputAvailableType.function()(transform, 0, index, found) >= 0 {
+                let type = found.load()
+                _ = type.load().calls.load().GetGUID.function()(type, arena.put(MediaIds.subtype), subtype)
+                if MediaIds.same(subtype.load(), wanted) {
+                    chosen = type
+                } else if first.isNull {
+                    first = type
+                } else {
+                    MediaLibrary.release(type)
+                }
+
+                index += 1
+            }
+
+            let type = chosen.isNull ? first : chosen
+            if type.isNull {
+                throw .Refused("Windows' decoder offers no pictures.")
+            }
+
+            try accept(calls.SetOutputType.function()(transform, 0, type, 0), "give pictures")
+            readShape(type)
+        }
+    }
+
+    // The size of the pictures, and the part of the textures they are in: a
+    // codec's blocks may reach past the picture's edge.
+    unsafe fn readShape(_ type: RawPtr<Attributes>) {
+        let arena = CArena()
+        let calls = type.load().calls.load()
+        let size = arena.put(0 as UINT64)
+        _ = calls.GetUINT64.function()(type, arena.put(MediaIds.frameSize), size)
+        var width = Int(size.load() >> 32)
+        var height = Int(size.load() & 0xFFFF_FFFF)
+        left = 0
+        top = 0
+        let area = arena.put(PictureArea())
+        if calls.GetBlob.function()(type, arena.put(MediaIds.aperture), area.cast(to: BYTE.self), 16, .null) >= 0 {
+            let part = area.load()
+            if part.width > 0 && part.height > 0 {
+                width = Int(part.width)
+                height = Int(part.height)
+                left = Int(part.left)
+                top = Int(part.top)
+            }
+        }
+
+        shape = PictureShape(width: width, height: height, bitDepth: setup.bitDepth)
+    }
+
+    /// Takes the next packet, and has it decoded. Pictures shown before the
+    /// key frame begun with, which lean on what was before that, are passed
+    /// over.
+    public fn decode(_ packet: VideoPacket) throws(VideoError) {
+        try check()
+        if isEnded {
+            throw .Refused("A packet was given after finish(). Call reset() first.")
+        }
+
+        if began == none && !packet.isKeyFrame {
+            throw .Invalid("The packet at \(packet.time) is not a key frame, which a decoder begins with.")
+        }
+
+        if packet.data.isEmpty {
+            throw .Invalid("The packet at \(packet.time) has no bytes.")
+        }
+
+        let bytes = try stream.bytes(of: packet)
+        if transform.isNull {
+            try open()
+        }
+
+        if began == none {
+            began = packet.time
+        }
+
+        let ticks = packet.time.totalNanoseconds as I64 / 100
+        let sample = try makeSample(bytes, ticks, isKeyFrame: packet.isKeyFrame)
+        defer {
+            MediaLibrary.release(sample)
+        }
+
+        awaited.append((ticks: ticks, time: packet.time, duration: packet.duration))
+        let status = unsafe { transform.load().calls.load().ProcessInput.function()(transform, 0, sample, 0) }
+        if status < 0 {
+            awaited.popLast()
+            throw .Invalid("The packet at \(packet.time) cannot be decoded (\(MediaLibrary.code(status))).")
+        }
+
+        try takePictures()
+    }
+
+    fn makeSample(_ bytes: U8[], _ ticks: I64, isKeyFrame: Bool) throws(VideoError) -> RawPtr<Sample> {
+        let arena = CArena()
+        unsafe {
+            let buffers = arena.put(RawPtr<MediaBuffer>.null)
+            try accept(library.calls.MFCreateMemoryBuffer(DWORD(bytes.count), buffers), "make memory for a packet")
+            let buffer = buffers.load()
+            defer {
+                MediaLibrary.release(buffer)
+            }
+
+            let calls = buffer.load().calls.load()
+            let into = arena.put(RawPtr<BYTE>.null)
+            try accept(calls.Lock.function()(buffer, into, .null, .null), "lend memory for a packet")
+            bytes.withPointer { from in
+                unsafe {
+                    into.load().cast(to: U8.self).moveInitialize(from: from, count: bytes.count)
+                }
+            }
+
+            _ = calls.Unlock.function()(buffer)
+            _ = calls.SetCurrentLength.function()(buffer, DWORD(bytes.count))
+            let samples = arena.put(RawPtr<Sample>.null)
+            try accept(library.calls.MFCreateSample(samples), "make a sample of a packet")
+            let sample = samples.load()
+            let set = sample.load().calls.load()
+            _ = set.AddBuffer.function()(sample, buffer)
+            _ = set.SetSampleTime.function()(sample, ticks)
+            if isKeyFrame {
+                _ = set.attributes.SetUINT32.function()(sample.cast(to: Attributes.self), arena.put(MediaIds.cleanPoint), 1)
+            }
+
+            return sample
+        }
+    }
+
+    // Every picture Windows' decoder has now. Whether it said last that what
+    // it gives has changed, with none after.
+    @discardable
+    fn takePictures() throws(VideoError) -> Bool {
+        let arena = CArena()
+        unsafe {
+            let calls = transform.load().calls.load()
+            let output = arena.put(DecodedSample())
+            let status = arena.put(0 as DWORD)
+            var isChanged = false
+            while true {
+                output.store(DecodedSample())
+                let result = calls.ProcessOutput.function()(transform, 0, 1, output, status)
+                let given = output.load()
+                MediaLibrary.release(given.events)
+                defer {
+                    MediaLibrary.release(given.sample)
+                }
+
+                if result == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    return isChanged
+                }
+
+                if result == MF_E_TRANSFORM_STREAM_CHANGE {
+                    try chooseOutput()
+                    isChanged = true
+                    continue
+                }
+
+                if result < 0 {
+                    // The GPU's device, most likely: a new one is made.
+                    close()
+                    began = none
+                    throw .Refused("Windows' decoder failed (\(MediaLibrary.code(result))).")
+                }
+
+                isChanged = false
+                if !given.sample.isNull {
+                    try take(given.sample)
+                }
+            }
+        }
+    }
+
+    // Draws a decoded picture into textures of its own, on the GPU, so that
+    // Windows' decoder has its memory again.
+    unsafe fn take(_ sample: RawPtr<Sample>) throws(VideoError) {
+        let arena = CArena()
+        let ticks = arena.put(0 as LONGLONG)
+        _ = sample.load().calls.load().GetSampleTime.function()(sample, ticks)
+        guard let machine = machine, let which = awaited.firstIndex(where: { $0.ticks == ticks.load() }) else {
+            return
+        }
+
+        // Those before it are shown already, or were passed over.
+        let packet = awaited.remove(at: which)
+        awaited.removeAll { $0.ticks < packet.ticks }
+        if let start = began, packet.time < start {
+            return
+        }
+
+        let buffers = arena.put(RawPtr<MediaBuffer>.null)
+        try accept(sample.load().calls.load().GetBufferByIndex.function()(sample, 0, buffers), "give a picture's memory")
+        let buffer = buffers.load()
+        defer {
+            MediaLibrary.release(buffer)
+        }
+
+        let place = MediaLibrary.query(buffer, MediaIds.textureBuffer, of: TextureBuffer.self)
+        if place.isNull {
+            throw .Refused("Windows' decoder gave a picture that is not on the GPU.")
+        }
+
+        defer {
+            MediaLibrary.release(place)
+        }
+
+        let textures = arena.put(RawPtr<Opaque>.null)
+        let layer = arena.put(0 as UINT)
+        let calls = place.load().calls.load()
+        try accept(calls.GetResource.function()(place, arena.put(MediaIds.texture), textures), "give a picture's texture")
+        let texture = textures.load().cast(to: Texture.self)
+        defer {
+            MediaLibrary.release(texture)
+        }
+
+        _ = calls.GetSubresourceIndex.function()(place, layer)
+        let kind = arena.put(TextureShape())
+        texture.load().calls.load().GetDesc.function()(texture, kind)
+        // What the texture is, whatever was asked for.
+        let actual = PictureShape(width: shape.width, height: shape.height, bitDepth: kind.load().format == DXGI_FORMAT_P010 ? 10 : 8)
+        if pool == none || pool!.shape != actual {
+            pool = PicturePool(actual, isShared: importer != none)
+            splitter = try PlaneSplitter(machine, actual)
+        }
+
+        guard let splitter = splitter, let memory = pool!.take(machine) else {
+            pool = none
+            throw .Refused("The GPU has no memory for another picture. Release those that were shown.")
+        }
+
+        splitter.split(texture, layer: layer.load(), left: left, top: top, into: memory.textures)
+        ready.append(MediaFoundationPicture(machine, memory, actual, time: packet.time, duration: packet.duration, setup.color, importer))
+    }
+
+    /// The next picture to be shown: as soon as Windows gives it, which for
+    /// H.264 and H.265 is once as many more are there as the standard lets
+    /// come before it, or there are no more packets.
+    public fn next() -> (any VideoPicture)? => ready.isEmpty ? none : ready.remove(at: 0)
+
+    /// Says that there are no more packets, and has the pictures held back
+    /// given.
+    public fn finish() throws(VideoError) {
+        try check()
+        if isEnded {
+            return
+        }
+
+        isEnded = true
+        if transform.isNull {
+            return
+        }
+
+        // One that says, asked for them, that its pictures have changed has
+        // forgotten that it was asked.
+        var isChanged = true
+        for _ in 0..<4 where isChanged {
+            unsafe {
+                try accept(transform.load().calls.load().ProcessMessage.function()(transform, MFT_MESSAGE_COMMAND_DRAIN, 0), "give its last pictures")
+            }
+
+            isChanged = try takePictures()
+        }
+    }
+
+    /// Forgets the pictures not taken, and begins again with a key frame.
+    public fn reset() {
+        ready = []
+        awaited = []
+        isEnded = false
+        began = none
+        if transform.isNull {
+            return
+        }
+
+        unsafe {
+            let calls = transform.load().calls.load()
+            _ = calls.ProcessMessage.function()(transform, MFT_MESSAGE_COMMAND_FLUSH, 0)
+            _ = calls.ProcessMessage.function()(transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+        }
+    }
+
+    /// Lets go of Windows' decoder. Pictures taken stay.
+    public fn dispose() {
+        isDisposed = true
+        ready = []
+        close()
+    }
+
+    fn close() {
+        MediaLibrary.release(transform)
+        transform = .null
+        pool = none
+        splitter = none
+        machine = none
+        awaited = []
+    }
+
+    fn check() throws(VideoError) {
+        if isDisposed {
+            throw .Refused("The decoder was used after it was disposed of.")
+        }
+    }
+
+    fn accept(_ status: HRESULT, _ what: String) throws(VideoError) {
+        if status < 0 {
+            throw .Refused("Windows' decoder did not \(what) (\(MediaLibrary.code(status))).")
+        }
+    }
+}

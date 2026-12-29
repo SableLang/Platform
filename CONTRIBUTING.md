@@ -97,7 +97,9 @@ output play silence on each; the one that hears a microphone skips unless the
 program may.
 
 `video-videotoolbox`'s decode four clips of our own on a Mac
-(`Platform.Video.Testing`), those of a codec it has no decoder for skipped.
+(`Platform.Video.Testing`), those of a codec it has no decoder for skipped, and
+`video-mediafoundation`'s the same on Windows, where a GPU decodes them; its
+pictures are also sampled with Vulkan. CI's Windows machine has no such GPU.
 
 `audio-alsa`'s run on ALSA's `null` device, and need its library (`apt install libasound2t64`), and skip with
 the reason without it (`PLATFORM_REQUIRE_ALSA=1` makes that a failure, as the CI

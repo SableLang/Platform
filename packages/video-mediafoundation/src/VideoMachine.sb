@@ -1,0 +1,269 @@
+module Platform.Video.MediaFoundation
+
+import Platform.Native
+import Platform.Video
+import Sable.Interop
+
+// A Direct3D 11 device that decodes, and what lends it to Media Foundation.
+// One decoder's, and its pictures', which may outlive the decoder.
+final class VideoMachine {
+    let library: MediaLibrary
+    var device: RawPtr<Device> = .null
+    var context: RawPtr<Context> = .null
+    var manager: RawPtr<DeviceManager> = .null
+
+    // On the GPU of that number, or without one, or where there is none of it,
+    // on the one Windows has first.
+    init(_ library: MediaLibrary, adapter number: U64?) throws(VideoError) {
+        self.library = library
+        let calls = library.calls
+        let arena = CArena()
+        let chosen = number.map { VideoMachine.adapter(library, $0) } ?? .null
+        defer {
+            MediaLibrary.release(chosen)
+        }
+
+        unsafe {
+            let devices = arena.put(RawPtr<Device>.null)
+            let contexts = arena.put(RawPtr<Context>.null)
+            let status = calls.D3D11CreateDevice(chosen, chosen.isNull ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN, .null, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, .null, 0, D3D11_SDK_VERSION, devices, .null, contexts)
+            if status < 0 {
+                throw .Unsupported("Windows has no Direct3D 11 device that decodes video (\(MediaLibrary.code(status))).")
+            }
+
+            device = devices.load()
+            context = contexts.load()
+            // The decoder and whoever reads its pictures use it at once.
+            let guarded = MediaLibrary.query(context, MediaIds.multithread, of: Multithread.self)
+            if !guarded.isNull {
+                _ = guarded.load().calls.load().SetMultithreadProtected.function()(guarded, 1)
+                MediaLibrary.release(guarded)
+            }
+
+            let token = arena.put(0 as UINT)
+            let managers = arena.put(RawPtr<DeviceManager>.null)
+            var lent = calls.MFCreateDXGIDeviceManager(token, managers)
+            manager = managers.load()
+            if lent >= 0 {
+                lent = manager.load().calls.load().ResetDevice.function()(manager, device.cast(to: ComObject.self), token.load())
+            }
+
+            if lent < 0 {
+                throw .Unsupported("Media Foundation did not take a Direct3D 11 device (\(MediaLibrary.code(lent))).")
+            }
+        }
+    }
+
+    deinit {
+        MediaLibrary.release(manager)
+        MediaLibrary.release(context)
+        MediaLibrary.release(device)
+    }
+
+    static fn adapter(_ library: MediaLibrary, _ number: U64) -> RawPtr<Adapter> {
+        let arena = CArena()
+        unsafe {
+            let made = arena.put(RawPtr<Opaque>.null)
+            if library.calls.CreateDXGIFactory1(arena.put(MediaIds.adapterList), made) < 0 {
+                return .null
+            }
+
+            let list = made.load().cast(to: AdapterList.self)
+            defer {
+                MediaLibrary.release(list)
+            }
+
+            let found = arena.put(RawPtr<Adapter>.null)
+            let shape = arena.put(AdapterShape())
+            var index: UINT = 0
+            while list.load().calls.load().EnumAdapters.function()(list, index, found) >= 0 {
+                let adapter = found.load()
+                if adapter.load().calls.load().GetDesc.function()(adapter, shape) >= 0 {
+                    let known = shape.load()
+                    if (U64(known.numberLow) | U64(U32.truncating(known.numberHigh)) << 32) == number {
+                        return adapter
+                    }
+                }
+
+                MediaLibrary.release(adapter)
+                index += 1
+            }
+
+            return .null
+        }
+    }
+
+    // What the GPU decodes a codec's usual profile of a depth by.
+    static fn profile(_ codec: VideoCodec, bitDepth: Int) -> _GUID? => match codec {
+        case .H264 => bitDepth == 8 ? MediaIds.h264Profile : none
+        case .H265 => bitDepth == 8 ? MediaIds.h265Profile : MediaIds.h265TenBits
+        case .Vp9  => bitDepth == 8 ? MediaIds.vp9Profile : MediaIds.vp9TenBits
+        case .Av1  => MediaIds.av1Profile
+    }
+
+    // A GPU says that it decodes nothing smaller than this or so, but Windows'
+    // decoders have it decode small videos within larger textures.
+    static let least: Int = 256
+
+    // Whether the GPU decodes pictures of the codec, depth and size.
+    fn decodes(_ codec: VideoCodec, bitDepth: Int, width: Int, height: Int) -> Bool {
+        guard let wanted = VideoMachine.profile(codec, bitDepth: bitDepth) else {
+            return false
+        }
+
+        let video = MediaLibrary.query(device, MediaIds.videoDevice, of: VideoDevice.self)
+        if video.isNull {
+            return false
+        }
+
+        defer {
+            MediaLibrary.release(video)
+        }
+
+        let arena = CArena()
+        let format = bitDepth > 8 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12
+        unsafe {
+            let calls = video.load().calls.load()
+            let profile = arena.put(_GUID())
+            for index in 0..<Int(calls.GetVideoDecoderProfileCount.function()(video)) {
+                if calls.GetVideoDecoderProfile.function()(video, UINT(index), profile) < 0 || !MediaIds.same(profile.load(), wanted) {
+                    continue
+                }
+
+                let isMade = arena.put(0 as BOOL)
+                let count = arena.put(0 as UINT)
+                let shape = arena.put(DecoderShape(profile: wanted, width: UINT(width.max(other: VideoMachine.least)), height: UINT(height.max(other: VideoMachine.least)), format: format))
+                return calls.CheckVideoDecoderFormat.function()(video, profile, format, isMade) >= 0 && isMade.load() != 0
+                    && calls.GetVideoDecoderConfigCount.function()(video, shape, count) >= 0 && count.load() > 0
+            }
+        }
+
+        return false
+    }
+
+    // A decoder of Windows' for the codec, which decodes on this device; null
+    // where it has none.
+    fn makeTransform(_ codec: VideoCodec) -> RawPtr<Transform> {
+        let arena = CArena()
+        unsafe {
+            let calls = library.calls
+            let found = arena.put(RawPtr<RawPtr<Activator>>.null)
+            let count = arena.put(0 as UINT32)
+            let input = arena.put(CodecKind(major: MediaIds.video, subtype: VideoMachine.subtype(codec)))
+            if calls.MFTEnumEx(MediaIds.decoders, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, input, .null, found, count) < 0 {
+                return .null
+            }
+
+            let list = found.load()
+            defer {
+                unsafe {
+                    calls.CoTaskMemFree(list.cast(to: Opaque.self))
+                }
+            }
+
+            var chosen: RawPtr<Transform> = .null
+            for index in 0..<Int(count.load()) {
+                let activator = list.load(at: index)
+                if chosen.isNull {
+                    let made = arena.put(RawPtr<Opaque>.null)
+                    if activator.load().calls.load().ActivateObject.function()(activator, arena.put(MediaIds.transform), made) >= 0 {
+                        chosen = made.load().cast(to: Transform.self)
+                        if !lend(to: chosen) {
+                            MediaLibrary.release(chosen)
+                            chosen = .null
+                        }
+                    }
+                }
+
+                MediaLibrary.release(activator)
+            }
+
+            return chosen
+        }
+    }
+
+    static fn subtype(_ codec: VideoCodec) -> _GUID => match codec {
+        case .H264 => MediaIds.h264
+        case .H265 => MediaIds.h265
+        case .Vp9  => MediaIds.vp9
+        case .Av1  => MediaIds.av1
+    }
+
+    // Whether the decoder decodes on Direct3D 11, and took this device.
+    unsafe fn lend(to transform: RawPtr<Transform>) -> Bool {
+        let arena = CArena()
+        let calls = transform.load().calls.load()
+        let attributes = arena.put(RawPtr<Attributes>.null)
+        if calls.GetAttributes.function()(transform, attributes) < 0 {
+            return false
+        }
+
+        let held = attributes.load()
+        defer {
+            MediaLibrary.release(held)
+        }
+
+        let isAble = arena.put(0 as UINT32)
+        _ = held.load().calls.load().GetUINT32.function()(held, arena.put(MediaIds.decodesOnDirect3D), isAble)
+        return isAble.load() != 0 && calls.ProcessMessage.function()(transform, MFT_MESSAGE_SET_D3D_MANAGER, ULONG_PTR(manager.address)) >= 0
+    }
+
+    // A texture for the GPU, or, bound to nothing, one the processor reads;
+    // null where there is no memory for it.
+    fn makeTexture(width: Int, height: Int, _ format: UINT, bind: UINT, isShared: Bool = false) -> RawPtr<Texture> {
+        let arena = CArena()
+        unsafe {
+            let wanted = arena.put(TextureShape(width: UINT(width), height: UINT(height), levels: 1, layers: 1, format: format, samples: 1, quality: 0,
+                usage: bind == 0 ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, bind: bind, access: bind == 0 ? D3D11_CPU_ACCESS_READ : 0, misc: isShared ? D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE : 0))
+            let made = arena.put(RawPtr<Texture>.null)
+            return device.load().calls.load().CreateTexture2D.function()(device, wanted, .null, made) < 0 ? .null : made.load()
+        }
+    }
+
+    // A texture of one plane of a picture, which is drawn into and sampled.
+    fn makePlane(_ shape: PictureShape, _ plane: Int, isShared: Bool) -> RawPtr<Texture> => makeTexture(width: shape.width(ofPlane: plane), height: shape.height(ofPlane: plane), shape.format(ofPlane: plane), bind: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, isShared: isShared)
+
+    // What draws into a texture; null where there is no memory for it.
+    fn makeTarget(_ texture: RawPtr<Texture>) -> RawPtr<ComObject> {
+        let arena = CArena()
+        unsafe {
+            let made = arena.put(RawPtr<ComObject>.null)
+            return device.load().calls.load().CreateRenderTargetView.function()(device, texture, .null, made) < 0 ? .null : made.load()
+        }
+    }
+
+    // What a shader reads a texture as, which of one of two planes says which;
+    // null where it cannot be.
+    fn makeSource(_ texture: RawPtr<Texture>, _ format: UINT) -> RawPtr<ComObject> {
+        let arena = CArena()
+        unsafe {
+            var shape = SourceShape()
+            shape.format = format
+            shape.dimension = D3D11_SRV_DIMENSION_TEXTURE2D
+            shape.levels = 1
+            let made = arena.put(RawPtr<ComObject>.null)
+            return device.load().calls.load().CreateShaderResourceView.function()(device, texture, arena.put(shape), made) < 0 ? .null : made.load()
+        }
+    }
+
+    fn makeShader(_ code: U8[], isPixel: Bool) -> RawPtr<ComObject> {
+        let arena = CArena()
+        unsafe {
+            let made = arena.put(RawPtr<ComObject>.null)
+            let bytes = arena.array(code).cast(to: Opaque.self)
+            let calls = device.load().calls.load()
+            let status = isPixel ? calls.CreatePixelShader.function()(device, bytes, UInt(code.count), .null, made) : calls.CreateVertexShader.function()(device, bytes, UInt(code.count), .null, made)
+            return status < 0 ? .null : made.load()
+        }
+    }
+
+    // What says that the GPU has done all it was given before; null where
+    // there is no memory for it.
+    fn makeQuery() -> RawPtr<ComObject> {
+        let arena = CArena()
+        unsafe {
+            let made = arena.put(RawPtr<ComObject>.null)
+            return device.load().calls.load().CreateQuery.function()(device, arena.put(QueryShape(kind: D3D11_QUERY_EVENT, flags: 0)), made) < 0 ? .null : made.load()
+        }
+    }
+}
