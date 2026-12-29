@@ -118,9 +118,10 @@ public final class GpuBackEnd {
         weak var picture: GpuPicture?
     }
 
-    // What the images under the interfaces are read through, and the frame
-    // each was last read in.
-    var beneaths: (view: TextureViewHandle, set: DescriptorSetHandle, used: Int)[] = []
+    // What the caller's textures are read through, the images under the
+    // interfaces and those given for handles, and the frame each was last read
+    // in.
+    var lent: (view: TextureViewHandle, set: DescriptorSetHandle, used: Int)[] = []
 
     // The layers' textures, kept from frame to frame.
     var layers: GpuTexture[] = []
@@ -232,16 +233,16 @@ public final class GpuBackEnd {
         return set
     }
 
-    // What an image under an interface is read through: kept, as a scene is
-    // drawn to a few images in turn.
-    fn set(beneath view: TextureViewHandle) throws(GraphicsError) -> DescriptorSetHandle {
-        for index in 0..<beneaths.count where beneaths[index].view == view {
-            beneaths[index].used = frame
-            return beneaths[index].set
+    // What a texture of the caller's is read through: kept, as a scene is
+    // drawn to a few images in turn, and a video to a few.
+    fn set(lent view: TextureViewHandle) throws(GraphicsError) -> DescriptorSetHandle {
+        for index in 0..<lent.count where lent[index].view == view {
+            lent[index].used = frame
+            return lent[index].set
         }
 
         let made = try set(of: view)
-        beneaths.append((view: view, set: made, used: frame))
+        lent.append((view: view, set: made, used: frame))
         return made
     }
 
@@ -284,6 +285,58 @@ public final class GpuBackEnd {
     public fn use(_ fonts: Font[], _ images: (any ImageResolver)?) {
         encoder.use(fonts, images)
         faces += 1
+    }
+
+    /// Has a handle drawn from a texture of the device, a video's picture or a
+    /// camera's view say, until it is given another or none. It is drawn as
+    /// any image is: scaled, faded, clipped, turned, under text and in a
+    /// filter; the texture is stretched to the handle's size where its own is
+    /// another. Nothing of it is copied.
+    ///
+    /// **Give it again when it shows another picture,** the same view too:
+    /// what draws it is then drawn again with the next `draw` or `record` of
+    /// each window, that part alone, though the list is the same. What was
+    /// not given again is taken to be as it was.
+    ///
+    /// The texture is the caller's: in `ResourceState.ShaderRead` whenever a
+    /// window that draws it is drawn, and there until the handle is given
+    /// another or none. The handle is one the caller made, by a number that no
+    /// table of images hands out, or a table's own, whose image it takes the
+    /// place of. Given none, a handle is what the table says again: nothing,
+    /// for a number it does not know.
+    ///
+    /// Its texels, as a shader reads them, are straight and sRGB encoded.
+    /// `isPremultiplied` says that their colors are multiplied by their alpha,
+    /// and `isLinear` that they are in linear light, as those of a view that
+    /// decodes sRGB are, and most scenes'; the shader makes them what the
+    /// interface mixes. Light past 1 is cut to it.
+    ///
+    /// What is drawn in software (`softwareFrames`, `softwarePictures`) has no
+    /// texture of the device: there the handle is what the table says.
+    ///
+    /// ```sable
+    /// import Anbu.Draw
+    /// import Platform.Graphics
+    ///
+    /// // A number far from those a document's table counts up from.
+    /// let screen: ImageHandle = ImageHandle(1 << 40, width: 640, height: 360)
+    ///
+    /// fn show(_ frame: TextureViewHandle, _ back: GpuBackEnd) {
+    ///     back.give(frame, for: screen)
+    /// }
+    ///
+    /// fn stop(_ back: GpuBackEnd) {
+    ///     back.give(none, for: screen)
+    /// }
+    /// ```
+    public fn give(_ view: TextureViewHandle?, for handle: ImageHandle, isPremultiplied: Bool = false, isLinear: Bool = false) {
+        guard let texture = view, texture.isValid else {
+            encoder.given.remove(handle.id)
+            return
+        }
+
+        encoder.givings += 1
+        encoder.given[handle.id] = GpuEncoder.Given(view: texture, isPremultiplied: isPremultiplied, isLinear: isLinear, version: encoder.givings)
     }
 
     /// Begins a frame that every window drawn until `endFrame` shares: the
@@ -372,7 +425,7 @@ public final class GpuBackEnd {
             endFrame()
         }
 
-        target.holds(list, scale: scale, ground: ground, faces: faces, beneath: false)
+        target.holds(list, scale: scale, ground: ground, faces: faces, beneath: false, given: encoder.versions(list))
         target.shown = try view != none && target.present()
 
         return true
@@ -422,7 +475,7 @@ public final class GpuBackEnd {
         }
 
         _ = try record(passes, ground, target, size, kept, beneath, commands, shows: false)
-        target.holds(list, scale: scale, ground: ground, faces: faces, beneath: beneath != none)
+        target.holds(list, scale: scale, ground: ground, faces: faces, beneath: beneath != none, given: encoder.versions(list))
         // Its window, where it has one, was not given it.
         target.shown = false
         return true
@@ -433,7 +486,7 @@ public final class GpuBackEnd {
     // window. The picture is forgotten until it is drawn: a frame that throws
     // leaves it as nothing to draw over.
     fn passes(_ list: DrawList, _ size: Int2, _ scale: F32, _ ground: Color, _ target: GpuPicture, _ beneath: GpuBeneath?, isOwed: Bool) -> (passes: GpuPass[], kept: Bool)? {
-        let parts = target.damage(list, scale: scale, ground: ground, faces: faces, beneath: beneath)
+        let parts = target.damage(list, scale: scale, ground: ground, faces: faces, beneath: beneath, given: encoder.versions(list))
         if let cuts = parts {
             if cuts.isEmpty && !isOwed {
                 unchangedFrames += 1
@@ -533,7 +586,16 @@ public final class GpuBackEnd {
             at = passes[index].onto
         }
 
-        let scene = beneath == none ? .null : try set(beneath: beneath!.view)
+        let scene = beneath == none ? .null : try set(lent: beneath!.view)
+        var given: [U64: DescriptorSetHandle] = [:]
+        for pass in passes {
+            for batch in pass.batches {
+                if case .Given(let id) = batch.source {
+                    given[id] = try set(lent: encoder.given[id]!.view)
+                }
+            }
+        }
+
         let under = ground.rgba8.premultiplied()
         // The layer each pass draws in, -1 for the window's picture; and
         // what a pass after it reads that through, and as a second image.
@@ -558,11 +620,11 @@ public final class GpuBackEnd {
             seconds.append(into < 0 ? .null : layers[into].second)
             if into < 0 {
                 picture.ready(.ColorTarget, on: commands)
-                run(pass, picture.view, clear, sets, seconds, scene, show.places[index], slot, commands)
+                run(pass, picture.view, clear, sets, seconds, scene, given, show.places[index], slot, commands)
                 picture.ready(.ShaderRead, on: commands)
             } else {
                 layers[into].ready(.ColorTarget, on: commands)
-                run(pass, layers[into].view, clear, sets, seconds, scene, show.places[index], slot, commands)
+                run(pass, layers[into].view, clear, sets, seconds, scene, given, show.places[index], slot, commands)
                 layers[into].ready(.ShaderRead, on: commands)
             }
         }
@@ -715,9 +777,9 @@ public final class GpuBackEnd {
 
     // Draws a pass's quads in its image, cleared first unless there is no
     // color to clear it to; `sets` are what each pass before it is read
-    // through, `seconds` what it is as a second image and `scene` what is
-    // under the interface.
-    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[], _ seconds: DescriptorSetHandle[], _ scene: DescriptorSetHandle, _ place: Place, _ slot: Int, _ commands: any CommandList) {
+    // through, `seconds` what it is as a second image, `scene` what is
+    // under the interface and `given` the caller's textures.
+    fn run(_ pass: GpuPass, _ view: TextureViewHandle, _ clear: Vector4?, _ sets: DescriptorSetHandle[], _ seconds: DescriptorSetHandle[], _ scene: DescriptorSetHandle, _ given: [U64: DescriptorSetHandle], _ place: Place, _ slot: Int, _ commands: any CommandList) {
         let attachment = ColorAttachment(view: view, load: clear == none ? .Load : .Clear, store: .Store, clearColor: clear ?? Vector4(repeating: 0))
         commands.beginRenderPass(RenderPassDescription(colorAttachments: [attachment], name: "ui"))
         if !pass.batches.isEmpty {
@@ -743,6 +805,7 @@ public final class GpuBackEnd {
                     case .Nothing, .Ground => { }
                     case .Beneath          => set = scene
                     case .Kept(let id)     => set = pictures[id]!.set
+                    case .Given(let id)    => set = given[id]!
                     case .Layer(let from)  => set = sets[from]
                     case .Masked(let from, let other), .Blended(let from, let other) => {
                         set = sets[from]
@@ -798,9 +861,9 @@ public final class GpuBackEnd {
         }
 
         var at = 0
-        while at < beneaths.count {
-            if beneaths[at].used + GpuPictures.patience < frame {
-                device.destroy(beneaths.remove(at: at).set)
+        while at < lent.count {
+            if lent[at].used + GpuPictures.patience < frame {
+                device.destroy(lent.remove(at: at).set)
             } else {
                 at += 1
             }
@@ -831,11 +894,11 @@ public final class GpuBackEnd {
         }
 
         layers.removeAll()
-        for each in beneaths {
+        for each in lent {
             device.destroy(each.set)
         }
 
-        beneaths.removeAll()
+        lent.removeAll()
         for buffers in frames {
             buffers.destroy(device)
         }

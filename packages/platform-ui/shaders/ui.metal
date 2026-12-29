@@ -506,6 +506,52 @@ static float4 bicubic(texture2d<float> from, float2 at, float4 part) {
     return float4(clamp(sum.rgb, float3(0.0), float3(a)), a);
 }
 
+static float3 encoded(float3 c) {
+    return mix(c * 12.92, 1.055 * pow(max(c, float3(0.0)), float3(1.0 / 2.4)) - 0.055, step(float3(0.0031308), c));
+}
+
+// A texel of a texture of the caller's as the interface has colors.
+static float4 taken(texture2d<float> from, int2 p, float4 params) {
+    float4 c = clamp(from.read(uint2(p)), 0.0, 1.0);
+    bool straight = params.z > 0.5;
+    if (params.w > 0.5) {
+        c.rgb = encoded(straight ? c.rgb : (c.a > 0.0 ? min(c.rgb / c.a, float3(1.0)) : float3(0.0)));
+        straight = true;
+    }
+
+    return straight ? float4(c.rgb * c.a, c.a) : c;
+}
+
+// A texture of the caller's at a place of it, as `bicubic` reads an image:
+// each texel is made the interface's before it is mixed with others, which a
+// sampler has no way to.
+static float4 mixture(texture2d<float> from, float2 at, float4 part, float2 wanted, float4 params) {
+    float2 size = float2(from.get_width(), from.get_height());
+    int how = int(params.y + 0.5);
+    if (how == 3) {
+        how = all(size == wanted) ? 0 : 2;
+    }
+
+    if (how == 0) {
+        return taken(from, int2(clamp(floor(at), part.xy, part.zw - 1.0)), params);
+    }
+
+    float2 first = floor(at - 0.5);
+    float2 t = at - 0.5 - first;
+    float4 wx = how == 1 ? float4(0.0, 1.0 - t.x, t.x, 0.0) : mitchell(t.x);
+    float4 wy = how == 1 ? float4(0.0, 1.0 - t.y, t.y, 0.0) : mitchell(t.y);
+    int start = how == 1 ? 1 : 0;
+    float4 sum = float4(0.0);
+    for (int j = start; j < 4 - start; j++) {
+        for (int i = start; i < 4 - start; i++) {
+            sum += wx[i] * wy[j] * taken(from, clamp(int2(first) + int2(i - 1, j - 1), int2(part.xy), int2(part.zw) - 1), params);
+        }
+    }
+
+    float a = clamp(sum.a, 0.0, 1.0);
+    return float4(clamp(sum.rgb, float3(0.0), float3(a)), a);
+}
+
 // A gradient's parameter at a point of its own space, as the software back
 // end works it out; y is 0 where no circle of a radial one passes.
 static float2 parameter(float2 q, int kind, float4 params, float4 inner_radii) {
@@ -628,6 +674,11 @@ static float4 gradient(texture2d<float> ramp, sampler smooth, float2 p, int kind
 //      times color, what is under it the second image at the pixel plus
 //      inner_radii.xy, covered with the atlas as 3 is. What it gives takes
 //      the place of what is there
+//   9  a texture of the caller's in outer, as 2 is an image, of the size
+//      outer_radii.xy whatever the texture's own is; params.y is 3 for
+//      bicubic but the nearest where the two sizes are one. params.z is 1
+//      where its texels' colors are not multiplied by their alpha, and
+//      params.w 1 where they are in linear light
 //
 // Where lean.y is 1, outer, inner and an image's texel are not in the window's
 // pixels but in the quad's own, turned about a point of the window, turn.zw:
@@ -690,6 +741,10 @@ fragment float4 ui_fragment(Covered in [[stage_in]], constant Images& images [[b
         made *= (how & 32) != 0
             ? texel(images.atlas, floor(pixel + in.outer.xy)).r
             : covered(p, in.outer, in.outer_radii, in.turn, in.lean);
+    } else if (kind == 9) {
+        float2 grown = float2(images.image.get_width(), images.image.get_height()) / in.outer_radii.xy;
+        float4 part = float4(floor(in.inner_radii.xy * grown), ceil(in.inner_radii.zw * grown));
+        made *= mixture(images.image, ((p - in.outer.xy) * in.inner.xy + in.inner.zw) * grown, part, in.outer_radii.xy, in.params) * covered(p, in.outer, float4(0.0), in.turn, in.lean);
     } else {
         float shade = blurred(p, in.outer, in.outer_radii, in.params.yw, in.turn, in.lean);
         float box = covered(p, in.inner, in.inner_radii, in.turn, in.lean);

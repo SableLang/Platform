@@ -49,6 +49,11 @@
 //      the place of what is there; but where params.w is 1, it is what gives
 //      the same put over what is there, for a picture that has not all of
 //      what is under it
+//   9  a texture of the caller's in outer, as 2 is an image, of the size
+//      outer_radii.xy whatever the texture's own is; params.y is 3 for
+//      bicubic but the nearest where the two sizes are one. params.z is 1
+//      where its texels' colors are not multiplied by their alpha, and
+//      params.w 1 where they are in linear light
 //
 // Where lean.y is 1, outer, inner and an image's texel are not in the window's
 // pixels but in the quad's own, turned about a point of the window, turn.zw:
@@ -568,6 +573,52 @@ vec3 linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
 
+vec3 encoded(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+// A texel of a texture of the caller's as the interface has colors.
+vec4 taken(ivec2 p) {
+    vec4 c = clamp(texelFetch(image, p, 0), 0.0, 1.0);
+    bool straight = params.z > 0.5;
+    if (params.w > 0.5) {
+        c.rgb = encoded(straight ? c.rgb : (c.a > 0.0 ? min(c.rgb / c.a, vec3(1.0)) : vec3(0.0)));
+        straight = true;
+    }
+
+    return straight ? vec4(c.rgb * c.a, c.a) : c;
+}
+
+// A texture of the caller's at a place of it, as `bicubic` reads an image:
+// each texel is made the interface's before it is mixed with others, which a
+// sampler has no way to.
+vec4 mixture(vec2 at, vec4 part) {
+    vec2 size = vec2(textureSize(image, 0));
+    int how = int(params.y + 0.5);
+    if (how == 3) {
+        how = size == outer_radii.xy ? 0 : 2;
+    }
+
+    if (how == 0) {
+        return taken(ivec2(clamp(floor(at), part.xy, part.zw - 1.0)));
+    }
+
+    vec2 first = floor(at - 0.5);
+    vec2 t = at - 0.5 - first;
+    vec4 wx = how == 1 ? vec4(0.0, 1.0 - t.x, t.x, 0.0) : mitchell(t.x);
+    vec4 wy = how == 1 ? vec4(0.0, 1.0 - t.y, t.y, 0.0) : mitchell(t.y);
+    int from = how == 1 ? 1 : 0;
+    vec4 sum = vec4(0.0);
+    for (int j = from; j < 4 - from; j++) {
+        for (int i = from; i < 4 - from; i++) {
+            sum += wx[i] * wy[j] * taken(clamp(ivec2(first) + ivec2(i - 1, j - 1), ivec2(part.xy), ivec2(part.zw) - 1));
+        }
+    }
+
+    float a = clamp(sum.a, 0.0, 1.0);
+    return vec4(clamp(sum.rgb, vec3(0.0), vec3(a)), a);
+}
+
 void main() {
     float inside = area(pixel, clip) * cover(pixel, round_clip, round_radii);
     int kind = int(params.x + 0.5);
@@ -624,6 +675,10 @@ void main() {
         made *= (how & 32) != 0
             ? texelFetch(atlas, ivec2(floor(pixel + outer.xy)), 0).r
             : covered(p, outer, outer_radii);
+    } else if (kind == 9) {
+        vec2 grown = vec2(textureSize(image, 0)) / outer_radii.xy;
+        vec4 part = vec4(floor(inner_radii.xy * grown), ceil(inner_radii.zw * grown));
+        made *= mixture(((p - outer.xy) * inner.xy + inner.zw) * grown, part) * covered(p, outer, vec4(0.0));
     } else {
         float shade = blurred(p, outer, outer_radii, params.yw);
         float box = covered(p, inner, inner_radii);

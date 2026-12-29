@@ -3103,3 +3103,214 @@ fn whatChangedOverASeeThroughGroundIsTheWholeFrame(_ scale: F32) throws {
 fn whatChangedOverASeeThroughGroundOnMetalIsTheWholeFrame(_ scale: F32) throws {
     try MetalTestDevice.run { device in try changedIsWhole(device, scale, over: Color(r: 0.2, g: 0.4, b: 0.6, a: 0.3)) }
 }
+
+// ---- Textures of the caller's (#1162) -------------------------------------------
+
+// How a texture's texels are to be read, and in what format they are.
+struct Kept {
+    var format: PixelFormat
+    var isPremultiplied: Bool
+    var isLinear: Bool
+}
+
+// A texture that holds the image, its texels straight or premultiplied, and
+// left to be sampled.
+fn uploaded(_ device: any GraphicsDevice, _ image: Image<Rgba8>, _ how: Kept) throws(GraphicsError) -> (texture: TextureHandle, view: TextureViewHandle) {
+    let texture = try device.createTexture(TextureDescription(format: how.format, width: image.width, height: image.height, usage: [.Sampled, .CopyDestination], name: "given"))
+    try fill(device, texture, image, how, from: .Undefined)
+    return (texture: texture, view: try device.createTextureView(texture))
+}
+
+fn fill(_ device: any GraphicsDevice, _ texture: TextureHandle, _ image: Image<Rgba8>, _ how: Kept, from state: ResourceState) throws(GraphicsError) {
+    let pixels = how.isPremultiplied ? image.premultiplied() : image
+    let layout = how.format.copyLayout(width: image.width, height: image.height)
+    var bytes = U8[](repeating: 0, count: layout.byteCount)
+    for y in 0..<image.height {
+        for x in 0..<image.width {
+            let at = y * layout.rowPitch + x * 4
+            let c = pixels[x, y]
+            bytes[at] = c.r
+            bytes[at + 1] = c.g
+            bytes[at + 2] = c.b
+            bytes[at + 3] = c.a
+        }
+    }
+
+    let buffer = try device.createBuffer(BufferDescription(size: bytes.count, usage: .CopySource, access: .HostUpload, name: "given"))
+    try device.write(buffer, offset: 0, bytes)
+    device.beginFrame()
+    let commands = device.beginCommandList(.Graphics, name: "given")
+    commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: state, after: .CopyDestination)]))
+    commands.copyBufferToTexture(buffer, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(image.width as I32, image.height as I32, 1))
+    commands.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+    commands.finish()
+    device.graphicsQueue.submit([commands])
+    device.endFrame()
+    device.destroy(buffer)
+}
+
+let straight: Kept = Kept(format: .Rgba8UNorm, isPremultiplied: false, isLinear: false)
+let premultiplied: Kept = Kept(format: .Rgba8UNorm, isPremultiplied: true, isLinear: false)
+let decoded: Kept = Kept(format: .Rgba8UNormSrgb, isPremultiplied: false, isLinear: true)
+
+@test
+fn aTextureOfTheDeviceIsDrawnAsAnImage() throws {
+    try onVulkan { device in try texturesAreImages(device) }
+}
+
+@test
+fn aTextureOfTheDeviceOnMetalIsDrawnAsAnImage() throws {
+    try MetalTestDevice.run { device in try texturesAreImages(device) }
+}
+
+// Each list drawn from a table's image, and then from a texture that holds the
+// same picture, however its colors are kept.
+fn texturesAreImages(_ device: any GraphicsDevice) throws {
+    let back = try GpuBackEnd(device)
+    let target = GpuPicture(device, surface: .nothing)
+    let drawn = pictures()
+    let image = drawn.images.image(for: drawn.handle)!
+    back.use([], drawn.images)
+    let size = Int2(300, 195)
+    let cases = [
+        ("scaled and faded", drawn.list),
+        ("in layers", faded(drawn.handle, apart: true)),
+        ("in round clips and paths", pathClips(drawn.handle)),
+        ("bicubic", bicubic(drawn.handle)),
+        ("past the edge", pastTheEdge(drawn.handle, .Nearest, 0)),
+        ("bilinear, turned", pastTheEdge(drawn.handle, .Bilinear, 0.3)),
+        ("masks", masks(drawn.handle)),
+        ("mirrored", placed(Matrix3x2(-1, 0, 0, 1, 0, 0), drawn.handle)),
+        ("everything", everything(drawn.handle)),
+    ]
+    var wanted: Image<Rgba8>[] = []
+    for (_, list) in cases {
+        try back.draw(list, size, scale: 1.5, ground: ground, into: target)
+        wanted.append(try target.read()!)
+    }
+
+    for how in [straight, premultiplied, decoded] {
+        let made = try uploaded(device, image, how)
+        back.give(made.view, for: drawn.handle, isPremultiplied: how.isPremultiplied, isLinear: how.isLinear)
+        for index in 0..<cases.count {
+            try back.draw(cases[index].1, size, scale: 1.5, ground: ground, into: target)
+            let (most, pixels) = apart(try target.read()!, wanted[index])
+            expect(pixels == 0, "\(cases[index].0), \(how.format): \(pixels) pixels differ, by up to \(most)")
+        }
+
+        back.give(none, for: drawn.handle)
+        device.waitIdle()
+        device.destroy(made.view)
+        device.destroy(made.texture)
+    }
+
+    expect(back.softwareFrames == 0)
+    target.dispose()
+    back.dispose()
+}
+
+fn onlyImage(_ handle: ImageHandle) -> DrawList {
+    var recorder = DrawRecorder()
+    recorder.pushClip(roundedRect: RectF(x: 10, y: 10, width: 40, height: 40), radiusX: 20, radiusY: 20)
+    recorder.drawImage(handle, in: RectF(x: 10, y: 10, width: 40, height: 40))
+    recorder.popClip()
+    return recorder.list
+}
+
+@test
+fn whatATextureShowsChangesWithTheSameList() throws {
+    try onVulkan { device in try texturesChange(device) }
+}
+
+@test
+fn whatATextureOnMetalShowsChangesWithTheSameList() throws {
+    try MetalTestDevice.run { device in try texturesChange(device) }
+}
+
+// A handle no table knows, of another size than its texture.
+fn texturesChange(_ device: any GraphicsDevice) throws {
+    let back = try GpuBackEnd(device)
+    let target = GpuPicture(device, surface: .nothing)
+    let red = Rgba8(r: 255, g: 0, b: 0, a: 255)
+    let blue = Rgba8(r: 0, g: 0, b: 255, a: 255)
+    let green = Rgba8(r: 0, g: 255, b: 0, a: 255)
+    // Red at the left and blue at the right.
+    let halves = Image(width: 8, height: 4) { x, _ in x < 4 ? red : blue }
+    let handle = ImageHandle(1 << 40, width: 640, height: 480)
+    let list = onlyImage(handle)
+    let made = try uploaded(device, halves, straight)
+    let show = { () throws in
+        try back.draw(list, Int2(200, 130), scale: 1, ground: .black, into: target)
+        return try target.read()!
+    }
+
+    let black = Rgba8(r: 0, g: 0, b: 0, a: 255)
+    expect((try show())[20, 30] == black)
+    back.give(made.view, for: handle)
+    let first = try show()
+    expect(first[20, 30] == red && first[40, 30] == blue && first[11, 11] == black, "\(first[20, 30]), \(first[40, 30]) and \(first[11, 11])")
+    try fill(device, made.texture, Image(width: 8, height: 4, fill: green), straight, from: .ShaderRead)
+    back.give(made.view, for: handle)
+    let second = try show()
+    expect(second[20, 30] == green && second[40, 30] == green && second[11, 11] == black)
+    back.give(none, for: handle)
+    expect((try show())[20, 30] == black)
+    device.waitIdle()
+    device.destroy(made.view)
+    device.destroy(made.texture)
+    target.dispose()
+    back.dispose()
+}
+
+// In each window that draws it, that part alone, and with nothing copied.
+@test
+fn onlyWhatShowsATextureIsDrawnAgain() throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let back = try GpuBackEnd(device)
+    let windows = [GpuPicture(device, surface: .nothing), GpuPicture(device, surface: .nothing)]
+    let other = GpuPicture(device, surface: .nothing)
+    let handle = ImageHandle(7, width: 32, height: 32)
+    var recorder = DrawRecorder()
+    for index in 0..<100 {
+        recorder.fill(rect: RectF(x: F32(index % 20 * 10), y: F32(60 + index / 20 * 10), width: 6, height: 6), with: .Solid(.red))
+    }
+
+    let plain = recorder.list
+    recorder.drawImage(handle, in: RectF(x: 10, y: 10, width: 32, height: 32))
+    let list = recorder.list
+    let made = try uploaded(device, Image(width: 32, height: 32, fill: Rgba8(r: 1, g: 2, b: 3, a: 255)), straight)
+    let show = { (target: GpuPicture, list: DrawList) throws(GraphicsError) in try back.draw(list, Int2(200, 150), scale: 1, ground: .black, into: target) }
+    back.give(made.view, for: handle)
+    for window in windows {
+        expect((try show(window, list)) && back.quadsDrawn > 100)
+        expect(!(try show(window, list)))
+    }
+
+    expect(try show(other, plain))
+    back.give(made.view, for: handle)
+    device.recorder!.clear()
+    for window in windows {
+        expect((try show(window, list)) && back.quadsDrawn == 2, "\(back.quadsDrawn) quads")
+        expect(!(try show(window, list)))
+    }
+
+    expect(!(try show(other, plain)))
+    expect(device.recorder!.ofKind(.CopyBufferToTexture).isEmpty)
+    // Another handle given says nothing of this one.
+    back.give(made.view, for: ImageHandle(8, width: 1, height: 1))
+    expect(!(try show(windows[0], list)))
+    // Without its texture only the ground is drawn there.
+    back.give(none, for: handle)
+    expect((try show(windows[0], list)) && back.quadsDrawn == 1)
+    back.give(.null, for: handle)
+    expect(!(try show(windows[0], list)))
+    for window in windows {
+        window.dispose()
+    }
+
+    other.dispose()
+    back.dispose()
+    device.destroy(made.view)
+    device.destroy(made.texture)
+    expect(device.liveResourceCount == 0)
+}
