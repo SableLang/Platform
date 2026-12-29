@@ -96,9 +96,8 @@ directory that holds the library.
 output play silence on each; the one that hears a microphone skips unless the
 program may.
 
-`video-videotoolbox`'s decode four clips of our own on a Mac (`tests/Clips.sb`),
-those of a codec it has no decoder for skipped, and read their setup bytes
-everywhere.
+`video-videotoolbox`'s decode four clips of our own on a Mac
+(`Platform.Video.Testing`), those of a codec it has no decoder for skipped.
 
 `audio-alsa`'s run on ALSA's `null` device, and need its library (`apt install libasound2t64`), and skip with
 the reason without it (`PLATFORM_REQUIRE_ALSA=1` makes that a failure, as the CI
