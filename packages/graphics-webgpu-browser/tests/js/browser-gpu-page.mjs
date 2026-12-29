@@ -143,6 +143,8 @@ browser = spawn(chrome(), [
     "--no-first-run",
     "--no-default-browser-check",
     "--window-size=800,600",
+    // A screenshot's colors are the page's, whatever display there is.
+    "--force-color-profile=srgb",
     // The GPU of a virtual machine too, which Chrome may have on its list of those not to use.
     "--ignore-gpu-blocklist",
     "--enable-unsafe-webgpu",
@@ -215,11 +217,16 @@ const sleep = milliseconds => new Promise(done => setTimeout(done, milliseconds)
 
 /** Polls `expression` until `accept` takes its value; fails, saying `what`, past the deadline. */
 async function until(expression, accept, what) {
+    return untilRead(() => evaluate(expression), accept, what);
+}
+
+/** The same of what `read` gives. */
+async function untilRead(read, accept, what) {
     const deadline = Date.now() + 30000;
     let value;
 
     while (Date.now() < deadline) {
-        value = await evaluate(expression);
+        value = await read();
 
         if (accept(value)) {
             return value;
@@ -257,6 +264,26 @@ const read = places => `new Promise(done => requestAnimationFrame(() => {
     done(colors);
 }))`;
 
+// What the page shows of the canvas, by name as `read` has it. An interface is drawn when it
+// changes and not each frame, and a canvas is read as empty in a frame it was not drawn in.
+async function shown(places) {
+    const clip = await evaluate(`(() => { const box = document.getElementById("canvas").getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height, scale: 1 }; })()`);
+    const { data } = await page("Page.captureScreenshot", { format: "png", clip });
+    return evaluate(`(async () => {
+        const image = new Image();
+        image.src = "data:image/png;base64,${data}";
+        await image.decode();
+        const copy = new OffscreenCanvas(image.width, image.height).getContext("2d");
+        copy.drawImage(image, 0, 0);
+        const colors = { width: image.width, height: image.height };
+        for (const [name, [x, y]] of Object.entries(${JSON.stringify(places)})) {
+            colors[name] = [...copy.getImageData(Math.floor(image.width * x), Math.floor(image.height * y), 1, 1).data];
+        }
+
+        return colors;
+    })()`);
+}
+
 const near = (color, expected, by = 2) => expected.every((channel, index) => Math.abs(color[index] - channel) <= by);
 const orange = [255, 128, 0, 255];
 const blue = [0, 0, 128, 255];
@@ -278,12 +305,12 @@ async function triangle() {
 async function anbuDocument() {
     check(/drawn by the GPU/.test(await evaluate(output)), "the GPU draws the document");
     const at = (x, y) => [x / 320, y / 240];
-    const pixels = read({
+    const pixels = () => shown({
         ground: at(160, 200), plain: at(60, 60), corner: at(22, 22), edge: at(60, 22),
         start: at(122, 60), middle: at(160, 60), end: at(198, 60), faded: at(260, 60)
     });
     const drawn = value => near(value.ground, blue) && near(value.plain, orange);
-    const first = await until(pixels, drawn, "the document was drawn");
+    const first = await untilRead(pixels, drawn, "the document was drawn");
     check(true, `the first panel is orange, over blue (${first.width}x${first.height})`);
     check(near(first.corner, blue) && near(first.edge, orange), `its corners are round (${first.corner}; ${first.edge})`);
     check(first.start[0] > 230 && first.end[2] > 230 && first.middle[0] > 90 && first.middle[2] > 90, `the second is a gradient from red to blue (${first.start}; ${first.middle}; ${first.end})`);
@@ -294,7 +321,7 @@ async function anbuDocument() {
         await page("Input.dispatchMouseEvent", { type, ...where, button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
     }
 
-    await until(pixels, value => near(value.plain, [0, 255, 0, 255]) && near(value.ground, blue), "the panel turned green as it was clicked");
+    await untilRead(pixels, value => near(value.plain, [0, 255, 0, 255]) && near(value.ground, blue), "the panel turned green as it was clicked");
     check(true, "the first panel is green once it is clicked");
 }
 
