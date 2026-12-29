@@ -1,0 +1,185 @@
+module Platform.Windows
+
+import Platform
+import Sable.Interop
+
+// A message box, with the buttons' own words (TaskDialogIndirect), which only
+// the newer of Windows' two comctl32 has. A program is given that one by its
+// manifest, or as here by one of shell32's, so that none needs a manifest.
+// Without it, the buttons are Windows' own (MessageBoxW).
+struct WindowsMessageBox {
+    // comctl32 as shell32's manifest has it.
+    final class Controls {
+        // Read by nothing: held so that the library stays open for `api`.
+        // sable:allow unused_internal
+        let libraries: WindowsLibraries
+
+        let win32: Win32Functions
+        let context: RawPtr<Opaque>
+        let api: Win32WindowingFunctions
+
+        init(_ libraries: WindowsLibraries, _ win32: Win32Functions, _ context: RawPtr<Opaque>) {
+            self.libraries = libraries
+            self.win32 = win32
+            self.context = context
+            let addresses = libraries.addresses
+            unsafe {
+                api = Win32WindowingFunctions(loader: { name in addresses[name] ?? .null })
+            }
+        }
+
+        // Runs the body with the newer controls: any it makes are those.
+        fn active<R>(_ body: () -> R) -> R => WindowsMessageBox.active(win32, context, body)
+    }
+
+    // Kept for good, as the library it has open is.
+    unsafe static let opened: Controls? = open()
+
+    static fn open() -> Controls? {
+        guard let kernel = WindowsLibraries.open(["kernel32.dll"], ["CreateActCtxW", "ActivateActCtx", "DeactivateActCtx"])?.table else {
+            return none
+        }
+
+        var asked = tagACTCTXW()
+        asked.cbSize = MemoryLayout<tagACTCTXW>.size as CUnsignedLong
+        asked.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID as CUnsignedLong
+        // The manifest that names the newer controls, by its number.
+        asked.lpResourceName = RawPtr(address: 124)
+        let context = Win32.wide(systemFile("shell32.dll")).withPointer { name in
+            asked.lpSource = name
+            return Memory.withPointer(to: &asked) { place in
+                unsafe {
+                    kernel.CreateActCtxW(place)
+                }
+            }
+        }
+
+        // INVALID_HANDLE_VALUE.
+        if context.address == -1 {
+            return none
+        }
+
+        let libraries = active(kernel, context) { WindowsLibraries.open(["comctl32.dll"], ["TaskDialogIndirect"]) }
+        return libraries.map { Controls($0, kernel, context) }
+    }
+
+    static fn systemFile(_ name: String) -> String => "\(Sable.IO.Environment.variable("SystemRoot") ?? "C:\\Windows")\\System32\\\(name)"
+
+    static fn active<R>(_ win32: Win32Functions, _ context: RawPtr<Opaque>, _ body: () -> R) -> R {
+        var cookie: CUnsignedLongLong = 0
+        let isActive = Memory.withPointer(to: &cookie) { place in
+            unsafe {
+                win32.ActivateActCtx(context, place) != 0
+            }
+        }
+
+        let result = body()
+        if isActive {
+            unsafe {
+                _ = win32.DeactivateActCtx(0, cookie)
+            }
+        }
+
+        return result
+    }
+
+    // The first of the buttons' numbers, past Windows' own.
+    static let firstButton: CInt = 100
+
+    // Shows one and waits for its answer; None where Windows would not.
+    static fn show(_ calls: WindowsCalls, _ options: MessageBoxOptions, owner: RawPtr<Opaque>) -> MessageBoxResult {
+        let results = options.buttons.results
+        let preferred = results.firstIndex { $0 == options.defaultButton } ?? 0
+        guard let controls = unsafe { opened } else {
+            return plain(calls, options, owner: owner, preferred: preferred)
+        }
+
+        let texts = results.map { Win32.wide(Win32.shown(options.label(of: $0))) }
+        var buttons: WinTaskButton[] = []
+        // The texts' memory is theirs for as long as `texts` is.
+        for (index, text) in texts.enumerated() {
+            text.withPointer { place in
+                buttons.append(WinTaskButton(id: firstButton + index as CInt, text: place))
+            }
+        }
+
+        var config = WinTaskDialog()
+        config.size = MemoryLayout<WinTaskDialog>.size as CUnsignedInt
+        config.owner = owner
+        config.flags = TDF_ALLOW_DIALOG_CANCELLATION | (owner.isNull ? 0 : TDF_POSITION_RELATIVE_TO_WINDOW)
+        config.icon = RawPtr(address: icon(options.severity))
+        config.buttonCount = buttons.count as CUnsignedInt
+        config.defaultButton = firstButton + preferred as CInt
+        var chosen: CInt = 0
+        let result = Win32.wide(Win32.shown(options.title)).withPointer { title in
+            Win32.wide(Win32.shown(options.message)).withPointer { message in
+                buttons.withPointer { list in
+                    config.title = title
+                    config.content = message
+                    config.buttons = list
+                    return Memory.withPointer(to: &config) { config in
+                        Memory.withPointer(to: &chosen) { chosen in
+                            controls.active {
+                                unsafe {
+                                    controls.api.TaskDialogIndirect(config, chosen, .null, .null)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        _ = texts
+        if result < 0 {
+            return .None
+        }
+
+        return answer(chosen as Int, of: results)
+    }
+
+    /// What a button's number answers: Escape and the title bar's cross are
+    /// Windows' Cancel, and press the last.
+    package static fn answer(_ chosen: Int, of results: MessageBoxResult[]) -> MessageBoxResult {
+        let index = chosen - firstButton as Int
+        return index >= 0 && index < results.count ? results[index] : results.last ?? .None
+    }
+
+    // TD_WARNING_ICON, TD_ERROR_ICON and TD_INFORMATION_ICON, numbers where a
+    // name goes.
+    static fn icon(_ severity: MessageBoxSeverity) -> Int {
+        return match severity {
+            case .Warning => 0xFFFF
+            case .Error   => 0xFFFE
+            case _        => 0xFFFD
+        }
+    }
+
+    static fn plain(_ calls: WindowsCalls, _ options: MessageBoxOptions, owner: RawPtr<Opaque>, preferred: Int) -> MessageBoxResult {
+        let results = options.buttons.results
+        let kind = results.contains(.Yes) ? results.contains(.Cancel) ? MB_YESNOCANCEL : MB_YESNO : results.contains(.Cancel) ? MB_OKCANCEL : MB_OK
+        let icon = match options.severity {
+            case .Warning => MB_ICONWARNING
+            case .Error   => MB_ICONERROR
+            case _        => MB_ICONINFORMATION
+        }
+
+        let chosen = Win32.wide(Win32.shown(options.title)).withPointer { title in
+            Win32.wide(Win32.shown(options.message)).withPointer { message in
+                unsafe {
+                    // MB_DEFBUTTON2 is 0x100, and the third twice that.
+                    calls.api.MessageBoxW(owner, message, title, kind | icon | (preferred as CUnsignedInt << 8))
+                }
+            }
+        }
+
+        // IDOK, IDCANCEL, IDYES and IDNO.
+        return match chosen {
+            case 1 => .Ok
+            case 2 => .Cancel
+            case 6 => .Yes
+            case 7 => .No
+            case _ => .None
+        }
+    }
+}

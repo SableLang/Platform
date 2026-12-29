@@ -1,0 +1,487 @@
+module Platform.Windows
+
+import Platform
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.IO
+import Sable.Time
+
+/// Windows by Win32 itself, with no library between.
+///
+/// ```sable
+/// import Platform
+/// import Platform.Windows
+///
+/// fn run() throws {
+///     let platform = try WindowsPlatform()
+///     defer { platform.dispose() }
+///     var options = WindowOptions(title: "Hello")
+///     options.isVisible = true
+///     _ = try platform.create(options)
+///     while !platform.lifecycle.isQuitRequested {
+///         // Nothing is drawn here, so it sleeps until something happens.
+///         platform.waitForEvents(timeout: none)
+///         _ = platform.pumpEvents()
+///     }
+/// }
+/// ```
+///
+/// **It belongs to the thread that made it**, as `Platform` says: Windows gives
+/// a window's messages to the thread that made the window. There may be several,
+/// each on a thread of its own.
+///
+/// It wants Windows 10 1703 or later, and no manifest: the thread is told of
+/// each display's scale (`SetThreadDpiAwarenessContext`), and the process is
+/// left as its program has it.
+public final class WindowsPlatform: Platform {
+    let session: WindowsSession
+    let calls: WindowsCalls
+    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let owner: Int
+
+    // The thread's own awareness of scale, given back.
+    let formerAwareness: RawPtr<Opaque>
+    let hasOle: Bool
+
+    let instance: SingleInstance?
+    var instancePolling: DesktopPolling = DesktopPolling()
+    let supplement: (any PlatformSupplement)?
+    let appearance: DesktopAppearance
+    let accessibilitySource: DesktopAccessibility
+    let powerWatch: PowerWatch
+    let told: MobileInputSource = MobileInputSource()
+    let windowsInput: WindowsInputSource
+    let windowsTextInput: WindowsTextInput
+    let windowsDialogs: WindowsDialogs
+    let windowsClipboard: WindowsClipboard
+    let ringing: WindowsWaker
+    let center: (any NotificationCenter)?
+    let logger: Logger?
+    var toldDropped: Int = 0
+    var isKeptAwake: Bool = false
+    var disposed: Bool = false
+
+    /// Where files live.
+    public let fileSystem: any FileSystemHost
+
+    /// The clipboard: Windows', or a supplement's.
+    public let clipboard: any Clipboard
+
+    /// The pickers and message boxes: Windows', or a supplement's.
+    public let dialogs: any NativeDialogs
+
+    /// The battery and battery saver.
+    public let power: any PowerInfo
+
+    /// Windows' notifications, from the supplement: none without one.
+    public let notifications: Notifications?
+
+    /// What it does.
+    public let capabilities: PlatformCapabilities
+
+    /// The Recycle Bin (`WindowsTrash`).
+    public let trash: (any Trash)? = WindowsTrash.make().map { $0 as any Trash }
+
+    /// Windows' spelling checker (`WindowsSpellChecker`).
+    public let spelling: (any SpellChecker)? = WindowsSpellChecker.make().map { $0 as any SpellChecker }
+
+    /// The platform; the reason in the error where there is none to be had.
+    public init(_ options: WindowsPlatformOptions = WindowsPlatformOptions()) throws(WindowsUnavailable) {
+        guard let calls = WindowsCalls.shared else {
+            throw WindowsUnavailable(reason: WindowsPlatform.unavailableReason ?? "Windows' own libraries would not open.")
+        }
+
+        let organization = options.organization.trimmed().isEmpty ? "Platform" : options.organization
+        let application = options.application.trimmed().isEmpty ? "Desktop" : options.application
+        if let given = options.fileSystem {
+            fileSystem = given
+        } else {
+            do {
+                fileSystem = try StandardFileSystemHost(organization: organization, application: application)
+            } catch {
+                throw WindowsUnavailable(reason: "The platform's folders could not be made: \(error).")
+            }
+        }
+
+        self.calls = calls
+        owner = Thread.current.id
+        logger = options.logger
+        instance = options.instance
+        session = WindowsSession(calls, events: events, logger: options.logger)
+        session.quitsWithLastWindow = options.quitsWithLastWindow
+        unsafe {
+            formerAwareness = calls.api.SetThreadDpiAwarenessContext(WindowsCalls.perMonitor)
+            // An apartment of the thread's own, which drags and their targets
+            // are in.
+            hasOle = calls.api.OleInitialize(.null) >= 0
+        }
+
+        if !session.open() {
+            unsafe {
+                if hasOle {
+                    calls.api.OleUninitialize()
+                }
+
+                _ = calls.api.SetThreadDpiAwarenessContext(formerAwareness)
+            }
+
+            throw WindowsUnavailable(reason: "Windows would not make a window for the platform's messages.")
+        }
+
+        ringing = WindowsWaker(session.messenger)
+        let shared = session
+        windowsDialogs = WindowsDialogs(ownerThread: owner, waker: ringing, handle: { id in shared.window(id: id)?.handle.address ?? 0 }, logger: options.logger)
+        windowsClipboard = WindowsClipboard(session)
+        session.clipboard = windowsClipboard
+        windowsTextInput = WindowsTextInput(session)
+        windowsInput = WindowsInputSource(calls, told)
+
+        var services = PlatformServices(clipboard: windowsClipboard, dialogs: windowsDialogs, power: WindowsPowerInfo(), capabilities: WindowsPlatform.able)
+        supplement = options.supplement ?? (options.useNativeSupplement ? WindowsPlatformSupplement(application: application) : none)
+        if let chosen = supplement {
+            services = chosen.augment(services)
+        }
+
+        clipboard = services.clipboard
+        dialogs = services.dialogs
+        power = services.power
+        powerWatch = PowerWatch(power)
+        capabilities = spelling == none ? services.capabilities : services.capabilities | .SpellChecking
+        center = services.notifications
+        let bell = ringing
+        notifications = center == none ? none : Notifications(waker: PlatformWaker { bell.wake() })
+
+        // Read once here, so that the first frame has them.
+        let isAsked = options.useNativeSupplement
+        appearance = DesktopAppearance(scheme: WindowsAppearance.scheme, accent: isAsked ? WindowsAccent.read : none, semanticColors: isAsked ? WindowsSemanticColors.read : none, repeatable: true)
+        accessibilitySource = DesktopAccessibility(read: isAsked ? WindowsAccessibility.read : none, repeatable: true)
+    }
+
+    static let able: PlatformCapabilities = [.Windowing, .MultiWindow, .WindowPositioning, .DisplayEnumeration, .Cursor, .Clipboard, .TextInput, .PowerInfo, .DragAndDrop, .GlContext, .MessageBoxes, .NativeDialogs, .FileManager, .RecentFiles]
+
+    /// Whether there is one to be had here.
+    public static var isAvailable: Bool => unavailableReason == none
+
+    /// Why there is none, in a sentence; none where there is.
+    public static var unavailableReason: String? {
+        get {
+            if Sable.Core.Platform.operatingSystem != .Windows {
+                return "Win32 is Windows' own."
+            }
+
+            return WindowsCalls.shared == none ? "This Windows is older than Windows 10 1703, which the platform wants." : none
+        }
+    }
+
+    /// "Desktop (Windows)".
+    public var name: String => "Desktop (Windows)"
+
+    /// The windows, in the order they were made.
+    public var windows: (any Window)[] => session.windows.map { $0 as any Window }
+
+    /// The displays.
+    public var displays: any Displays => session.displays
+
+    /// Light or dark.
+    public var colorScheme: SystemColorScheme => appearance.scheme
+
+    /// The accessibility settings, as they were last read.
+    public var accessibility: SystemAccessibility => accessibilitySource.current
+
+    /// The accent, as it was last read.
+    public var accent: SystemAccent => appearance.accent
+
+    /// The semantic palette, as it was last read.
+    public var semanticColors: SystemSemanticColors => appearance.semanticColors
+
+    /// The process's lifecycle.
+    public var lifecycle: any Lifecycle => session.lifecycle
+
+    /// The keyboard and the mouse.
+    public var input: any InputSource => windowsInput
+
+    /// Text input and the input methods.
+    public var textInput: any TextInput => windowsTextInput
+
+    /// Makes a window, hidden unless the options say otherwise.
+    public fn createWindow(_ options: WindowOptions) throws(WindowUnavailable) -> any Window {
+        return try create(options)
+    }
+
+    /// `createWindow`, as a `WindowsWindow`.
+    public fn create(_ options: WindowOptions) throws(WindowUnavailable) -> WindowsWindow {
+        checkUsable()
+        let window = try WindowsWindow(session, options)
+        session.windows.append(window)
+        if let above = window.owner {
+            above.owned = above.owned.filter { !$0.isClosed }
+            above.owned.append(window)
+        }
+
+        if options.isVisible {
+            window.show()
+        }
+
+        return window
+    }
+
+    /// The open window of an id.
+    public fn window(id: U32) -> (any Window)? => session.window(id: id).map { $0 as any Window }
+
+    /// How many events were lost to a full queue.
+    public var droppedEventCount: Int => events.droppedCount
+
+    /// Collects what happened since the last call.
+    public fn pumpEvents() -> PlatformEvent[] => pumpEvents(at: .now())
+
+    // `pumpEvents` at an instant a test gives, for what is read by the time
+    // passed.
+    package fn pumpEvents(at now: Instant) -> PlatformEvent[] {
+        checkUsable()
+        checkNotHeld()
+        precondition(!session.isPumping, "pumpEvents was called from inside it")
+        session.windows = session.windows.filter { !$0.isClosed }
+        session.isPumping = true
+        defer {
+            session.isPumping = false
+        }
+
+        // Before anything a wake is for is looked at: one that comes after
+        // rings again.
+        ringing.pumped()
+        session.collect()
+        if events.droppedCount > toldDropped {
+            logger?.warning("\(events.droppedCount - toldDropped) events were lost: nobody pumped them for so long that the queue was full.")
+            toldDropped = events.droppedCount
+        }
+
+        pumpInstance(at: now)
+        pumpNotifications()
+        windowsDialogs.showWaiting()
+        pumpSettings(at: now)
+        let happened = events.drain()
+        for event in happened {
+            told.observe(event)
+        }
+
+        return happened
+    }
+
+    // What the user changed of the system.
+    fn pumpSettings(at now: Instant) {
+        // Read again at once where Windows says that something moved, and
+        // besides that a few times a second.
+        let isTold = session.isAppearanceStale
+        session.isAppearanceStale = false
+        if isTold ? appearance.refresh() : appearance.pump(at: now) {
+            for window in session.windows where !window.isClosed {
+                window.applyScheme()
+            }
+
+            events.post(.application(.SystemColorSchemeChanged, at: .now()))
+        }
+
+        if accessibilitySource.pump(at: now) {
+            events.post(.application(.SystemAccessibilityChanged, at: .now()))
+        }
+
+        let isPowerTold = session.isPowerStale
+        session.isPowerStale = false
+        if powerWatch.pump(at: now, asked: isPowerTold) {
+            events.post(.application(.PowerChanged, at: now))
+        }
+    }
+
+    // Hands over what was posted since the last pump, and brings the window
+    // forward for what was pressed.
+    fn pumpNotifications() {
+        guard let center = center, let requests = notifications else {
+            return
+        }
+
+        for id in requests.serve(center) {
+            let window = Notifications.bringForward(session.windows.filter { !$0.isClosed }.map { $0 as any Window }, preferring: session.lastFocused)
+            events.post(.notificationPressed(id, windowId: window, at: .now()))
+        }
+    }
+
+    // What a later start of the application handed over, looked for a few times
+    // a second.
+    fn pumpInstance(at now: Instant) {
+        guard let first = instance, instancePolling.isDue(at: now) else {
+            return
+        }
+
+        for start in first.handed() {
+            if start.opened.isEmpty {
+                events.post(.application(.ReopenRequested, at: .now()))
+            }
+
+            for target in start.opened {
+                events.post(.open(target, at: .now()))
+            }
+        }
+    }
+
+    /// The longest `waitForEvents` waits: what is looked at in every pump and
+    /// that Windows does not tell of (a setting, a second instance's files) is
+    /// read this late at most.
+    public static let longestWait: Duration = .milliseconds(100)
+
+    /// Waits for a message (`MsgWaitForMultipleObjectsEx`), taking none, for
+    /// `timeout` at most and never longer than `longestWait`; at once where
+    /// events are waiting already.
+    public fn waitForEvents(timeout: Duration?) {
+        checkUsable()
+        checkNotHeld()
+        if events.pendingCount > 0 {
+            return
+        }
+
+        var wait = timeout ?? WindowsPlatform.longestWait
+        if wait > WindowsPlatform.longestWait {
+            wait = WindowsPlatform.longestWait
+        }
+
+        // Rounded up, so that a wait shorter than a millisecond is not one
+        // of nothing that turns the loop as fast as it can.
+        let milliseconds = (wait.totalNanoseconds + 999_999) / 1_000_000
+        if milliseconds <= 0 {
+            return
+        }
+
+        unsafe {
+            _ = calls.user.MsgWaitForMultipleObjectsEx(0, .null, milliseconds as CUnsignedLong, QS_ALLINPUT as CUnsignedLong, MWMO_INPUTAVAILABLE as CUnsignedLong)
+        }
+    }
+
+    /// Sets what draws while Windows keeps the thread, as it does while a
+    /// window's edge or its title bar is held.
+    public fn drawWhileHeld(_ draw: (() -> ())?) {
+        checkUsable()
+        session.draw = draw
+    }
+
+    /// Ends a `waitForEvents`, from any thread.
+    public var waker: PlatformWaker {
+        get {
+            let ours = ringing
+            return PlatformWaker { ours.wake() }
+        }
+    }
+
+    /// Whether the display is kept from sleeping, and the screen saver from
+    /// starting.
+    public var keepsDisplayAwake: Bool {
+        get {
+            return isKeptAwake
+        }
+        set {
+            checkUsable()
+            if newValue == isKeptAwake {
+                return
+            }
+
+            // ES_CONTINUOUS, and with it ES_SYSTEM_REQUIRED and
+            // ES_DISPLAY_REQUIRED.
+            unsafe {
+                if calls.user.SetThreadExecutionState(newValue ? 0x8000_0003 : 0x8000_0000) != 0 {
+                    isKeptAwake = newValue
+                }
+            }
+        }
+    }
+
+    /// Opens a URL with whatever the user has chosen for it. False where
+    /// Windows would not, and for one with a NUL in it, which is no URL.
+    @discardable
+    public fn openUrl(_ url: String) -> Bool {
+        checkUsable()
+        precondition(!url.trimmed().isEmpty, "a URL to open is empty")
+        if url.contains("\0") {
+            return false
+        }
+
+        return Win32.wide("open").withPointer { verb in
+            Win32.wide(url).withPointer { text in
+                unsafe {
+                    // More than 32 where it did.
+                    calls.user.ShellExecuteW(.null, verb, text, .null, .null, SW_SHOWNORMAL).address > 32
+                }
+            }
+        }
+    }
+
+    /// Selects them in Explorer.
+    @discardable
+    public fn showInFileManager(_ paths: FilePath[:]) -> Bool {
+        checkUsable()
+        if paths.isEmpty || paths.contains(where: { (try? File.metadata($0, followLinks: false)) == none }) {
+            return false
+        }
+
+        return WindowsFiles.show(paths)
+    }
+
+    /// Tells Windows of one opened, as a recent document of the application,
+    /// which it shows where the application is registered for the kind of file.
+    @discardable
+    public fn addRecent(_ path: FilePath) -> Bool {
+        checkUsable()
+        // No file has one in its name, and Windows' texts end at it.
+        return !"\(path)".contains("\0") && WindowsFiles.addRecent(path)
+    }
+
+    /// Takes the application's out of that list.
+    @discardable
+    public fn clearRecents() -> Bool {
+        checkUsable()
+        return WindowsFiles.clearRecents()
+    }
+
+    /// Closes the windows and lets go of the thread. What was copied stays on
+    /// the clipboard. Doing it twice does nothing.
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        checkUsable()
+        checkNotHeld()
+        keepsDisplayAwake = false
+        disposed = true
+        session.lifecycle.stopping()
+        windowsTextInput.deactivate()
+        for window in session.windows {
+            window.dispose()
+        }
+
+        session.windows = []
+        windowsDialogs.close()
+        notifications?.close()
+        center?.dispose()
+        supplement?.dispose()
+        instance?.release()
+        ringing.close()
+        session.close()
+        events.clear()
+        unsafe {
+            if hasOle {
+                calls.api.OleUninitialize()
+            }
+
+            _ = calls.api.SetThreadDpiAwarenessContext(formerAwareness)
+        }
+    }
+
+    fn checkNotHeld() {
+        precondition(!session.isDrawing, "the platform was used inside a held frame (Platform.drawWhileHeld), which draws while a pump goes on")
+    }
+
+    fn checkUsable() {
+        let current = Thread.current.id
+        precondition(current == owner, "the platform is owned by thread \(owner) and was used from \(current): Windows gives a window's messages to the thread that made it")
+        precondition(!disposed, "the platform has been disposed")
+    }
+}

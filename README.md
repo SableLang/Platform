@@ -20,10 +20,9 @@ There is no release yet, and the API may change at any time. See
 ## Your first window
 
 You need [Sable](https://github.com/Rikarin/Sable#install), at the version in
-[sable-toolchain](sable-toolchain). A Mac needs nothing else. Linux needs a
-desktop with Wayland, whose libraries come with it; X11 is not supported.
-Windows needs SDL 3: put `SDL3.dll` from
-[SDL's releases](https://github.com/libsdl-org/SDL/releases) beside your program.
+[sable-toolchain](sable-toolchain). A Mac needs nothing else, and
+neither does Windows 10 or 11. Linux needs a desktop with Wayland, whose
+libraries come with it; X11 is not supported.
 
 Add the packages to your `package.sb`. The second is the one for Windows; on a
 Mac it is `platform-macos`, and on Linux `platform-wayland`:
@@ -40,26 +39,26 @@ let manifest = Package {
     ],
     dependencies: [
         .git("platform", "https://github.com/SableLang/Platform", branch: "master"),
-        .git("platform-desktop", "https://github.com/SableLang/Platform", branch: "master"),
+        .git("platform-windows", "https://github.com/SableLang/Platform", branch: "master"),
     ],
 }
 ```
 
 `sable.lock` keeps you on the commit you started with until you run
-`sable update`. Then, in `src/main.sb`, where on a Mac `Platform.Desktop` is
-`Platform.macOS` and `DesktopPlatform` is `MacPlatform`, and on Linux they are
+`sable update`. Then, in `src/main.sb`, where on a Mac `Platform.Windows` is
+`Platform.macOS` and `WindowsPlatform` is `MacPlatform`, and on Linux they are
 `Platform.Wayland` and `WaylandPlatform`:
 
 ```sable
 module MyWindow
 
 import Platform
-import Platform.Desktop
+import Platform.Windows
 import Sable.Concurrency
 import Sable.Math.Geometry
 
 fn main() throws {
-    let platform = try DesktopPlatform()
+    let platform = try WindowsPlatform()
     defer {
         platform.dispose()
     }
@@ -183,7 +182,7 @@ install.
 
 | Package | Runs on | You need |
 |---|---|---|
-| `platform-desktop` | Windows | SDL 3 |
+| `platform-windows` | Windows 10 (1703) and later | nothing |
 | `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop, Pango for its message boxes among them; for spelling, Enchant and a dictionary: `apt install libenchant-2-2 hunspell-en-us` |
 | `platform-macos` | macOS | nothing |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |

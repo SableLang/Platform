@@ -1,0 +1,394 @@
+module WindowsClipboardTests
+
+// WindowsClipboard (Platform.Windows): the round trips through Windows' own
+// clipboard, and a drag of what is on it. Each window station has a clipboard,
+// so the tests go to one that is not the user's, whose clipboard is never
+// touched; processes that ask for one share it, and so they run one at a time.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Text
+import Platform
+import Platform.Windows
+
+// Places that are never made: the platform makes no folder of its own with a
+// host it is given, so a test leaves nothing in its user's folders.
+struct NoFiles: FileSystemHost {
+    var applicationDirectory: FilePath => FilePath("/nonexistent/application")
+    var dataDirectory: FilePath => FilePath("/nonexistent/data")
+    var cacheDirectory: FilePath => FilePath("/nonexistent/cache")
+    var temporaryDirectory: FilePath => FilePath("/nonexistent/temporary")
+    var isSandboxed: Bool => false
+}
+
+fn makePlatform(_ configure: (inout WindowsPlatformOptions) -> () = { _ in }) throws(TestSkip) -> WindowsPlatform {
+    try skip(if: !WindowsPlatform.isAvailable, WindowsPlatform.unavailableReason ?? "")
+    var options = WindowsPlatformOptions()
+    options.fileSystem = NoFiles()
+    options.useNativeSupplement = false
+    configure(&options)
+    do {
+        return try WindowsPlatform(options)
+    } catch {
+        try skip("no window opens here: \(error.description())")
+    }
+}
+
+// A platform on a window station of the tests', where nothing is seen.
+fn apart() throws(TestSkip) -> WindowsPlatform {
+    try skip(if: !WindowsPlatform.isAvailable, WindowsPlatform.unavailableReason ?? "")
+    unsafe {
+        let user32 = try! DynamicLibrary.open("user32.dll")
+        let station: (RawPtr<U16>, CUnsignedInt, CUnsignedInt, RawPtr<Opaque>) -> RawPtr<Opaque> = try! user32.function("CreateWindowStationW")
+        let enter: (RawPtr<Opaque>) -> CInt = try! user32.function("SetProcessWindowStation")
+        let desktop: (RawPtr<U16>, RawPtr<Opaque>, RawPtr<Opaque>, CUnsignedInt, CUnsignedInt, RawPtr<Opaque>) -> RawPtr<Opaque> = try! user32.function("CreateDesktopW")
+        let sit: (RawPtr<Opaque>) -> CInt = try! user32.function("SetThreadDesktop")
+        // WINSTA_ALL_ACCESS, and GENERIC_ALL of the desktop.
+        let made = station(.null, 0, 0x37F, .null)
+        try skip(if: made.isNull || enter(made) == 0, "Windows gives no window station of its own here")
+        let name: U16[] = [116, 101, 115, 116, 0]
+        let seat = name.withPointer { text in
+            unsafe {
+                desktop(text, .null, .null, 0, 0x1000_0000, .null)
+            }
+        }
+
+        try skip(if: seat.isNull || sit(seat) == 0, "Windows gives no desktop of its own here")
+    }
+
+    let platform = try makePlatform()
+    platform.clipboard.clear()
+    return platform
+}
+
+fn checker() -> Image<Rgba8> {
+    return Image(width: 3, height: 2) { x, y in
+        let at = y * 3 + x
+        return Rgba8(r: at % 2 == 0 ? 255 : 0, g: at as U8 * 40, b: 7, a: at == 5 ? 128 : 255)
+    }
+}
+
+@test(collection: "clipboard")
+fn clipboardTextSurvivesTheRoundTrip() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    expect(platform.clipboard.setText("Ünïcode ✓"))
+    expect(platform.clipboard.hasText)
+    expect(platform.clipboard.text() == "Ünïcode ✓")
+    platform.clipboard.clear()
+    expect(platform.clipboard.text() == none)
+}
+
+// A NUL ends a C string, and trapped (#245).
+@test(collection: "clipboard")
+fn aNulIsLeftOutOfTextAndNamesNoFormat() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    expect(platform.clipboard.setText("a\0b\0"))
+    expect(platform.clipboard.text() == "ab")
+    expect(!platform.clipboard.setData([1], format: "application/x\0"))
+    expect(platform.clipboard.data(format: "application/x\0") == none)
+    expect(platform.clipboard.text() == "ab")
+}
+
+@test(collection: "clipboard")
+fn dataOfAnyTypeSurvivesTheRoundTrip() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    expect(platform.clipboard.setData([1, 2, 3, 0, 255], format: "application/x-platform-test"))
+    expect(platform.clipboard.data(format: "application/x-platform-test") == [1, 2, 3, 0, 255])
+    expect(platform.clipboard.data(format: "application/x-other") == none)
+}
+
+@test(collection: "clipboard")
+fn anImageSurvivesTheRoundTrip() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let image = checker()
+    expect(platform.clipboard.setImage(image))
+    expect(platform.clipboard.hasImage)
+    let back = require(platform.clipboard.image())
+    expect(back == image)
+    platform.clipboard.clear()
+    expect(!platform.clipboard.hasImage)
+}
+
+// An editor's copy: rich where it is read, and plain everywhere else.
+@test(collection: "clipboard")
+fn aTextAndItsRicherFormAreOfferedTogether() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let clipboard = platform.clipboard
+    let html: U8[] = [60, 98, 62, 0, 255]
+    expect(clipboard.setContents(ClipboardContents(text: "bold", image: checker(), data: ["text/html": html, "image/png": [1]])))
+    expect(clipboard.text() == "bold" && clipboard.data(format: "text/html") == html && clipboard.image() == checker())
+    // One with a type that is none changes nothing; and one format replaces
+    // them all.
+    expect(!clipboard.setContents(ClipboardContents(text: "other", data: ["a\0b": html])))
+    expect(clipboard.text() == "bold")
+    expect(clipboard.setText("plain") && clipboard.data(format: "text/html") == none && !clipboard.hasImage)
+    expect(clipboard.setContents(ClipboardContents()) && !clipboard.hasText)
+}
+
+// Encoding a screen's picture takes long, and what is copied is seldom pasted
+// in every format, if at all.
+@test(collection: "clipboard")
+fn anImageIsEncodedAsItIsAskedForAndOnce() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let clipboard = platform.clipboard as! WindowsClipboard
+    expect(clipboard.setImage(checker()))
+    expect(clipboard.made == 0 && clipboard.hasImage)
+    let png = clipboard.data(format: "image/png")
+    expect(png == ClipboardImage.encoded(checker(), as: "image/png") && clipboard.made == 1)
+    expect(clipboard.data(format: "image/png") == png && clipboard.made == 1)
+}
+
+// Neither is a mistake to trap on: `Clipboard` says nothing of it does (#984).
+@test(collection: "clipboard")
+fn anImageOfNoPixelsAndAFormatOfNoNameAreRefused() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let clipboard = platform.clipboard
+    let nothing = Image<Rgba8>(width: 0, height: 0, pixels: [])
+    expect(clipboard.data(format: "") == none && !clipboard.setData([1], format: ""))
+    expect(!clipboard.setImage(nothing) && !clipboard.setContents(ClipboardContents(image: nothing)))
+    expect(!clipboard.setContents(ClipboardContents(data: ["": [1]])))
+}
+
+// Paths that need escaping in a URL; none is made.
+fn twoFiles() -> FilePath[] {
+    return [FilePath("C:\\nonexistent\\b ✓%.txt"), FilePath("C:\\nonexistent\\a.txt")]
+}
+
+@test(collection: "clipboard")
+fn filesSurviveTheRoundTripInTheirOrder() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let clipboard = platform.clipboard
+    expect(clipboard.files().isEmpty)
+    expect(clipboard.setContents(ClipboardContents(text: "two files", data: ["text/uri-list": [1]], files: twoFiles())))
+    expect(clipboard.files() == twoFiles() && clipboard.text() == "two files")
+    let list = String.fromUtf8Lossy(require(clipboard.data(format: "text/uri-list")))
+    expect(list.hasPrefix("file:///") && list.hasSuffix("/nonexistent/a.txt\r\n"))
+    expect(!clipboard.setContents(ClipboardContents(files: [FilePath("")])) && clipboard.files() == twoFiles())
+    expect(clipboard.setText("word") && clipboard.files().isEmpty)
+}
+
+// Windows has files or it has none: a list with something else in it is kept as
+// it was given.
+@test(collection: "clipboard")
+fn aListOfFilesAloneIsFiles() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let mixed = "# two\nhttps://example.com/\nfile://localhost/C:/nonexistent/a%20b"
+    expect(platform.clipboard.setData(mixed.utf8Bytes(), format: "text/uri-list") && platform.clipboard.files().isEmpty)
+    let list = "file://localhost/C:/nonexistent/a%20b\nfile:///C:/nonexistent/c"
+    expect(platform.clipboard.setData(list.utf8Bytes(), format: "text/uri-list"))
+    expect(platform.clipboard.files() == [FilePath("C:\\nonexistent\\a b"), FilePath("C:\\nonexistent\\c")])
+}
+
+// Each line ends as Windows' do, and one that did already is left.
+@test
+fn aTextsLinesAreWindows() {
+    expect(WindowsClipboard.bytes(of: "a\nb\r\n") == [97, 0, 13, 0, 10, 0, 98, 0, 13, 0, 10, 0, 0, 0])
+}
+
+// A CF_DIB is a BMP file without its first 14 bytes.
+@test
+fn aBitmapGetsItsFilesHeaderBack() {
+    let file = require(ClipboardImage.encoded(checker(), as: "image/bmp"))
+    let dib = WindowsClipboard.dib(ofBmp: file)
+    let back = require(WindowsClipboard.bmp(ofDib: dib))
+    expect(back.count == file.count && back[14...].toArray() == dib)
+    expect(ClipboardImage.decoded(back, as: "image/bmp") == ClipboardImage.decoded(file, as: "image/bmp"))
+    expect(WindowsClipboard.bmp(ofDib: [1, 2, 3]) == none && WindowsClipboard.bmp(ofDib: U8[](repeating: 255, count: 60)) == none)
+}
+
+@test(collection: "clipboard")
+fn whatWasCopiedOutlivesThePlatform() throws {
+    let platform = try apart()
+    expect(platform.clipboard.setContents(ClipboardContents(text: "kept", image: checker())))
+    platform.dispose()
+    let next = try makePlatform()
+    expect(next.clipboard.text() == "kept" && next.clipboard.image() == checker())
+    next.clipboard.clear()
+    next.dispose()
+}
+
+@test(collection: "clipboard")
+fn aChangeOfTheClipboardIsTold() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    _ = platform.pumpEvents()
+    expect(platform.clipboard.setText("changed"))
+    let told = platform.pumpEvents().filter { $0.kind == .ClipboardChanged }
+    expect(!told.isEmpty && told[0].windowId == 0)
+}
+
+// What OLE has as a window's target, which only a test looks at; null for one
+// that takes no drops.
+unsafe fn target(_ window: WindowsWindow) -> RawPtr<Opaque> {
+    unsafe {
+        let user32 = try! DynamicLibrary.open("user32.dll")
+        let property: (RawPtr<Opaque>, RawPtr<U16>) -> RawPtr<Opaque> = try! user32.function("GetPropW")
+        var name = "OleDropTargetInterface".utf16.map { $0 }
+        name.append(0)
+        return name.withPointer { text in
+            unsafe {
+                property(RawPtr(address: window.surface.handle.handle), text)
+            }
+        }
+    }
+}
+
+// What a drag comes to at a window: over it at each place, and then let go of or
+// out again. What is dragged is what is on the clipboard, as OLE has it.
+@discardable
+fn drag(over window: WindowsWindow, at places: Int2[], isDropped: Bool) -> CUnsignedInt {
+    unsafe {
+        let ole32 = try! DynamicLibrary.open("ole32.dll")
+        let onClipboard: (RawPtr<RawPtr<Opaque>>) -> CInt = try! ole32.function("OleGetClipboard")
+        var data: RawPtr<Opaque> = .null
+        expect(Memory.withPointer(to: &data) { place in
+            unsafe {
+                onClipboard(place)
+            }
+        } >= 0)
+
+        let target = target(window)
+        // The functions of an IDropTarget, after IUnknown's three.
+        let table = target.cast(to: RawPtr<Int>.self).load()
+        let enter = CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, CUnsignedInt, CLongLong, RawPtr<CUnsignedInt>) -> CInt>(pointer: RawPtr(address: table.advanced(by: 3).load())).function()
+        let over = CFunction<(RawPtr<Opaque>, CUnsignedInt, CLongLong, RawPtr<CUnsignedInt>) -> CInt>(pointer: RawPtr(address: table.advanced(by: 4).load())).function()
+        let leave = CFunction<(RawPtr<Opaque>) -> CInt>(pointer: RawPtr(address: table.advanced(by: 5).load())).function()
+        let drop = CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, CUnsignedInt, CLongLong, RawPtr<CUnsignedInt>) -> CInt>(pointer: RawPtr(address: table.advanced(by: 6).load())).function()
+        let corner = window.position
+        let given = data
+        var outcome: CUnsignedInt = 0
+        Memory.withPointer(to: &outcome) { outcome in
+            unsafe {
+                for (index, place) in places.enumerated() {
+                    let point = (corner.x + place.x) as CLongLong | ((corner.y + place.y) as CLongLong << 32)
+                    // Copy or move, as it is offered.
+                    outcome.store(3)
+                    if index == 0 {
+                        _ = enter(target, given, 0, point, outcome)
+                    } else if index < places.count - 1 || !isDropped {
+                        _ = over(target, 0, point, outcome)
+                    } else {
+                        _ = drop(target, given, 0, point, outcome)
+                    }
+                }
+
+                if !isDropped {
+                    _ = leave(target)
+                }
+            }
+        }
+
+        let table2 = given.cast(to: RawPtr<Int>.self).load()
+        _ = CFunction<(RawPtr<Opaque>) -> CUnsignedInt>(pointer: RawPtr(address: table2.advanced(by: 2).load())).function()(given)
+        return outcome
+    }
+}
+
+fn isDrop(_ event: PlatformEvent) -> Bool => event.kind == .DropFile || event.kind == .DropText || event.kind == .DropBegin || event.kind == .DropMoved || event.kind == .DropComplete || event.kind == .DropCanceled
+
+@test(collection: "clipboard")
+fn droppedFilesAreBracketedAndCarryTheirPlace() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.create(WindowOptions(position: Int2(50, 60), acceptsDrops: true))
+    expect(platform.clipboard.setContents(ClipboardContents(text: "two files", files: twoFiles())))
+    _ = platform.pumpEvents()
+    expect(drag(over: window, at: [Int2(1, 2), Int2(3, 4), Int2(3, 4), Int2(5, 6)], isDropped: true) == 1)
+    let drops = platform.pumpEvents().filter { isDrop($0) }
+    expect(drops.map { $0.kind } == [.DropBegin, .DropMoved, .DropFile, .DropFile, .DropComplete])
+    expect(drops.map { $0.position } == [Vector2(1, 2), Vector2(3, 4), Vector2(5, 6), Vector2(5, 6), Vector2(5, 6)])
+    expect(drops.filter { $0.kind == .DropFile }.map { $0.path } == twoFiles())
+    expect(drops.allSatisfy { $0.windowId == window.id })
+}
+
+@test(collection: "clipboard")
+fn droppedTextIsText() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.create(WindowOptions(acceptsDrops: true))
+    expect(platform.clipboard.setText("some é仮"))
+    drag(over: window, at: [Int2(1, 2), Int2(1, 2)], isDropped: true)
+    let drops = platform.pumpEvents().filter { isDrop($0) }
+    expect(drops.map { $0.kind } == [.DropBegin, .DropText, .DropComplete] && drops[1].text == "some é仮")
+}
+
+@test(collection: "clipboard")
+fn aDragThatLeavesIsNoDropAndOneOfNothingItTakesIsNotTold() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.create(WindowOptions(acceptsDrops: true))
+    expect(platform.clipboard.setText("some text"))
+    drag(over: window, at: [Int2(1, 2)], isDropped: false)
+    expect(platform.pumpEvents().filter { isDrop($0) }.map { $0.kind } == [.DropBegin, .DropCanceled])
+    expect(platform.clipboard.setData([1], format: "application/x-test"))
+    expect(drag(over: window, at: [Int2(1, 2), Int2(1, 2)], isDropped: true) == 0)
+    expect(!platform.pumpEvents().contains { isDrop($0) })
+}
+
+@test(collection: "clipboard")
+fn aWindowThatTakesNoDropsIsNoTargetToWindows() throws {
+    let platform = try apart()
+    defer {
+        platform.dispose()
+    }
+
+    let plain = try platform.create(WindowOptions(title: "plain"))
+    let taking = try platform.create(WindowOptions(title: "taking", acceptsDrops: true))
+    unsafe {
+        expect(target(plain).isNull && !target(taking).isNull)
+        plain.acceptsDrops = true
+        taking.acceptsDrops = false
+        expect(!target(plain).isNull && target(taking).isNull)
+    }
+}

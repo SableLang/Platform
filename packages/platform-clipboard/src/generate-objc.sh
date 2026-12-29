@@ -9,7 +9,7 @@
 # would write (tools/check-generated.sh).
 #
 # Runs on macOS, over the SDK `xcrun --show-sdk-path` names; SABLE names the
-# sable to run. As platform-desktop's of the same name, which says how the
+# sable to run. As platform-macos's generate.sh, which says how the
 # messages are named and sent and why nothing links with a framework.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

@@ -1,0 +1,1078 @@
+module Platform.Windows
+
+import Platform
+import Sable.Collections
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// An `HWND`, whose units are pixels: Windows scales no window, so `size` and
+/// `pixelSize` are one, `dpiScale` is 1 and `contentScale` the user's scale on
+/// the display it is on.
+///
+/// What it is asked for reads back as what Windows made of it. Maximizing or
+/// minimizing one that is hidden waits until it is shown, since Windows would
+/// show it for either.
+///
+/// Made by `WindowsPlatform.createWindow` on the platform's thread, and used
+/// from there alone. Disposed by the platform when it is, if not before.
+///
+/// ```sable
+/// fn halve(_ window: WindowsWindow) {
+///     window.size = window.size / 2
+/// }
+/// ```
+public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
+    let session: WindowsSession
+    var calls: WindowsCalls => session.calls
+    var handle: RawPtr<HWND__> = .null
+
+    // Where Windows finds this one, which it holds until it is closed.
+    var place: RawPtr<WindowsWindow> = .null
+
+    var name: String
+    var least: Int2?
+    var most: Int2?
+    var canResize: Bool
+    var hasFrame: Bool
+    var staysOnTop: Bool
+
+    // The one it closes with, and those that close with it.
+    weak var owner: WindowsWindow? = none
+    var owned: WindowsWindow[] = []
+
+    // Whether it is made: how it was to begin with is no news.
+    var isMade: Bool = false
+
+    // What was last told of.
+    var toldSize: Int2 = .zero
+    var toldPlace: Int2 = .zero
+    var toldScale: F32 = 1
+    var toldMode: WindowMode = .Windowed
+    var isToldVisible: Bool = false
+
+    // SIZE_...: how Windows last said it was.
+    var state: Int = SIZE_RESTORED
+
+    // What waits until it is shown.
+    var isMaximizeWaiting: Bool = false
+    var isMinimizeWaiting: Bool = false
+    var isNormalWaiting: Bool = false
+
+    // The full screen it is in, none in a window, and where it was before.
+    var fullScreen: WindowMode? = none
+    var before: tagWINDOWPLACEMENT = tagWINDOWPLACEMENT()
+
+    // The mode asked for in exclusive full screen, and the display that was
+    // switched for it with the mode it got.
+    var askedDisplay: DisplayMode? = none
+    var switched: (device: String, mode: DisplayMode)? = none
+
+    var askedScheme: SystemColorScheme? = none
+    var askedOpacity: F32 = 1
+    var drops: WindowsDrops? = none
+
+    // The timer that has a frame drawn while the window's edge is held, and how
+    // often, in milliseconds.
+    static let heldTimer: CUnsignedLongLong = 1
+    static let heldInterval: CUnsignedInt = 10
+
+    // The pointer.
+    var pointer: Vector2? = none
+    var isInside: Bool = false
+    var askedCursor: CursorMode = .Normal
+    var shape: CursorShape = .Arrow
+    var ownCursor: RawPtr<HICON__> = .null
+    var held: Set<MouseButton> = Set()
+    var clicks: WindowsClicks = WindowsClicks()
+    var lastAbsolute: Vector2? = none
+
+    // Where the pointer was on the screen as relative mode began.
+    var parked: tagPOINT? = none
+
+    // The fingers down, by Windows' numbers.
+    let touches: TouchTracker = TouchTracker()
+
+    // Whether text is typed in it, and the first half of a character that
+    // comes in two.
+    var isTyping: Bool = false
+    var highSurrogate: U16 = 0
+
+    // Whether an input method composes in it, and where the caret is.
+    var isComposing: Bool = false
+    var caret: (x: CInt, y: CInt, width: CInt, height: CInt)? = none
+
+    // Whether Windows is asked to paint it black, as it is until it was
+    // painted once.
+    var isBlank: Bool = true
+
+    var icons: RawPtr<HICON__>[] = []
+    var gl: WindowsGlContext? = none
+    var ownSurface: WindowsSurface? = none
+
+    /// The id its events carry, which no other window of the platform's gets.
+    public let id: U32
+
+    init(_ session: WindowsSession, _ options: WindowOptions) throws(WindowUnavailable) {
+        self.session = session
+        name = Win32.shown(options.title)
+        least = options.minimumSize
+        most = options.maximumSize
+        canResize = options.isResizable
+        hasFrame = options.isDecorated
+        staysOnTop = options.isAlwaysOnTop
+        askedDisplay = options.displayMode
+        session.lastId += 1
+        id = session.lastId
+        try open(options)
+    }
+
+    // Makes the HWND, hidden, and puts it where the options say.
+    fn open(_ options: WindowOptions) throws(WindowUnavailable) {
+        if !WindowsSession.isRegistered {
+            throw WindowUnavailable(reason: "Windows would not register the class of the platform's windows.")
+        }
+
+        let above = options.owner.flatMap { session.window(id: $0) }
+        let size = held(options.size)
+        unsafe {
+            place = .allocate(count: 1)
+            place.initialize(to: self)
+            // CW_USEDEFAULT: a place of Windows' choosing.
+            let anywhere = CInt.min
+            let isFree = options.position == none && options.displayIndex == none && hasFrame
+            handle = Win32.wide(WindowsSession.className).withPointer { kind in
+                Win32.wide(name).withPointer { title in
+                    unsafe {
+                        calls.user.CreateWindowExW((staysOnTop ? WS_EX_TOPMOST : 0) as CUnsignedLong, kind, title, style as CUnsignedLong, isFree ? anywhere : 0, isFree ? anywhere : 0, size.x, size.y, above?.handle ?? .null, .null, WindowsSession.program, RawPtr(address: place.address))
+                    }
+                }
+            }
+
+            if handle.isNull {
+                let made = place
+                place = .null
+                made.deinitialize(count: 1)
+                made.deallocate()
+                throw WindowUnavailable(reason: "Windows would not make a window.")
+            }
+
+            // No input method, until text is typed in it.
+            _ = calls.api.ImmAssociateContextEx(raw, .null, 0)
+        }
+
+        owner = above
+        applyScheme()
+        self.size = size
+        if let position = options.position {
+            self.position = position
+        } else if !isFreelyPlaced(options) {
+            let all = session.displays.displays
+            let index = options.displayIndex ?? displayIndex
+            if index >= 0 && index < all.count {
+                center(on: all[index])
+                // Another display may have another scale, which its frame has.
+                self.size = size
+            }
+        }
+
+        mode = options.mode
+        settle()
+        acceptsDrops = options.acceptsDrops
+    }
+
+    fn isFreelyPlaced(_ options: WindowOptions) -> Bool => options.position == none && options.displayIndex == none && hasFrame
+
+    // What is so already is no news.
+    fn settle() {
+        toldSize = size
+        toldPlace = position
+        toldScale = contentScale
+        toldMode = mode
+        isMade = true
+    }
+
+    // The handle, as Win32WindowingBinding.sb has one.
+    var raw: RawPtr<Opaque> => handle.cast(to: Opaque.self)
+
+    // The style it is to have, but for what Windows adds as it is shown.
+    var style: U32 {
+        get {
+            var bits = WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_MINIMIZEBOX
+            if fullScreen != none || !hasFrame {
+                return bits | WS_POPUP
+            }
+
+            bits = bits | WS_CAPTION | WS_SYSMENU
+            return canResize ? bits | WS_THICKFRAME | WS_MAXIMIZEBOX : bits
+        }
+    }
+
+    // Gives it that style, and its client area the size it had.
+    fn applyStyle() {
+        let size = self.size
+        let kept = WS_VISIBLE | WS_MINIMIZE | WS_MAXIMIZE
+        unsafe {
+            let now = U32.truncating(calls.api.GetWindowLongPtrW(raw, GWL_STYLE))
+            _ = calls.api.SetWindowLongPtrW(raw, GWL_STYLE, (style | (now & kept)) as CLongLong)
+            _ = calls.user.SetWindowPos(handle, .null, 0, 0, 0, 0, (SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) as CUnsignedInt)
+        }
+
+        if fullScreen == none && mode == .Windowed {
+            self.size = size
+        }
+    }
+
+    // How far the frame goes out from the client area on each side.
+    var frame: tagRECT {
+        get {
+            var area = tagRECT()
+            if fullScreen != none || !hasFrame {
+                return area
+            }
+
+            Memory.withPointer(to: &area) { place in
+                unsafe {
+                    _ = calls.api.AdjustWindowRectExForDpi(place.cast(to: Opaque.self), style as CUnsignedLong, 0, 0, calls.api.GetDpiForWindow(raw))
+                }
+            }
+
+            return area
+        }
+    }
+
+    // A size held between the smallest and the largest, and to 1.
+    fn held(_ size: Int2) -> Int2 {
+        var held = size
+        if let most = most {
+            held = Int2(held.x.min(other: most.x), held.y.min(other: most.y))
+        }
+
+        if let least = least {
+            held = Int2(held.x.max(other: least.x), held.y.max(other: least.y))
+        }
+
+        return Int2(held.x.max(other: 1), held.y.max(other: 1))
+    }
+
+    /// The title bar's text. Set without the NULs it has, if any.
+    public var title: String {
+        get {
+            checkOpen()
+            return name
+        }
+        set {
+            checkOpen()
+            name = Win32.shown(newValue)
+            Win32.wide(name).withPointer { text in
+                unsafe {
+                    _ = calls.user.SetWindowTextW(handle, text)
+                }
+            }
+        }
+    }
+
+    /// The client area's size, in pixels. Set, it is held between
+    /// `minimumSize` and `maximumSize`; in full screen or maximized it is the
+    /// size the window goes back to.
+    public var size: Int2 {
+        get {
+            checkOpen()
+            // A minimized one has none.
+            if isIconic {
+                return toldSize
+            }
+
+            let area = client
+            return Int2(area.right as I32, area.bottom as I32)
+        }
+        set {
+            checkOpen()
+            let size = held(newValue)
+            let edge = frame
+            if fullScreen != none || isIconic || isZoomed {
+                changeNormal { area in
+                    area.right = area.left + size.x as CLong + (edge.right - edge.left)
+                    area.bottom = area.top + size.y as CLong + (edge.bottom - edge.top)
+                }
+
+                return
+            }
+
+            unsafe {
+                _ = calls.user.SetWindowPos(handle, .null, 0, 0, size.x + (edge.right - edge.left) as CInt, size.y + (edge.bottom - edge.top) as CInt, (SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) as CUnsignedInt)
+            }
+        }
+    }
+
+    // Changes where it goes back to from full screen, or from being maximized
+    // or minimized.
+    fn changeNormal(_ change: (inout tagRECT) -> ()) {
+        if fullScreen != none {
+            change(&before.rcNormalPosition)
+            return
+        }
+
+        var now = placement
+        change(&now.rcNormalPosition)
+        Memory.withPointer(to: &now) { place in
+            unsafe {
+                _ = calls.user.SetWindowPlacement(handle, place)
+            }
+        }
+    }
+
+    var placement: tagWINDOWPLACEMENT {
+        get {
+            var now = tagWINDOWPLACEMENT()
+            now.length = MemoryLayout<tagWINDOWPLACEMENT>.size as CUnsignedInt
+            Memory.withPointer(to: &now) { place in
+                unsafe {
+                    _ = calls.user.GetWindowPlacement(handle, place)
+                }
+            }
+
+            return now
+        }
+    }
+
+    var client: tagRECT {
+        get {
+            var area = tagRECT()
+            Memory.withPointer(to: &area) { place in
+                unsafe {
+                    _ = calls.user.GetClientRect(handle, place)
+                }
+            }
+
+            return area
+        }
+    }
+
+    /// The framebuffer's size, which is the client area's.
+    public var pixelSize: Int2 => size
+
+    /// The client area's top left corner on the desktop.
+    public var position: Int2 {
+        get {
+            checkOpen()
+            if isIconic {
+                return toldPlace
+            }
+
+            let corner = onScreen(tagPOINT())
+            return Int2(corner.x as I32, corner.y as I32)
+        }
+        set {
+            checkOpen()
+            let edge = frame
+            let left = newValue.x as CLong + edge.left
+            let top = newValue.y as CLong + edge.top
+            if fullScreen != none || isIconic || isZoomed {
+                changeNormal { area in
+                    area.right = left + (area.right - area.left)
+                    area.bottom = top + (area.bottom - area.top)
+                    area.left = left
+                    area.top = top
+                }
+
+                return
+            }
+
+            unsafe {
+                _ = calls.user.SetWindowPos(handle, .null, left as CInt, top as CInt, 0, 0, (SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) as CUnsignedInt)
+            }
+        }
+    }
+
+    // A point of the client area's, on the desktop.
+    fn onScreen(_ given: tagPOINT) -> tagPOINT {
+        var point = given
+        Memory.withPointer(to: &point) { place in
+            unsafe {
+                _ = calls.user.ClientToScreen(handle, place)
+            }
+        }
+
+        return point
+    }
+
+    // A point of the desktop's, in the client area.
+    fn inClient(x: Int, y: Int) -> Vector2 {
+        var point = tagPOINT()
+        point.x = x as CLong
+        point.y = y as CLong
+        Memory.withPointer(to: &point) { place in
+            unsafe {
+                _ = calls.user.ScreenToClient(handle, place)
+            }
+        }
+
+        return Vector2(point.x as F32, point.y as F32)
+    }
+
+    /// 1: Windows' units are pixels.
+    public var dpiScale: F32 {
+        get {
+            checkOpen()
+            return 1
+        }
+    }
+
+    /// The user's scale on the display it is on: 1.5 at 150%.
+    public var contentScale: F32 {
+        get {
+            checkOpen()
+            unsafe {
+                let dpi = calls.api.GetDpiForWindow(raw)
+                return dpi == 0 ? 1 : dpi as F32 / WindowsCalls.usualDpi
+            }
+        }
+    }
+
+    /// How it relates to its display. `BorderlessFullscreen` covers the
+    /// display it is on; `ExclusiveFullscreen` does too, and switches it to
+    /// `displayMode` while it is shown.
+    public var mode: WindowMode {
+        get {
+            checkOpen()
+            return fullScreen ?? (isMaximizeWaiting || isZoomed && !isNormalWaiting ? .Maximized : .Windowed)
+        }
+        set {
+            checkOpen()
+            isMinimizeWaiting = false
+            match newValue {
+                case .BorderlessFullscreen, .ExclusiveFullscreen => { cover(newValue) }
+                case .Maximized => {
+                    uncover()
+                    if isShown {
+                        show(SW_SHOWMAXIMIZED)
+                    } else {
+                        isMaximizeWaiting = true
+                        isNormalWaiting = false
+                    }
+                }
+                case .Windowed => {
+                    uncover()
+                    isMaximizeWaiting = false
+                    if isZoomed || isIconic {
+                        if isShown {
+                            show(SW_SHOWNORMAL)
+                        } else {
+                            isNormalWaiting = true
+                        }
+                    }
+                }
+            }
+
+            tellMode()
+        }
+    }
+
+    // Covers its display, or switches it.
+    fn cover(_ wanted: WindowMode) {
+        if fullScreen == none {
+            if isIconic {
+                show(SW_RESTORE)
+            }
+
+            before = placement
+            // One hidden while it was to be maximized goes back to that.
+            if isMaximizeWaiting {
+                before.showCmd = SW_SHOWMAXIMIZED as CUnsignedInt
+                isMaximizeWaiting = false
+            }
+        }
+
+        fullScreen = wanted
+        applyStyle()
+        switchDisplay()
+        fill()
+    }
+
+    // Has it cover the display it is on.
+    fn fill() {
+        guard let display = session.displays.monitor(of: handle) else {
+            return
+        }
+
+        let area = display.rcMonitor
+        unsafe {
+            _ = calls.user.SetWindowPos(handle, .null, area.left as CInt, area.top as CInt, (area.right - area.left) as CInt, (area.bottom - area.top) as CInt, (SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) as CUnsignedInt)
+        }
+    }
+
+    // Puts it back where it was before it covered its display.
+    fn uncover() {
+        if fullScreen == none {
+            return
+        }
+
+        fullScreen = none
+        switchBack()
+        applyStyle()
+        let wasMaximized = before.showCmd as Int == SW_SHOWMAXIMIZED as Int
+        if !isShown {
+            before.showCmd = SW_HIDE as CUnsignedInt
+            isMaximizeWaiting = wasMaximized
+        }
+
+        Memory.withPointer(to: &before) { place in
+            unsafe {
+                _ = calls.user.SetWindowPlacement(handle, place)
+                // The frame again, which full screen had none of.
+                _ = calls.user.SetWindowPos(handle, .null, 0, 0, 0, 0, (SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) as CUnsignedInt)
+            }
+        }
+    }
+
+    // Has its display be in the mode it is to be in, while it is shown in
+    // exclusive full screen.
+    fn switchDisplay() {
+        guard let wanted = askedDisplay, fullScreen == .ExclusiveFullscreen && isShown && !isIconic else {
+            switchBack()
+            return
+        }
+
+        guard let (device, mode) = session.displays.closest(to: wanted, for: handle) else {
+            return
+        }
+
+        if let now = switched, now.device == device && now.mode == mode {
+            return
+        }
+
+        if session.displays.change(device, to: mode) {
+            switched = (device: device, mode: mode)
+        }
+    }
+
+    fn switchBack() {
+        if let was = switched {
+            switched = none
+            _ = session.displays.change(was.device, to: none)
+        }
+    }
+
+    /// The mode the display is switched to in exclusive full screen. While it
+    /// is, it reads as the one the display got; elsewhere, what was asked for.
+    public var displayMode: DisplayMode? {
+        get {
+            checkOpen()
+            return switched?.mode ?? askedDisplay
+        }
+        set {
+            checkOpen()
+            askedDisplay = newValue
+            if fullScreen == .ExclusiveFullscreen {
+                switchDisplay()
+                fill()
+            }
+        }
+    }
+
+    /// Whether the user may resize it.
+    public var isResizable: Bool {
+        get {
+            checkOpen()
+            return canResize
+        }
+        set {
+            checkOpen()
+            if canResize != newValue {
+                canResize = newValue
+                applyStyle()
+            }
+        }
+    }
+
+    /// The smallest the user may make it. One larger than `maximumSize` is
+    /// refused, and changes nothing.
+    public var minimumSize: Int2? {
+        get {
+            checkOpen()
+            return least
+        }
+        set {
+            checkOpen()
+            if let size = newValue, let most = most, size.x > most.x || size.y > most.y {
+                return
+            }
+
+            least = newValue
+            holdSize()
+        }
+    }
+
+    /// The largest the user may make it. One smaller than `minimumSize` is
+    /// refused, and changes nothing.
+    public var maximumSize: Int2? {
+        get {
+            checkOpen()
+            return most
+        }
+        set {
+            checkOpen()
+            if let size = newValue, let least = least, size.x < least.x || size.y < least.y {
+                return
+            }
+
+            most = newValue
+            holdSize()
+        }
+    }
+
+    fn holdSize() {
+        let size = self.size
+        if mode == .Windowed && held(size) != size {
+            self.size = size
+        }
+    }
+
+    /// Whether it has a title bar and a border.
+    public var isDecorated: Bool {
+        get {
+            checkOpen()
+            return hasFrame
+        }
+        set {
+            checkOpen()
+            if hasFrame != newValue {
+                hasFrame = newValue
+                applyStyle()
+            }
+        }
+    }
+
+    /// Whether it stays above other windows.
+    public var isAlwaysOnTop: Bool {
+        get {
+            checkOpen()
+            return staysOnTop
+        }
+        set {
+            checkOpen()
+            staysOnTop = newValue
+            unsafe {
+                _ = calls.user.SetWindowPos(handle, newValue ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as CUnsignedInt)
+            }
+        }
+    }
+
+    /// How opaque it is. Set, it is held to 0 to 1 (NaN traps); where Windows
+    /// will not, it reads back what it was.
+    public var opacity: F32 {
+        get {
+            checkOpen()
+            return askedOpacity
+        }
+        set {
+            checkOpen()
+            precondition(!newValue.isNaN, "an opacity must be a number")
+            let held: F32 = newValue < 0 ? 0 : newValue > 1 ? 1 : newValue
+            unsafe {
+                let more = U32.truncating(calls.api.GetWindowLongPtrW(raw, GWL_EXSTYLE))
+                if held == 1 {
+                    // An opaque one is not composed as a translucent one is.
+                    _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, (more & ~WS_EX_LAYERED) as CLongLong)
+                    askedOpacity = 1
+                    return
+                }
+
+                _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, (more | WS_EX_LAYERED) as CLongLong)
+                if calls.user.SetLayeredWindowAttributes(handle, 0, (held * 255).rounded() as CUnsignedChar, LWA_ALPHA as CUnsignedLong) != 0 {
+                    askedOpacity = held
+                }
+            }
+        }
+    }
+
+    /// The appearance it was given, none where it follows the system's:
+    /// whether its title bar is dark (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+    public var colorScheme: SystemColorScheme? {
+        get {
+            checkOpen()
+            return askedScheme
+        }
+        set {
+            checkOpen()
+            askedScheme = newValue == .Unknown ? none : newValue
+            applyScheme()
+        }
+    }
+
+    // Gives the title bar the appearance it was asked for, or the system's,
+    // which Windows does not give it.
+    fn applyScheme() {
+        if handle.isNull {
+            return
+        }
+
+        if WindowsWindowAppearance.shared?.setDark(raw, (askedScheme ?? WindowsAppearance.scheme()) == .Dark) != true {
+            askedScheme = none
+        }
+    }
+
+    /// Whether a drop on it is reported. One that takes none is no drop target
+    /// to Windows, and the pointer says so.
+    public var acceptsDrops: Bool {
+        get {
+            checkOpen()
+            return drops != none
+        }
+        set {
+            checkOpen()
+            if newValue && drops == none {
+                drops = WindowsDrops.open(self)
+            } else if !newValue {
+                drops?.close()
+                drops = none
+            }
+        }
+    }
+
+    /// Whether its title bar is dark; none on a Windows that will not say.
+    package var isTitleBarDark: Bool? => WindowsWindowAppearance.shared?.isDark(raw)
+
+    // Whether Windows has it on screen, minimized or not.
+    var isShown: Bool {
+        get {
+            unsafe {
+                return calls.user.IsWindowVisible(handle) != 0
+            }
+        }
+    }
+
+    var isIconic: Bool {
+        get {
+            unsafe {
+                return calls.user.IsIconic(handle) != 0
+            }
+        }
+    }
+
+    // Whether it is maximized, or was before it was minimized.
+    var isZoomed: Bool {
+        get {
+            unsafe {
+                if calls.user.IsIconic(handle) != 0 {
+                    return (placement.flags as Int & WPF_RESTORETOMAXIMIZED) != 0
+                }
+
+                return calls.user.IsZoomed(handle) != 0
+            }
+        }
+    }
+
+    /// Whether it is on screen.
+    public var isVisible: Bool {
+        get {
+            checkOpen()
+            return isShown
+        }
+    }
+
+    /// Whether it has the keyboard.
+    public var isFocused: Bool {
+        get {
+            checkOpen()
+            unsafe {
+                return calls.user.GetFocus().address == handle.address
+            }
+        }
+    }
+
+    /// Whether it is minimized.
+    public var isMinimized: Bool {
+        get {
+            checkOpen()
+            return isMinimizeWaiting || isIconic
+        }
+    }
+
+    /// Whether it has been disposed.
+    public var isClosed: Bool => handle.isNull
+
+    /// Which display it is mostly on, as an index into
+    /// `WindowsPlatform.displays`; 0 where Windows cannot say.
+    public var displayIndex: Int {
+        get {
+            checkOpen()
+            return session.displays.index(of: handle) ?? 0
+        }
+    }
+
+    /// How much brighter than white its display goes (DXGI's peak luminance
+    /// over `sdrWhiteLevel`), 1 where its HDR is off.
+    public var hdrHeadroom: F32 {
+        get {
+            checkOpen()
+            return session.displays.brightness(of: handle).headroom
+        }
+    }
+
+    /// How bright Windows draws white on its display: the "SDR content
+    /// brightness" of its settings.
+    public var sdrWhiteLevel: F32 {
+        get {
+            checkOpen()
+            return session.displays.brightness(of: handle).white
+        }
+    }
+
+    /// What a graphics backend presents to: the program's `HINSTANCE` and the
+    /// `HWND`.
+    public var surface: any Surface {
+        get {
+            checkOpen()
+            if let made = ownSurface {
+                return made
+            }
+
+            let made = WindowsSurface(self)
+            ownSurface = made
+            return made
+        }
+    }
+
+    /// Shows the window, in front.
+    public fn show() {
+        checkOpen()
+        if isShown {
+            return
+        }
+
+        let isMaximizing = isMaximizeWaiting
+        let isMinimizing = isMinimizeWaiting
+        let isNormal = isNormalWaiting
+        isMaximizeWaiting = false
+        isMinimizeWaiting = false
+        isNormalWaiting = false
+        show(isMinimizing ? SW_SHOWMINNOACTIVE : isMaximizing ? SW_SHOWMAXIMIZED : isNormal ? SW_SHOWNORMAL : SW_SHOW)
+        // The first of a process is shown as whoever started it said, which may
+        // be not at all.
+        if !isShown {
+            show(SW_SHOW)
+        }
+
+        if fullScreen == .ExclusiveFullscreen {
+            switchDisplay()
+            fill()
+        }
+    }
+
+    fn show(_ how: CInt) {
+        unsafe {
+            _ = calls.user.ShowWindow(handle, how)
+        }
+
+        tellVisible()
+    }
+
+    /// Hides the window.
+    public fn hide() {
+        checkOpen()
+        switchBack()
+        show(SW_HIDE)
+    }
+
+    /// Minimizes the window; one that is hidden, as it is shown.
+    public fn minimize() {
+        checkOpen()
+        if isShown {
+            show(SW_MINIMIZE)
+        } else {
+            isMinimizeWaiting = true
+        }
+    }
+
+    /// Brings a minimized window back, in the mode it had. One that is not
+    /// minimized is left alone.
+    public fn restore() {
+        checkOpen()
+        isMinimizeWaiting = false
+        if isIconic {
+            show(SW_RESTORE)
+        }
+    }
+
+    /// Asks for the keyboard. Windows refuses a program that is not in front,
+    /// and flashes its taskbar button in place of it.
+    public fn focus() {
+        checkOpen()
+        unsafe {
+            _ = calls.user.BringWindowToTop(handle)
+            _ = calls.user.SetForegroundWindow(handle)
+        }
+    }
+
+    /// Centers the window on its display.
+    public fn center() {
+        checkOpen()
+        let all = session.displays.displays
+        let index = displayIndex
+        if index < all.count {
+            center(on: all[index])
+        }
+    }
+
+    fn center(on display: DisplayInfo) {
+        let size = self.size
+        let area = display.bounds
+        position = Int2((area.x + (area.width - size.x as F32) / 2) as I32, (area.y + (area.height - size.y as F32) / 2) as I32)
+    }
+
+    /// Flashes the taskbar button until the window is in front.
+    public fn requestAttention() {
+        checkOpen()
+        var flash = FLASHWINFO()
+        flash.cbSize = MemoryLayout<FLASHWINFO>.size as CUnsignedInt
+        flash.hwnd = handle
+        flash.dwFlags = (FLASHW_TRAY | FLASHW_TIMERNOFG) as CUnsignedLong
+        Memory.withPointer(to: &flash) { place in
+            unsafe {
+                _ = calls.user.FlashWindowEx(place)
+            }
+        }
+    }
+
+    /// Sets the icon, of the title bar and of the taskbar.
+    public fn setIcon(_ image: Image<Rgba8>) {
+        checkOpen()
+        let made = WindowsPicture.icon(calls, WindowIcon.checked(image), hotspot: none)
+        if made.isNull {
+            return
+        }
+
+        unsafe {
+            for size in [ICON_SMALL, ICON_BIG] {
+                _ = calls.user.SendMessageW(handle, WM_SETICON as CUnsignedInt, size as CUnsignedLongLong, made.address as CLongLong)
+            }
+        }
+
+        dropIcons()
+        icons = [made]
+    }
+
+    fn dropIcons() {
+        for icon in icons {
+            unsafe {
+                _ = calls.user.DestroyIcon(icon)
+            }
+        }
+
+        icons = []
+    }
+
+    /// Shows straight RGBA8 pixels drawn on the CPU, from the client area's top
+    /// left corner, cut to it (GDI's `SetDIBitsToDevice`).
+    @discardable
+    public fn present(_ image: Image<Rgba8>) -> Bool {
+        checkOpen()
+        let size = self.size
+        let width = image.width.min(other: size.x as Int)
+        let height = image.height.min(other: size.y as Int)
+        if width <= 0 || height <= 0 {
+            return true
+        }
+
+        // The image alone as far as it is shown: GDI is given no stride.
+        var form = WindowsPicture.form(width: image.stride, height: height)
+        return image.pixels.withPointer { pixels in
+            Memory.withPointer(to: &form) { form in
+                unsafe {
+                    let device = calls.user.GetDC(handle)
+                    if device.isNull {
+                        return false
+                    }
+
+                    let lines = calls.api.SetDIBitsToDevice(device.cast(to: Opaque.self), 0, 0, width as CUnsignedLong, height as CUnsignedLong, 0, 0, 0, height as CUnsignedInt, RawPtr(address: pixels.address), form.cast(to: Opaque.self), 0)
+                    _ = calls.user.ReleaseDC(handle, device)
+                    isBlank = false
+                    return lines > 0
+                }
+            }
+        }
+    }
+
+    /// An OpenGL context over the window, made once: a second call gives the
+    /// first, until that one is disposed, and then a new one. Throws where the
+    /// driver has none of the version asked for. A window that a Vulkan
+    /// swapchain presents to can have none.
+    public fn createGlContext(_ request: GlContextRequest) throws(GlContextUnavailable) -> any GlContext {
+        checkOpen()
+        if let made = gl, !made.isDisposed {
+            return made
+        }
+
+        let made = try WindowsGlContext.create(self, request)
+        gl = made
+        return made
+    }
+
+    /// Queues `WindowCloseRequested`, and closes nothing.
+    public fn requestClose() {
+        checkOpen()
+        session.events.post(.window(.WindowCloseRequested, windowId: id, at: .now()))
+    }
+
+    /// Destroys the window, those it owns first.
+    public fn dispose() {
+        if handle.isNull {
+            return
+        }
+
+        let closing = owned
+        owned = []
+        for window in closing {
+            window.dispose()
+        }
+
+        cursorMode = .Normal
+        switchBack()
+        if session.typing === self {
+            session.typing = none
+        }
+
+        drops?.close()
+        drops = none
+        gl?.dispose()
+        gl = none
+        ownSurface = none
+        let wasFocused = isFocused
+        let wasShown = isToldVisible
+        if wasFocused {
+            session.events.post(.window(.WindowFocusLost, windowId: id, at: .now()))
+            session.lifecycle.setForeground(false)
+            session.down.removeAll()
+        }
+
+        if wasShown {
+            session.events.post(.window(.WindowHidden, windowId: id, at: .now()))
+        }
+
+        // What Windows says of it from here on is no news.
+        let closed = handle
+        handle = .null
+        unsafe {
+            _ = calls.api.SetWindowLongPtrW(closed.cast(to: Opaque.self), GWLP_USERDATA, 0)
+            _ = calls.user.DestroyWindow(closed)
+        }
+
+        dropOwnCursor()
+        dropIcons()
+        if !place.isNull {
+            let made = place
+            place = .null
+            unsafe {
+                made.deinitialize(count: 1)
+                made.deallocate()
+            }
+        }
+    }
+
+    fn checkOpen() {
+        precondition(!handle.isNull, "window \(id) has been disposed")
+    }
+}

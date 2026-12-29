@@ -1,0 +1,244 @@
+module Platform.Windows
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+
+// The pointer over a window: Windows asks the window under it for its cursor
+// (WM_SETCURSOR), so each has its own.
+extension WindowsWindow {
+    /// What the cursor does over it. Windows confines the pointer for as long
+    /// as the window has the keyboard, and it is confined again when that comes
+    /// back. Relative movement is the mouse's own, before Windows' acceleration
+    /// (`WM_INPUT`), and the pointer is put back where it was as the mode ends.
+    public var cursorMode: CursorMode {
+        get {
+            checkOpen()
+            return askedCursor
+        }
+        set {
+            checkOpen()
+            if newValue == askedCursor {
+                return
+            }
+
+            let wasRelative = askedCursor == .Relative
+            askedCursor = newValue
+            if wasRelative || newValue == .Relative {
+                hearRelative(newValue == .Relative && isFocused)
+            }
+
+            confine()
+            applyCursor()
+        }
+    }
+
+    // Registers for the mouse's own movement, which is the process's to have
+    // once, or lets go of it.
+    fn hearRelative(_ wants: Bool) {
+        if wants == (session.relative === self) {
+            return
+        }
+
+        var device = tagRAWINPUTDEVICE()
+        // The generic desktop's mouse.
+        device.usUsagePage = 1
+        device.usUsage = 2
+        device.dwFlags = (wants ? 0 : RIDEV_REMOVE) as CUnsignedLong
+        device.hwndTarget = wants ? handle : .null
+        Memory.withPointer(to: &device) { place in
+            unsafe {
+                _ = calls.user.RegisterRawInputDevices(place, 1, MemoryLayout<tagRAWINPUTDEVICE>.size as CUnsignedInt)
+            }
+        }
+
+        lastAbsolute = none
+        if wants {
+            session.relative = self
+            parked = pointerOnScreen()
+            return
+        }
+
+        session.relative = none
+        if let place = parked {
+            parked = none
+            if isFocused {
+                unsafe {
+                    _ = calls.user.ClipCursor(.null)
+                    _ = calls.user.SetCursorPos(place.x as CInt, place.y as CInt)
+                }
+            }
+        }
+    }
+
+    fn pointerOnScreen() -> tagPOINT? {
+        var point = tagPOINT()
+        let isKnown = Memory.withPointer(to: &point) { place in
+            unsafe {
+                return calls.user.GetCursorPos(place) != 0
+            }
+        }
+
+        return isKnown ? point : none
+    }
+
+    // Keeps the pointer in the client area, or lets it go: only while the
+    // window has the keyboard, so that no other program's pointer is held.
+    fn confine() {
+        if !isFocused {
+            return
+        }
+
+        unsafe {
+            if !(askedCursor.confinesPointer || askedCursor == .Relative) || isIconic || session.isHeld {
+                _ = calls.user.ClipCursor(.null)
+                return
+            }
+
+            let size = self.size
+            let corner = onScreen(tagPOINT())
+            var area = tagRECT()
+            area.left = corner.x
+            area.top = corner.y
+            area.right = corner.x + size.x as CLong
+            area.bottom = corner.y + size.y as CLong
+            Memory.withPointer(to: &area) { place in
+                unsafe {
+                    _ = calls.user.ClipCursor(place)
+                }
+            }
+        }
+    }
+
+    /// Which of Windows' own cursors is drawn over it. Windows has no open or
+    /// closed hand: those are its pointing one.
+    public var cursorShape: CursorShape {
+        get {
+            checkOpen()
+            return shape
+        }
+        set {
+            checkOpen()
+            shape = newValue
+            dropOwnCursor()
+            applyCursor()
+        }
+    }
+
+    /// Draws a cursor from pixels, as large as they are. The one before stays
+    /// where Windows cannot make one.
+    public fn setCursor(_ image: Image<Rgba8>, hotspot: Int2) {
+        checkOpen()
+        let made = WindowsPicture.icon(calls, CursorImage.checked(image, hotspot: hotspot), hotspot: hotspot)
+        if made.isNull {
+            return
+        }
+
+        dropOwnCursor()
+        ownCursor = made
+        applyCursor()
+    }
+
+    // Destroys the cursor `setCursor` made, with another drawn first where it
+    // is the one shown.
+    fn dropOwnCursor() {
+        if ownCursor.isNull {
+            return
+        }
+
+        unsafe {
+            if calls.user.GetCursor().address == ownCursor.address {
+                _ = calls.user.SetCursor(calls.user.LoadCursorW(.null, WindowsWindow.stock(.Arrow)))
+            }
+
+            _ = calls.user.DestroyIcon(ownCursor)
+        }
+
+        ownCursor = .null
+    }
+
+    // The cursor that is this window's, null for a hidden one.
+    var ownedCursor: RawPtr<HICON__> {
+        get {
+            if askedCursor.hidesPointer {
+                return .null
+            }
+
+            if !ownCursor.isNull {
+                return ownCursor
+            }
+
+            unsafe {
+                return calls.user.LoadCursorW(.null, WindowsWindow.stock(shape))
+            }
+        }
+    }
+
+    // Draws it now where the pointer is over the client area.
+    fn applyCursor() {
+        if !handle.isNull && isUnderPointer {
+            unsafe {
+                _ = calls.user.SetCursor(ownedCursor)
+            }
+        }
+    }
+
+    // Whether the pointer is over its client area, and no other window's.
+    var isUnderPointer: Bool {
+        get {
+            guard let point = pointerOnScreen() else {
+                return false
+            }
+
+            unsafe {
+                if calls.user.WindowFromPoint(point).address != handle.address {
+                    return false
+                }
+            }
+
+            let size = self.size
+            let place = inClient(x: point.x as Int, y: point.y as Int)
+            return place.x >= 0 && place.y >= 0 && place.x < size.x as F32 && place.y < size.y as F32
+        }
+    }
+
+    // IDC_..., which are numbers where a name goes.
+    static fn stock(_ shape: CursorShape) -> RawPtr<CUnsignedShort> {
+        let name = match shape {
+            case .Arrow                  => IDC_ARROW
+            case .TextBeam               => IDC_IBEAM
+            case .Wait                   => IDC_WAIT
+            case .Crosshair              => IDC_CROSS
+            case .Hand, .Grab, .Grabbing => IDC_HAND
+            case .ResizeHorizontal       => IDC_SIZEWE
+            case .ResizeVertical         => IDC_SIZENS
+            case .ResizeDiagonalUp       => IDC_SIZENESW
+            case .ResizeDiagonalDown     => IDC_SIZENWSE
+            case .ResizeAll              => IDC_SIZEALL
+            case .NotAllowed             => IDC_NO
+            case .Progress               => IDC_APPSTARTING
+            case .Help                   => IDC_HELP
+        }
+
+        return RawPtr(address: name.address)
+    }
+
+    /// Moves the pointer. False in relative mode, for one that is minimized, and
+    /// where Windows would not.
+    @discardable
+    public fn movePointer(to position: Vector2) -> Bool {
+        checkOpen()
+        if askedCursor == .Relative || isMinimized || !position.x.isFinite || !position.y.isFinite || position.x.abs() > 1e6 || position.y.abs() > 1e6 {
+            return false
+        }
+
+        var point = tagPOINT()
+        point.x = position.x.rounded() as CLong
+        point.y = position.y.rounded() as CLong
+        let place = onScreen(point)
+        unsafe {
+            return calls.user.SetCursorPos(place.x as CInt, place.y as CInt) != 0
+        }
+    }
+}

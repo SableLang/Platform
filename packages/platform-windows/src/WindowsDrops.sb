@@ -1,0 +1,198 @@
+module Platform.Windows
+
+import Platform
+import Sable.Interop
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Text
+
+// What is dragged over a window, as OLE tells of it: a window that takes no
+// drops is registered with none, and the pointer then says so.
+final class WindowsDrops {
+    let session: WindowsSession
+    weak var window: WindowsWindow? = none
+    var target: RawPtr<WindowsDropTarget> = .null
+
+    // Whether what is dragged over it is something it takes, and where it is.
+    var isOver: Bool = false
+    var position: Vector2 = .zero
+
+    // None where Windows would not register it, as on a thread that has COM
+    // the other way.
+    static fn open(_ window: WindowsWindow) -> WindowsDrops? {
+        let made = WindowsDrops(window)
+        made.target = WindowsDropTarget.make(made)
+        unsafe {
+            let result = window.calls.api.RegisterDragDrop(window.raw, made.target.cast(to: Opaque.self))
+            if result < 0 {
+                window.session.logger?.warning("Windows would not have a window take drops: \(WindowsReason.of(result as Int))")
+                made.letGo()
+                return none
+            }
+        }
+
+        return made
+    }
+
+    init(_ window: WindowsWindow) {
+        session = window.session
+        self.window = window
+    }
+
+    // Before the window is destroyed.
+    fn close() {
+        if let window = window, !window.isClosed {
+            unsafe {
+                _ = window.calls.api.RevokeDragDrop(window.raw)
+            }
+        }
+
+        letGo()
+    }
+
+    // The object is COM's until it lets go of it too.
+    fn letGo() {
+        if target.isNull {
+            return
+        }
+
+        unsafe {
+            WindowsDropTarget.disconnect(target)
+        }
+
+        target = .null
+    }
+
+    // What a drag has that a window takes.
+    unsafe static fn has(_ data: RawPtr<WinData>, _ format: CUnsignedInt) -> Bool {
+        var wanted = wanting(format)
+        return Memory.withPointer(to: &wanted) { place in
+            unsafe {
+                // S_OK alone: S_FALSE is that it has not.
+                return data.load().calls.load().QueryGetData.function()(data, place) == 0
+            }
+        }
+    }
+
+    static fn wanting(_ format: CUnsignedInt) -> WinFormat {
+        var wanted = WinFormat()
+        wanted.format = format as CUnsignedShort
+        wanted.aspect = DVASPECT_CONTENT
+        wanted.index = -1
+        wanted.medium = TYMED_HGLOBAL
+        return wanted
+    }
+
+    // What answers a drag that came in or moved: what would be done with it.
+    fn entered(_ isTaken: Bool, _ place: CLongLong) -> CUnsignedInt {
+        isOver = isTaken
+        if !isTaken {
+            return DROPEFFECT_NONE
+        }
+
+        locate(place)
+        tell(.DropBegin)
+        return DROPEFFECT_COPY
+    }
+
+    fn moved(_ place: CLongLong) -> CUnsignedInt {
+        if !isOver {
+            return DROPEFFECT_NONE
+        }
+
+        // Told again and again while it stays where it is.
+        let before = position
+        locate(place)
+        if position != before {
+            tell(.DropMoved)
+        }
+
+        return DROPEFFECT_COPY
+    }
+
+    fn left() {
+        if isOver {
+            isOver = false
+            tell(.DropCanceled)
+        }
+    }
+
+    fn dropped(files: FilePath[], text: String?, _ place: CLongLong) -> CUnsignedInt {
+        if !isOver {
+            return DROPEFFECT_NONE
+        }
+
+        isOver = false
+        locate(place)
+        guard let window = window, !files.isEmpty || text != none else {
+            tell(.DropCanceled)
+            return DROPEFFECT_NONE
+        }
+
+        for file in files {
+            session.events.post(.drop(file: file, windowId: window.id, at: .now(), position: position))
+        }
+
+        if let text = text, files.isEmpty {
+            tell(.DropText, text)
+        }
+
+        tell(.DropComplete)
+        return DROPEFFECT_COPY
+    }
+
+    // The files a drag has, or its text.
+    unsafe fn contents(of data: RawPtr<WinData>) -> (files: FilePath[], text: String?) {
+        guard let api = WindowsFileClipboard.shared?.api, let clipboard = session.clipboard else {
+            return (files: [], text: none)
+        }
+
+        for format in [CF_HDROP, CF_UNICODETEXT] {
+            var wanted = WindowsDrops.wanting(format)
+            var medium = WinMedium()
+            let isGiven = Memory.withPointer(to: &wanted) { wanted in
+                Memory.withPointer(to: &medium) { medium in
+                    unsafe {
+                        data.load().calls.load().GetData.function()(data, wanted, medium) >= 0
+                    }
+                }
+            }
+
+            if !isGiven {
+                continue
+            }
+
+            defer {
+                Memory.withPointer(to: &medium) { medium in
+                    unsafe {
+                        session.calls.api.ReleaseStgMedium(medium)
+                    }
+                }
+            }
+
+            unsafe {
+                if format == CF_HDROP {
+                    return (files: WindowsFileClipboard.files(in: medium.memory, api), text: none)
+                }
+
+                let units = WindowsClipboard.units(clipboard.bytes(in: medium.memory, api) ?? [])
+                return (files: [], text: .fromUtf16Lossy(units[0..<(units.firstIndex(of: 0) ?? units.count)].toArray()))
+            }
+        }
+
+        return (files: [], text: none)
+    }
+
+    // Two numbers of 32 bits, the desktop's.
+    fn locate(_ place: CLongLong) {
+        if let window = window, !window.isClosed {
+            position = window.inClient(x: I32.truncating(place) as Int, y: I32.truncating(place >> 32) as Int)
+        }
+    }
+
+    fn tell(_ kind: PlatformEventKind, _ text: String = "") {
+        if let window = window, !window.isClosed {
+            session.events.post(.drop(kind, windowId: window.id, at: .now(), text: text, position: position))
+        }
+    }
+}

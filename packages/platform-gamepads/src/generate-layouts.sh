@@ -8,9 +8,8 @@
 # `check` writes nothing, and fails where what is committed is not what it
 # would write (tools/check-generated.sh).
 #
-# SDL_GAMEPAD_DB gives the file, else it is fetched at the version pinned here,
-# the one generate-sdl.sh of platform-desktop has; either way its SHA-256 has
-# to be the one below. SABLE names the sable to run. Python 3 reads it.
+# SDL_GAMEPAD_DB gives the file, else it is fetched at the version pinned here;
+# either way its SHA-256 has to be the one below. SABLE names the sable to run. Python 3 reads it.
 #
 # An entry is kept as SDL has it, but for its name, which goes into a comment,
 # and its hint: each of these says that the buttons are by place already, and

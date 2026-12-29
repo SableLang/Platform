@@ -1,0 +1,210 @@
+module Platform.Windows
+
+import Platform
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.IO
+
+// Windows' file pickers (IFileOpenDialog and IFileSaveDialog), which keep the
+// thread they are shown on until their user answers: each is given one of its
+// own.
+struct WindowsPicker: Sendable {
+    enum Kind: U8, Sendable {
+        Open = 0
+        OpenMany = 1
+        Folder = 2
+        Save = 3
+    }
+
+    var kind: Kind
+    var options: FileDialogOptions
+
+    // The HWND it is over, 0 for none.
+    var owner: Int
+
+    // The HRESULT of the error 1223: the user closed it.
+    static let canceled: CInt = -2147023673
+
+    // Shows it, on a thread that is its own, and gives what was chosen; none
+    // for each that is not a file, as a phone's.
+    fn show(_ logger: Logger?) -> FilePath[] {
+        guard let shell = WindowsShell.shared, let calls = WindowsCalls.shared else {
+            return []
+        }
+
+        calls.beAwareOfScale()
+        return shell.withCom {
+            let isSave = kind == .Save
+            let picker = shell.make(isSave ? .saveDialogClass : .openDialogClass, as: isSave ? .saveDialog : .openDialog).cast(to: WinPicker.self)
+            if picker.isNull {
+                logger?.warning("The file picker was not shown: Windows has none.")
+                return []
+            }
+
+            unsafe {
+                let functions = picker.load().calls.load()
+                defer {
+                    _ = functions.Release.function()(picker)
+                }
+
+                prepare(picker, functions, shell)
+                let result = functions.Show.function()(picker, RawPtr(address: owner))
+                if result < 0 {
+                    if result != WindowsPicker.canceled {
+                        logger?.warning("The file picker was not shown: \(WindowsReason.of(result as Int))")
+                    }
+
+                    return []
+                }
+
+                return isSave ? one(picker, functions, shell) : all(picker, functions, shell)
+            }
+        }
+    }
+
+    unsafe fn prepare(_ picker: RawPtr<WinPicker>, _ functions: WinPickerCalls, _ shell: WindowsShell) {
+        var set: CUnsignedInt = 0
+        unsafe {
+            Memory.withPointer(to: &set) { place in
+                unsafe {
+                    _ = functions.GetOptions.function()(picker, place)
+                }
+            }
+
+            set = set | FOS_FORCEFILESYSTEM | match kind {
+                case .Open     => FOS_FILEMUSTEXIST
+                case .OpenMany => FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT
+                case .Folder   => FOS_PICKFOLDERS
+                case .Save     => FOS_OVERWRITEPROMPT
+            }
+
+            _ = functions.SetOptions.function()(picker, set)
+            if let title = options.title {
+                Win32.wide(Win32.shown(title)).withPointer { text in
+                    unsafe {
+                        _ = functions.SetTitle.function()(picker, text)
+                    }
+                }
+            }
+
+            if let folder = options.initialDirectory {
+                let (item, _) = shell.item(Win32.shown("\((try? folder.absolute()) ?? folder)"))
+                if !item.isNull {
+                    _ = functions.SetFolder.function()(picker, item.cast(to: Opaque.self))
+                    WindowsShell.release(item)
+                }
+            }
+
+            if let name = options.suggestedFileName, kind == .Save {
+                Win32.wide(Win32.shown(name)).withPointer { text in
+                    unsafe {
+                        _ = functions.SetFileName.function()(picker, text)
+                    }
+                }
+            }
+
+            if kind != .Folder && !options.filters.isEmpty {
+                setFilters(picker, functions)
+            }
+        }
+    }
+
+    unsafe fn setFilters(_ picker: RawPtr<WinPicker>, _ functions: WinPickerCalls) {
+        let texts = options.filters.map { (name: Win32.wide(Win32.shown($0.name)), pattern: Win32.wide(WindowsDialogs.pattern(of: $0))) }
+        var filters: WinFilter[] = []
+        // The texts' memory is theirs for as long as `texts` is, and Windows
+        // copies them.
+        for text in texts {
+            text.name.withPointer { name in
+                text.pattern.withPointer { pattern in
+                    filters.append(WinFilter(name: name, pattern: pattern))
+                }
+            }
+        }
+
+        filters.withPointer { list in
+            unsafe {
+                _ = functions.SetFileTypes.function()(picker, filters.count as CUnsignedInt, list)
+            }
+        }
+
+        _ = texts
+    }
+
+    unsafe fn one(_ picker: RawPtr<WinPicker>, _ functions: WinPickerCalls, _ shell: WindowsShell) -> FilePath[] {
+        var item = RawPtr<Opaque>.null
+        Memory.withPointer(to: &item) { place in
+            unsafe {
+                _ = functions.GetResult.function()(picker, place)
+            }
+        }
+
+        unsafe {
+            return WindowsPicker.path(of: item, shell).map { [$0] } ?? []
+        }
+    }
+
+    unsafe fn all(_ picker: RawPtr<WinPicker>, _ functions: WinPickerCalls, _ shell: WindowsShell) -> FilePath[] {
+        var items = RawPtr<WinItems>.null
+        Memory.withPointer(to: &items) { place in
+            unsafe {
+                _ = functions.GetResults.function()(picker, place)
+            }
+        }
+
+        if items.isNull {
+            return []
+        }
+
+        var paths: FilePath[] = []
+        unsafe {
+            let list = items.load().calls.load()
+            var count: CUnsignedInt = 0
+            Memory.withPointer(to: &count) { place in
+                unsafe {
+                    _ = list.GetCount.function()(items, place)
+                }
+            }
+
+            for index in 0..<count {
+                var item = RawPtr<Opaque>.null
+                Memory.withPointer(to: &item) { place in
+                    unsafe {
+                        _ = list.GetItemAt.function()(items, index, place)
+                    }
+                }
+
+                if let path = WindowsPicker.path(of: item, shell) {
+                    paths.append(path)
+                }
+            }
+
+            _ = list.Release.function()(items)
+        }
+
+        return paths
+    }
+
+    // An item's path, and lets go of it.
+    unsafe static fn path(of item: RawPtr<Opaque>, _ shell: WindowsShell) -> FilePath? {
+        if item.isNull {
+            return none
+        }
+
+        unsafe {
+            let own = item.cast(to: IShellItem.self)
+            defer {
+                WindowsShell.release(own)
+            }
+
+            let place = WindowsShell.path(of: own)
+            if place.isNull {
+                return none
+            }
+
+            let path = FilePath(WindowsShell.text(place))
+            shell.api.CoTaskMemFree(place.cast(to: Opaque.self))
+            return path
+        }
+    }
+}

@@ -1,0 +1,374 @@
+module Platform.Windows
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.IO
+import Sable.Text
+
+/// Windows' clipboard: text, images, files, and data of any MIME type.
+///
+/// Text is `CF_UNICODETEXT`, an image both `PNG`, which browsers and Office
+/// have, and `CF_DIB`, which everything has, and files a `CF_HDROP`, as
+/// Explorer copies them. Any other type is a format Windows is told of by the
+/// type's own name, which another program of this kind finds it by.
+///
+/// ```sable
+/// let red = Image(width: 1, height: 1, fill: Rgba8(r: 255, g: 0, b: 0, a: 255))
+/// let png = ClipboardImage.encoded(red, as: "image/png")!
+/// let back = ClipboardImage.decoded(png, as: "image/png")!
+/// assert(back == red)
+/// ```
+public final class WindowsClipboard: Clipboard {
+    let session: WindowsSession
+
+    // What is on the clipboard and not made yet: Windows asks for it when
+    // something pastes it, or when the program ends.
+    var offered: [CUnsignedInt: (type: String, image: Image<Rgba8>)] = [:]
+
+    /// How many of an offered image's formats something asked for.
+    package private(set) var made: Int = 0
+
+    /// The MIME types an image is offered and looked for as, in order:
+    /// PNG and BMP.
+    ///
+    /// ```sable
+    /// assert(WindowsClipboard.imageTypes[0] == "image/png")
+    /// ```
+    public static let imageTypes: String[] = ["image/png", "image/bmp"]
+
+    init(_ session: WindowsSession) {
+        self.session = session
+    }
+
+    var api: Win32ClipboardFunctions? => WindowsFileClipboard.shared?.api
+
+    /// Whether there is text on the clipboard.
+    public var hasText: Bool => has(CF_UNICODETEXT)
+
+    /// Whether there is an image this can read.
+    public var hasImage: Bool => WindowsClipboard.imageTypes.contains { has(format(of: $0)) }
+
+    /// The text on the clipboard, or none where there is none.
+    public fn text() -> String? {
+        guard let bytes = read(CF_UNICODETEXT) else {
+            return none
+        }
+
+        let units = WindowsClipboard.units(bytes)
+        let text = String.fromUtf16Lossy(units[0..<(units.firstIndex(of: 0) ?? units.count)].toArray())
+        return text.isEmpty ? none : text
+    }
+
+    /// Puts text on the clipboard, without the NULs it has, if any, and with
+    /// Windows' line ends; false where another program would not let go of the
+    /// clipboard.
+    @discardable
+    public fn setText(_ text: String) -> Bool => setContents(ClipboardContents(text: text))
+
+    /// The image on the clipboard, as straight RGBA8; none where there is
+    /// none, or none this can decode.
+    public fn image() -> Image<Rgba8>? {
+        for type in WindowsClipboard.imageTypes {
+            if let bytes = data(format: type), let image = ClipboardImage.decoded(bytes, as: type) {
+                return image
+            }
+        }
+
+        return none
+    }
+
+    /// Puts an image on the clipboard, as PNG and as a bitmap. Each is encoded
+    /// as something first pastes it so, and not before: a picture of a whole
+    /// screen takes a while. False where it has no pixels.
+    @discardable
+    public fn setImage(_ image: Image<Rgba8>) -> Bool => setContents(ClipboardContents(image: image))
+
+    /// Puts one thing on the clipboard in every format it is in: its text, its
+    /// image as `setImage` does, its data by MIME type, and its files as
+    /// Explorer has files. A relative path is made absolute. Data that is a
+    /// `text/uri-list` of files alone is taken for those files, since Windows
+    /// has no such type for them.
+    ///
+    /// False, with nothing changed, for a type that is empty or has a NUL in
+    /// it, an image of no pixels, and a file whose path is empty or has a NUL
+    /// in it. A type the text, the image or the files are offered as is theirs.
+    @discardable
+    public fn setContents(_ contents: ClipboardContents) -> Bool {
+        if !contents.isWellFormed || contents.data.keys.contains(where: { $0.contains("\0") }) {
+            return false
+        }
+
+        var formats: (CUnsignedInt, U8[])[] = []
+        if let text = contents.text, !text.isEmpty {
+            formats.append((CF_UNICODETEXT, WindowsClipboard.bytes(of: text)))
+        }
+
+        var pictures: [CUnsignedInt: (type: String, image: Image<Rgba8>)] = [:]
+        if let image = contents.image {
+            for type in WindowsClipboard.imageTypes {
+                pictures[format(of: type)] = (type: type, image: image)
+            }
+        }
+
+        var files = contents.files
+        if let list = contents.data[WindowsClipboard.fileListType], files.isEmpty {
+            let (named, isAll) = FileUrl.files(in: list)
+            files = isAll ? named : []
+        }
+
+        if !files.isEmpty {
+            formats.append((CF_HDROP, WindowsFileClipboard.list(files.map { "\((try? $0.absolute()) ?? $0)" })))
+        }
+
+        for (type, bytes) in contents.data {
+            let format = format(of: type)
+            let isTaken = format == 0 || pictures[format] != none || formats.contains { $0.0 == format }
+            if isTaken || type == WindowsClipboard.fileListType && !files.isEmpty {
+                continue
+            }
+
+            formats.append((format, format == CF_UNICODETEXT ? WindowsClipboard.bytes(of: .fromUtf8Lossy(bytes)) : type == "image/bmp" ? WindowsClipboard.dib(ofBmp: bytes) : bytes))
+        }
+
+        guard let api = api, WindowsFileClipboard.open(api, owner: session.messenger.address) else {
+            return false
+        }
+
+        unsafe {
+            defer {
+                _ = api.CloseClipboard()
+            }
+
+            // Tells this one, where it had the last, that it is gone.
+            if session.calls.api.EmptyClipboard() == 0 {
+                return false
+            }
+
+            offered = pictures
+            made = 0
+            var isAllThere = true
+            for (format, bytes) in formats {
+                isAllThere = WindowsFileClipboard.put(api, format, bytes) && isAllThere
+            }
+
+            for (format, _) in pictures {
+                _ = api.SetClipboardData(format, .null)
+            }
+
+            return isAllThere
+        }
+    }
+
+    /// The files on the clipboard, in the order they were copied.
+    public fn files() -> FilePath[] => WindowsFileClipboard.files()
+
+    // The MIME type of files, which Windows says as a CF_HDROP.
+    static let fileListType = "text/uri-list"
+
+    /// The clipboard's data of a MIME type, or none where it has none. A text
+    /// is given in UTF-8, and files as a list of their URLs.
+    public fn data(format type: String) -> U8[]? {
+        if type.isEmpty || type.contains("\0") {
+            return none
+        }
+
+        if type == WindowsClipboard.fileListType {
+            let files = files()
+            if !files.isEmpty {
+                return FileUrl.list(files)
+            }
+        }
+
+        let format = format(of: type)
+        if format == CF_UNICODETEXT {
+            return text().map { $0.utf8Bytes() as U8[] }
+        }
+
+        guard let bytes = read(format) else {
+            return none
+        }
+
+        return format == CF_DIB ? WindowsClipboard.bmp(ofDib: bytes) : bytes
+    }
+
+    /// Puts data of a MIME type on the clipboard, in place of what was there.
+    /// False, with nothing changed, for a type that is empty or has a NUL in
+    /// it, which is none.
+    @discardable
+    public fn setData(_ data: U8[:], format: String) -> Bool {
+        if format.isEmpty || format.contains("\0") {
+            return false
+        }
+
+        return setContents(ClipboardContents(data: [format: data.toArray()]))
+    }
+
+    /// Empties the clipboard.
+    public fn clear() {
+        setContents(ClipboardContents())
+    }
+
+    // Windows' number for a MIME type; 0 where it has no room for another.
+    fn format(of type: String) -> CUnsignedInt {
+        return match type {
+            case "text/plain", "text/plain;charset=utf-8" => CF_UNICODETEXT
+            case "image/bmp"                              => CF_DIB
+            case "image/png"                              => named("PNG")
+            case _                                        => named(type)
+        }
+    }
+
+    fn named(_ name: String) -> CUnsignedInt {
+        return Win32.wide(name).withPointer { text in
+            unsafe {
+                return session.calls.api.RegisterClipboardFormatW(text)
+            }
+        }
+    }
+
+    fn has(_ format: CUnsignedInt) -> Bool {
+        guard let api = api else {
+            return false
+        }
+
+        unsafe {
+            return format != 0 && api.IsClipboardFormatAvailable(format) != 0
+        }
+    }
+
+    // A format's bytes as Windows has them.
+    fn read(_ format: CUnsignedInt) -> U8[]? {
+        guard let api = api, has(format) && WindowsFileClipboard.open(api, owner: session.messenger.address) else {
+            return none
+        }
+
+        unsafe {
+            defer {
+                _ = api.CloseClipboard()
+            }
+
+            return bytes(in: api.GetClipboardData(format), api)
+        }
+    }
+
+    // What a piece of Windows' movable memory holds.
+    unsafe fn bytes(in memory: RawPtr<Opaque>, _ api: Win32ClipboardFunctions) -> U8[]? {
+        unsafe {
+            if memory.isNull {
+                return none
+            }
+
+            let place = api.GlobalLock(memory)
+            if place.isNull {
+                return none
+            }
+
+            let count = session.calls.api.GlobalSize(memory) as Int
+            var copied = U8[](repeating: 0, count: count)
+            copied.withMutablePointer { to in
+                unsafe {
+                    to.moveInitialize(from: place.cast(to: U8.self), count: count)
+                }
+            }
+
+            _ = api.GlobalUnlock(memory)
+            return copied
+        }
+    }
+
+    // Something pastes a format that was offered: it is made now. The
+    // clipboard is open, by whoever pastes.
+    fn render(_ format: CUnsignedInt) {
+        guard let api = api, let (type, image) = offered[format], let bytes = ClipboardImage.encoded(image, as: type) else {
+            return
+        }
+
+        made += 1
+        _ = WindowsFileClipboard.put(api, format, format == CF_DIB ? WindowsClipboard.dib(ofBmp: bytes) : bytes)
+    }
+
+    // The program ends: all that was offered is made, for those who paste it
+    // later.
+    fn renderAll() {
+        guard let api = api, !offered.isEmpty && WindowsFileClipboard.open(api, owner: session.messenger.address) else {
+            return
+        }
+
+        unsafe {
+            if session.calls.api.GetClipboardOwner().address == session.messenger.address {
+                for (format, _) in offered {
+                    render(format)
+                }
+            }
+
+            _ = api.CloseClipboard()
+        }
+    }
+
+    // Something else is on the clipboard.
+    fn lost() {
+        offered = [:]
+    }
+
+    // A text as the clipboard has it: UTF-16 with a NUL after it, its lines
+    // ended with a carriage return too.
+    package static fn bytes(of text: String) -> U8[] {
+        var bytes: U8[] = []
+        var last: U16 = 0
+        for unit in Win32.shown(text).utf16 {
+            if unit == 0x0A && last != 0x0D {
+                bytes.append(contentsOf: [0x0D, 0])
+            }
+
+            bytes.append((unit & 0xFF) as U8)
+            bytes.append((unit >> 8) as U8)
+            last = unit
+        }
+
+        bytes.append(contentsOf: [0, 0])
+        return bytes
+    }
+
+    static fn units(_ bytes: U8[]) -> U16[] => (0..<bytes.count / 2).map { bytes[$0 * 2] as U16 | (bytes[$0 * 2 + 1] as U16 << 8) }
+
+    /// A CF_DIB of a BMP file: what is after the file's own header.
+    package static fn dib(ofBmp bytes: U8[]) -> U8[] => bytes.count > 14 ? bytes[14...].toArray() : []
+
+    /// A BMP file of a CF_DIB, with the header that says where its pixels are:
+    /// after its description, its masks and its colors. None of one that is
+    /// too short to have any.
+    package static fn bmp(ofDib bytes: U8[]) -> U8[]? {
+        if bytes.count < 40 {
+            return none
+        }
+
+        let size = number(bytes, 0)
+        let bits = number(bytes, 14) & 0xFFFF
+        let compression = number(bytes, 16)
+        var colors = number(bytes, 32)
+        if colors == 0 && bits <= 8 {
+            colors = 1 << bits
+        }
+
+        // A header of 40 bytes has its masks after it, and a longer one in it.
+        let masks = size != 40 ? 0 : compression == 3 ? 12 : compression == 6 ? 16 : 0
+        let start = 14 + size + masks + colors * 4
+        let whole = bytes.count + 14
+        if size < 40 || start > whole {
+            return none
+        }
+
+        var file: U8[] = [0x42, 0x4D]
+        for value in [whole, 0, start] {
+            for shift in [0, 8, 16, 24] {
+                file.append(((value >> shift) & 0xFF) as U8)
+            }
+        }
+
+        file.append(contentsOf: bytes)
+        return file
+    }
+
+    static fn number(_ bytes: U8[], _ at: Int) -> Int => bytes[at] as Int | (bytes[at + 1] as Int << 8) | (bytes[at + 2] as Int << 16) | (bytes[at + 3] as Int << 24)
+}

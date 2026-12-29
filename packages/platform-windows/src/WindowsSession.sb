@@ -1,0 +1,332 @@
+module Platform.Windows
+
+import Platform
+import Sable.Diagnostics
+import Sable.Collections
+import Sable.Interop
+import Sable.Time
+
+// What the platform and its windows share: the queue, what is held on the
+// keyboard, and a window nobody sees, which hears what Windows tells every
+// window (a display, a setting, the power) and owns what is on the clipboard.
+// The platform's thread's alone.
+final class WindowsSession {
+    let calls: WindowsCalls
+    let events: PlatformEventBuffer
+    let lifecycle: DesktopLifecycle
+    let displays: WindowsDisplays
+    let logger: Logger?
+
+    // Emptied as the platform is disposed.
+    // sable:allow reference_cycle
+    var windows: WindowsWindow[] = []
+    var lastFocused: U32 = 0
+    var lastId: U32 = 0
+    var quitsWithLastWindow: Bool = true
+
+    // The keys down in the window that has the keyboard, by what was posted.
+    var down: Set<Key> = Set()
+
+    // Whether the left Control held is the one Windows makes up for AltGr.
+    var isControlMadeUp: Bool = false
+
+    // When what is being told of happened.
+    var now: Instant = .now()
+
+    // What draws while Windows keeps the thread, and whether it is drawing.
+    var draw: (() -> ())? = none
+    var isDrawing: Bool = false
+
+    // Whether a pump goes on, the only time it may draw, and whether a
+    // window's edge or title bar is held in it.
+    var isPumping: Bool = false
+    var isHeld: Bool = false
+
+    // What was told of since the last pump, for the platform to look at.
+    var isAppearanceStale: Bool = false
+    var isPowerStale: Bool = false
+
+    // The window nobody sees; and where Windows finds this one from it.
+    var messenger: RawPtr<HWND__> = .null
+    var place: RawPtr<WindowsSession> = .null
+
+    // What owns the clipboard: asked for what is pasted (WM_RENDERFORMAT).
+    weak var clipboard: WindowsClipboard? = none
+
+    // The window that has the mouse's own movement (`CursorMode.Relative`).
+    weak var relative: WindowsWindow? = none
+
+    // The window whose input method is on.
+    weak var typing: WindowsWindow? = none
+
+    static let className: String = "SablePlatformWindow"
+    static let messengerName: String = "SablePlatformSession"
+
+    // The classes, registered once in a process.
+    static let isRegistered: Bool = register()
+
+    init(_ calls: WindowsCalls, events: PlatformEventBuffer, logger: Logger?) {
+        self.calls = calls
+        self.events = events
+        self.logger = logger
+        lifecycle = DesktopLifecycle(events: events)
+        displays = WindowsDisplays(calls)
+    }
+
+    // Opens the window nobody sees; says whether there is one. A window that is
+    // for messages alone (HWND_MESSAGE) would not be told what all are.
+    fn open() -> Bool {
+        if !WindowsSession.isRegistered {
+            return false
+        }
+
+        unsafe {
+            messenger = Win32.wide(WindowsSession.messengerName).withPointer { name in
+                unsafe {
+                    return calls.user.CreateWindowExW(0, name, name, WS_POPUP as CUnsignedLong, 0, 0, 0, 0, .null, .null, WindowsSession.program, .null)
+                }
+            }
+
+            if messenger.isNull {
+                return false
+            }
+
+            place = .allocate(count: 1)
+            place.initialize(to: self)
+            _ = calls.api.SetWindowLongPtrW(messenger.cast(to: Opaque.self), GWLP_USERDATA, place.address as CLongLong)
+            _ = calls.api.AddClipboardFormatListener(messenger.cast(to: Opaque.self))
+        }
+
+        return true
+    }
+
+    fn close() {
+        draw = none
+        if messenger.isNull {
+            return
+        }
+
+        unsafe {
+            _ = calls.api.RemoveClipboardFormatListener(messenger.cast(to: Opaque.self))
+            // Told as it goes to hand over what is on the clipboard.
+            _ = calls.user.DestroyWindow(messenger)
+            messenger = .null
+            place.deinitialize(count: 1)
+            place.deallocate()
+            place = .null
+        }
+    }
+
+    // The program itself, as a HINSTANCE.
+    static var program: RawPtr<HINSTANCE__> {
+        get {
+            unsafe {
+                return RawPtr(address: WindowsCalls.shared?.api.GetModuleHandleW(.null).address ?? 0)
+            }
+        }
+    }
+
+    static fn register() -> Bool {
+        guard let calls = WindowsCalls.shared else {
+            return false
+        }
+
+        var kind = WNDCLASSEXW()
+        kind.cbSize = MemoryLayout<WNDCLASSEXW>.size as CUnsignedInt
+        kind.hInstance = program
+        kind.lpfnWndProc = cFunction(platformSessionMessage)
+        let hasMessenger = Win32.wide(messengerName).withPointer { name in
+            kind.lpszClassName = name
+            return Memory.withPointer(to: &kind) { place in
+                unsafe {
+                    return calls.user.RegisterClassExW(place) != 0
+                }
+            }
+        }
+
+        // A device context of its own is what OpenGL draws to.
+        kind.style = CS_OWNDC
+        kind.lpfnWndProc = cFunction(platformWindowMessage)
+        kind.hIcon = WindowsNotificationCenter.ownIcon()
+        let hasWindow = Win32.wide(className).withPointer { name in
+            kind.lpszClassName = name
+            return Memory.withPointer(to: &kind) { place in
+                unsafe {
+                    return calls.user.RegisterClassExW(place) != 0
+                }
+            }
+        }
+
+        return hasMessenger && hasWindow
+    }
+
+    fn window(id: U32) -> WindowsWindow? => windows.first { $0.id == id && !$0.isClosed }
+
+    fn window(of handle: RawPtr<HWND__>) -> WindowsWindow? => handle.isNull ? none : windows.first { $0.handle.address == handle.address }
+
+    // Collects Windows' messages, whose windows post what they were.
+    fn collect() {
+        var message = tagMSG()
+        while Memory.withPointer(to: &message, { place in
+            unsafe {
+                return calls.user.PeekMessageW(place, .null, 0, 0, PM_REMOVE as CUnsignedInt) != 0
+            }
+        }) {
+            if message.message as Int == WM_QUIT {
+                lifecycle.quitReceived(at: .now())
+                continue
+            }
+
+            now = instant(message.time as Int)
+            // Characters are made of keys for a window text is typed in alone:
+            // elsewhere a dead key would wait for the next.
+            let isTyped = window(of: message.hwnd).map { $0.isTyping } ?? true
+            Memory.withPointer(to: &message) { place in
+                unsafe {
+                    if isTyped {
+                        _ = calls.user.TranslateMessage(place)
+                    }
+
+                    _ = calls.user.DispatchMessageW(place)
+                }
+            }
+        }
+
+        now = .now()
+        releaseLost()
+    }
+
+    // When a message was posted: its clock counts milliseconds and begins again
+    // every 49 days.
+    fn instant(_ time: Int) -> Instant {
+        let here = Instant.now()
+        unsafe {
+            let ago = (calls.api.GetTickCount() as Int - time) & 0xFFFF_FFFF
+            return ago > 0 && ago < 60_000 ? here - .milliseconds(ago) : here
+        }
+    }
+
+    // The modifiers as of the message being told of.
+    var modifiers: KeyModifiers {
+        get {
+            var held: KeyModifiers = .None
+            for (key, modifier) in WindowsSession.holding where isDown(key) {
+                held = held | modifier
+            }
+
+            if isControlMadeUp {
+                held = held & ~.LeftControl
+            }
+
+            for (key, modifier) in [(VK_CAPITAL, KeyModifiers.CapsLock), (VK_NUMLOCK, .NumLock)] {
+                unsafe {
+                    if (calls.user.GetKeyState(key) as Int & 1) != 0 {
+                        held = held | modifier
+                    }
+                }
+            }
+
+            return held
+        }
+    }
+
+    static let holding: (CInt, KeyModifiers)[] = [
+        (VK_LSHIFT, .LeftShift), (VK_RSHIFT, .RightShift), (VK_LCONTROL, .LeftControl), (VK_RCONTROL, .RightControl),
+        (VK_LMENU, .LeftAlt), (VK_RMENU, .RightAlt), (VK_LWIN, .LeftMeta), (VK_RWIN, .RightMeta),
+    ]
+
+    // Whether a virtual key was down as of the message being told of.
+    fn isDown(_ key: CInt) -> Bool {
+        unsafe {
+            return calls.user.GetKeyState(key) < 0
+        }
+    }
+
+    // Windows tells nobody of one Shift let go while the other is held, nor of
+    // the Windows key where the shell took what it was pressed with.
+    fn releaseLost() {
+        if down.isEmpty {
+            return
+        }
+
+        for (code, key) in [(VK_LSHIFT, Key.LeftShift), (VK_RSHIFT, .RightShift), (VK_LWIN, .LeftMeta), (VK_RWIN, .RightMeta)] where down.contains(key) && !isDown(code) {
+            down.remove(key)
+            events.post(.keyboard(.KeyUp, windowId: lastFocused, at: now, key: key, modifiers: modifiers))
+        }
+    }
+
+    // A step of what Windows keeps the thread for.
+    fn step() {
+        if let paint = draw, isPumping && isHeld && !isDrawing {
+            isDrawing = true
+            defer {
+                isDrawing = false
+            }
+
+            paint()
+        }
+    }
+
+    // Asks for a window to be closed, and with the last one shown for the
+    // application to end.
+    fn askToClose(_ window: WindowsWindow) {
+        events.post(.window(.WindowCloseRequested, windowId: window.id, at: now))
+        if quitsWithLastWindow && windows.filter({ !$0.isClosed && $0.isVisible }).count <= 1 {
+            lifecycle.quitReceived(at: now)
+        }
+    }
+
+    // What the window nobody sees was told; none for Windows to do as it does.
+    fn hear(_ message: Int, _ first: Int) -> CLongLong? {
+        match message {
+            case WM_DISPLAYCHANGE => {
+                displays.changed()
+                events.post(.application(.DisplaysChanged, at: now))
+            }
+            case WM_SETTINGCHANGE => {
+                if first == SPI_SETWORKAREA {
+                    events.post(.application(.DisplaysChanged, at: now))
+                }
+
+                isAppearanceStale = true
+            }
+            case WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_DWMCOLORIZATIONCOLORCHANGED => { isAppearanceStale = true }
+            case WM_POWERBROADCAST                                                  => { isPowerStale = true }
+            case WM_CLIPBOARDUPDATE => {
+                events.post(.application(.ClipboardChanged, at: now))
+                return 0
+            }
+            case WM_RENDERFORMAT => {
+                clipboard?.render(first as CUnsignedInt)
+                return 0
+            }
+            case WM_RENDERALLFORMATS => {
+                clipboard?.renderAll()
+                return 0
+            }
+            case WM_DESTROYCLIPBOARD => {
+                clipboard?.lost()
+                return 0
+            }
+            case _ => { }
+        }
+
+        return none
+    }
+}
+
+// LRESULT CALLBACK (HWND, UINT, WPARAM, LPARAM), of the window nobody sees.
+fn platformSessionMessage(_ window: RawPtr<HWND__>, _ message: CUnsignedInt, _ first: CUnsignedLongLong, _ second: CLongLong) -> CLongLong {
+    let calls = WindowsCalls.shared!
+    unsafe {
+        let place = RawPtr<WindowsSession>(address: calls.api.GetWindowLongPtrW(window.cast(to: Opaque.self), GWLP_USERDATA) as Int)
+        if !place.isNull {
+            let session = place.load()
+            if let answer = session.hear(message as Int, .truncating(first)) {
+                return answer
+            }
+        }
+
+        return calls.user.DefWindowProcW(window, message, first, second)
+    }
+}

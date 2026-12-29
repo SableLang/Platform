@@ -1,0 +1,244 @@
+module Platform.Windows
+
+import Platform
+import Sable.Interop
+import Sable.Text
+
+// An OpenGL or GLES context over a window (WGL), current on the thread that
+// made it.
+final class WindowsGlContext: GlContext {
+    let calls: WindowsCalls
+    let gl: WindowsGl
+
+    // The window's own device context, which is as long as it (CS_OWNDC).
+    let device: RawPtr<Opaque>
+    var context: RawPtr<Opaque>
+
+    let isEmbedded: Bool
+    let majorVersion: Int
+    let minorVersion: Int
+
+    init(_ calls: WindowsCalls, _ gl: WindowsGl, device: RawPtr<Opaque>, context: RawPtr<Opaque>, embedded: Bool, major: Int, minor: Int) {
+        self.calls = calls
+        self.gl = gl
+        self.device = device
+        self.context = context
+        isEmbedded = embedded
+        majorVersion = major
+        minorVersion = minor
+    }
+
+    var isDisposed: Bool => context.isNull
+
+    // WGL_ARB_create_context's own numbers, and those of the extensions of it.
+    static let attributeMajor: CInt = 0x2091
+    static let attributeMinor: CInt = 0x2092
+    static let attributeFlags: CInt = 0x2094
+    static let attributeProfile: CInt = 0x9126
+    static let profileCore: CInt = 1
+    static let profileEmbedded: CInt = 4
+    static let flagDebug: CInt = 1
+
+    // Makes a context of the version and profile, makes it current and reads
+    // back what the driver gave, which may be newer than asked.
+    static fn create(_ window: WindowsWindow, _ request: GlContextRequest) throws(GlContextUnavailable) -> WindowsGlContext {
+        let calls = window.calls
+        guard let gl = WindowsGl.shared else {
+            throw GlContextUnavailable(reason: "opengl32.dll could not be opened.")
+        }
+
+        unsafe {
+            let device = calls.user.GetDC(window.handle).cast(to: Opaque.self)
+            if !choosePixels(calls, device) {
+                throw GlContextUnavailable(reason: "Windows has no pixel format for OpenGL on this display, which is so where there is no graphics driver.")
+            }
+
+            // What makes a context of a version is had with one current, so
+            // an old one is made first.
+            let old = gl.api.wglCreateContext(device)
+            if old.isNull || gl.api.wglMakeCurrent(device, old) == 0 {
+                if !old.isNull {
+                    _ = gl.api.wglDeleteContext(old)
+                }
+
+                throw GlContextUnavailable(reason: "wglCreateContext failed: the window's display has no OpenGL driver.")
+            }
+
+            let create = gl.address(of: "wglCreateContextAttribsARB")
+            var made = RawPtr<Opaque>.null
+            if create != 0 {
+                let asked = [
+                    attributeMajor, request.majorVersion as CInt, attributeMinor, request.minorVersion as CInt,
+                    attributeProfile, request.useEmbedded ? profileEmbedded : profileCore, attributeFlags, request.debug ? flagDebug : 0, 0,
+                ]
+                made = asked.withPointer { list in
+                    unsafe {
+                        CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<CInt>) -> RawPtr<Opaque>>(pointer: RawPtr(address: create)).function()(device, .null, list)
+                    }
+                }
+            }
+
+            _ = gl.api.wglMakeCurrent(.null, .null)
+            _ = gl.api.wglDeleteContext(old)
+            if made.isNull {
+                let kind = request.useEmbedded ? "GLES" : "GL"
+                throw GlContextUnavailable(reason: "The driver makes no \(kind) \(request.majorVersion).\(request.minorVersion) context (wglCreateContextAttribsARB).")
+            }
+
+            if gl.api.wglMakeCurrent(device, made) == 0 {
+                _ = gl.api.wglDeleteContext(made)
+                throw GlContextUnavailable(reason: "wglMakeCurrent failed for the context the driver made.")
+            }
+
+            let text = versionText(gl)
+            let version = version(in: text) ?? (major: request.majorVersion, minor: request.minorVersion)
+            return WindowsGlContext(calls, gl, device: device, context: made, embedded: text.hasPrefix("OpenGL ES"), major: version.major, minor: version.minor)
+        }
+    }
+
+    // Gives a window its pixel format, which it has for good.
+    unsafe static fn choosePixels(_ calls: WindowsCalls, _ device: RawPtr<Opaque>) -> Bool {
+        unsafe {
+            if calls.api.GetPixelFormat(device) != 0 {
+                return true
+            }
+
+            var wanted = WinPixelFormat()
+            wanted.size = MemoryLayout<WinPixelFormat>.size as CUnsignedShort
+            wanted.version = 1
+            wanted.flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+            wanted.colorBits = 32
+            wanted.alphaBits = 8
+            wanted.depthBits = 24
+            wanted.stencilBits = 8
+            return Memory.withPointer(to: &wanted) { place in
+                unsafe {
+                    let format = calls.api.ChoosePixelFormat(device, place)
+                    return format != 0 && calls.api.SetPixelFormat(device, format, place) != 0
+                }
+            }
+        }
+    }
+
+    // GL_VERSION of the current context; empty where it does not say.
+    static fn versionText(_ gl: WindowsGl) -> String {
+        let found = gl.address(of: "glGetString")
+        if found == 0 {
+            return ""
+        }
+
+        unsafe {
+            let text = CFunction<(CUnsignedInt) -> RawPtr<CChar>>(pointer: RawPtr(address: found)).function()(0x1F02)
+            if text.isNull {
+                return ""
+            }
+
+            var bytes: U8[] = []
+            var index = 0
+            while text.load(at: index) != 0 {
+                bytes.append(.truncating(text.load(at: index)))
+                index += 1
+            }
+
+            return .fromUtf8Lossy(bytes)
+        }
+    }
+
+    // The numbers of a GL_VERSION, "4.6.0 NVIDIA 566.14" or "OpenGL ES 3.2":
+    // GL_MAJOR_VERSION and GL_MINOR_VERSION, which must agree with it.
+    static fn version(in text: String) -> (major: Int, minor: Int)? {
+        for word in text.splitWhitespace() {
+            let parts = word.split(".")
+            if parts.count >= 2 {
+                if let major = try? Int.parse(parts[0]), let minor = try? Int.parse(parts[1]) {
+                    return (major: major, minor: minor)
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The swap interval the driver has: a request to change it may be
+    // refused, as where its user forces one, and is not an error, since a
+    // renderer that stopped over it would stop where it does not matter.
+    var swapInterval: Int {
+        get {
+            checkCurrent()
+            let found = gl.address(of: "wglGetSwapIntervalEXT")
+            if found == 0 {
+                return 1
+            }
+
+            unsafe {
+                return CFunction<() -> CInt>(pointer: RawPtr(address: found)).function()() as Int
+            }
+        }
+        set {
+            checkCurrent()
+            let found = gl.address(of: "wglSwapIntervalEXT")
+            if found != 0 {
+                unsafe {
+                    _ = CFunction<(CInt) -> CInt>(pointer: RawPtr(address: found)).function()(newValue as CInt)
+                }
+            }
+        }
+    }
+
+    fn procAddress(_ name: String) -> Int => gl.address(of: name)
+
+    fn makeCurrent() {
+        precondition(!context.isNull, "the GL context has been disposed")
+        unsafe {
+            if gl.api.wglMakeCurrent(device, context) == 0 {
+                preconditionFailure("wglMakeCurrent failed: the context is current on another thread")
+            }
+        }
+    }
+
+    fn clearCurrent() {
+        precondition(!context.isNull, "the GL context has been disposed")
+        if isCurrent {
+            unsafe {
+                _ = gl.api.wglMakeCurrent(.null, .null)
+            }
+        }
+    }
+
+    // Windows says only that a swap failed, and not why, so it is the surface's
+    // failure: a renderer that makes that again finds out if it is more.
+    @discardable
+    fn swapBuffers() -> GlSwapStatus {
+        checkCurrent()
+        unsafe {
+            return calls.api.SwapBuffers(device) != 0 ? .Presented : .SurfaceLost
+        }
+    }
+
+    var isCurrent: Bool {
+        get {
+            unsafe {
+                return gl.api.wglGetCurrentContext().address == context.address
+            }
+        }
+    }
+
+    // The interval is the current context's, whichever is meant.
+    fn checkCurrent() {
+        precondition(!context.isNull, "the GL context has been disposed")
+        precondition(isCurrent, "the GL context is not current on this thread: call makeCurrent first")
+    }
+
+    fn dispose() {
+        if context.isNull {
+            return
+        }
+
+        clearCurrent()
+        unsafe {
+            _ = gl.api.wglDeleteContext(context)
+        }
+
+        context = .null
+    }
+}

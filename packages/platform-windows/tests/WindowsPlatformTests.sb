@@ -1,0 +1,547 @@
+module WindowsPlatformTests
+
+// WindowsPlatform (Platform.Windows), live: windows made, and what the platform
+// itself does. The windows are real, made hidden unless a test shows one. What
+// they are told is WindowsMessagesTests'.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Platform
+import Platform.Testing
+import Platform.Windows
+
+// Places that are never made: the platform makes no folder of its own with a
+// host it is given, so a test leaves nothing in its user's folders.
+struct NoFiles: FileSystemHost {
+    var applicationDirectory: FilePath => FilePath("/nonexistent/application")
+    var dataDirectory: FilePath => FilePath("/nonexistent/data")
+    var cacheDirectory: FilePath => FilePath("/nonexistent/cache")
+    var temporaryDirectory: FilePath => FilePath("/nonexistent/temporary")
+    var isSandboxed: Bool => false
+}
+
+fn makePlatform(_ configure: (inout WindowsPlatformOptions) -> () = { _ in }) throws(TestSkip) -> WindowsPlatform {
+    try skip(if: !WindowsPlatform.isAvailable, WindowsPlatform.unavailableReason ?? "")
+    var options = WindowsPlatformOptions()
+    options.fileSystem = NoFiles()
+    options.useNativeSupplement = false
+    configure(&options)
+    do {
+        return try WindowsPlatform(options)
+    } catch {
+        try skip("no window opens here: \(error.description())")
+    }
+}
+
+// Pumps until an event of a kind comes, or a number of pumps go by, which
+// bounds the wait by work rather than by the clock.
+fn pumpUntil(_ platform: WindowsPlatform, _ kind: PlatformEventKind, pumps: Int = 200) -> PlatformEvent[] {
+    var seen: PlatformEvent[] = []
+    for _ in 0..<pumps {
+        for event in platform.pumpEvents() {
+            seen.append(event)
+        }
+
+        if seen.contains(where: { $0.kind == kind }) {
+            return seen
+        }
+
+        Thread.yield()
+    }
+
+    return seen
+}
+
+// A system's notification center, played by the test: takes what it is given,
+// and is pressed when told.
+final class PressedCenter: NotificationCenter {
+    fn remove(_ id: Int) { }
+
+    var posted: Notification[] = []
+    var pressed: Int[] = []
+    var isDisposed: Bool = false
+
+    fn requestPermission(_ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        answer(.Refused)
+    }
+
+    fn post(_ notification: Notification, _ answer: @escaping @Sendable (NotificationError?) -> ()) {
+        posted.append(notification)
+        answer(none)
+    }
+
+    fn takePressed() -> Int[] {
+        let taken = pressed
+        pressed = []
+        return taken
+    }
+
+    fn dispose() {
+        isDisposed = true
+    }
+}
+
+// The platform's services, and that center.
+final class NotifyingSupplement: PlatformSupplement {
+    let center: PressedCenter = PressedCenter()
+
+    var name: String => "Notifying"
+
+    fn augment(_ baseline: PlatformServices) -> PlatformServices {
+        var services = baseline
+        services.notifications = center
+        return services
+    }
+
+    fn dispose() { }
+}
+
+@test(collection: "keyboard")
+fn aPressedNotificationBringsForwardTheWindowThatLastHadFocus() throws {
+    let supplement = NotifyingSupplement()
+    let platform = try makePlatform {
+        $0.supplement = supplement
+    }
+
+    let notifications = require(platform.notifications)
+    let outcome = Promise<Bool, Never>()
+    _ = Task.spawn { outcome.succeed((try? await notifications.post(Notification(id: 7, title: "Built"))) != none) }
+    // It ends the wait the platform may be in: never, and the test times out.
+    while notifications.waitingCount == 0 || !platform.isWoken {
+        Thread.yield()
+    }
+
+    _ = platform.pumpEvents()
+    expect(Thread.blockOn { await outcome.value() } && supplement.center.posted == [Notification(id: 7, title: "Built")])
+
+    let first = try platform.createWindow(WindowOptions(title: "First", isVisible: true))
+    let second = try platform.createWindow(WindowOptions(title: "Second", isVisible: true))
+    // Windows gives the focus to the first as the second is hidden; the second is
+    // told that it has it again.
+    second.hide()
+    _ = platform.pumpEvents()
+    require(second as? WindowsWindow).tell(7)
+    _ = platform.pumpEvents()
+    supplement.center.pressed = [7]
+    let presses = platform.pumpEvents().filter { $0.kind == .NotificationPressed }
+    require(presses.count == 1)
+    expect(presses[0].notification == 7 && presses[0].windowId == second.id && second.isVisible)
+
+    // With none open, it is of none.
+    first.dispose()
+    second.dispose()
+    supplement.center.pressed = [8]
+    let alone = platform.pumpEvents().filter { $0.kind == .NotificationPressed }
+    expect(alone.count == 1 && alone[0].notification == 8 && alone[0].windowId == 0)
+    platform.dispose()
+    expect(supplement.center.isDisposed)
+}
+
+@test
+fn withoutASupplementThereAreNoNotifications() throws {
+    let platform = try makePlatform()
+    expect(platform.notifications == none)
+    platform.dispose()
+}
+
+@test
+fn aWindowCanBePlaced() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    expect(platform.has(.WindowPositioning))
+}
+
+@test
+fn itSaysWhatItCanDo() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    expect(platform.has([.Windowing, .MultiWindow, .DisplayEnumeration, .Cursor, .Clipboard, .TextInput, .PowerInfo, .DragAndDrop, .GlContext, .NativeDialogs, .MessageBoxes]))
+    expect(platform.name == "Desktop (Windows)")
+    expect(platform.has(.SpellChecking) == (platform.spelling != none))
+}
+
+@test
+fn aWindowIsCreatedAtTheSizeItWasAskedFor() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    var options = WindowOptions()
+    options.size = Int2(640, 360)
+    let window = try platform.createWindow(options)
+    expect(window.size == Int2(640, 360))
+    expect(!window.isVisible)
+    expect(window.id != 0)
+}
+
+@test
+fn theFramebufferIsTheClientSizeTimesTheScale() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    var options = WindowOptions()
+    options.size = Int2(320, 200)
+    let window = try platform.createWindow(options)
+    let scale = window.dpiScale
+    expect(scale >= 1)
+    expect(window.pixelSize == Int2((320 as F32 * scale) as I32, (200 as F32 * scale) as I32))
+    expect(window.surface.pixelSize == window.pixelSize)
+}
+
+@test
+fn windowsAreFoundByTheIdTheirEventsCarry() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    let first = try platform.createWindow(WindowOptions())
+    let second = try platform.createWindow(WindowOptions())
+    expect(first.id != second.id)
+    expect(platform.window(id: second.id)?.id == second.id)
+    expect(platform.window(id: 0) == none)
+}
+
+@test
+fn aDisposedWindowStopsBeingAWindowAtTheNextPump() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.createWindow(WindowOptions())
+    let id = window.id
+    window.dispose()
+    expect(window.isClosed)
+    expect(platform.window(id: id) == none)
+    expect(platform.windows.count == 1)
+    _ = platform.pumpEvents()
+    expect(platform.windows.isEmpty)
+    window.dispose()
+}
+
+@test
+fn aTitleSurvivesTheRoundTrip() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.createWindow(WindowOptions())
+    var titled = window
+    titled.title = "Ünïcode ✓ title"
+    expect(window.title == "Ünïcode ✓ title")
+}
+
+// A NUL ends a C string, and trapped (#245).
+@test
+fn aNulIsLeftOutOfATitleAndIsInNoUrl() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.createWindow(WindowOptions(title: "a\0b"))
+    expect(window.title == "ab")
+    var titled = window
+    titled.title = "c\0d\0"
+    expect(window.title == "cd")
+    expect(!platform.openUrl("https://example.org/\0"))
+}
+
+@test(collection: "keyboard")
+fn resizingIsReportedOnceWithBothSizes() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    var options = WindowOptions()
+    options.size = Int2(400, 300)
+    options.isVisible = true
+    let window = try platform.createWindow(options)
+    _ = pumpUntil(platform, .WindowShown)
+    var resized = window
+    resized.size = Int2(500, 350)
+    let seen = pumpUntil(platform, .WindowResized)
+    let resizes = seen.filter { $0.kind == .WindowResized && $0.windowId == window.id }
+    try skip(if: resizes.isEmpty, "the window manager did not resize the window")
+    expect(resizes.count == 1)
+    expect(resizes[0].size == window.size)
+    expect(resizes[0].pixelSize == window.pixelSize)
+    expect(window.size == Int2(500, 350))
+    // Nothing more comes for the same resize.
+    let after = pumpUntil(platform, .WindowResized, pumps: 20)
+    expect(!after.contains(where: { $0.kind == .WindowResized && $0.windowId == window.id }))
+}
+
+@test(collection: "keyboard")
+fn showingAWindowSaysSo() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.createWindow(WindowOptions())
+    window.show()
+    let seen = pumpUntil(platform, .WindowShown)
+    expect(seen.contains(where: { $0.kind == .WindowShown && $0.windowId == window.id }))
+    expect(window.isVisible)
+    window.hide()
+    expect(!window.isVisible)
+}
+
+@test
+fn quittingIsARequestThatCanBeWithdrawn() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    platform.lifecycle.requestQuit()
+    expect(platform.lifecycle.isQuitRequested)
+    expect(platform.pumpEvents().contains(where: { $0.kind == .Quit }))
+    platform.lifecycle.cancelQuit()
+    expect(!platform.lifecycle.isQuitRequested)
+}
+
+@test
+fn powerIsReportedOrHonestlyUnknown() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    if let level = platform.power.batteryLevel {
+        expect(level >= 0 && level <= 1)
+    } else {
+        expect(platform.power.estimatedTimeRemaining == none)
+    }
+}
+
+@test(traps: "owned by thread")
+fn usingThePlatformFromAnotherThreadIsRefusedRatherThanRaced() throws {
+    // A thread of its own; unsafe because the platform is not Sendable,
+    // which is the point.
+    let platform = try makePlatform()
+    unsafe {
+        let other = Thread.spawn {
+            _ = platform.pumpEvents()
+        }
+        other.join()
+    }
+}
+
+@test
+fn disposingTwiceDoesNothing() throws {
+    let platform = try makePlatform()
+    let window = try platform.createWindow(WindowOptions())
+    platform.dispose()
+    expect(window.isClosed)
+    platform.dispose()
+}
+
+@test
+fn whatALaterStartHandsOverIsPosted() throws {
+    let folder = try Temp.directory()
+    let first = require(try SingleInstance.claim("Editor", opening: [folder.path], in: folder.path))
+    let platform = try makePlatform { options in options.instance = first }
+    defer {
+        platform.dispose()
+    }
+
+    let own = pumpUntil(platform, .OpenRequested).filter { $0.kind == .OpenRequested }
+    expect(own.count == 1 && own[0].path == folder.path && own[0].windowId == 0)
+    expect((try SingleInstance.claim("Editor", in: folder.path)) == none)
+    expect(platform.pumpEvents(at: Instant.now() + DesktopPolling.interval).contains { $0.kind == .ReopenRequested })
+    platform.dispose()
+    let next = require(try SingleInstance.claim("Editor", in: folder.path))
+    next.release()
+}
+
+// The folder is looked in by the time passed, not by how many pumps there
+// were: at rest there are ten a second.
+@test
+fn whatIsHandedOverAtRestComesAQuarterOfASecondLaterAtMost() throws {
+    let folder = try Temp.directory()
+    let first = require(try SingleInstance.claim("Editor", in: folder.path))
+    let platform = try makePlatform { options in options.instance = first }
+    defer {
+        platform.dispose()
+    }
+
+    let start = Instant.now()
+    _ = platform.pumpEvents(at: start)
+    expect((try SingleInstance.claim("Editor", opening: [folder.path], in: folder.path)) == none)
+    for pump in 1...20 {
+        expect(!(platform.pumpEvents(at: start + .milliseconds(pump * 10)).contains { $0.kind == .OpenRequested }))
+    }
+
+    expect(platform.pumpEvents(at: start + DesktopPolling.interval).contains { $0.kind == .OpenRequested })
+}
+
+@test
+fn onlyWhatIsThereIsShownInTheFileManager() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    expect(!platform.showInFileManager([]) && !platform.showInFileManager([FilePath("/nonexistent/a")]))
+    expect(platform.trash != none)
+}
+
+// A wait comes back, at the latest at its timeout or the longest the desktop
+// waits, and takes nothing from the queue: an event posted before it is the
+// next pump's.
+@test
+fn aWaitForEventsComesBackAndLeavesTheEventsToThePump() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    _ = platform.pumpEvents()
+    platform.waitForEvents(timeout: .milliseconds(1))
+    platform.waitForEvents(timeout: .zero)
+    platform.lifecycle.requestQuit()
+    platform.waitForEvents(timeout: none)
+    expect(platform.pumpEvents().contains(where: { $0.kind == .Quit }))
+    expect(WindowsPlatform.longestWait <= Duration.milliseconds(100))
+}
+
+// Another thread's wake is a message, so that a wait ends at once; the next pump
+// takes it, and says nothing of it. Woken after it is disposed,
+// nothing happens.
+@test
+async fn aWakeFromAnotherThreadEndsTheWaitAndIsNoEvent() throws {
+    let platform = try makePlatform()
+    let waker = platform.waker
+    _ = platform.pumpEvents()
+    expect(!platform.isWoken)
+    Sable.Concurrency.Thread.spawn {
+        waker.wake()
+        waker.wake()
+    }.join()
+
+    expect(platform.isWoken)
+    platform.waitForEvents(timeout: none)
+    expect(platform.isWoken, "the wait took it")
+    _ = platform.pumpEvents()
+    expect(!platform.isWoken)
+    waker.wake()
+    expect(platform.isWoken, "one wake is all it had")
+    platform.dispose()
+    waker.wake()
+}
+
+@test
+fn aPathWithANulIsNoRecentItem() throws {
+    let platform = try makePlatform()
+    expect(!platform.addRecent(FilePath("/tmp/a\0b")))
+    platform.dispose()
+}
+
+@test
+fn aDisposedWindowIsHiddenAndSaysNoMore() throws {
+    let platform = try makePlatform()
+    let window = try platform.create(WindowOptions(isVisible: true))
+    _ = platform.pumpEvents()
+    let id = window.id
+    let hadFocus = window.isFocused
+    let wasShown = window.isVisible
+    window.dispose()
+    let said = platform.pumpEvents().filter { $0.windowId == id }.map { $0.kind }
+    var wanted: PlatformEventKind[] = []
+    if hadFocus {
+        wanted.append(.WindowFocusLost)
+    }
+
+    if wasShown {
+        wanted.append(.WindowHidden)
+    }
+
+    expect(said == wanted, "\(said)")
+    expect(platform.pumpEvents().allSatisfy { $0.windowId != id })
+    platform.dispose()
+}
+
+// Each flag is what its call answers: Windows has no menu bar of its own and
+// hides no application.
+@test
+fn theServicesASystemHasAreCapabilities() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    expect(platform.has(.FileManager))
+    expect(!platform.has(.MenuBar) && !platform.showMenuBar(none))
+    expect(!platform.has(.HideApplication) && !platform.hideApplication() && !platform.showApplication())
+    expect(platform.has(.RecentFiles))
+}
+
+// The one meaning of WindowShown and WindowHidden (WindowVisibility, #957).
+@test
+fn aWindowSaysWhenItIsShownAndHidden() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    expect(try WindowVisibility.wrong(on: platform) == [])
+}
+
+@test
+fn theSurfaceIsWhatVulkanWants() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    let window = try platform.createWindow(WindowOptions())
+    let handle = window.surface.handle
+    expect(handle.kind == .Win32 && handle.handle != 0)
+    expect(window.surface.handle == handle)
+}
+
+@test
+fn theDisplayIsKeptAwakeWhileItIsAsked() throws {
+    let platform = try makePlatform()
+    defer {
+        platform.dispose()
+    }
+
+    expect(!platform.keepsDisplayAwake)
+    platform.keepsDisplayAwake = true
+    expect(platform.keepsDisplayAwake)
+    platform.keepsDisplayAwake = false
+    expect(!platform.keepsDisplayAwake)
+}
+
+@test
+fn onePlatformsEndLeavesTheOtherOneItsWindows() throws {
+    let first = try makePlatform()
+    let second = try makePlatform()
+    defer {
+        second.dispose()
+    }
+
+    let window = try second.create(WindowOptions(title: "of the second"))
+    first.dispose()
+    expect(window.title == "of the second")
+    window.tell(7)
+    expect(second.pumpEvents().contains { $0.kind == .WindowFocusGained })
+}

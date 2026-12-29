@@ -1,0 +1,324 @@
+module Platform.Windows
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+import Sable.Text
+
+/// The displays Windows' desktop goes over.
+///
+/// An id lasts while the display is connected; `DisplayInfo.index` is its place
+/// in Windows' list now, which moves as one is plugged in or out (a
+/// `DisplaysChanged` says so). Bounds are the desktop's coordinates, which are
+/// pixels, so `dpiScale` is 1; `contentScale` is the user's scale, 1.5 at 150%.
+///
+/// ```sable
+/// fn primaryRefreshRate(_ displays: any Displays) -> F32 {
+///     return displays.primary?.currentMode.refreshRate ?? 60
+/// }
+/// ```
+public final class WindowsDisplays: Displays {
+    let calls: WindowsCalls
+    let library: WindowsBrightness? = .open()
+
+    // The ids given, by the device and the display on it.
+    var known: (key: String, id: U32)[] = []
+    var lastId: U32 = 0
+
+    // What was last read of the displays' names and brightness, and when: each
+    // is a question to the driver, and a renderer asks every frame.
+    var paths: WindowsDisplayPath[] = []
+    var bright: WindowsOutput[] = []
+    var readAt: Instant? = none
+
+    init(_ calls: WindowsCalls) {
+        self.calls = calls
+    }
+
+    /// Every display connected now, the primary among them.
+    public var displays: DisplayInfo[] {
+        get {
+            refresh()
+            let all = monitors()
+            var found: DisplayInfo[] = []
+            var here: (key: String, id: U32)[] = []
+            for (index, monitor) in all.enumerated() {
+                let device = WindowsDisplays.text(monitor.info.szDevice)
+                let path = paths.first { $0.device == device }
+                let key = "\(device) \(path?.path ?? "")"
+                var id = known.first { $0.key == key }.map { $0.id }
+                if id == none {
+                    lastId += 1
+                    id = lastId
+                }
+
+                here.append((key: key, id: id!))
+                found.append(describe(monitor, device, path, index: index, id: id!))
+            }
+
+            // One that is gone is another display when it comes back.
+            known = here
+            return found
+        }
+    }
+
+    fn describe(_ monitor: (handle: RawPtr<HMONITOR__>, info: tagMONITORINFOEXW), _ device: String, _ path: WindowsDisplayPath?, index: Int, id: U32) -> DisplayInfo {
+        let isHdr = brightness(on: monitor.handle).isHdr
+        var modes: DisplayMode[] = []
+        var number = 0
+        while let mode = setting(device, number as CUnsignedLong) {
+            let made = WindowsDisplays.mode(mode, isHdr: isHdr)
+            // One of fewer colors is the same to a swapchain.
+            if mode.bits == 32 && !modes.contains(made) {
+                modes.append(made)
+            }
+
+            number += 1
+        }
+
+        let bounds = WindowsDisplays.rect(monitor.info.rcMonitor)
+        let current = setting(device, ENUM_CURRENT_SETTINGS).map { WindowsDisplays.mode($0, isHdr: isHdr) } ?? DisplayMode(size: Int2(bounds.width as I32, bounds.height as I32), refreshRate: 0, isHdr: isHdr)
+        let name = path?.name ?? ""
+        return DisplayInfo(id: id, index: index, name: name.isEmpty ? "Display \(index + 1)" : name, bounds: bounds, workArea: WindowsDisplays.rect(monitor.info.rcWork), dpiScale: 1, contentScale: scale(of: monitor.handle), currentMode: current, modes: modes, isPrimary: (monitor.info.dwFlags as Int & MONITORINFOF_PRIMARY) != 0)
+    }
+
+    /// The display Windows calls primary.
+    public var primary: DisplayInfo? => displays.first { $0.isPrimary }
+
+    /// The display a window is mostly on; none for a window of another
+    /// platform or one disposed.
+    public fn display(for window: any Window) -> DisplayInfo? {
+        guard let own = window as? WindowsWindow, !own.isClosed, let index = index(of: own.handle) else {
+            return none
+        }
+
+        let all = displays
+        return index < all.count ? all[index] : none
+    }
+
+    /// The display a desktop point is on, if any.
+    public fn display(at point: Vector2) -> DisplayInfo? => displays.first { $0.bounds.contains(PointF(x: point.x, y: point.y)) }
+
+    // Every monitor, as Windows orders them.
+    fn monitors() -> (handle: RawPtr<HMONITOR__>, info: tagMONITORINFOEXW)[] {
+        var list = WindowsMonitorList()
+        Memory.withPointer(to: &list) { place in
+            unsafe {
+                _ = calls.user.EnumDisplayMonitors(.null, .null, cFunction(platformMonitor), place.address as CLongLong)
+            }
+        }
+
+        var found: (handle: RawPtr<HMONITOR__>, info: tagMONITORINFOEXW)[] = []
+        for at in 0..<list.count as Int {
+            let handle = RawPtr<HMONITOR__>(address: list.monitors[at])
+            if let info = info(handle) {
+                found.append((handle: handle, info: info))
+            }
+        }
+
+        return found
+    }
+
+    fn info(_ monitor: RawPtr<HMONITOR__>) -> tagMONITORINFOEXW? {
+        var info = tagMONITORINFOEXW()
+        info.cbSize = MemoryLayout<tagMONITORINFOEXW>.size as CUnsignedLong
+        let isKnown = Memory.withPointer(to: &info) { place in
+            unsafe {
+                return calls.user.GetMonitorInfoW(monitor, place.cast(to: tagMONITORINFO.self)) != 0
+            }
+        }
+
+        return isKnown ? info : none
+    }
+
+    fn handle(of window: RawPtr<HWND__>) -> RawPtr<HMONITOR__> {
+        unsafe {
+            return calls.user.MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST as CUnsignedLong)
+        }
+    }
+
+    // The monitor a window is mostly on.
+    fn monitor(of window: RawPtr<HWND__>) -> tagMONITORINFOEXW? => info(handle(of: window))
+
+    fn index(of window: RawPtr<HWND__>) -> Int? {
+        let own = handle(of: window).address
+        return monitors().firstIndex { $0.handle.address == own }
+    }
+
+    // The user's scale: its effective DPI over 96.
+    fn scale(of monitor: RawPtr<HMONITOR__>) -> F32 {
+        var x: CUnsignedInt = 0
+        var y: CUnsignedInt = 0
+        let answered = Memory.withPointer(to: &x) { x in
+            Memory.withPointer(to: &y) { y in
+                unsafe {
+                    calls.api.GetDpiForMonitor(monitor.cast(to: Opaque.self), 0, x, y) >= 0
+                }
+            }
+        }
+
+        return answered && x > 0 ? x as F32 / WindowsCalls.usualDpi : 1
+    }
+
+    // One of a device's modes by its number, or its own of now.
+    fn setting(_ device: String, _ number: CUnsignedLong) -> WinMode? {
+        var mode = WinMode()
+        mode.size = MemoryLayout<WinMode>.size as CUnsignedShort
+        let isThere = Win32.wide(device).withPointer { name in
+            Memory.withPointer(to: &mode) { place in
+                unsafe {
+                    calls.user.EnumDisplaySettingsExW(name, number, RawPtr(address: place.address), 0) != 0
+                }
+            }
+        }
+
+        return isThere ? mode : none
+    }
+
+    // The device a window is on, and its mode that is closest to what is
+    // wanted.
+    fn closest(to wanted: DisplayMode, for window: RawPtr<HWND__>) -> (device: String, mode: DisplayMode)? {
+        guard let info = monitor(of: window), let index = index(of: window) else {
+            return none
+        }
+
+        let all = displays
+        guard index < all.count, let mode = all[index].closestMode(to: wanted) else {
+            return none
+        }
+
+        return (device: WindowsDisplays.text(info.szDevice), mode: mode)
+    }
+
+    // Switches a device to a mode, until the program ends or to none again.
+    fn change(_ device: String, to wanted: DisplayMode?) -> Bool {
+        return Win32.wide(device).withPointer { name in
+            guard let mode = wanted else {
+                unsafe {
+                    return calls.user.ChangeDisplaySettingsExW(name, .null, .null, CDS_FULLSCREEN as CUnsignedLong, .null) as Int == DISP_CHANGE_SUCCESSFUL
+                }
+            }
+
+            var asked = WinMode()
+            asked.size = MemoryLayout<WinMode>.size as CUnsignedShort
+            asked.fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL
+            asked.width = mode.size.x as CUnsignedInt
+            asked.height = mode.size.y as CUnsignedInt
+            asked.bits = 32
+            if mode.refreshRate > 0 {
+                asked.fields = asked.fields | DM_DISPLAYFREQUENCY
+                asked.frequency = mode.refreshRate as CUnsignedInt
+            }
+
+            return Memory.withPointer(to: &asked) { place in
+                unsafe {
+                    calls.user.ChangeDisplaySettingsExW(name, RawPtr(address: place.address), .null, CDS_FULLSCREEN as CUnsignedLong, .null) as Int == DISP_CHANGE_SUCCESSFUL
+                }
+            }
+        }
+    }
+
+    static let readInterval: Duration = .seconds(1)
+
+    // Has the names and the brightness read again when next asked.
+    fn changed() {
+        readAt = none
+    }
+
+    fn refresh() {
+        let now = Instant.now()
+        if let last = readAt, now - last < WindowsDisplays.readInterval {
+            return
+        }
+
+        readAt = now
+        paths = WindowsDisplayPath.read(calls)
+        bright = library?.outputs() ?? []
+    }
+
+    // How bright white is on a window's display, 1 being 80 nits, and how much
+    // brighter it goes.
+    fn brightness(of window: RawPtr<HWND__>) -> (white: F32, headroom: F32) {
+        refresh()
+        let found = brightness(on: handle(of: window))
+        return (white: found.white, headroom: found.headroom)
+    }
+
+    fn brightness(on monitor: RawPtr<HMONITOR__>) -> (white: F32, headroom: F32, isHdr: Bool) {
+        guard let output = bright.first(where: { $0.monitor == monitor.address }), output.isHdr, let info = info(monitor) else {
+            return (white: 1, headroom: 1, isHdr: false)
+        }
+
+        let device = WindowsDisplays.text(info.szDevice)
+        let white = paths.first { $0.device == device }?.white ?? 1
+        return (white: white, headroom: WindowsDisplays.headroom(peak: output.peak, white: white), isHdr: true)
+    }
+
+    /// How much brighter than white a display goes, its peak in nits and white
+    /// in parts of 80: never less than 1.
+    ///
+    /// ```sable
+    /// assert(WindowsDisplays.headroom(peak: 800, white: 2.5) == 4)
+    /// assert(WindowsDisplays.headroom(peak: 0, white: 2.5) == 1)
+    /// ```
+    package static fn headroom(peak: F32, white: F32) -> F32 {
+        let over = white > 0 ? peak / 80 / white : 1
+        return over > 1 ? over : 1
+    }
+
+    static fn mode(_ mode: WinMode, isHdr: Bool) -> DisplayMode => DisplayMode(size: Int2(mode.width as I32, mode.height as I32), refreshRate: rate(mode.frequency as Int), isHdr: isHdr)
+
+    /// What Windows' whole number of hertz is of: 59 is 59.94, and 0 and 1 are
+    /// the display's own, which is not said.
+    ///
+    /// ```sable
+    /// assert(WindowsDisplays.rate(144) == 144)
+    /// assert((WindowsDisplays.rate(59) - 59.94).abs() < 0.01)
+    /// assert(WindowsDisplays.rate(1) == 0)
+    /// ```
+    package static fn rate(_ hertz: Int) -> F32 {
+        return match hertz {
+            case 0, 1            => 0
+            case 23, 29, 59, 119 => (hertz + 1) as F32 * 1000 / 1001
+            case _               => hertz as F32
+        }
+    }
+
+    static fn rect(_ area: tagRECT) -> RectF => RectF(x: area.left as F32, y: area.top as F32, width: (area.right - area.left) as F32, height: (area.bottom - area.top) as F32)
+
+    static fn text(_ units: CUnsignedShort[32]) -> String {
+        var kept: U16[] = []
+        for at in 0..<32 {
+            if units[at] == 0 {
+                break
+            }
+
+            kept.append(units[at])
+        }
+
+        return .fromUtf16Lossy(kept)
+    }
+}
+
+// The monitors as Windows tells them one by one.
+struct WindowsMonitorList {
+    var count: CInt = 0
+    var monitors: Int[64] = Int[64](repeating: 0)
+}
+
+// BOOL CALLBACK (HMONITOR, HDC, LPRECT, LPARAM)
+fn platformMonitor(_ monitor: RawPtr<HMONITOR__>, _ _device: RawPtr<HDC__>, _ _area: RawPtr<tagRECT>, _ list: CLongLong) -> CInt {
+    unsafe {
+        let place = RawPtr<WindowsMonitorList>(address: list as Int)
+        var kept = place.load()
+        if kept.count < 64 {
+            kept.monitors[kept.count as Int] = monitor.address
+            kept.count += 1
+            place.store(kept)
+        }
+    }
+
+    return 1
+}

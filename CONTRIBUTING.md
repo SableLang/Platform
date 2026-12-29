@@ -117,8 +117,8 @@ the tests are run in, if there is one. `platform-clipboard`'s use a pasteboard o
 their own on macOS; the test of the real clipboard, the only one there is on
 Linux and Windows, runs with `PLATFORM_REQUIRE_CLIPBOARD=1` alone, as CI's jobs
 with a clipboard set it, and puts back the text that was there.
-`platform-desktop`'s test of files on Windows' clipboard does too, and leaves it
-empty. Its test of a word learned, `platform-macos`'s and `platform-linux`'s run with
+`platform-windows`'s use a window station of their own, which has a clipboard of
+its own. Its test of a word learned, `platform-macos`'s and `platform-linux`'s run with
 `PLATFORM_REQUIRE_SPELLING=1` alone, as the word stays in the user's dictionary.
 
 `platform-web`'s Sable tests run on a fake of the page everywhere. Its JavaScript

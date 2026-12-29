@@ -1,0 +1,155 @@
+module Platform.Windows
+
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// Files on Windows' clipboard (CF_HDROP), as Explorer copies and pastes them,
+/// and how the clipboard is opened and written for the rest
+/// (`WindowsClipboard`).
+///
+/// `package`, as the rest of what calls Win32.
+package struct WindowsFileClipboard {
+    // The functions, and what holds their libraries open.
+    final class Calls {
+        // Read by nothing: held so that the libraries stay open for `api`.
+        // sable:allow unused_internal
+        let libraries: WindowsLibraries
+
+        let api: Win32ClipboardFunctions
+
+        init(_ libraries: WindowsLibraries) {
+            self.libraries = libraries
+            let addresses = libraries.addresses
+            unsafe {
+                api = Win32ClipboardFunctions(loader: { name in addresses[name] ?? .null })
+            }
+        }
+    }
+
+    static let called = ["OpenClipboard", "CloseClipboard", "IsClipboardFormatAvailable", "GetClipboardData", "SetClipboardData", "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "DragQueryFileW"]
+
+    // Never changed once made, and what it holds is functions of a library
+    // that any thread may call, which no closure's type says: so 'unsafe'
+    // here, once, and not where 'shared' is read.
+    unsafe static let opened: Calls? = WindowsLibraries.open(["user32.dll", "kernel32.dll", "shell32.dll"], called).map { Calls($0) }
+
+    // None off Windows.
+    static var shared: Calls? => unsafe { opened }
+
+    // Puts a format's bytes on the clipboard, which is open; false where it
+    // would not take them.
+    static fn put(_ api: Win32ClipboardFunctions, _ format: UINT, _ bytes: U8[]) -> Bool {
+        unsafe {
+            let memory = api.GlobalAlloc(GMEM_MOVEABLE as UINT, (bytes.count as SIZE_T).max(other: 1))
+            if memory.isNull {
+                return false
+            }
+
+            let at = api.GlobalLock(memory)
+            if at.isNull {
+                _ = api.GlobalFree(memory)
+                return false
+            }
+
+            bytes.withPointer { from in
+                unsafe {
+                    at.cast(to: U8.self).moveInitialize(from: from, count: bytes.count)
+                }
+            }
+
+            _ = api.GlobalUnlock(memory)
+            // The memory is the clipboard's once it takes it.
+            if api.SetClipboardData(format, memory).isNull {
+                _ = api.GlobalFree(memory)
+                return false
+            }
+
+            return true
+        }
+    }
+
+    /// The files on the clipboard; none off Windows.
+    package static fn files() -> FilePath[] {
+        guard let api = shared?.api else {
+            return []
+        }
+
+        unsafe {
+            if api.IsClipboardFormatAvailable(CF_HDROP) == 0 || !open(api) {
+                return []
+            }
+
+            defer {
+                _ = api.CloseClipboard()
+            }
+
+            return files(in: api.GetClipboardData(CF_HDROP), api)
+        }
+    }
+
+    // The files a CF_HDROP names.
+    unsafe static fn files(in list: RawPtr<Opaque>, _ api: Win32ClipboardFunctions) -> FilePath[] {
+        unsafe {
+            if list.isNull {
+                return []
+            }
+
+            var files: FilePath[] = []
+            for index in 0..<api.DragQueryFileW(list, 0xFFFF_FFFF, .null, 0) {
+                let count = api.DragQueryFileW(list, index, .null, 0)
+                var units = U16[](repeating: 0, count: count as Int + 1)
+                units.withMutablePointer { place in
+                    unsafe {
+                        _ = api.DragQueryFileW(list, index, place.cast(to: WCHAR.self), count + 1)
+                    }
+                }
+
+                units.removeLast()
+                files.append(FilePath(.fromUtf16Lossy(units)))
+            }
+
+            return files
+        }
+    }
+
+    /// The paths as a CF_HDROP has them: a DROPFILES, which says where the
+    /// paths begin and that they are UTF-16, then each with a NUL after it,
+    /// and one more after them all.
+    ///
+    /// ```sable
+    /// assert(WindowsFileClipboard.list(["C:/a"]) == [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 67, 0, 58, 0, 92, 0, 97, 0, 0, 0, 0, 0])
+    /// ```
+    package static fn list(_ paths: String[]) -> U8[] {
+        var bytes = U8[](repeating: 0, count: 20)
+        bytes[0] = 20
+        bytes[16] = 1
+        for path in paths {
+            for unit in WindowsShell.wide(path) {
+                bytes.append((unit & 0xFF) as U8)
+                bytes.append((unit >> 8) as U8)
+            }
+        }
+
+        bytes.append(contentsOf: [0, 0])
+        return bytes
+    }
+
+    // Opens it, which one program at a time has: tried again for a tenth of a
+    // second.
+    static fn open(_ api: Win32ClipboardFunctions, owner: Int = 0) -> Bool {
+        for _ in 0..<10 {
+            unsafe {
+                if api.OpenClipboard(RawPtr(address: owner)) != 0 {
+                    return true
+                }
+            }
+
+            Thread.sleep(.milliseconds(10))
+        }
+
+        return false
+    }
+}

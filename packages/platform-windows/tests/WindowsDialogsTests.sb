@@ -1,0 +1,172 @@
+module WindowsDialogsTests
+
+// WindowsDialogs (Platform.Windows): the patterns a picker is given, and what
+// a dialog asked for from another thread than the platform's comes to. Showing
+// a picker or a message box needs a hand to answer it, and is not done here.
+//
+// A task awaiting a dialog is on one of the executor's threads. The dialog waits
+// for the platform's next pump, and where the platform is disposed first,
+// nothing is chosen.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+import Platform
+import Platform.Windows
+
+// Places that are never made: the platform makes no folder of its own with a
+// host it is given, so a test leaves nothing in its user's folders.
+struct NoFiles: FileSystemHost {
+    var applicationDirectory: FilePath => FilePath("/nonexistent/application")
+    var dataDirectory: FilePath => FilePath("/nonexistent/data")
+    var cacheDirectory: FilePath => FilePath("/nonexistent/cache")
+    var temporaryDirectory: FilePath => FilePath("/nonexistent/temporary")
+    var isSandboxed: Bool => false
+}
+
+fn makePlatform(_ configure: (inout WindowsPlatformOptions) -> () = { _ in }) throws(TestSkip) -> WindowsPlatform {
+    try skip(if: !WindowsPlatform.isAvailable, WindowsPlatform.unavailableReason ?? "")
+    var options = WindowsPlatformOptions()
+    options.fileSystem = NoFiles()
+    options.useNativeSupplement = false
+    configure(&options)
+    do {
+        return try WindowsPlatform(options)
+    } catch {
+        try skip("no window opens here: \(error.description())")
+    }
+}
+
+@test
+fn aFilterIsWindowsPattern() {
+    expect(WindowsDialogs.pattern(of: FileFilter(name: "Images", extensions: ["png", ".jpg"])) == "*.png;*.jpg")
+    expect(WindowsDialogs.pattern(of: FileFilter(name: "Archives", extensions: ["*.png", ".tar.gz", "c++"])) == "*.png;*.tar.gz;*.c++")
+    expect(WindowsDialogs.pattern(of: FileFilter(name: "All", extensions: ["*"])) == "*.*")
+}
+
+// A NUL ends a text of Windows'.
+@test
+fn aNulIsLeftOutOfAPattern() {
+    expect(WindowsDialogs.pattern(of: FileFilter(name: "Images", extensions: ["p\0ng", "\0"])) == "*.png")
+}
+
+@test
+fn aPickerAskedForFromAnotherThreadWaitsForThePumpAndChoosesNothingIfThePlatformGoesFirst() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? WindowsDialogs)
+    let answered = Promise<FilePath?, Never>()
+    let other = Thread.spawn {
+        _ = answered.succeed(Thread.blockOn { await dialogs.openFile(FileDialogOptions(), owner: none) })
+    }
+
+    // Until it waits, or (wrongly) answered: either ends the loop.
+    while dialogs.waiting == 0 && !answered.isCompleted {
+        Thread.yield()
+    }
+
+    expect(dialogs.waiting == 1 && !answered.isCompleted)
+    // And ends a wait the platform may be in: never, and the test times out.
+    while !platform.isWoken {
+        Thread.yield()
+    }
+
+    platform.dispose()
+    other.join()
+
+    expect(dialogs.waiting == 0)
+    expect(Thread.blockOn { await answered.value() } == none)
+}
+
+@test
+fn aMessageBoxAskedForFromAnotherThreadWaitsForThePumpAndAnswersNoneIfThePlatformGoesFirst() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? WindowsDialogs)
+    let answered = Promise<MessageBoxResult, Never>()
+    let other = Thread.spawn {
+        _ = answered.succeed(Thread.blockOn { await dialogs.showMessage(MessageBoxOptions(), owner: none) })
+    }
+
+    while dialogs.waiting == 0 && !answered.isCompleted {
+        Thread.yield()
+    }
+
+    expect(dialogs.waiting == 1 && !answered.isCompleted)
+    platform.dispose()
+    other.join()
+
+    expect(Thread.blockOn { await answered.value() } == .None)
+}
+
+@test
+fn onceThePlatformIsDisposedEveryDialogChoosesNothing() throws {
+    let platform = try makePlatform()
+    let dialogs = platform.dialogs
+    platform.dispose()
+    // Off the platform's thread (the task is on one of the executor's), and
+    // after it: nothing is shown, and nothing waits.
+    let options = FileDialogOptions(title: "Open scene", filters: [FileFilter(name: "Scenes", extensions: ["json"])])
+    expect(Thread.blockOn { await dialogs.openFile(options, owner: none) } == none)
+    expect(Thread.blockOn { await dialogs.openFiles(options, owner: none) }.isEmpty)
+    expect(Thread.blockOn { await dialogs.saveFile(options, owner: none) } == none)
+    expect(Thread.blockOn { await dialogs.openFolder(options, owner: none) } == none)
+    expect(Thread.blockOn { await dialogs.showMessage(MessageBoxOptions(), owner: none) } == .None)
+
+    expect(require(dialogs as? WindowsDialogs).waiting == 0)
+}
+
+@test
+fn anOwnerIsAnOpenWindowsId() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? WindowsDialogs)
+    let window = try platform.createWindow(WindowOptions())
+    let owner = window.id
+    expect(dialogs.hasWindow(owner))
+    expect(!dialogs.hasWindow(none) && !dialogs.hasWindow(0))
+    // Closed between the asking and the showing: no owner, and no trap.
+    window.dispose()
+    expect(!dialogs.hasWindow(owner))
+    platform.dispose()
+}
+
+// Its task waited for ever: nothing answered for a picker left on the screen.
+@test
+fn aPickerOnScreenAsThePlatformIsDisposedChoosesNothing() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? WindowsDialogs)
+    dialogs.holdPickers()
+    let answered = Promise<FilePath?, Never>()
+    let other = Thread.spawn {
+        _ = answered.succeed(Thread.blockOn { await dialogs.openFile(FileDialogOptions(filters: [FileFilter(name: "Text", extensions: ["txt"])]), owner: none) })
+    }
+
+    while dialogs.waiting == 0 && !answered.isCompleted {
+        Thread.yield()
+    }
+
+    _ = platform.pumpEvents()
+    expect(dialogs.waiting == 0 && dialogs.onScreen == 1 && !answered.isCompleted)
+    platform.dispose()
+    other.join()
+    expect(Thread.blockOn { await answered.value() } == none && dialogs.onScreen == 0)
+}
+
+@test
+fn aDialogWhoseTaskIsCanceledBeforeThePumpIsNotShown() throws {
+    let platform = try makePlatform()
+    let dialogs = require(platform.dialogs as? WindowsDialogs)
+    dialogs.holdPickers()
+    let picking = Task.spawn { await dialogs.openFile(FileDialogOptions(), owner: none) }
+    let asking = Task.spawn { await dialogs.showMessage(MessageBoxOptions(), owner: none) }
+    while dialogs.waiting < 2 {
+        Thread.yield()
+    }
+
+    picking.cancel()
+    asking.cancel()
+    expect(Thread.blockOn { await picking.value } == none)
+    expect(Thread.blockOn { await asking.value } == .None)
+    expect(dialogs.waiting == 0)
+    _ = platform.pumpEvents()
+    expect(dialogs.onScreen == 0)
+    platform.dispose()
+}

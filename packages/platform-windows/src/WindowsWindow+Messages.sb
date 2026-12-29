@@ -1,0 +1,706 @@
+module Platform.Windows
+
+import Platform
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Text
+import Sable.Time
+
+// What Windows tells a window, as the platform's events.
+extension WindowsWindow {
+    // What answers a message; none for Windows to do as it does.
+    fn hear(_ message: Int, _ first: Int, _ second: Int) -> CLongLong? {
+        match message {
+            case WM_CLOSE => {
+                session.askToClose(self)
+                return 0
+            }
+            case WM_ERASEBKGND    => { return erase(first) }
+            case WM_PAINT         => { return paint() }
+            case WM_GETMINMAXINFO => { return tellLimits(second) }
+            case WM_WINDOWPOSCHANGED => {
+                // Windows makes a WM_SIZE and a WM_MOVE of it.
+                defaultly(message, first, second)
+                tellVisible()
+                return 0
+            }
+            case WM_SIZE => {
+                sized(first)
+                return 0
+            }
+            case WM_MOVE => {
+                tellPlace()
+                confine()
+                return 0
+            }
+            case WM_DPICHANGED => {
+                scaled(second)
+                return 0
+            }
+            case WM_ENTERSIZEMOVE => { hold(true) }
+            case WM_EXITSIZEMOVE  => { hold(false) }
+            case WM_TIMER => {
+                if first == WindowsWindow.heldTimer as Int {
+                    session.step()
+                    return 0
+                }
+            }
+            case WM_SETFOCUS => {
+                gainFocus()
+                return 0
+            }
+            case WM_KILLFOCUS => {
+                loseFocus()
+                return 0
+            }
+            case WM_SYSCOMMAND => {
+                // Alt alone would open the window's menu, and the display is
+                // to stay on where it is kept so.
+                let command = first & 0xFFF0
+                if command == SC_KEYMENU as Int {
+                    return 0
+                }
+            }
+            case WM_SETCURSOR => {
+                if (second & 0xFFFF) == HTCLIENT {
+                    unsafe {
+                        _ = calls.user.SetCursor(ownedCursor)
+                    }
+
+                    return 1
+                }
+            }
+            case _ => { return hearInput(message, first, second) }
+        }
+
+        return none
+    }
+
+    // The keyboard, the pointer and what is typed.
+    fn hearInput(_ message: Int, _ first: Int, _ second: Int) -> CLongLong? {
+        match message {
+            case WM_KEYDOWN, WM_SYSKEYDOWN => { return keyDown(message, first, second) }
+            case WM_KEYUP, WM_SYSKEYUP => {
+                keyUp(first, second)
+                return 0
+            }
+            case WM_CHAR => {
+                typed(.truncating(first))
+                return 0
+            }
+            // What Alt makes of a key beeps where no menu has it.
+            case WM_SYSCHAR, WM_DEADCHAR, WM_SYSDEADCHAR => { return 0 }
+            case WM_INPUT                                => { hearMouse(second) }
+            case WM_MOUSEMOVE => {
+                moved(WindowsWindow.point(second))
+                return 0
+            }
+            case WM_MOUSELEAVE => {
+                left()
+                return 0
+            }
+            case WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP => {
+                pressed(message, first, WindowsWindow.point(second))
+                return message == WM_XBUTTONDOWN || message == WM_XBUTTONUP ? 1 : 0
+            }
+            case WM_MOUSEWHEEL, WM_MOUSEHWHEEL => {
+                turned(message == WM_MOUSEHWHEEL, first, second)
+                return 0
+            }
+            case WM_CAPTURECHANGED => {
+                if second != handle.address {
+                    letGo()
+                }
+
+                return 0
+            }
+            case _ where message == WM_POINTERDOWN as Int || message == WM_POINTERUPDATE as Int || message == WM_POINTERUP as Int || message == WM_POINTERCAPTURECHANGED as Int => { return touched(message, first & 0xFFFF) }
+            case WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_INPUTLANGCHANGE                                                      => { return compose(message, first, second) }
+            case _                                                                                                                                                              => { return none }
+        }
+
+        return none
+    }
+
+    @discardable
+    fn defaultly(_ message: Int, _ first: Int, _ second: Int) -> CLongLong {
+        unsafe {
+            return calls.user.DefWindowProcW(handle, message as CUnsignedInt, .truncating(first), second as CLongLong)
+        }
+    }
+
+    // Two numbers of 16 bits with a sign, as a message has a place.
+    static fn point(_ packed: Int) -> (x: Int, y: Int) => (x: I16.truncating(packed) as Int, y: I16.truncating(packed >> 16) as Int)
+
+    fn erase(_ device: Int) -> CLongLong {
+        if isBlank {
+            var area = client
+            Memory.withPointer(to: &area) { place in
+                unsafe {
+                    _ = calls.user.FillRect(RawPtr(address: device), place, RawPtr(address: calls.api.GetStockObject(BLACK_BRUSH).address))
+                }
+            }
+        }
+
+        return 1
+    }
+
+    fn paint() -> CLongLong {
+        var painted = tagPAINTSTRUCT()
+        Memory.withPointer(to: &painted) { place in
+            unsafe {
+                _ = calls.user.BeginPaint(handle, place)
+                _ = calls.user.EndPaint(handle, place)
+            }
+        }
+
+        isBlank = false
+        session.events.post(.window(.WindowExposed, windowId: id, at: session.now))
+        session.step()
+        return 0
+    }
+
+    // How small and large the user may make it, the frame among it.
+    fn tellLimits(_ place: Int) -> CLongLong? {
+        if fullScreen != none {
+            // As large as its display, whatever the limits are.
+            return 0
+        }
+
+        if least == none && most == none {
+            return none
+        }
+
+        let edge = frame
+        let wide = edge.right - edge.left
+        let high = edge.bottom - edge.top
+        unsafe {
+            let limits = RawPtr<tagMINMAXINFO>(address: place)
+            var held = limits.load()
+            if let size = least {
+                held.ptMinTrackSize.x = size.x as CLong + wide
+                held.ptMinTrackSize.y = size.y as CLong + high
+            }
+
+            if let size = most {
+                held.ptMaxTrackSize.x = size.x as CLong + wide
+                held.ptMaxTrackSize.y = size.y as CLong + high
+            }
+
+            limits.store(held)
+        }
+
+        return 0
+    }
+
+    fn sized(_ how: Int) {
+        let was = state
+        state = how
+        if how == SIZE_MINIMIZED {
+            if was != how {
+                switchBack()
+                session.events.post(.window(.WindowMinimized, windowId: id, at: session.now))
+            }
+
+            return
+        }
+
+        if how != SIZE_RESTORED && how != SIZE_MAXIMIZED {
+            state = was
+            return
+        }
+
+        tellSize()
+        if was == SIZE_MINIMIZED {
+            session.events.post(.window(.WindowRestored, windowId: id, at: session.now))
+            if fullScreen == .ExclusiveFullscreen {
+                switchDisplay()
+                fill()
+            }
+        } else if isMade && was != how && fullScreen == none {
+            session.events.post(.window(how == SIZE_MAXIMIZED ? .WindowMaximized : .WindowRestored, windowId: id, at: session.now))
+        }
+
+        tellMode()
+        confine()
+        session.step()
+    }
+
+    fn tellSize() {
+        let size = self.size
+        if !isMade || size == toldSize || size.x <= 0 || size.y <= 0 {
+            return
+        }
+
+        toldSize = size
+        session.events.post(.windowResized(windowId: id, at: session.now, size: size, pixelSize: size))
+    }
+
+    fn tellPlace() {
+        if !isMade || isIconic {
+            return
+        }
+
+        let place = position
+        if place != toldPlace {
+            toldPlace = place
+            session.events.post(.windowMoved(windowId: id, at: session.now, position: place))
+        }
+    }
+
+    fn tellMode() {
+        if !isMade || handle.isNull {
+            return
+        }
+
+        let now = mode
+        if now != toldMode {
+            toldMode = now
+            session.events.post(.window(.WindowModeChanged, windowId: id, at: session.now))
+        }
+    }
+
+    fn tellVisible() {
+        if handle.isNull {
+            return
+        }
+
+        let now = isShown
+        if now != isToldVisible {
+            isToldVisible = now
+            session.events.post(.window(now ? .WindowShown : .WindowHidden, windowId: id, at: session.now))
+        }
+    }
+
+    // Another scale: Windows says where the window goes to be as large to the
+    // eye as it was.
+    fn scaled(_ place: Int) {
+        unsafe {
+            let area = RawPtr<tagRECT>(address: place).load()
+            if fullScreen == none {
+                _ = calls.user.SetWindowPos(handle, .null, area.left as CInt, area.top as CInt, (area.right - area.left) as CInt, (area.bottom - area.top) as CInt, (SWP_NOZORDER | SWP_NOACTIVATE) as CUnsignedInt)
+            } else {
+                fill()
+            }
+        }
+
+        tellScale()
+    }
+
+    fn tellScale() {
+        let scale = contentScale
+        if isMade && scale != toldScale {
+            toldScale = scale
+            session.events.post(.windowDpiChanged(windowId: id, at: session.now, dpiScale: 1, contentScale: scale))
+        }
+    }
+
+    // The window's edge or its title bar is held, and Windows keeps the thread
+    // until it is let go: a timer has it draw where nothing else happens.
+    fn hold(_ isHeld: Bool) {
+        session.isHeld = isHeld
+        unsafe {
+            if isHeld {
+                _ = calls.user.SetTimer(handle, WindowsWindow.heldTimer, WindowsWindow.heldInterval, .null)
+            } else {
+                _ = calls.user.KillTimer(handle, WindowsWindow.heldTimer)
+            }
+        }
+
+        confine()
+    }
+
+    fn gainFocus() {
+        session.lastFocused = id
+        session.lifecycle.setForeground(true)
+        session.events.post(.window(.WindowFocusGained, windowId: id, at: session.now))
+        if askedCursor == .Relative {
+            hearRelative(true)
+        }
+
+        confine()
+        if fullScreen == .ExclusiveFullscreen && !isIconic {
+            switchDisplay()
+        }
+    }
+
+    fn loseFocus() {
+        hearRelative(false)
+        session.down.removeAll()
+        session.isControlMadeUp = false
+        highSurrogate = 0
+        letGo()
+        for (finger, place) in touches.clear() {
+            session.events.post(.touch(.TouchUp, windowId: id, at: session.now, finger: finger, position: place, isCanceled: true))
+        }
+
+        unsafe {
+            if askedCursor.confinesPointer || askedCursor == .Relative {
+                _ = calls.user.ClipCursor(.null)
+            }
+        }
+
+        session.lifecycle.setForeground(false)
+        session.events.post(.window(.WindowFocusLost, windowId: id, at: session.now))
+        // Another program is to find the display as it was.
+        if switched != none {
+            switchBack()
+            show(SW_MINIMIZE)
+        }
+    }
+
+    // MARK: the keyboard
+
+    fn key(_ code: Int, _ detail: Int) -> Key {
+        return WindowsKeys.key(virtual: code, detail: detail) { code in
+            unsafe {
+                // MAPVK_VK_TO_VSC.
+                return calls.user.MapVirtualKeyW(code as CUnsignedInt, 0) as Int
+            }
+        }
+    }
+
+    fn keyDown(_ message: Int, _ code: Int, _ detail: Int) -> CLongLong? {
+        // The input method has it, or it is a character and no key.
+        if code == VK_PROCESSKEY as Int || code == VK_PACKET as Int {
+            return 0
+        }
+
+        if isMadeUpControl(code, detail) {
+            session.isControlMadeUp = true
+            return 0
+        }
+
+        let key = key(code, detail)
+        let held = session.modifiers
+        let isRepeat = ((detail >> 30) & 1) != 0 && session.down.contains(key)
+        session.down.insert(key)
+        session.events.post(.keyboard(.KeyDown, windowId: id, at: session.now, key: key, modifiers: held, isRepeat: isRepeat, character: character(code, detail, held)))
+        // Alt+F4 is Windows' to close the window with.
+        return message == WM_SYSKEYDOWN && code == VK_F4 as Int ? none : 0
+    }
+
+    // Whether it is the Control Windows makes up before the right Alt of a
+    // layout that has AltGr: the right Alt comes with it, at the same moment.
+    fn isMadeUpControl(_ code: Int, _ detail: Int) -> Bool {
+        if code != VK_CONTROL as Int || ((detail >> 24) & 1) != 0 {
+            return false
+        }
+
+        var next = tagMSG()
+        return Memory.withPointer(to: &next) { place in
+            unsafe {
+                if calls.user.PeekMessageW(place, .null, WM_KEYFIRST as CUnsignedInt, WM_KEYLAST as CUnsignedInt, PM_NOREMOVE as CUnsignedInt) == 0 {
+                    return false
+                }
+
+                let after = place.load()
+                let isPress = after.message as Int == WM_KEYDOWN || after.message as Int == WM_SYSKEYDOWN
+                return isPress && after.wParam as Int == VK_MENU as Int && ((after.lParam as Int >> 24) & 1) != 0 && after.time as Int == calls.user.GetMessageTime() as Int
+            }
+        }
+    }
+
+    fn keyUp(_ code: Int, _ detail: Int) {
+        if code == VK_CONTROL as Int && ((detail >> 24) & 1) == 0 && session.isControlMadeUp {
+            session.isControlMadeUp = false
+            return
+        }
+
+        let key = key(code, detail)
+        if session.down.remove(key) {
+            session.events.post(.keyboard(.KeyUp, windowId: id, at: session.now, key: key, modifiers: session.modifiers))
+        } else if key == .PrintScreen {
+            // Windows keeps its press to itself.
+            session.events.post(.keyboard(.KeyDown, windowId: id, at: session.now, key: key, modifiers: session.modifiers))
+            session.events.post(.keyboard(.KeyUp, windowId: id, at: session.now, key: key, modifiers: session.modifiers))
+        }
+    }
+
+    // What a press types on the layout, with no input method asked and a dead
+    // key left as it was.
+    fn character(_ code: Int, _ detail: Int, _ held: KeyModifiers) -> String {
+        return WindowsKeys.character(held) { isThird in
+            var state = CUnsignedChar[](repeating: 0, count: 256)
+            if held.hasAny(.Shift) {
+                state[VK_SHIFT as Int] = 0x80
+            }
+
+            if held.hasAny(.CapsLock) {
+                state[VK_CAPITAL as Int] = 1
+            }
+
+            if held.hasAny(.NumLock) {
+                state[VK_NUMLOCK as Int] = 1
+            }
+
+            if isThird {
+                state[VK_CONTROL as Int] = 0x80
+                state[VK_MENU as Int] = 0x80
+            }
+
+            var units = U16[](repeating: 0, count: 8)
+            let count = units.withMutablePointer { text in
+                state.withPointer { state in
+                    unsafe {
+                        // 4: leaves the keyboard's own state alone.
+                        calls.user.ToUnicodeEx(code as CUnsignedInt, ((detail >> 16) & 0xFF) as CUnsignedInt, state, text, 8, 4, calls.user.GetKeyboardLayout(0)) as Int
+                    }
+                }
+            }
+
+            // Below 0 for a dead key, which is its accent.
+            let length = count < 0 ? 1 : count.min(other: 8)
+            return .fromUtf16Lossy(units[0..<length].toArray())
+        }
+    }
+
+    // A character typed, one UTF-16 unit at a time.
+    fn typed(_ unit: U16) {
+        if !isTyping {
+            return
+        }
+
+        if unit >= 0xD800 && unit < 0xDC00 {
+            highSurrogate = unit
+            return
+        }
+
+        let units = unit >= 0xDC00 && unit < 0xE000 && highSurrogate != 0 ? [highSurrogate, unit] : [unit]
+        highSurrogate = 0
+        if units.count == 1 && (unit < 0x20 || unit == 0x7F) {
+            return
+        }
+
+        session.events.post(.textInput(windowId: id, at: session.now, text: .fromUtf16Lossy(units)))
+    }
+
+    // MARK: the pointer
+
+    // Whether the mouse message being told of is made of a finger, which is
+    // told of itself.
+    var isOfAFinger: Bool {
+        get {
+            unsafe {
+                // MI_WP_SIGNATURE, and the bit that tells a finger from a pen.
+                return (calls.user.GetMessageExtraInfo() as Int & 0xFFFF_FF80) == 0xFF51_5780
+            }
+        }
+    }
+
+    fn moved(_ at: (x: Int, y: Int)) {
+        if isOfAFinger {
+            return
+        }
+
+        if !isInside {
+            isInside = true
+            var track = tagTRACKMOUSEEVENT()
+            track.cbSize = MemoryLayout<tagTRACKMOUSEEVENT>.size as CUnsignedLong
+            track.dwFlags = TME_LEAVE as CUnsignedLong
+            track.hwndTrack = handle
+            Memory.withPointer(to: &track) { place in
+                unsafe {
+                    _ = calls.user.TrackMouseEvent(place)
+                }
+            }
+
+            session.events.post(.window(.WindowMouseEntered, windowId: id, at: session.now))
+        }
+
+        if askedCursor == .Relative && session.relative === self {
+            return
+        }
+
+        let place = Vector2(at.x as F32, at.y as F32)
+        // Windows says it again where a window under it moved.
+        if pointer == place {
+            return
+        }
+
+        let delta = pointer.map { place - $0 } ?? .zero
+        pointer = place
+        session.events.post(.mouseMoved(windowId: id, at: session.now, position: place, delta: delta, modifiers: session.modifiers))
+    }
+
+    fn left() {
+        if isInside {
+            isInside = false
+            pointer = none
+            session.events.post(.window(.WindowMouseLeft, windowId: id, at: session.now))
+        }
+    }
+
+    // The mouse's own movement, in relative mode.
+    fn hearMouse(_ input: Int) {
+        if session.relative !== self {
+            return
+        }
+
+        var raw = tagRAWINPUT()
+        var size = MemoryLayout<tagRAWINPUT>.size as CUnsignedInt
+        let isRead = Memory.withPointer(to: &raw) { place in
+            Memory.withPointer(to: &size) { size in
+                unsafe {
+                    calls.user.GetRawInputData(RawPtr(address: input), RID_INPUT as CUnsignedInt, RawPtr(address: place.address), size, MemoryLayout<tagRAWINPUTHEADER>.size as CUnsignedInt) as Int != 0xFFFF_FFFF
+                }
+            }
+        }
+
+        if !isRead || raw.header.dwType as Int != RIM_TYPEMOUSE {
+            return
+        }
+
+        let mouse = raw.data.mouse
+        var delta = Vector2(mouse.lLastX as F32, mouse.lLastY as F32)
+        if (mouse.usFlags as Int & MOUSE_MOVE_ABSOLUTE) != 0 {
+            // A remote desktop's or a tablet's, from 0 to 65535 across the
+            // screen.
+            unsafe {
+                let place = Vector2(delta.x * calls.api.GetSystemMetrics(SM_CXSCREEN) as F32 / 65535, delta.y * calls.api.GetSystemMetrics(SM_CYSCREEN) as F32 / 65535)
+                delta = lastAbsolute.map { place - $0 } ?? .zero
+                lastAbsolute = place
+            }
+        }
+
+        if delta != .zero {
+            session.events.post(.mouseMoved(windowId: id, at: session.now, position: pointer ?? .zero, delta: delta, modifiers: session.modifiers))
+        }
+    }
+
+    fn pressed(_ message: Int, _ first: Int, _ at: (x: Int, y: Int)) {
+        if isOfAFinger {
+            return
+        }
+
+        let isExtra1 = ((first >> 16) & 0xFFFF) == 1
+        let (button, isDown) = match message {
+            case WM_LBUTTONDOWN => (MouseButton.Primary, true)
+            case WM_LBUTTONUP   => (.Primary, false)
+            case WM_RBUTTONDOWN => (.Secondary, true)
+            case WM_RBUTTONUP   => (.Secondary, false)
+            case WM_MBUTTONDOWN => (.Middle, true)
+            case WM_MBUTTONUP   => (.Middle, false)
+            case WM_XBUTTONDOWN => (isExtra1 ? .Extra1 : .Extra2, true)
+            case _              => (isExtra1 ? .Extra1 : .Extra2, false)
+        }
+
+        moved(at)
+        let place = Vector2(at.x as F32, at.y as F32)
+        if !isDown {
+            if held.remove(button) {
+                session.events.post(.mouseButton(.MouseButtonUp, windowId: id, at: session.now, button: button, position: place, clickCount: clicks.count, modifiers: session.modifiers))
+                if held.isEmpty {
+                    unsafe {
+                        _ = calls.user.ReleaseCapture()
+                    }
+                }
+            }
+
+            return
+        }
+
+        unsafe {
+            let slop = Vector2(calls.api.GetSystemMetrics(SM_CXDOUBLECLK) as F32, calls.api.GetSystemMetrics(SM_CYDOUBLECLK) as F32)
+            let count = clicks.press(button, at: place, session.now, within: .milliseconds(calls.user.GetDoubleClickTime() as Int), slop: slop)
+            if held.isEmpty {
+                // What is dragged out of the window is told of still.
+                _ = calls.user.SetCapture(handle)
+            }
+
+            held.insert(button)
+            session.events.post(.mouseButton(.MouseButtonDown, windowId: id, at: session.now, button: button, position: place, clickCount: count, modifiers: session.modifiers))
+        }
+    }
+
+    // Another window took the mouse: what was held is told as let go, since its
+    // release goes there.
+    fn letGo() {
+        let buttons = held
+        held.removeAll()
+        for button in buttons {
+            session.events.post(.mouseButton(.MouseButtonUp, windowId: id, at: session.now, button: button, position: pointer ?? .zero, clickCount: clicks.count, modifiers: session.modifiers))
+        }
+    }
+
+    // A notch is WHEEL_DELTA, 120, and a trackpad's are parts of one.
+    fn turned(_ isAcross: Bool, _ first: Int, _ second: Int) {
+        let notches = I16.truncating(first >> 16) as F32 / 120
+        let at = WindowsWindow.point(second)
+        let delta = isAcross ? Vector2(notches, 0) : Vector2(0, notches)
+        let isNotched = notches != 0 && notches == notches.rounded()
+        session.events.post(.mouseWheel(windowId: id, at: session.now, position: inClient(x: at.x, y: at.y), delta: delta, modifiers: session.modifiers, isNotched: isNotched))
+    }
+
+    // A finger. A pen is left to Windows, which makes a mouse of it, as the
+    // other platforms have it.
+    fn touched(_ message: Int, _ pointer: Int) -> CLongLong? {
+        var info = WinTouch()
+        let isTouch = Memory.withPointer(to: &info) { place in
+            unsafe {
+                var type: CUnsignedInt = 0
+                let isKnown = Memory.withPointer(to: &type) { type in
+                    unsafe {
+                        calls.api.GetPointerType(pointer as CUnsignedInt, type) != 0
+                    }
+                }
+
+                return isKnown && type == PT_TOUCH && calls.api.GetPointerTouchInfo(pointer as CUnsignedInt, place) != 0
+            }
+        }
+
+        if !isTouch {
+            // One that Windows took away is no more to be asked of.
+            if message == WM_POINTERCAPTURECHANGED as Int, let place = touches.position(of: pointer), let finger = touches.end(pointer) {
+                session.events.post(.touch(.TouchUp, windowId: id, at: session.now, finger: finger, position: place, isCanceled: true))
+                return 0
+            }
+
+            return none
+        }
+
+        let place = inClient(x: info.pointer.x as Int, y: info.pointer.y as Int)
+        let pressure = (info.mask & TOUCH_MASK_PRESSURE) != 0 ? info.pressure as F32 / 1024 : 1
+        touched(message, pointer, place, pressure: pressure, isCanceled: (info.pointer.flags & POINTER_FLAG_CANCELED) != 0)
+        return 0
+    }
+
+    // The same of a finger that is where it is said to be.
+    package fn touched(_ message: Int, _ pointer: Int, _ place: Vector2, pressure: F32, isCanceled: Bool) {
+        if message == WM_POINTERDOWN as Int {
+            if let finger = touches.begin(pointer, at: place) {
+                session.events.post(.touch(.TouchDown, windowId: id, at: session.now, finger: finger, position: place, pressure: pressure))
+            }
+        } else if message == WM_POINTERUPDATE as Int {
+            if touches.position(of: pointer) != place, let moved = touches.move(pointer, to: place) {
+                session.events.post(.touch(.TouchMoved, windowId: id, at: session.now, finger: moved.finger, position: place, delta: moved.delta, pressure: pressure))
+            }
+        } else if let finger = touches.end(pointer) {
+            session.events.post(.touch(.TouchUp, windowId: id, at: session.now, finger: finger, position: place, pressure: pressure, isCanceled: isCanceled || message == WM_POINTERCAPTURECHANGED as Int))
+        }
+    }
+}
+
+// LRESULT CALLBACK (HWND, UINT, WPARAM, LPARAM), of the platform's windows.
+fn platformWindowMessage(_ window: RawPtr<HWND__>, _ message: CUnsignedInt, _ first: CUnsignedLongLong, _ second: CLongLong) -> CLongLong {
+    let calls = WindowsCalls.shared!
+    unsafe {
+        let raw = window.cast(to: Opaque.self)
+        if message as Int == WM_NCCREATE {
+            // CREATESTRUCTW begins with what the window was made with.
+            let place = RawPtr<Int>(address: second as Int).load()
+            _ = calls.api.SetWindowLongPtrW(raw, GWLP_USERDATA, place as CLongLong)
+            RawPtr<WindowsWindow>(address: place).load().handle = window
+        }
+
+        let place = RawPtr<WindowsWindow>(address: calls.api.GetWindowLongPtrW(raw, GWLP_USERDATA) as Int)
+        if !place.isNull {
+            let own = place.load()
+            if let answer = own.hear(message as Int, .truncating(first), second as Int) {
+                return answer
+            }
+        }
+
+        return calls.user.DefWindowProcW(window, message, first, second)
+    }
+}
