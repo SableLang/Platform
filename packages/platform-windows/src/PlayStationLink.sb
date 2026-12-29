@@ -1,0 +1,151 @@
+module Platform.Windows
+
+import Platform
+import Sable.Drawing
+import Sable.Time
+
+// A DualShock 4 or a DualSense, by Sony's own reports (PlayStationReport,
+// PlayStationEffects).
+final class PlayStationLink: GamepadLink {
+    // When a DualSense on Bluetooth is done with showing that it connected, by
+    // its own clock: 3.4 seconds. Its lights take no color before.
+    static let lightsBegin: Int = 10_200_000
+
+    let line: any HidLine
+    let model: PlayStationModel
+    let isBluetooth: Bool
+    let pad: MobileGamepad
+    let address: String
+    var effects: PlayStationEffects = PlayStationEffects()
+    var last: PlayStationReport? = none
+    var calibration: PlayStationCalibration = .usual
+    var isMoving: Bool = false
+    var hasLights: Bool
+
+    init(_ line: any HidLine, _ model: PlayStationModel, _ about: HidAbout, address: String, _ pad: MobileGamepad) {
+        self.line = line
+        self.model = model
+        isBluetooth = about.isBluetooth
+        self.pad = pad
+        self.address = address
+        hasLights = !(model.isDualSense && about.isBluetooth)
+        if model.isDualSense {
+            // Its firmware's version; one that does not say is newer.
+            let version = line.feature(0x20, count: 64).map { ReportBytes.word($0, 44) } ?? 0
+            effects.isNewer = model == .DualSenseEdge || version == 0 || version >= 0x0224
+        }
+
+        // This has a pad on Bluetooth send its whole reports from here on.
+        calibrate()
+        if !hasLights {
+            line.write(effects.dualSense(isBluetooth: true, hasLights: false), kind: 0)
+        } else {
+            tell()
+        }
+    }
+
+    // Its Bluetooth address, which it has on the cable too: the same pad may be
+    // on both.
+    static fn address(_ line: any HidLine, _ model: PlayStationModel, _ about: HidAbout) -> String {
+        if about.isBluetooth {
+            return about.serial.replacing(":", with: "").replacing("-", with: "").lowercased()
+        }
+
+        guard let bytes = line.feature(model.isDualSense ? 0x09 : 0x12, count: 64), bytes[1...6].contains(where: { $0 != 0 }) else {
+            return ""
+        }
+
+        return ReportBytes.hexadecimal((1...6).map { bytes[7 - $0] }.toArray())
+    }
+
+    fn calibrate() {
+        if model.isDualSense {
+            calibration = .read(line.feature(0x05, count: 64), isApart: false)
+            return
+        }
+
+        let first = line.feature(0x02, count: 64)
+        calibration = .read(isBluetooth ? line.feature(0x05, count: 64) : first, isApart: isBluetooth || model == .DualShock4Receiver)
+    }
+
+    fn tell() {
+        line.write(model.isDualSense ? effects.dualSense(isBluetooth: isBluetooth, hasLights: hasLights) : effects.dualShock(isBluetooth: isBluetooth), kind: 0)
+    }
+
+    fn pump(isHeard: Bool, at now: Instant) -> PlatformEvent[]? {
+        var events: PlatformEvent[] = []
+        while true {
+            guard let bytes = line.read() else {
+                return none
+            }
+
+            if bytes.isEmpty {
+                return events
+            }
+
+            guard let report = PlayStationReport.read(bytes, model, isBluetooth: isBluetooth) else {
+                continue
+            }
+
+            last = report
+            if !hasLights && report.time >= PlayStationLink.lightsBegin {
+                hasLights = true
+                line.write(PlayStationEffects.takingLights(isBluetooth: isBluetooth), kind: 1)
+                tell()
+            }
+
+            if isHeard {
+                events.append(contentsOf: report.state.fold(into: pad, at: now))
+            }
+        }
+    }
+
+    fn resume(at now: Instant) -> PlatformEvent[] => last?.state.fold(into: pad, at: now) ?? []
+
+    fn release(at now: Instant) -> PlatformEvent[] => pad.release(at: now)
+
+    var hasRumble: Bool => true
+
+    fn rumble(low: F32, high: F32) {
+        if model.isDualSense && effects.low == 0 && effects.high == 0 {
+            line.write(effects.dualSense(isBluetooth: isBluetooth, hasLights: false, isStart: true), kind: 2)
+        }
+
+        effects.low = WindowsHaptics.scaled(low, 255)
+        effects.high = WindowsHaptics.scaled(high, 255)
+        tell()
+    }
+
+    var motion: GamepadMotion? => isMoving ? last?.sensors.map { calibration.motion($0) } : none
+
+    fn setMotionEnabled(_ enabled: Bool) -> Bool {
+        // A receiver had none to give before a pad was on it.
+        if enabled && !isMoving {
+            calibrate()
+        }
+
+        isMoving = enabled
+        return true
+    }
+
+    var power: (source: PowerSource, level: F32?) => last?.power ?? (source: .Unknown, level: none)
+
+    fn setLight(_ color: Color) -> Bool {
+        effects.color = (red: color.rgba8.r as Int, green: color.rgba8.g as Int, blue: color.rgba8.b as Int)
+        tell()
+        return true
+    }
+
+    fn setPlayer(_ index: Int) -> Bool {
+        effects.player = index
+        tell()
+        return true
+    }
+
+    fn close() {
+        effects.low = 0
+        effects.high = 0
+        tell()
+        line.close()
+    }
+}

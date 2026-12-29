@@ -323,4 +323,6 @@ package's tests need.
 
 [Apache-2.0](LICENSE). The table of gamepad layouts in `platform-gamepads` is
 [SDL](https://libsdl.org)'s, altered, under the zlib license, which is in
-[its file](packages/platform-gamepads/src/GamepadLayoutTable.sb).
+[its file](packages/platform-gamepads/src/GamepadLayoutTable.sb). So is what
+`platform-windows` knows of the makers' own reports, in
+[each file](packages/platform-windows/src/PlayStationReport.sb) of it.
