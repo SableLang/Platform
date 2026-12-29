@@ -90,6 +90,7 @@ lavapipe does); the rest run on a recording fake everywhere. On macOS,
 `brew install wgpu-native`; elsewhere, a release from
 github.com/gfx-rs/wgpu-native, with `PLATFORM_WEBGPU_PATH` naming the
 directory that holds the library.
+`platform-ui`'s tests of its back end on WebGPU skip likewise.
 
 `audio-audioqueue`'s run on a fake of the system everywhere, and on a Mac with an
 output play silence on each; the one that hears a microphone skips unless the

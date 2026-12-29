@@ -4,7 +4,9 @@
 // pass says which of them it covers. GpuQuad.sb writes the instance, in this
 // order, and ui.frag says what each field is for. Compiled twice: with TURNED
 // an instance has two more fields, which say how it is turned, and without it
-// is level.
+// is level. And twice more with UNIFORM, for WebGPU, which has no push
+// constants: graphics-webgpu gives what is pushed as a uniform block, in the
+// set after the layout's own two.
 
 layout(location = 0) in vec4 in_quad;
 layout(location = 1) in vec4 in_color;
@@ -21,7 +23,11 @@ layout(location = 10) in vec4 in_turn;
 layout(location = 11) in vec4 in_lean;
 #endif
 
+#ifdef UNIFORM
+layout(set = 2, binding = 0) uniform Push {
+#else
 layout(push_constant) uniform Push {
+#endif
     vec2 origin;
     vec2 size;
 } push;
