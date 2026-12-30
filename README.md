@@ -300,7 +300,8 @@ simulator and in headless Chromium. These have not been tried:
 - **Vulkan:** not on a phone.
 - **WebGPU:** `graphics-webgpu` has not run on Windows, and
   `graphics-webgpu-browser` has drawn only in Chromium on a Mac.
-- **`platform-ui`:** not on a phone or in a browser.
+- **`platform-ui`:** not on a phone, and in a browser it has drawn only in
+  Chrome on a Mac.
 - **`platform-wayland`:** in use on one Linux system, and in tests under Weston; not
   tried on GNOME or KDE, and in the tests with no
   real touch screen, gamepad or input method. Its OpenGL has drawn only with
