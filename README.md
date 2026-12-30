@@ -307,8 +307,9 @@ simulator and in headless Chromium. These have not been tried:
   Mesa's software driver, and its pickers have asked only a portal played for
   them, not a desktop's own or from inside a sandbox.
 - **Popups** (`WindowOptions.popup`): what a GPU draws in one is opaque on
-  Windows, and what is drawn on the CPU is not. On Wayland they have been tried
-  under no real compositor.
+  Windows, and what is drawn on the CPU is not, so `platform-ui` draws its
+  menus and lists on the CPU there. On Wayland they have been tried only under
+  Weston.
 - **`platform-windows`:** run on one Windows 11 machine with one display, and in
   tests; not tried with a real gamepad, touch screen, pen or input method, or on
   displays of differing scale.
