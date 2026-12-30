@@ -42,6 +42,14 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     weak var owner: WindowsWindow? = none
     var owned: WindowsWindow[] = []
 
+    // For a popup: what it is beside, the size it has where there is room, where
+    // it was last said to be while it is shown, and whether Windows composes it
+    // by the pictures it is given; none before it has any.
+    var beside: WindowPopup?
+    var wantedSize: Int2 = .zero
+    var shownArea: Rect? = none
+    var composed: Bool? = none
+
     // Whether it is made: how it was to begin with is no news.
     var isMade: Bool = false
 
@@ -119,9 +127,11 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         name = Win32.shown(options.title)
         least = options.minimumSize
         most = options.maximumSize
-        canResize = options.isResizable
-        hasFrame = options.isDecorated
-        staysOnTop = options.isAlwaysOnTop
+        beside = options.popup
+        canResize = options.isResizable && options.popup == none
+        hasFrame = options.isDecorated && options.popup == none
+        staysOnTop = options.isAlwaysOnTop && options.popup == none
+        isBlank = options.popup == none
         askedDisplay = options.displayMode
         session.lastId += 1
         id = session.lastId
@@ -136,16 +146,18 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
 
         let above = options.owner.flatMap { session.window(id: $0) }
         let size = held(options.size)
+        wantedSize = size
+        let more = beside.map { WindowsWindow.moreStyle($0) } ?? (staysOnTop ? WS_EX_TOPMOST : 0)
         unsafe {
             place = .allocate(count: 1)
             place.initialize(to: self)
             // CW_USEDEFAULT: a place of Windows' choosing.
             let anywhere = CInt.min
             let isFree = options.position == none && options.displayIndex == none && hasFrame
-            handle = Win32.wide(WindowsSession.className).withPointer { kind in
+            handle = Win32.wide(beside == none ? WindowsSession.className : WindowsSession.popupName).withPointer { kind in
                 Win32.wide(name).withPointer { title in
                     unsafe {
-                        calls.user.CreateWindowExW((staysOnTop ? WS_EX_TOPMOST : 0) as CUnsignedLong, kind, title, style as CUnsignedLong, isFree ? anywhere : 0, isFree ? anywhere : 0, size.x, size.y, above?.handle ?? .null, .null, WindowsSession.program, RawPtr(address: place.address))
+                        calls.user.CreateWindowExW(more as CUnsignedLong, kind, title, style as CUnsignedLong, isFree ? anywhere : 0, isFree ? anywhere : 0, size.x, size.y, above?.handle ?? .null, .null, WindowsSession.program, RawPtr(address: place.address))
                     }
                 }
             }
@@ -165,6 +177,12 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         owner = above
         applyScheme()
         self.size = size
+        if beside != none {
+            settle()
+            acceptsDrops = options.acceptsDrops
+            return
+        }
+
         if let position = options.position {
             self.position = position
         } else if !isFreelyPlaced(options) {
@@ -290,6 +308,12 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         set {
             checkOpen()
             let size = held(newValue)
+            wantedSize = size
+            if shownArea != none {
+                placePopup()
+                return
+            }
+
             let edge = frame
             if fullScreen != none || isIconic || isZoomed {
                 changeNormal { area in
@@ -366,6 +390,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         }
         set {
             checkOpen()
+            if beside != none {
+                return
+            }
+
             let edge = frame
             let left = newValue.x as CLong + edge.left
             let top = newValue.y as CLong + edge.top
@@ -412,6 +440,32 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         return Vector2(point.x as F32, point.y as F32)
     }
 
+    /// Beside what of its owner a popup is; none for any other window. What is
+    /// presented to it as pixels (`present`) is composed by its alpha; what a GPU
+    /// draws in it is opaque.
+    public var popup: WindowPopup? {
+        get {
+            checkOpen()
+            return beside
+        }
+        set {
+            checkOpen()
+            if let had = beside, let given = newValue {
+                beside = given
+                beside?.grabs = had.grabs
+                placePopup()
+            }
+        }
+    }
+
+    /// Where a popup that is shown is, from its owner's top left corner.
+    public var popupArea: Rect? {
+        get {
+            checkOpen()
+            return shownArea
+        }
+    }
+
     /// 1: Windows' units are pixels.
     public var dpiScale: F32 {
         get {
@@ -441,6 +495,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         }
         set {
             checkOpen()
+            if beside != none {
+                return
+            }
+
             isMinimizeWaiting = false
             match newValue {
                 case .BorderlessFullscreen, .ExclusiveFullscreen => { cover(newValue) }
@@ -580,7 +638,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         }
         set {
             checkOpen()
-            if canResize != newValue {
+            if canResize != newValue && beside == none {
                 canResize = newValue
                 applyStyle()
             }
@@ -638,7 +696,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         }
         set {
             checkOpen()
-            if hasFrame != newValue {
+            if hasFrame != newValue && beside == none {
                 hasFrame = newValue
                 applyStyle()
             }
@@ -653,6 +711,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         }
         set {
             checkOpen()
+            if beside != none {
+                return
+            }
+
             staysOnTop = newValue
             unsafe {
                 _ = calls.user.SetWindowPos(handle, newValue ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as CUnsignedInt)
@@ -671,6 +733,13 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             checkOpen()
             precondition(!newValue.isNaN, "an opacity must be a number")
             let held: F32 = newValue < 0 ? 0 : newValue > 1 ? 1 : newValue
+            if beside != none {
+                // With the next picture, where it is composed by those.
+                askedOpacity = held
+                tellOpacity()
+                return
+            }
+
             unsafe {
                 let more = U32.truncating(calls.api.GetWindowLongPtrW(raw, GWL_EXSTYLE))
                 if held == 1 {
@@ -826,6 +895,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     public var surface: any Surface {
         get {
             checkOpen()
+            compose(byPictures: false)
             if let made = ownSurface {
                 return made
             }
@@ -840,6 +910,11 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     public fn show() {
         checkOpen()
         if isShown {
+            return
+        }
+
+        if beside != none {
+            showPopup()
             return
         }
 
@@ -874,13 +949,22 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     public fn hide() {
         checkOpen()
         switchBack()
+        dismissPopups()
         show(SW_HIDE)
+        if shownArea != none {
+            forgetPlace()
+        }
     }
 
     /// Minimizes the window; one that is hidden, as it is shown.
     public fn minimize() {
         checkOpen()
+        if beside != none {
+            return
+        }
+
         if isShown {
+            dismissPopups()
             show(SW_MINIMIZE)
         } else {
             isMinimizeWaiting = true
@@ -901,6 +985,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     /// and flashes its taskbar button in place of it.
     public fn focus() {
         checkOpen()
+        if beside != none {
+            return
+        }
+
         unsafe {
             _ = calls.user.BringWindowToTop(handle)
             _ = calls.user.SetForegroundWindow(handle)
@@ -970,6 +1058,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     @discardable
     public fn present(_ image: Image<Rgba8>) -> Bool {
         checkOpen()
+        if beside != none {
+            return presentPopup(image)
+        }
+
         let size = self.size
         let width = image.width.min(other: size.x as Int)
         let height = image.height.min(other: size.y as Int)
@@ -1006,6 +1098,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             return made
         }
 
+        compose(byPictures: false)
         let made = try WindowsGlContext.create(self, request)
         gl = made
         return made
@@ -1025,7 +1118,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
 
         let closing = owned
         owned = []
-        for window in closing {
+        for window in closing.reversed() {
             window.dispose()
         }
 

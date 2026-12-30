@@ -57,6 +57,14 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     var frame: WaylandFrame? = none
     var inhibitor: WaylandObject? = none
 
+    // For a popup: what it is beside; its role; whether it took a grab; and
+    // where it was last said to be, and is once that is taken.
+    var beside: WindowPopup?
+    var over: WaylandObject? = none
+    var hasGrab: Bool = false
+    var shownArea: Rect? = none
+    var pendingArea: Rect? = none
+
     // Keeps the pointer in it, or in its place.
     var constraint: WaylandObject? = none
 
@@ -149,7 +157,8 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
 
         content = surface
-        isTransparent = layer?.isTransparent ?? options.isTransparent
+        beside = layer == none ? options.popup : none
+        isTransparent = layer?.isTransparent ?? (options.isTransparent || options.popup != none)
         viewport = session.viewporter?.make(WpViewporter.getViewport, "wp_viewport", [.New, .Object(surface.address)])
         fractional = session.fractionalScales?.make(WpFractionalScaleManagerV1.getFractionalScale, "wp_fractional_scale_v1", [.New, .Object(surface.address)])
         alpha = session.alphas?.make(WpAlphaModifierV1.getSurface, "wp_alpha_modifier_surface_v1", [.New, .Object(surface.address)])
@@ -159,7 +168,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             buffers = none
         }
 
-        drawn = WaylandSurface(display: session.wire.display, surface: surface.address)
+        drawn = WaylandSurface(display: session.wire.display, surface: surface.address, isTransparent: isTransparent)
         id = given ?? session.nextWindow
         if given == none {
             session.nextWindow += 1
@@ -168,12 +177,12 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         floating = Int2(options.size.x.max(other: 1), options.size.y.max(other: 1))
         extent = floating
         name = options.title
-        wantedMode = options.mode
+        wantedMode = beside == none ? options.mode : .Windowed
         displayWanted = options.displayIndex
         least = options.minimumSize
         most = options.maximumSize
         canResize = options.isResizable
-        wantsDecoration = options.isDecorated
+        wantsDecoration = options.isDecorated && beside == none
         bar = options.titleBar
         statusItem = options.statusItem
         takesDrops = options.acceptsDrops
@@ -249,9 +258,13 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             content.send(WlSurface.setBufferScale, [.Int(scale / 120)])
         }
 
-        let top = frame?.top ?? 0
         if layer == none {
-            role?.send(XdgSurface.setWindowGeometry, [.Int(0), .Int(-top), .Int(extent.x as Int), .Int(extent.y as Int + top)])
+            let own = geometry
+            role?.send(XdgSurface.setWindowGeometry, [.Int(own.x), .Int(own.y), .Int(own.width), .Int(own.height)])
+        }
+
+        if beside != none {
+            tellInput()
         }
 
         frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), isActive: isFocused, painted: painted)
@@ -310,12 +323,16 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
 
         next = Int2(next.x.max(other: 1), next.y.max(other: 1))
-        if isFloating {
+        if isFloating && beside == none {
             floating = next
         }
 
         resize(to: next)
         lay()
+        if beside != none {
+            takePlace()
+        }
+
         let now = mode
         if now != before.mode {
             if now == .Maximized {
@@ -381,7 +398,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         session.events.post(.window(.WindowCloseRequested, windowId: id, at: session.now))
         // The panel of a status item goes with a press beside it, which is no
         // end of the application.
-        if !isMessage && statusItem == none && session.quitsWithLastWindow && session.windows.filter({ !$0.isClosed && !$0.isMessage && $0.role != none }).count <= 1 {
+        if !isMessage && statusItem == none && session.quitsWithLastWindow && session.windows.filter({ !$0.isClosed && !$0.isMessage && $0.beside == none && $0.role != none }).count <= 1 {
             session.lifecycle.quitReceived(at: session.now)
         }
     }
@@ -461,6 +478,12 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             checkOpen()
             let wanted = held(newValue)
             floating = wanted
+            if beside != none && role != none {
+                // The compositor answers with where it is then.
+                reposition()
+                return
+            }
+
             if layer != none {
                 // The compositor answers with the size it has then.
                 tellLayerSize()
@@ -500,6 +523,32 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         set { checkOpen() }
     }
 
+    /// Beside what of its owner a popup is; none for any other window. The
+    /// compositor places it, and answers a write with where it is then.
+    public var popup: WindowPopup? {
+        get {
+            checkOpen()
+            return beside
+        }
+        set {
+            checkOpen()
+            if let had = beside, let given = newValue {
+                beside = given
+                beside?.grabs = had.grabs
+                reposition()
+            }
+        }
+    }
+
+    /// Where a popup that is shown is, from its owner's top left corner, as the
+    /// compositor says.
+    public var popupArea: Rect? {
+        get {
+            checkOpen()
+            return shownArea
+        }
+    }
+
     /// Physical pixels to a logical point: the scale the user gave the display,
     /// with its fraction where the compositor says it
     /// (`wp_fractional_scale_v1`).
@@ -531,8 +580,10 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
         set {
             checkOpen()
-            wantedMode = newValue
-            tellMode()
+            if beside == none {
+                wantedMode = newValue
+                tellMode()
+            }
         }
     }
 
@@ -616,6 +667,10 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
         set {
             checkOpen()
+            if beside != none {
+                return
+            }
+
             wantsDecoration = newValue
             tellDecoration()
             if isConfigured {
@@ -707,16 +762,16 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             checkOpen()
             guard newValue != touchable else { return }
             touchable = newValue
-            let covered = area(of: newValue)
-            content.send(WlSurface.setInputRegion, [.Object(covered?.address ?? 0)])
-            covered?.end(WlRegion.destroy)
+            tellInput()
             if isConfigured {
                 content.send(WlSurface.commit)
             }
         }
     }
 
+    // As it was asked for, and as the compositor was told.
     var touchable: Rect[]? = none
+    var toldInput: Rect[]? = none
 
     fn area(of parts: Rect[]?) -> WaylandObject? {
         guard let parts else { return none }
@@ -856,6 +911,16 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             return
         }
 
+        if let popup = beside {
+            guard let above = owner, !above.isClosed && above.role != none else {
+                return
+            }
+
+            if popup.grabs {
+                session.dismissPopups(but: self)
+            }
+        }
+
         // A surface that has a picture may be given no role.
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
         content.send(WlSurface.commit)
@@ -870,6 +935,11 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
         role = made
         made.hear { opcode, values in self.hearRole(opcode, values) }
+        if beside != none {
+            showPopup(on: made)
+            return
+        }
+
         guard let top = made.make(XdgSurface.getToplevel, "xdg_toplevel") else {
             made.end(XdgSurface.destroy)
             role = none
@@ -880,7 +950,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         top.hear { opcode, values in self.hearToplevel(opcode, values) }
         top.send(XdgToplevel.setTitle, [.Text(name)])
         top.send(XdgToplevel.setAppId, [.Text(session.applicationId)])
-        if let above = owner?.toplevel {
+        if let above = owner?.root.toplevel {
             top.send(XdgToplevel.setParent, [.Object(above.address)])
         }
 
@@ -957,6 +1027,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             return
         }
 
+        dismissPopups()
         leave()
         unmap()
         session.wire.flush()
@@ -979,6 +1050,11 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         decoration = none
         toplevel?.end(XdgToplevel.destroy)
         toplevel = none
+        over?.end(XdgPopup.destroy)
+        over = none
+        hasGrab = false
+        shownArea = none
+        pendingArea = none
         role?.end(layer == none ? XdgSurface.destroy : ZwlrLayerSurfaceV1.destroy)
         role = none
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
@@ -1009,7 +1085,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     /// the name of the last thing the user did.
     public fn focus() {
         checkOpen()
-        if role == none {
+        if role == none || beside != none {
             return
         }
 
@@ -1153,7 +1229,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
         let closing = owned
         owned = []
-        for window in closing {
+        for window in closing.reversed() {
             window.dispose()
         }
 

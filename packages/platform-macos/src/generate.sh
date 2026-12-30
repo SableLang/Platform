@@ -115,6 +115,10 @@ messages="$messages,-[NSWindow occlusionState],-[NSWindow backingScaleFactor],-[
 messages="$messages,-[NSWindow addChildWindow:ordered:],-[NSWindow removeChildWindow:],-[NSWindow makeFirstResponder:],-[NSWindow sendEvent:]"
 messages="$messages,-[NSWindow setTabbingMode:],-[NSWindow setAcceptsMouseMovedEvents:],-[NSWindow convertRectToScreen:]"
 
+# A popup, and any window that is see-through.
+messages="$messages,-[NSWindow setOpaque:],-[NSWindow isOpaque],-[NSWindow setBackgroundColor:],+[NSColor clearColor],-[NSWindow setHasShadow:]"
+messages="$messages,-[NSWindow setIgnoresMouseEvents:],-[NSWindow setHidesOnDeactivate:],-[NSWindow parentWindow],+[NSEvent removeMonitor:]"
+
 # The view, its layer and what is drawn in it by the CPU.
 messages="$messages,-[NSView initWithFrame:],-[NSView setWantsLayer:],-[NSView layer],-[NSView bounds],-[NSView convertPoint:fromView:]"
 messages="$messages,-[NSView convertRect:toView:],-[NSView addTrackingArea:],-[NSTrackingArea initWithRect:options:owner:userInfo:]"

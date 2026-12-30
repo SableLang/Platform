@@ -1,0 +1,230 @@
+module Platform.Wayland
+
+import Platform
+import Sable.Drawing
+import Sable.Math.Geometry
+
+// What a window does as a popup (`WindowOptions.popup`): an `xdg_popup`, which
+// the compositor places by an `xdg_positioner` and says where.
+extension WaylandWindow {
+    // The window whose keyboard a popup's is: the first up from it that is none.
+    var root: WaylandWindow => beside == none ? self : owner?.root ?? self
+
+    // Whether one of its popups is shown.
+    var hasPopups: Bool => owned.contains { !$0.isClosed && $0.beside != none && $0.role != none }
+
+    // How far a popup's corner is from its root's.
+    var offset: Int2 {
+        get {
+            guard let area = shownArea, let above = owner else { return .zero }
+            let before = above.offset
+            return Int2(before.x + area.x as I32, before.y + area.y as I32)
+        }
+    }
+
+    // How much of each side is round the content.
+    var margin: Int => beside?.margin ?? 0
+
+    // Where its window geometry begins, from its surface's corner: what the
+    // compositor counts a popup's place from.
+    var geometry: Rect {
+        get {
+            if beside != none {
+                return Rect(x: margin, y: margin, width: (extent.x as Int - margin * 2).max(other: 1), height: (extent.y as Int - margin * 2).max(other: 1))
+            }
+
+            let top = frame?.top ?? 0
+            return Rect(x: 0, y: -top, width: extent.x as Int, height: extent.y as Int + top)
+        }
+    }
+
+    // Shown over its owner, by the role its surface was just given.
+    fn showPopup(on made: WaylandObject) {
+        guard let wanted = beside, let above = owner, let parent = above.role, let place = positioner(wanted, over: above) else {
+            made.end(XdgSurface.destroy)
+            role = none
+            return
+        }
+
+        // A layer's surface is no `xdg_surface`: it is told of the popup itself.
+        let given = made.make(XdgSurface.getPopup, "xdg_popup", [.New, .Object(above.layer == none ? parent.address : 0), .Object(place.address)])
+        place.end(XdgPositioner.destroy)
+        guard let shown = given else {
+            made.end(XdgSurface.destroy)
+            role = none
+            return
+        }
+
+        over = shown
+        shown.hear { opcode, values in self.hearPopup(opcode, values) }
+        if above.layer != none {
+            parent.send(ZwlrLayerSurfaceV1.getPopup, [.Object(shown.address)])
+        }
+
+        // Only what the user pressed gives a grab, and one below it that has
+        // none takes it away: to ask then ends the connection.
+        hasGrab = false
+        if wanted.grabs && session.pressSerial != 0 && (above.beside == none || above.hasGrab), let seat = session.seat {
+            hasGrab = true
+            shown.send(XdgPopup.grab, [.Object(seat.address), .Int(session.pressSerial)])
+        }
+
+        lay()
+        appear()
+    }
+
+    // What says where it goes. The compositor's rules are `WindowPopup.place`'s.
+    fn positioner(_ wanted: WindowPopup, over above: WaylandWindow) -> WaylandObject? {
+        guard let made = session.windowBase?.make(XdgWmBase.createPositioner, "xdg_positioner") else {
+            return none
+        }
+
+        made.send(XdgPositioner.setSize, [.Int((floating.x as Int - wanted.margin * 2).max(other: 1)), .Int((floating.y as Int - wanted.margin * 2).max(other: 1))])
+
+        // From the corner of the owner's geometry, and inside it: to go past it
+        // ends the connection.
+        let ground = above.geometry
+        let near = wanted.held(to: above.extent)
+        var left = (near.x - ground.x).max(other: 0).min(other: ground.width - 1)
+        var top = (near.y - ground.y).max(other: 0).min(other: ground.height - 1)
+        var right = (near.x + near.width - ground.x).max(other: left + 1).min(other: ground.width)
+        var bottom = (near.y + near.height - ground.y).max(other: top + 1).min(other: ground.height)
+
+        // The gap is a part of the anchor as far as the owner goes, and only the
+        // rest is an offset: that stays as it is where the popup is flipped.
+        let gap = wanted.gap.max(other: 0)
+        var rest = Int2.zero
+        if wanted.side.isVertical {
+            let end = bottom
+            let start = top
+            top = (top - gap).max(other: 0)
+            bottom = (bottom + gap).min(other: ground.height)
+            rest.y = (wanted.side == .Bottom ? gap - (bottom - end) : (start - top) - gap) as I32
+        } else {
+            let end = right
+            let start = left
+            left = (left - gap).max(other: 0)
+            right = (right + gap).min(other: ground.width)
+            rest.x = (wanted.side == .Right ? gap - (right - end) : (start - left) - gap) as I32
+        }
+
+        made.send(XdgPositioner.setAnchorRect, [.Int(left), .Int(top), .Int(right - left), .Int(bottom - top)])
+        let (anchor, gravity) = WaylandWindow.corners(wanted.side, wanted.alignment)
+        made.send(XdgPositioner.setAnchor, [.Int(anchor)])
+        made.send(XdgPositioner.setGravity, [.Int(gravity)])
+        var allowed = XdgPositioner.ConstraintAdjustment.none_
+        let isVertical = wanted.side.isVertical
+        if wanted.adjustment.contains(.Flip) {
+            allowed |= isVertical ? XdgPositioner.ConstraintAdjustment.flipY : XdgPositioner.ConstraintAdjustment.flipX
+        }
+
+        if wanted.adjustment.contains(.Slide) {
+            allowed |= isVertical ? XdgPositioner.ConstraintAdjustment.slideX : XdgPositioner.ConstraintAdjustment.slideY
+        }
+
+        if wanted.adjustment.contains(.Shrink) {
+            allowed |= XdgPositioner.ConstraintAdjustment.resizeX | XdgPositioner.ConstraintAdjustment.resizeY
+        }
+
+        made.send(XdgPositioner.setConstraintAdjustment, [.Int(allowed)])
+        if rest != .zero {
+            made.send(XdgPositioner.setOffset, [.Int(rest.x as Int), .Int(rest.y as Int)])
+        }
+
+        // It is told again as its owner is moved.
+        if made.version >= 3 {
+            made.send(XdgPositioner.setReactive)
+        }
+
+        return made
+    }
+
+    // Which point of the anchor it hangs from, and which way it goes from there.
+    static fn corners(_ side: PopupSide, _ alignment: PopupAlignment) -> (Int, Int) {
+        return match (side, alignment) {
+            case (.Bottom, .Start)  => (XdgPositioner.Anchor.bottomLeft, XdgPositioner.Gravity.bottomRight)
+            case (.Bottom, .Center) => (XdgPositioner.Anchor.bottom, XdgPositioner.Gravity.bottom)
+            case (.Bottom, .End)    => (XdgPositioner.Anchor.bottomRight, XdgPositioner.Gravity.bottomLeft)
+            case (.Top, .Start)     => (XdgPositioner.Anchor.topLeft, XdgPositioner.Gravity.topRight)
+            case (.Top, .Center)    => (XdgPositioner.Anchor.top, XdgPositioner.Gravity.top)
+            case (.Top, .End)       => (XdgPositioner.Anchor.topRight, XdgPositioner.Gravity.topLeft)
+            case (.Right, .Start)   => (XdgPositioner.Anchor.topRight, XdgPositioner.Gravity.bottomRight)
+            case (.Right, .Center)  => (XdgPositioner.Anchor.right, XdgPositioner.Gravity.right)
+            case (.Right, .End)     => (XdgPositioner.Anchor.bottomRight, XdgPositioner.Gravity.topRight)
+            case (.Left, .Start)    => (XdgPositioner.Anchor.topLeft, XdgPositioner.Gravity.bottomLeft)
+            case (.Left, .Center)   => (XdgPositioner.Anchor.left, XdgPositioner.Gravity.left)
+            case (.Left, .End)      => (XdgPositioner.Anchor.bottomLeft, XdgPositioner.Gravity.topLeft)
+        }
+    }
+
+    fn hearPopup(_ opcode: U32, _ values: WaylandValue[]) {
+        if opcode == XdgPopup.Event.configure, let above = owner {
+            let ground = above.geometry
+            let round = margin
+            let (width, height) = (values[2].integer + round * 2, values[3].integer + round * 2)
+            pendingArea = Rect(x: values[0].integer + ground.x - round, y: values[1].integer + ground.y - round, width: width.max(other: 1), height: height.max(other: 1))
+            pendingSize = Int2(width as I32, height as I32)
+        } else if opcode == XdgPopup.Event.popupDone {
+            dismiss()
+        }
+    }
+
+    // Is where the compositor said last.
+    fn takePlace() {
+        let before = shownArea
+        shownArea = pendingArea ?? before
+        if let last = before, let area = shownArea, last.x != area.x || last.y != area.y {
+            session.events.post(.windowMoved(windowId: id, at: session.now, position: .zero))
+        }
+
+        // The place counts with the next picture, and there may be none.
+        if before != none {
+            content.send(WlSurface.commit)
+        }
+    }
+
+    // Asks for another place, or another size, while it is shown.
+    fn reposition() {
+        guard let wanted = beside, let above = owner, let shown = over, shown.version >= 3, let place = positioner(wanted, over: above) else {
+            return
+        }
+
+        shown.send(XdgPopup.reposition, [.Object(place.address), .Int(0)])
+        place.end(XdgPositioner.destroy)
+    }
+
+    // Closes the popups of its own, the last opened first: the compositor ends
+    // the connection of who does it the other way round.
+    fn dismissPopups() {
+        for child in owned.reversed() where !child.isClosed && child.beside != none {
+            child.dismiss()
+        }
+    }
+
+    // It goes from the screen without the application asking.
+    fn dismiss() {
+        if role != none {
+            hide()
+            session.events.post(.window(.WindowCloseRequested, windowId: id, at: session.now))
+        }
+    }
+
+    // Whether it is a window, or a popup that belongs to it.
+    fn belongs(to other: WaylandWindow) -> Bool => self === other || (beside != none && owner?.belongs(to: other) == true)
+
+    // The parts that take the pointer: of a popup, unless it is told others, the
+    // content of one that grabs.
+    fn tellInput() {
+        var parts = touchable
+        if parts == none, let popup = beside {
+            parts = !popup.grabs ? [] : popup.margin > 0 ? [geometry] : none
+        }
+
+        if parts != toldInput {
+            toldInput = parts
+            let covered = area(of: parts)
+            content.send(WlSurface.setInputRegion, [.Object(covered?.address ?? 0)])
+            covered?.end(WlRegion.destroy)
+        }
+    }
+}

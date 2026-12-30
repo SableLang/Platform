@@ -296,6 +296,9 @@ CONSTANT(WS_THICKFRAME, unsigned int, 0x00040000u);
 CONSTANT(WS_MINIMIZEBOX, unsigned int, 0x00020000u);
 CONSTANT(WS_MAXIMIZEBOX, unsigned int, 0x00010000u);
 CONSTANT(WS_EX_TOPMOST, unsigned int, 0x00000008u);
+CONSTANT(WS_EX_TRANSPARENT, unsigned int, 0x00000020u);
+CONSTANT(WS_EX_TOOLWINDOW, unsigned int, 0x00000080u);
+CONSTANT(WS_EX_NOACTIVATE, unsigned int, 0x08000000u);
 CONSTANT(WS_EX_LAYERED, unsigned int, 0x00080000u);
 CONSTANT(WS_EX_APPWINDOW, unsigned int, 0x00040000u);
 CONSTANT(CS_VREDRAW, unsigned int, 1);
@@ -309,6 +312,7 @@ CONSTANT(SW_MINIMIZE, int, 6);
 CONSTANT(SW_SHOWMINNOACTIVE, int, 7);
 CONSTANT(SW_SHOWNA, int, 8);
 CONSTANT(SW_RESTORE, int, 9);
+CONSTANT(SC_MINIMIZE, int, 0xF020);
 CONSTANT(SC_KEYMENU, int, 0xF100);
 CONSTANT(SC_SCREENSAVE, int, 0xF140);
 CONSTANT(SC_MONITORPOWER, int, 0xF170);
@@ -419,6 +423,9 @@ int WINAPI SetDIBitsToDevice(HDC device, int x, int y, DWORD width, DWORD height
 HBITMAP WINAPI CreateDIBSection(HDC device, const BITMAPINFO *info, UINT usage, void **bits, HANDLE section, DWORD offset);
 HBITMAP WINAPI CreateBitmap(int width, int height, UINT planes, UINT bits, const void *pixels);
 BOOL WINAPI DeleteObject(HGDIOBJ object);
+HDC WINAPI CreateCompatibleDC(HDC device);
+BOOL WINAPI DeleteDC(HDC device);
+HGDIOBJ WINAPI SelectObject(HDC device, HGDIOBJ object);
 HGDIOBJ WINAPI GetStockObject(int index);
 CONSTANT(BLACK_BRUSH, int, 4);
 

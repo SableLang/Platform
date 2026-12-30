@@ -1,0 +1,188 @@
+module Platform.Windows
+
+import Platform
+import Sable.Drawing
+import Sable.Interop
+import Sable.Math.Geometry
+
+// What a window does as a popup (`WindowOptions.popup`): an owned window that is
+// never activated, placed by `WindowPopup.place` and composed by its alpha
+// (WS_EX_LAYERED).
+extension WindowsWindow {
+    // The styles beyond the usual ones.
+    static fn moreStyle(_ popup: WindowPopup) -> U32 {
+        let bits = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+        // Presses are for what is behind one that takes none.
+        return popup.grabs ? bits : bits | WS_EX_TRANSPARENT
+    }
+
+    // Shown over its owner, which stays as active as it is.
+    fn showPopup() {
+        guard let above = owner, !above.isClosed && above.isShown && !above.isIconic else {
+            return
+        }
+
+        if beside?.grabs == true {
+            session.dismissPopups(but: self)
+        }
+
+        // Where it is to be before it is seen, and told of after.
+        isMade = false
+        placePopup(isFirst: true)
+        toldPlace = position
+        show(SW_SHOWNA)
+        isMade = true
+        tellSize()
+        // Windows has one that is composed by its alpha paint nothing.
+        session.events.post(.window(.WindowExposed, windowId: id, at: session.now))
+    }
+
+    // Puts one that is shown where it belongs, and its own after it.
+    fn placePopup(isFirst: Bool = false) {
+        if let wanted = beside, let above = owner, !above.isClosed && (isFirst || shownArea != none) {
+            let from = above.position
+            let over = above.size
+            let area = wanted.place(wantedSize, over: RectF(x: F32(from.x), y: F32(from.y), width: F32(over.x), height: F32(over.y)), on: session.displays.displays, isCovering: above.fullScreen != none)
+            let before = shownArea
+            let last = toldPlace
+            shownArea = area
+            unsafe {
+                _ = calls.user.SetWindowPos(handle, .null, from.x + area.x as CInt, from.y + area.y as CInt, area.width as CInt, area.height as CInt, (SWP_NOZORDER | SWP_NOACTIVATE) as CUnsignedInt)
+            }
+
+            // Where it stayed on the desktop as its owner was moved.
+            if let was = before, was.x != area.x || was.y != area.y, toldPlace == last {
+                session.events.post(.windowMoved(windowId: id, at: session.now, position: last))
+            }
+        }
+
+        placePopups()
+    }
+
+    // Has the popups of its own follow it.
+    fn placePopups() {
+        for child in owned where !child.isClosed && child.shownArea != none {
+            child.placePopup()
+        }
+    }
+
+    // Closes the popups of its own, the last opened first.
+    fn dismissPopups() {
+        for child in owned.reversed() where !child.isClosed && child.beside != none {
+            child.dismiss()
+        }
+    }
+
+    // It goes from the screen without the application asking; Windows may have
+    // hidden it already, with its owner.
+    fn dismiss() {
+        if shownArea != none {
+            hide()
+            session.events.post(.window(.WindowCloseRequested, windowId: id, at: session.now))
+        }
+    }
+
+    // Has it be as large as was asked for again, once it is hidden: no news.
+    fn forgetPlace() {
+        shownArea = none
+        isMade = false
+        size = wantedSize
+        toldSize = size
+        isMade = true
+    }
+
+    // Whether it is a window, or a popup that belongs to it.
+    fn belongs(to other: WindowsWindow) -> Bool => self === other || (beside != none && owner?.belongs(to: other) == true)
+
+    // Has Windows compose it as a whole, for what a GPU draws in it; or by the
+    // pictures it is given. It is one or the other until the style is set anew.
+    fn compose(byPictures: Bool) {
+        if beside == none || composed == byPictures {
+            return
+        }
+
+        unsafe {
+            if composed != none {
+                let more = U32.truncating(calls.api.GetWindowLongPtrW(raw, GWL_EXSTYLE))
+                _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, (more & ~WS_EX_LAYERED) as CLongLong)
+                _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, (more | WS_EX_LAYERED) as CLongLong)
+            }
+        }
+
+        composed = byPictures
+        tellOpacity()
+    }
+
+    // A picture has its opacity with it.
+    fn tellOpacity() {
+        if composed == false {
+            unsafe {
+                _ = calls.user.SetLayeredWindowAttributes(handle, 0, (askedOpacity * 255).rounded() as CUnsignedChar, LWA_ALPHA as CUnsignedLong)
+            }
+        }
+    }
+
+    // Shows straight pixels, by their alpha over what is behind; what the image
+    // has none of is clear.
+    fn presentPopup(_ image: Image<Rgba8>) -> Bool {
+        compose(byPictures: true)
+        let size = self.size
+        var form = WindowsPicture.form(width: size.x as Int, height: size.y as Int)
+        form.compression = BI_RGB
+        var bits = RawPtr<Opaque>.null
+        unsafe {
+            // Made clear.
+            let picture = Memory.withPointer(to: &form) { form in
+                Memory.withPointer(to: &bits) { bits in
+                    unsafe {
+                        calls.api.CreateDIBSection(.null, form.cast(to: Opaque.self), 0, bits, .null, 0)
+                    }
+                }
+            }
+
+            if picture.isNull || bits.isNull {
+                return false
+            }
+
+            let place = bits.cast(to: U32.self)
+            for y in 0..<image.height.min(other: size.y as Int) {
+                for x in 0..<image.width.min(other: size.x as Int) {
+                    place.store(WindowsWindow.multiplied(image[x, y]), at: y * size.x as Int + x)
+                }
+            }
+
+            let device = calls.api.CreateCompatibleDC(.null)
+            let last = calls.api.SelectObject(device, picture)
+            var extent = tagSIZE()
+            extent.cx = size.x as CLong
+            extent.cy = size.y as CLong
+            var corner = tagPOINT()
+            // A BLENDFUNCTION, which is four bytes: AC_SRC_OVER, no flags, the
+            // opacity, and AC_SRC_ALPHA.
+            var blend: U32 = 0x0100_0000 | ((askedOpacity * 255).rounded() as U32) << 16
+            let isShown = Memory.withPointer(to: &extent) { extent in
+                Memory.withPointer(to: &corner) { corner in
+                    Memory.withPointer(to: &blend) { blend in
+                        unsafe {
+                            calls.user.UpdateLayeredWindow(handle, .null, .null, extent, RawPtr(address: device.address), corner, 0, RawPtr(address: blend.address), ULW_ALPHA as CUnsignedLong) != 0
+                        }
+                    }
+                }
+            }
+
+            _ = calls.api.SelectObject(device, last)
+            _ = calls.api.DeleteDC(device)
+            _ = calls.api.DeleteObject(picture)
+            return isShown
+        }
+    }
+
+    // B, G, R and A in memory, each multiplied by the alpha.
+    package static fn multiplied(_ pixel: Rgba8) -> U32 {
+        let alpha = pixel.a as U32
+        let red = (pixel.r as U32 * alpha + 127) / 255
+        let green = (pixel.g as U32 * alpha + 127) / 255
+        let blue = (pixel.b as U32 * alpha + 127) / 255
+        return alpha << 24 | red << 16 | green << 8 | blue
+    }
+}

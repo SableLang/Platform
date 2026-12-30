@@ -94,8 +94,18 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
     // Whether its platform says it places windows.
     let isPlaced: Bool
 
-    // The windows made with this one for their owner.
+    // The windows made with this one for their owner, and its own.
     var owned: HeadlessWindow[] = []
+    weak var above: HeadlessWindow? = none
+
+    // What it is beside, for a popup; where it was last said to be, while it is
+    // shown; and the size it has with room enough.
+    var storedPopup: WindowPopup?
+
+    // Told as one that grabs is about to be shown.
+    var opening: ((HeadlessWindow) -> ())? = none
+    var storedPopupArea: Rect? = none
+    var wantedSize: Int2 = .zero
 
     init(id: U32, options: WindowOptions, contentScale: F32, events: PlatformEventBuffer, clock: HeadlessClock, focus: HeadlessFocus, isPlaced: Bool = true) {
         self.id = id
@@ -116,11 +126,91 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         storedOnTop = options.isAlwaysOnTop
         storedDrops = options.acceptsDrops
         storedContentScale = contentScale
-        visible = options.isVisible
+        storedPopup = options.popup
+        // A popup is shown once it has its owner.
+        visible = options.isVisible && options.popup == none
         // Made within its limits, as a desktop makes one: no event, as there is
         // none for the size a window is made at.
         storedClientSize = clamped(options.size)
+        wantedSize = storedClientSize
+        if storedPopup != none {
+            storedMode = .Windowed
+            storedDecorated = false
+        }
     }
+
+    /// Beside what of its owner it is, for a popup. Set, one that is shown is
+    /// placed again, as `popupArea` and the events say.
+    public var popup: WindowPopup? {
+        get {
+            checkOpen()
+            return storedPopup
+        }
+        set {
+            checkOpen()
+            if let had = storedPopup, let given = newValue {
+                storedPopup = given
+                storedPopup?.grabs = had.grabs
+                placePopup()
+            }
+        }
+    }
+
+    /// Where a popup that is shown is: by `WindowPopup.place`, on the
+    /// `HeadlessPlatform.simulatedDisplays`, or with none wherever its anchor
+    /// has it.
+    public var popupArea: Rect? {
+        get {
+            checkOpen()
+            return storedPopupArea
+        }
+    }
+
+    // Puts a popup that is shown where it belongs, and those of its own after it.
+    fn placePopup() {
+        if let wanted = storedPopup, let owner = above, visible && !owner.isClosed {
+            let from = owner.storedPosition
+            let area = wanted.place(wantedSize, over: RectF(x: F32(from.x), y: F32(from.y), width: F32(owner.storedClientSize.x), height: F32(owner.storedClientSize.y)), on: displays?.displays ?? [], isCovering: owner.storedMode != .Windowed && owner.storedMode != .Maximized)
+            let before = storedPopupArea
+            storedPopupArea = area
+            let corner = Int2(from.x + area.x as I32, from.y + area.y as I32)
+            let isMoved = (isPlaced && corner != storedPosition) || before?.x != area.x || before?.y != area.y
+            storedPosition = isPlaced ? corner : .zero
+            if before != none && isMoved {
+                events.post(.windowMoved(windowId: id, at: clock.now, position: storedPosition))
+            }
+
+            let size = Int2(area.width as I32, area.height as I32)
+            if size != storedClientSize {
+                storedClientSize = size
+                events.post(.windowResized(windowId: id, at: clock.now, size: size, pixelSize: pixelSize))
+            }
+
+            findDisplay()
+        }
+
+        for child in owned where !child.isClosed {
+            child.placePopup()
+        }
+    }
+
+    // Closes the popups of its own, the last opened first.
+    fn dismissPopups() {
+        for child in owned.reversed() where !child.isClosed && child.storedPopup != none {
+            child.dismiss()
+        }
+    }
+
+    // A popup goes from the screen without the application asking.
+    fn dismiss() {
+        if visible {
+            hide()
+            requestClose()
+        }
+    }
+
+    // Whether it is, or belongs to, a window.
+    fn belongs(to other: HeadlessWindow) -> Bool => self === other || (storedPopup != none && above?.belongs(to: other) == true)
 
     /// The title, which nothing shows.
     public var title: String {
@@ -145,6 +235,12 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         set {
             checkOpen()
             let size = clamped(newValue)
+            wantedSize = size
+            if storedPopup != none && visible {
+                placePopup()
+                return
+            }
+
             if size == storedClientSize {
                 return
             }
@@ -152,6 +248,7 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
             storedClientSize = size
             events.post(.windowResized(windowId: id, at: clock.now, size: storedClientSize, pixelSize: pixelSize))
             findDisplay()
+            placePopup()
         }
     }
 
@@ -175,13 +272,14 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         }
         set {
             checkOpen()
-            if !isPlaced || newValue == storedPosition {
+            if !isPlaced || storedPopup != none || newValue == storedPosition {
                 return
             }
 
             storedPosition = newValue
             events.post(.windowMoved(windowId: id, at: clock.now, position: storedPosition))
             findDisplay()
+            placePopup()
         }
     }
 
@@ -211,7 +309,7 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         }
         set {
             checkOpen()
-            if newValue == storedMode {
+            if newValue == storedMode || storedPopup != none {
                 return
             }
 
@@ -296,7 +394,7 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         }
         set {
             checkOpen()
-            storedDecorated = newValue
+            storedDecorated = newValue && storedPopup == none
         }
     }
 
@@ -563,27 +661,45 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         return true
     }
 
-    /// Shows it, queuing `WindowShown`, unless it is shown.
+    /// Shows it, queuing `WindowShown`, unless it is shown. A popup is placed
+    /// first, and not shown while its owner is hidden.
     public fn show() {
         checkOpen()
         if visible {
             return
         }
 
+        if let popup = storedPopup {
+            guard let owner = above, !owner.isClosed && owner.visible else {
+                return
+            }
+
+            if popup.grabs {
+                opening?(self)
+            }
+        }
+
         visible = true
         events.post(.window(.WindowShown, windowId: id, at: clock.now))
+        placePopup()
     }
 
-    /// Hides it, queuing `WindowHidden`, unless it is hidden. It loses the
-    /// focus first, if it has it, as a desktop's does.
+    /// Hides it, queuing `WindowHidden`, unless it is hidden. Its popups are
+    /// closed first, and it loses the focus, if it has it, as a desktop's does.
     public fn hide() {
         checkOpen()
         if !visible {
             return
         }
 
+        dismissPopups()
         setFocused(false)
         visible = false
+        storedPopupArea = none
+        if storedPopup != none {
+            storedClientSize = wantedSize
+        }
+
         events.post(.window(.WindowHidden, windowId: id, at: clock.now))
     }
 
@@ -642,11 +758,11 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
     /// desktop's window
     /// manager's work, and a test's here: losing focus is when an input
     /// layer must let held keys go, and there is no other way to make it
-    /// happen without one.
+    /// happen without one. A popup never has it.
     public fn setFocused(_ focused: Bool) {
         checkOpen()
         let holder = keyboard.holder
-        if focused == (holder == id) {
+        if focused == (holder == id) || storedPopup != none {
             return
         }
 
@@ -670,6 +786,7 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         }
 
         if minimized {
+            dismissPopups()
             setFocused(false)
         }
 
@@ -885,7 +1002,7 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         // Its owned windows first, as a desktop closes them.
         let closing = owned
         owned = []
-        for window in closing {
+        for window in closing.reversed() {
             window.dispose()
         }
 
@@ -896,6 +1013,7 @@ public final class HeadlessWindow: Window, PixelPresenter, TitleBarPresenter {
         // A drag area is nearly always a closure that looks at its window,
         // and neither it nor the pictures can be read any more.
         storedDragArea = none
+        opening = none
         lastPresented = none
         storedIcon = none
         cursorImage = none
