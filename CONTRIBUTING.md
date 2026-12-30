@@ -152,8 +152,7 @@ on those same bytes; and `examples/web-gpu`, built for the browser, in headless
 Chromium by `packages/graphics-webgpu-browser/tests/js/browser-gpu-page.mjs`,
 which reads the triangle from the canvas, at one size and another. The same script runs
 `examples/web-ui`, an Anbu document that `platform-ui` draws in the page. That needs a
-GPU, so CI runs it on macOS; but `web-ui` is only built there until
-[Rikarin/Sable#6641](https://github.com/Rikarin/Sable/issues/6641) is fixed.
+GPU, so CI runs it on macOS.
 
 `xr-openxr`'s live tests need an OpenXR loader and runtime, and skip with the
 reason without one (`PLATFORM_REQUIRE_OPENXR=1` makes that a failure, as the CI
