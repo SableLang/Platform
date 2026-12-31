@@ -122,6 +122,9 @@ const state = {
     frameIntervals: [],
     lastFrameTime: 0,
     lastPress: null,
+    // The page's own title, while the program's stands in its place, and that one as the page has it.
+    pageTitle: null,
+    title: "",
     pointerLockCanvas: 0,
     // The element a lock was asked for on and is not yet answered.
     pointerLockAsked: null,
@@ -294,6 +297,23 @@ export function now() {
     return performance.now();
 }
 
+const queries = new Map();
+
+/**
+ * Whether a media query holds now. The program asks in every frame, so each query is made once: its
+ * `matches` follows the browser's own answer.
+ */
+function holds(query) {
+    let list = queries.get(query);
+
+    if (!list) {
+        list = globalThis.matchMedia(query);
+        queries.set(query, list);
+    }
+
+    return list.matches;
+}
+
 /**
  * What the browser says the user's color-scheme preference is: 2 for dark, 1 for light, 0 for no
  * preference.
@@ -307,11 +327,11 @@ export function colorScheme() {
         return 0;
     }
 
-    if (globalThis.matchMedia("(prefers-color-scheme: dark)").matches) {
+    if (holds("(prefers-color-scheme: dark)")) {
         return 2;
     }
 
-    return globalThis.matchMedia("(prefers-color-scheme: light)").matches ? 1 : 0;
+    return holds("(prefers-color-scheme: light)") ? 1 : 0;
 }
 
 /**
@@ -328,7 +348,6 @@ export function accessibility() {
         return 0;
     }
 
-    const holds = query => globalThis.matchMedia(query).matches;
     const reduces = holds("(prefers-reduced-motion: reduce)");
     const contrasts = holds("(prefers-contrast: more)") || holds("(forced-colors: active)");
     let said = 0;
@@ -369,7 +388,6 @@ export function pointers() {
         return 10;
     }
 
-    const holds = query => globalThis.matchMedia(query).matches;
     return (holds("(pointer: coarse)") ? 1 : 0) | (holds("(pointer: fine)") ? 2 : 0) |
         (holds("(any-pointer: coarse)") ? 4 : 0) | (holds("(any-pointer: fine)") ? 8 : 0);
 }
@@ -480,6 +498,7 @@ export function createCanvas(selector) {
         document.body.appendChild(element);
     }
 
+    watchEdges();
     const handle = state.nextCanvas++;
     element.setAttribute("data-platform-canvas", String(handle));
 
@@ -521,6 +540,7 @@ export function createCanvas(selector) {
         restore,
         listeners: [],
         observer: null,
+        frameObserver: null,
         counted: null,
         scaleWatch: null,
         // The buttons each pointer holds, by its id: a map from MouseButton to the press's clicks.
@@ -557,7 +577,7 @@ export function createCanvas(selector) {
 /**
  * Forgets a canvas and undoes what createCanvas did to the page: a canvas it made is removed from
  * the body, or the next one made would be pushed off screen by a 100%-high corpse; an adopted one
- * gets back its tabindex, its style and its size. The text input, the pointer lock and the full screen
+ * gets back its tabindex, its style and its size, and the page its title. The text input, the pointer lock and the full screen
  * it held are let go.
  */
 export function destroyCanvas(handle) {
@@ -593,6 +613,7 @@ export function destroyCanvas(handle) {
     }
 
     canvas.observer?.disconnect();
+    canvas.frameObserver?.disconnect();
 
     if (canvas.scaleWatch) {
         canvas.scaleWatch.query.removeEventListener("change", canvas.scaleWatch.listener);
@@ -602,6 +623,10 @@ export function destroyCanvas(handle) {
     const element = canvas.element;
     element.removeAttribute("data-platform-canvas");
     state.canvases.delete(handle);
+
+    if (state.canvases.size === 0) {
+        restoreTitle();
+    }
 
     if (canvas.created) {
         element.remove?.();
@@ -823,8 +848,9 @@ function lookAtEdges() {
     }
 }
 
+/** Begins it, once there is a body for the element: a page's script may start the program before. */
 function watchEdges() {
-    if (!globalThis.getComputedStyle) {
+    if (!started || state.edges || !document.body || !globalThis.getComputedStyle) {
         return;
     }
 
@@ -873,6 +899,11 @@ export function setVisible(handle, visible) {
         return;
     }
 
+    // What is not seen has no keyboard: the browser would take it as it draws the next frame.
+    if (!visible && document.activeElement === canvas.element) {
+        canvas.element.blur();
+    }
+
     canvas.element.style.visibility = visible ? "" : "hidden";
     const isMadeHidden = canvas.hidden === null && !visible;
     canvas.hidden = !visible;
@@ -889,12 +920,28 @@ export function isVisible(handle) {
     return !!canvas && !canvas.hidden && document.visibilityState !== "hidden";
 }
 
-/** Whether files and text dropped on the canvas are queued: not until this says so. */
+/** Ends what is dragged over a canvas, if anything is, with no drop. */
+function cancelDrag(canvas, timeStamp) {
+    if (canvas.dragged !== null) {
+        const [x, y] = canvas.dragged;
+
+        canvas.dragged = null;
+        push(Kind.dropCanceled, canvas.handle, timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
+    }
+}
+
+/** Whether files and text dropped on the canvas are queued: not until this says so, and no more from when it does not. */
 export function setAcceptsDrops(handle, accepts) {
     const canvas = state.canvases.get(handle);
 
-    if (canvas) {
-        canvas.acceptsDrops = accepts;
+    if (!canvas) {
+        return;
+    }
+
+    canvas.acceptsDrops = accepts;
+
+    if (!accepts) {
+        cancelDrag(canvas, performance.now());
     }
 }
 
@@ -933,8 +980,20 @@ export function isFocused(handle) {
             || (state.textInputCanvas === handle && !!state.textInput && document.activeElement === state.textInput));
 }
 
+/** Names the page, until the last canvas is gone. */
 export function setTitle(title) {
+    state.pageTitle ??= document.title;
     document.title = title;
+    state.title = document.title;
+}
+
+/** The page's own title again, unless the page has given itself another since. */
+function restoreTitle() {
+    if (state.pageTitle !== null && document.title === state.title) {
+        document.title = state.pageTitle;
+    }
+
+    state.pageTitle = null;
 }
 
 // ── Fullscreen ───────────────────────────────────────────────────────────────────────────────
@@ -954,9 +1013,8 @@ export function requestFullscreen(handle) {
     }
 
     state.fullscreenCanvas = handle;
-    const request = element.requestFullscreen || element.webkitRequestFullscreen;
-    // The prefixed one returns no promise.
-    request?.call(element)?.then(() => {
+    // An iPhone's Safari has none for a canvas.
+    element.requestFullscreen?.().then(() => {
         if (state.fullscreenCanvas !== handle) {
             leaveFullscreen(element);
         }
@@ -973,16 +1031,14 @@ export function exitFullscreen() {
 }
 
 function leaveFullscreen(element) {
-    if ((document.fullscreenElement || document.webkitFullscreenElement) === element) {
-        const exit = document.exitFullscreen || document.webkitExitFullscreen;
-        exit?.call(document)?.catch(() => { });
+    if (document.fullscreenElement === element) {
+        document.exitFullscreen().catch(() => { });
     }
 }
 
 export function isFullscreen(handle) {
     const canvas = state.canvases.get(handle);
-    const current = document.fullscreenElement || document.webkitFullscreenElement;
-    return !!canvas && current === canvas.element;
+    return !!canvas && document.fullscreenElement === canvas.element;
 }
 
 // ── Cursor ───────────────────────────────────────────────────────────────────────────────────
@@ -1018,10 +1074,17 @@ export function requestPointerLock(handle) {
     });
 }
 
-/** Lets the pointer go, and has a lock that was asked for and is granted later let go of too. */
+/**
+ * Lets the pointer go where a canvas of the program's holds it, and not where another element of the page
+ * does. A lock that was asked for and is granted later is let go of too (pointerlockchange).
+ */
 export function exitPointerLock() {
     state.pointerLockCanvas = 0;
-    document.exitPointerLock?.();
+    const holder = document.pointerLockElement;
+
+    if (holder && [...state.canvases.values()].some(canvas => canvas.element === holder)) {
+        document.exitPointerLock();
+    }
 }
 
 export function isPointerLocked(handle) {
@@ -1325,8 +1388,7 @@ function attach(canvas) {
     });
 
     // The context menu is the browser's, and over a game canvas it is in the way. Suppressed so
-    // that a right-click is a right-click; an application that wants the menu removes the canvas's
-    // handler itself.
+    // that a right-click is a right-click. The program has no way to let the menu through.
     on(canvas, element, "contextmenu", event => event.preventDefault());
 
     // A press on a focusable element moves the focus to it as mousedown's default action, which
@@ -1524,14 +1586,7 @@ function attach(canvas) {
         }
     });
 
-    on(canvas, element, "dragleave", event => {
-        if (canvas.dragged !== null) {
-            const [x, y] = canvas.dragged;
-
-            canvas.dragged = null;
-            push(Kind.dropCanceled, canvas.handle, event.timeStamp, state.modifiers, x, y, 0, 0, 0, 0, 0);
-        }
-    });
+    on(canvas, element, "dragleave", event => cancelDrag(canvas, event.timeStamp));
 
     on(canvas, element, "drop", event => {
         event.preventDefault();
@@ -1579,6 +1634,12 @@ function attach(canvas) {
         } catch {
             canvas.observer.observe(element);
         }
+
+        // Padding alone moves the content and leaves its size.
+        canvas.frameObserver = new ResizeObserver(() => {
+            canvas.inset = boxOf(element).inset;
+        });
+        canvas.frameObserver.observe(element, { box: "border-box" });
     } else {
         on(canvas, globalThis, "resize", () => measure(canvas, false));
     }
@@ -1589,8 +1650,7 @@ function attach(canvas) {
     watchScale(canvas);
 
     // Said once, however it was entered or left (Escape is the browser's own), and for the canvas
-    // it is about: the document's event says only that some element's changed. Safari before 16.4
-    // has the prefixed one alone.
+    // it is about: the document's event says only that some element's changed.
     const fullscreenChanged = event => {
         measure(canvas, false);
         const fills = isFullscreen(canvas.handle);
@@ -1602,7 +1662,6 @@ function attach(canvas) {
     };
 
     on(canvas, document, "fullscreenchange", fullscreenChanged);
-    on(canvas, document, "webkitfullscreenchange", fullscreenChanged);
 }
 
 function watchScale(canvas) {
@@ -1771,8 +1830,8 @@ const Keys = {
     ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, MetaLeft: 227,
     ControlRight: 228, ShiftRight: 229, AltRight: 230, MetaRight: 231,
 
-    // Key.Back — Android's hardware back button and the browser's back gesture, which arrives on a
-    // keyboard as BrowserBack. Outside the HID page, hence the value above every real usage code.
+    // Key.Back, where a keyboard has such a key. Going back by a gesture or the browser's button is a
+    // navigation and no key. Outside the HID page, hence the value above every real usage code.
     BrowserBack: 512
 };
 
@@ -2054,13 +2113,8 @@ function attachDocumentListeners() {
     });
 
     if (globalThis.matchMedia) {
-        const range = globalThis.matchMedia("(dynamic-range: high)");
-
-        // An old WebKit's query is no event target.
-        if (range.addEventListener) {
-            onPage(range, "change", () =>
-                push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
-        }
+        onPage(globalThis.matchMedia("(dynamic-range: high)"), "change", () =>
+            push(Kind.displaysChanged, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0));
     }
 
     // A pad pulled and another put in its slot between two polls: the next poll gives it a number of its own.
@@ -2533,9 +2587,10 @@ export function deactivateTextInput() {
     state.closingTextInput = true;
 
     if (input && document.activeElement === input) {
-        if (canvas) {
-            canvas.element.focus({ preventScroll: true });
-        } else {
+        canvas?.element.focus({ preventScroll: true });
+
+        // Gone, or hidden, which takes no focus.
+        if (document.activeElement === input) {
             input.blur();
         }
     }
@@ -2584,11 +2639,11 @@ function placeTextInput(canvas) {
 }
 
 /**
- * Whether this browser puts a keyboard on screen. Coarse-pointer-and-no-hover is the standard
- * test and it is what CSS itself uses; there is no API that answers the question directly.
+ * Whether this browser puts a keyboard on screen: whether its main pointer is coarse, a finger. No API
+ * answers the question directly, and a tablet with a mouse and no keyboard of its own is missed.
  */
 export function hasOnScreenKeyboard() {
-    return !!globalThis.matchMedia?.("(pointer: coarse)").matches;
+    return !!globalThis.matchMedia && holds("(pointer: coarse)");
 }
 
 /**
@@ -2606,34 +2661,33 @@ export function onScreenKeyboardArea(view) {
         return false;
     }
 
-    // One set() of four doubles, so the view is written once and never indexed: from the viewport's
-    // pixels to the canvas's.
-    const write = (x, y, width, height) =>
-        view.set(Float64Array.of(x / scale[0], y / scale[1], width / scale[0], height / scale[1]), 0);
+    const nothing = () => {
+        view.set(Float64Array.of(0, 0, 0, 0), 0);
+        return false;
+    };
 
-    // Both measures are the viewport's. The canvas is the text input's, or the page's one.
-    const canvas = state.canvases.get(state.textInputCanvas) ?? state.canvases.values().next().value;
-    const { left, top, scale } = canvas ? boxOf(canvas.element) : { left: 0, top: 0, scale: [1, 1] };
+    // Both measures are the viewport's: from its pixels to the canvas's, which is the text input's, or the
+    // page's one. One set() of four doubles, so the view is written once and never indexed. Not measured
+    // before something covers it: this is asked in every frame, and the browser lays the page out for it.
+    const covers = (x, y, width, height) => {
+        const canvas = state.canvases.get(state.textInputCanvas) ?? state.canvases.values().next().value;
+        const { left, top, scale } = canvas ? boxOf(canvas.element) : { left: 0, top: 0, scale: [1, 1] };
+        view.set(Float64Array.of((x - left) / scale[0], (y - top) / scale[1], width / scale[0], height / scale[1]), 0);
+        return true;
+    };
 
     const keyboard = navigator.virtualKeyboard;
 
     if (keyboard?.overlaysContent && keyboard.boundingRect) {
         const rect = keyboard.boundingRect;
 
-        if (rect.width <= 0 || rect.height <= 0) {
-            write(0, 0, 0, 0);
-            return false;
-        }
-
-        write(rect.x - left, rect.y - top, rect.width, rect.height);
-        return true;
+        return rect.width > 0 && rect.height > 0 ? covers(rect.x, rect.y, rect.width, rect.height) : nothing();
     }
 
     const viewport = globalThis.visualViewport;
 
     if (!viewport || !state.textInput || document.activeElement !== state.textInput) {
-        write(0, 0, 0, 0);
-        return false;
+        return nothing();
     }
 
     // Zoomed by a pinch the viewport is so many times smaller, and that is no keyboard: what is
@@ -2643,13 +2697,7 @@ export function onScreenKeyboardArea(view) {
     const from = viewport.offsetTop + viewport.height;
     const covered = Math.min(globalThis.innerHeight - from, hidden);
 
-    if (covered <= 1) {
-        write(0, 0, 0, 0);
-        return false;
-    }
-
-    write(-left, from - top, globalThis.innerWidth, covered);
-    return true;
+    return covered > 1 ? covers(0, from, globalThis.innerWidth, covered) : nothing();
 }
 
 export function isTextInputActive() {
@@ -2851,7 +2899,7 @@ export function screenAvailLeft() { return (screen.availLeft ?? 0) - (screen.lef
 export function screenAvailTop() { return (screen.availTop ?? 0) - (screen.top ?? 0); }
 
 export function isHdr() {
-    return !!globalThis.matchMedia?.("(dynamic-range: high)").matches;
+    return !!globalThis.matchMedia && holds("(dynamic-range: high)");
 }
 
 // What WebDisplays says of the screen, but for HDR, whose query tells of its own changes.
@@ -2899,7 +2947,11 @@ export function openUrl(url) {
     // blocker refused, by the HTML Standard. The opened page still gets no handle to this one, with
     // which it could navigate it somewhere else: its opener is taken away before this script ends,
     // and so before the page is loaded. A javascript: URL is no page and would run as this one.
-    if (!URL.canParse(url, document.baseURI) || new URL(url, document.baseURI).protocol === "javascript:") {
+    try {
+        if (new URL(url, document.baseURI).protocol === "javascript:") {
+            return false;
+        }
+    } catch {
         return false;
     }
 
@@ -3101,6 +3153,9 @@ export function shutDown() {
     state.strings.clear();
     state.droppedFiles.length = 0;
     state.fileReads.clear();
+    state.clipboardText = "";
+    state.clipboardData.clear();
+    forgetClipboardImage();
     state.modifiers = 0;
     state.pointerLockAsked = null;
 }

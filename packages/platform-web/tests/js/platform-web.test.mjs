@@ -115,8 +115,10 @@ globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 
 const mediaListeners = new Set();
 // The queries that hold, for a test to say.
 const mediaMatches = new Set();
-globalThis.matchMedia = query => ({
-    matches: mediaMatches.has(query),
+// How many queries were made.
+let queriesMade = 0;
+globalThis.matchMedia = query => (queriesMade++, {
+    get matches() { return mediaMatches.has(query); },
     addEventListener(_, listener) { if (query.startsWith("(resolution")) mediaListeners.add(listener); },
     removeEventListener(_, listener) { mediaListeners.delete(listener); }
 });
@@ -128,7 +130,7 @@ let observesPixels = true;
 globalThis.ResizeObserver = class {
     constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); }
     observe(element, options) {
-        if (options && !observesPixels) throw new TypeError("not a box");
+        if (options?.box === "device-pixel-content-box" && !observesPixels) throw new TypeError("not a box");
         this.element = element;
         this.box = options?.box;
     }
@@ -1043,26 +1045,16 @@ check(!platform.openUrl("javascript:alert(1)"), "a script is no page to open");
 check(!platform.openUrl("https://["), "…nor is what is no URL");
 equal(tabs.length, 1, "…and neither opens a tab");
 
-// ── Full screen, where only the prefixed functions are there ─────────────────────────────────
-//
-// WebKit's return nothing, where the standard's return a promise.
+// ── Full screen, where an iPhone's Safari has none for a canvas ─────────────────────────────
 
-const { requestFullscreen } = canvasElement;
-const { exitFullscreen } = document;
-delete canvasElement.requestFullscreen;
-delete document.exitFullscreen;
-canvasElement.webkitRequestFullscreen = function () { document.webkitFullscreenElement = this; };
-document.webkitExitFullscreen = () => { document.webkitFullscreenElement = null; };
-platform.requestFullscreen(handle);
-check(platform.isFullscreen(handle), "the prefixed function fills the screen");
-platform.exitFullscreen();
-check(!platform.isFullscreen(handle), "…and leaves it");
-delete canvasElement.webkitRequestFullscreen;
-delete document.webkitExitFullscreen;
-platform.requestFullscreen(handle);
-platform.exitFullscreen();
-Object.assign(canvasElement, { requestFullscreen });
-Object.assign(document, { exitFullscreen });
+{
+    const { requestFullscreen } = canvasElement;
+    delete canvasElement.requestFullscreen;
+    platform.requestFullscreen(handle);
+    platform.exitFullscreen();
+    check(!platform.isFullscreen(handle), "a browser that fills the screen with no canvas is asked for nothing");
+    Object.assign(canvasElement, { requestFullscreen });
+}
 
 // ── The pasted image ─────────────────────────────────────────────────────────────────────────
 //
@@ -1294,6 +1286,7 @@ near(platform.refreshRate(), 120, "the measure is kept after the loop stops");
 
 platform.activateTextInput(handle);
 platform.requestPointerLock(handle);
+document.pointerLockElement = canvasElement;
 const exitsBefore = document.pointerLockExits ?? 0;
 equal(mediaListeners.size, 1, "the canvas watches its scale");
 platform.destroyCanvas(handle);
@@ -1301,6 +1294,7 @@ check(!("data-platform-canvas" in canvasElement.attributes), "a destroyed canvas
 equal(platform.clientWidth(handle), 0, "…and is forgotten");
 check(!platform.isTextInputActive(), "…and lets its text input go");
 equal(document.pointerLockExits, exitsBefore + 1, "…and its pointer lock");
+document.pointerLockElement = null;
 platform.drainEvents(buffer);
 check(!platform.activateTextInput(handle), "…and text input cannot open on it");
 check(!("tabindex" in canvasElement.attributes), "…an adopted canvas has the tabindex it was given taken back");
@@ -1357,7 +1351,7 @@ equal(`${bareElement.width}x${bareElement.height} ${bareElement.style.width}`, "
 observesPixels = false;
 const made = platform.createCanvas(null);
 observesPixels = true;
-equal(observers.at(-1).box, undefined, "a browser that counts no pixels is asked for the box it knows");
+equal(observers.at(-2).box, undefined, "a browser that counts no pixels is asked for the box it knows");
 check(made > 0, "a canvas is made where no selector is given");
 const madeElement = observers.at(-1).element;
 check(madeElement.style.position === "fixed" && madeElement.style.inset === "0", "…over the viewport, in a page with no CSS of its own");
@@ -1727,8 +1721,24 @@ exits = lockExits();
 fire(document, "pointerlockchange", {});
 equal(lockExits(), exits, "…and one still wanted is kept");
 platform.exitPointerLock();
+equal(lockExits(), exits + 1, "…until it is let go");
+
+// Refused to the program's, and another element of the page has it (#1612).
+platform.requestPointerLock(view);
+document.pointerLockElement = body;
+fire(document, "pointerlockchange", {});
+exits = lockExits();
+platform.exitPointerLock();
+{
+    platform.requestPointerLock(view);
+    const beside = platform.createCanvas(null);
+    platform.requestPointerLock(beside);
+    platform.destroyCanvas(beside);
+}
+equal(lockExits(), exits, "a lock of the page's own stays");
 document.pointerLockElement = null;
 fire(document, "pointerlockchange", {});
+queued();
 
 let grantFullscreen;
 canvasElement.requestFullscreen = () => new Promise(resolve => { grantFullscreen = resolve; });
@@ -1747,7 +1757,7 @@ fire(document, "fullscreenchange", {});
 equal(queued().length, 0, "…and says nothing of the canvas");
 document.fullscreenElement = canvasElement;
 fire(document, "fullscreenchange", {});
-fire(document, "webkitfullscreenchange", {});
+fire(document, "fullscreenchange", {});
 equal(queued().map(record => record.kind).join(" "), "windowModeChanged", "a canvas that fills the screen says so once");
 document.fullscreenElement = null;
 fire(document, "fullscreenchange", {});
@@ -1931,6 +1941,103 @@ platform.destroyCanvas(shownAgain);
 equal(canvasElement.style.visibility, "hidden", "…and hidden again after it");
 canvasElement.style.visibility = "";
 
+// ── A closed window leaves the page its title (#2036) ───────────────────────────────────────
+
+for (const selector of ["#view", null]) {
+    document.title = "The page's own";
+    const named = platform.createCanvas(selector);
+    platform.setTitle("Window");
+    platform.setTitle("Level 2");
+    equal(document.title, "Level 2", "the title is the window's while it is open");
+    platform.destroyCanvas(named);
+    equal(document.title, "The page's own", "…and the page's after it");
+    const again = platform.createCanvas(selector);
+    platform.setTitle("Window");
+    document.title = "Another page of the site";
+    platform.destroyCanvas(again);
+    equal(document.title, "Another page of the site", "…unless the page took another since");
+}
+
+// ── What a canvas that is hidden does with the focus (#1633) ─────────────────────────────────
+
+{
+    const hiding = platform.createCanvas("#view");
+    platform.focus(hiding);
+    platform.setVisible(hiding, false);
+    equal(document.activeElement, null, "a canvas that is hidden gives up the focus");
+    platform.destroyCanvas(hiding);
+}
+
+// ── Drops taken back during a drag (#2043) ───────────────────────────────────────────────────
+
+{
+    const taking = platform.createCanvas("#view");
+    const over = x => fire(canvasElement, "dragover", { offsetX: x, offsetY: 2, dataTransfer: {} });
+    platform.setAcceptsDrops(taking, true);
+    kinds();
+    over(1);
+    platform.setAcceptsDrops(taking, false);
+    fire(canvasElement, "drop", { offsetX: 1, offsetY: 2, dataTransfer: { files: [], getData: () => "" } });
+    equal(kinds(), "dropBegin dropCanceled", "a drag ends as its drops are taken no more");
+    platform.setAcceptsDrops(taking, true);
+    over(3);
+    fire(canvasElement, "dragleave", {});
+    equal(kinds(), "dropBegin dropCanceled", "…and the next one begins");
+    platform.setAcceptsDrops(taking, false);
+    equal(kinds(), "", "…and with none under way there is none to end");
+    platform.destroyCanvas(taking);
+    kinds();
+}
+
+// ── What a pump costs the browser (#2030, #2031) ─────────────────────────────────────────────
+
+{
+    const pumped = platform.createCanvas("#view");
+    const pump = () => [platform.colorScheme(), platform.accessibility(), platform.pointers(), platform.isHdr(), platform.hasOnScreenKeyboard(), platform.onScreenKeyboardArea(new Float64Array(4))];
+    pump();
+    const made = queriesMade;
+    const box = canvasElement.getBoundingClientRect;
+    let measured = 0;
+    canvasElement.getBoundingClientRect = () => { measured++; return box(); };
+    globalThis.visualViewport = { height: 600, offsetTop: 0 };
+    mediaMatches.add("(prefers-color-scheme: dark)");
+    equal(pump()[0], 2, "a setting that changed is seen");
+    mediaMatches.delete("(prefers-color-scheme: dark)");
+    equal(pump()[0], 0, "…and once more");
+    equal(queriesMade, made, "a second pump makes no query");
+    equal(measured, 0, "…nor is the canvas measured with no text input open");
+    delete globalThis.visualViewport;
+    canvasElement.getBoundingClientRect = box;
+    platform.destroyCanvas(pumped);
+    kinds();
+}
+
+// ── What FakeWebHost answers, by the same questions (#2034) ─────────────────────────────────
+
+{
+    const asked = platform.createCanvas("#view");
+    document.activeElement = null;
+    platform.setAcceptsDrops(asked, true);
+    kinds();
+    platform.activateTextInput(asked);
+    fire(document.activeElement, "focus", { relatedTarget: null });
+    equal(kinds(), "windowFocusGained", "a text field brings its window the focus");
+    fire(canvasElement, "drop", { offsetX: 1, offsetY: 2, dataTransfer: { files: [], getData: () => "" } });
+    equal(kinds(), "dropBegin dropCanceled", "a drop of nothing is a drag that was canceled");
+    fire(canvasElement, "touchend", { changedTouches: [{ identifier: 1, clientX: 1, clientY: 1, force: 0 }] });
+    equal(queued().map(record => record.value).join(), "0", "a lifted finger presses nothing");
+    check(!platform.rumble(0, 1, 1, 1) && !platform.rumble(9, 1, 1, 1), "a port with no pad does not rumble");
+    const ratio = globalThis.devicePixelRatio;
+    globalThis.devicePixelRatio = 3;
+    [...mediaListeners].forEach(listener => listener());
+    equal(kinds().split(" ").filter(kind => kind.startsWith("window")).join(" "), "windowResized windowDpiChanged", "another scale is another size in pixels, and is said");
+    globalThis.devicePixelRatio = ratio;
+    [...mediaListeners].forEach(listener => listener());
+    platform.deactivateTextInput();
+    platform.destroyCanvas(asked);
+    kinds();
+}
+
 // ── The displays change when the screen does ─────────────────────────────────────────────────
 
 kinds();
@@ -1971,6 +2078,13 @@ equal(kinds(), "displaysChanged", "another scale is another display");
 
 // ── A second platform on the page has none of the first one's events ─────────────────────────
 
+let decode;
+const decodesAtOnce = globalThis.createImageBitmap;
+globalThis.createImageBitmap = () => new Promise(resolve => { decode = resolve; });
+fire(document, "paste", {
+    target: canvasElement,
+    clipboardData: { types: ["text/plain", "Files"], getData: () => "first's", items: [{ type: "image/png", getAsFile: () => ({}) }] }
+});
 Notification.throws = false;
 platform.showNotification("9", "Built", "");
 const left = shown.at(-1);
@@ -1984,8 +2098,17 @@ press(canvasElement, { code: "KeyA" });
 dropOne("left.txt");
 platform.destroyCanvas(last);
 fire(globalThis, "pagehide", { persisted: true });
-platform.shutDown();
+platform.setAsksBeforeLeaving(true);
+platform.ownChord(22, 1 << 2);
+grantsLock = true;
+platform.setDisplayAwake(true);
 await turn();
+check(platform.isDisplayAwake(), "the display is kept awake to the end");
+platform.shutDown();
+let isImageClosed = false;
+decode({ width: 1, height: 1, close() { isImageClosed = true; } });
+await turn();
+globalThis.createImageBitmap = decodesAtOnce;
 left.onclick?.();
 fire(document, "visibilitychange", {});
 fire(globalThis, "resize", {});
@@ -1993,11 +2116,38 @@ fire(globalThis, "keydown", { code: "KeyA", shiftKey: true });
 equal(kinds(), "", "what the first queued is gone, and the page is listened to no more");
 equal(platform.droppedFileCount(), 0, "…nor is a file held");
 equal(platform.modifiers(), 0, "…nor a modifier");
+asked = 0;
+leave();
+equal(asked, 0, "…nor is a tab closed with a question");
+check(!platform.isDisplayAwake(), "…nor the display kept awake");
+check(!platform.hasClipboardText() && platform.clipboardText() === "", "…nor what was pasted");
+check(isImageClosed && platform.clipboardImageWidth() === 0, "…nor an image that was still being decoded");
 check(lastField.removed, "…and the text field is out of the page");
 platform.initialize();
 platform.initialize();
 fire(document, "visibilitychange", {});
 equal(kinds(), "pageVisible", "a second platform hears the page, once");
+
+// ── A page whose script starts the program before there is a body (#2029) ────────────────────
+
+{
+    platform.shutDown();
+    const { body } = document;
+    document.body = null;
+    platform.initialize();
+    equal(platform.createCanvas(null), 0, "with no body there is nowhere for a canvas");
+    document.body = body;
+    covered = [44, 0, 0, 0];
+    globalThis.innerHeight = 600;
+    const made = platform.createCanvas(null);
+    check(made > 0, "…and once there is one there is");
+    kinds();
+    covered = [0, 0, 0, 0];
+    fire(globalThis, "resize", {});
+    equal(kinds(), "windowSafeAreaChanged", "…whose edges are watched from then on");
+    platform.destroyCanvas(made);
+    kinds();
+}
 
 // ── A border, padding and a transform (#883) ─────────────────────────────────────────────────
 
@@ -2023,6 +2173,14 @@ near(buffer[4], 100, "the mouse counts from the content's corner");
 near(buffer[5], 50, "…down too");
 near(buffer[touched * RECORD + 4], 100, "a finger at that place says the same");
 near(buffer[touched * RECORD + 5], 50, "…down too");
+
+// Its padding alone is another (#1611).
+framed.computed.paddingLeft = framed.computed.paddingTop = "40px";
+observe(framed);
+fire(framed, "pointermove", { pointerType: "mouse", pointerId: 1, button: -1, buttons: 0, offsetX: 40 + 7, offsetY: 40 + 8, timeStamp: 1 });
+equal(queued().filter(record => record.kind === "mouseMoved").map(record => `${record.x},${record.y}`).join(), "7,8", "a padding that changed is counted with");
+framed.computed.paddingLeft = framed.computed.paddingTop = "5px";
+observe(framed);
 platform.activateTextInput(boxed);
 platform.setCandidateArea(boxed, 100, 50, 10, 20);
 const under = document.activeElement.style;

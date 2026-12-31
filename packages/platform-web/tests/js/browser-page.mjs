@@ -340,7 +340,7 @@ const placed = await evaluate(`(async () => {
     const events = new Float64Array(12 * 64);
     const last = () => { const taken = platform.drainEvents(events); return [...events.slice((taken - 1) * 12 + 4, (taken - 1) * 12 + 6)]; };
     last();
-    window.framed_ = { platform, last };
+    window.framed_ = { platform, last, handle, framed };
     const size = () => [platform.clientWidth(handle), platform.clientHeight(handle), framed.width / devicePixelRatio, framed.height / devicePixelRatio].join();
     const first = size();
     const point = new Touch({ identifier: 1, target: framed, clientX: 20 + (15 + 100) / 2, clientY: 300 + (15 + 50) / 2 });
@@ -358,6 +358,28 @@ await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20 + (15 + 100) 
 const pointed = await until("window.framed_.last()", value => value.length === 2, "the mouse reached the framed canvas");
 check(Math.abs(pointed[0] - 100) <= 1 && Math.abs(pointed[1] - 50) <= 1, `the mouse is at 100, 50 of the content (${pointed})`);
 check(Math.abs(placed.finger[0] - 100) <= 1 && Math.abs(placed.finger[1] - 50) <= 1, `…and so is a finger there (${placed.finger})`);
+
+// More padding, which moves the content and leaves its size (#1611).
+await evaluate(`(async () => {
+    window.framed_.framed.style.padding = "25px";
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    window.framed_.last();
+})()`);
+await page("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20 + (35 + 100) / 2, y: 300 + (35 + 50) / 2 });
+const padded = await until("window.framed_.last()", value => value.length === 2, "the mouse reached the canvas with more padding");
+check(Math.abs(padded[0] - 100) <= 1 && Math.abs(padded[1] - 50) <= 1, `with more padding it is there still (${padded})`);
+
+// What is hidden has no keyboard (#1633).
+const focused = await evaluate(`(() => {
+    const { platform, handle, framed } = window.framed_;
+    const said = [];
+    for (const step of [() => platform.focus(handle), () => platform.setVisible(handle, false), () => platform.focus(handle), () => platform.setVisible(handle, true), () => platform.focus(handle)]) {
+        step();
+        said.push(document.activeElement === framed);
+    }
+    return said.join();
+})()`);
+check(focused === "true,false,false,false,true", `a canvas has the keyboard only while it is shown (${focused})`);
 
 console.log(`\n${passed} checks passed. The program printed:\n${await evaluate(output())}`);
 finish(0);

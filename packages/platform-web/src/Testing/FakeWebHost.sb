@@ -99,8 +99,23 @@ public final class FakeWebHost: WebHost {
     /// The modifiers the page last heard were held.
     public var modifiers: KeyModifiers = .None
 
-    /// `devicePixelRatio`.
-    public var pixelRatio: F64 = 2
+    /// `devicePixelRatio`: another is another size in pixels for each canvas,
+    /// and another scale, and both are queued.
+    public var pixelRatio: F64 = 2 {
+        didSet {
+            if oldValue == pixelRatio {
+                return
+            }
+
+            for canvas in openCanvases {
+                queueResize(canvas)
+                queue(.WindowDpiChanged, canvas: canvas, value: pixelRatio)
+            }
+        }
+    }
+
+    // The canvases there are, in the order they were made.
+    var openCanvases: Int[] => (1..<nextCanvas).filter { self.canvases[$0] != none }.toArray()
 
     /// The size a canvas is laid out at when made.
     public var layoutSize: Int2 = Int2(800, 600)
@@ -166,8 +181,13 @@ public final class FakeWebHost: WebHost {
     /// How many times `shutDown` was called.
     public private(set) var shutDownCount: Int = 0
 
-    /// The document's title.
-    public private(set) var title: String = ""
+    /// The document's title: the page's own as a test sets it, and the
+    /// program's from `setTitle` until the last canvas is gone.
+    public var title: String = ""
+
+    // The page's own title while the program's is in its place, and that one.
+    var pageTitle: String? = none
+    var givenTitle: String = ""
 
     /// How many times the user was asked to allow notifications.
     public private(set) var notificationQuestions: Int = 0
@@ -263,7 +283,8 @@ public final class FakeWebHost: WebHost {
         initializeCount += 1
     }
 
-    /// Counts the call, and forgets what was queued and held.
+    /// Counts the call, forgets what was queued, held and pasted, and lets go
+    /// of the chords, the display and the question before leaving.
     public fn shutDown() {
         shutDownCount += 1
         queued = []
@@ -273,6 +294,11 @@ public final class FakeWebHost: WebHost {
         notifications = [:]
         modifiers = .None
         isComposing = false
+        ownedChords = []
+        isDisplayAwake = false
+        asksBeforeLeaving = false
+        reads = [:]
+        clearClipboard()
     }
 
     /// Copies whole records out, oldest first, and keeps the rest.
@@ -329,9 +355,18 @@ public final class FakeWebHost: WebHost {
     }
 
     /// Forgets the canvas, and lets go of the pointer lock and the text
-    /// input it held.
+    /// input it held. With the last one the page has its own title again,
+    /// unless it was given another since.
     public fn destroyCanvas(_ canvas: Int) {
         canvases[canvas] = none
+        if canvases.isEmpty {
+            if let own = pageTitle, title == givenTitle {
+                title = own
+            }
+
+            pageTitle = none
+        }
+
         if pointerLockCanvas == canvas {
             pointerLockCanvas = 0
         }
@@ -355,8 +390,19 @@ public final class FakeWebHost: WebHost {
         return canvases[canvas]?.clientSize ?? Int2.zero
     }
 
-    /// How much of every canvas a phone covers, for a test to change.
-    public var insets: Vector4 = .zero
+    /// How much of every canvas a phone covers, for a test to change, which
+    /// is queued for each.
+    public var insets: Vector4 = .zero {
+        didSet {
+            if oldValue == insets {
+                return
+            }
+
+            for canvas in openCanvases {
+                queue(.WindowSafeAreaChanged, canvas: canvas)
+            }
+        }
+    }
 
     /// `insets`.
     public fn safeInsets(_ canvas: Int) -> Vector4 => canvases[canvas] == none ? .zero : insets
@@ -382,7 +428,8 @@ public final class FakeWebHost: WebHost {
         queueResize(canvas)
     }
 
-    /// Shows or hides it, and queues the window's event where it changed.
+    /// Shows or hides it, and queues the window's event where it changed, after
+    /// the loss of the focus it had: what is hidden has none.
     public fn setVisible(_ canvas: Int, _ visible: Bool) {
         guard var found = canvases[canvas] else { return }
         if found.isShown == visible {
@@ -392,8 +439,13 @@ public final class FakeWebHost: WebHost {
         let isMadeHidden = found.isShown == none && !visible
         found.isShown = visible
         canvases[canvas] = found
+        if !visible && focused == canvas {
+            focused = 0
+            queue(.WindowFocusLost, canvas: canvas)
+        }
+
         if !isMadeHidden {
-            queue(visible ? 1 : 2, canvas: canvas)
+            queue(visible ? .WindowShown : .WindowHidden, canvas: canvas)
         }
     }
 
@@ -403,11 +455,20 @@ public final class FakeWebHost: WebHost {
         return (found.isShown ?? true) && !isPageHidden
     }
 
-    /// Keeps whether it takes drops.
+    /// Keeps whether it takes drops, and ends a drag over one that no longer
+    /// does.
     public fn setAcceptsDrops(_ canvas: Int, _ accepts: Bool) {
         guard var found = canvases[canvas] else { return }
         found.acceptsDrops = accepts
+        let dragged = accepts ? none : found.dragged
+        if !accepts {
+            found.dragged = none
+        }
+
         canvases[canvas] = found
+        if let position = dragged {
+            queue(.DropCanceled, canvas: canvas, first: position)
+        }
     }
 
     /// Keeps the opacity.
@@ -423,9 +484,10 @@ public final class FakeWebHost: WebHost {
     }
 
     /// Gives it the keyboard, and queues the focus moving where it does: not
-    /// from its own text input, which is no other window's.
+    /// from its own text input, which is no other window's. One that is hidden
+    /// takes none.
     public fn focus(_ canvas: Int) {
-        if canvases[canvas] == none || focused == canvas {
+        if canvases[canvas] == none || canvases[canvas]?.isShown == false || focused == canvas {
             return
         }
 
@@ -436,10 +498,10 @@ public final class FakeWebHost: WebHost {
         }
 
         if from != 0 {
-            queue(6, canvas: from)
+            queue(.WindowFocusLost, canvas: from)
         }
 
-        queue(5, canvas: canvas)
+        queue(.WindowFocusGained, canvas: canvas)
     }
 
     /// The canvas with the keyboard, or 0.
@@ -452,6 +514,8 @@ public final class FakeWebHost: WebHost {
 
     /// Keeps the title.
     public fn setTitle(_ title: String) {
+        pageTitle = pageTitle ?? self.title
+        givenTitle = title
         self.title = title
     }
 
@@ -473,7 +537,7 @@ public final class FakeWebHost: WebHost {
         fullscreenCanvas = canvas
         if before != canvas {
             for changed in [before, canvas] where changed != 0 {
-                queue(14, canvas: changed)
+                queue(.WindowModeChanged, canvas: changed)
             }
         }
     }
@@ -638,7 +702,8 @@ public final class FakeWebHost: WebHost {
     /// What text input was last asked for.
     public private(set) var textInputOptions: TextInputOptions = TextInputOptions()
 
-    /// Puts the field over the canvas and gives it the keyboard.
+    /// Puts the field over the canvas and gives it the keyboard, and queues the
+    /// focus coming to the window where it had none.
     @discardable
     public fn activateTextInput(_ canvas: Int, with options: TextInputOptions) -> Bool {
         textInputOptions = options
@@ -646,25 +711,36 @@ public final class FakeWebHost: WebHost {
             return false
         }
 
+        let from = focused != 0 ? focused : textInputCanvas
         textInputCanvas = canvas
         candidateArea = candidateAreas[canvas] ?? candidateArea
         focused = 0
+        if from != canvas {
+            if from != 0 {
+                queue(.WindowFocusLost, canvas: from)
+            }
+
+            queue(.WindowFocusGained, canvas: canvas)
+        }
+
         return true
     }
 
     /// Gives the keyboard back to the canvas, and ends what was being
-    /// composed.
+    /// composed. One that is hidden takes none, and its window loses the focus.
     public fn deactivateTextInput() {
         if isComposing {
             isComposing = false
             text(.TextEditing, canvas: textInputCanvas, "")
         }
 
-        if textInputCanvas != 0 {
-            focused = textInputCanvas
-        }
-
+        let canvas = textInputCanvas
         textInputCanvas = 0
+        if canvases[canvas]?.isShown == false {
+            queue(.WindowFocusLost, canvas: canvas)
+        } else if canvas != 0 {
+            focused = canvas
+        }
     }
 
     var candidateAreas: [Int: RectF] = [:]
@@ -722,10 +798,10 @@ public final class FakeWebHost: WebHost {
         return padNames[index] ?? ""
     }
 
-    /// Keeps the rumble, where `padsRumble`.
+    /// Keeps the rumble, for a pad that is plugged in where `padsRumble`.
     @discardable
     public fn rumble(_ index: Int, low: F64, high: F64, milliseconds: F64) -> Bool {
-        if !padsRumble {
+        if !hasRumble(index) {
             return false
         }
 
@@ -800,13 +876,13 @@ public final class FakeWebHost: WebHost {
     /// ```
     public fn answerNotifications(_ permission: Int) {
         notificationPermission = permission
-        queue(WebEventKind.NotificationsAnswered as U8 as Int, canvas: 0)
+        queue(.NotificationsAnswered, canvas: 0)
     }
 
     /// The user presses the notification of a tag.
     public fn pressNotification(_ tag: String) {
         notifications.remove(tag)
-        queue(PlatformEventKind.NotificationPressed as U8 as Int, canvas: 0, value: F64(hold(tag)))
+        queue(.NotificationPressed, canvas: 0, value: F64(hold(tag)))
     }
 
     /// A held file's name.
@@ -900,7 +976,8 @@ public final class FakeWebHost: WebHost {
     public var heldStrings: Int => strings.count
 
     /// Queues a record as the listeners would, its slots in
-    /// `WebEventRecord`'s order. The time is `milliseconds` unless given.
+    /// `WebEventRecord`'s order. The time is `milliseconds` unless given. For
+    /// a number no kind has: the two below take a kind by its name.
     public fn queue(_ kind: Int, canvas: Int, at time: F64? = none, modifiers: KeyModifiers = .None, first: Vector2 = Vector2.zero, second: Vector2 = Vector2.zero, value: F64 = 0, code: Int = 0, device: Int = 0) {
         queued.append(F64(kind))
         queued.append(F64(canvas))
@@ -916,6 +993,25 @@ public final class FakeWebHost: WebHost {
         queued.append(0)
     }
 
+    /// Queues one of the platform's kinds.
+    ///
+    /// ```sable
+    /// import Platform
+    ///
+    /// let host = FakeWebHost()
+    /// let canvas = host.createCanvas(selector: none)
+    /// host.queue(.WindowCloseRequested, canvas: canvas)
+    /// assert(host.queuedCount == 2)
+    /// ```
+    public fn queue(_ kind: PlatformEventKind, canvas: Int, at time: F64? = none, modifiers: KeyModifiers = .None, first: Vector2 = Vector2.zero, second: Vector2 = Vector2.zero, value: F64 = 0, code: Int = 0, device: Int = 0) {
+        queue(Int(kind as U8), canvas: canvas, at: time, modifiers: modifiers, first: first, second: second, value: value, code: code, device: device)
+    }
+
+    /// Queues one of the page's own kinds.
+    public fn queue(_ kind: WebEventKind, canvas: Int, value: F64 = 0) {
+        queue(Int(kind as U8), canvas: canvas, value: value)
+    }
+
     /// Holds a string and returns its handle, as an event's text is held.
     public fn hold(_ text: String) -> Int {
         let handle = nextString
@@ -927,49 +1023,77 @@ public final class FakeWebHost: WebHost {
     /// A key going down or up, by its HID usage, the character it types, and the
     /// letter that is on it.
     public fn key(_ kind: PlatformEventKind, canvas: Int, key: Key, modifiers: KeyModifiers = .None, isRepeat: Bool = false, types character: Char? = none, letter: Char? = none, at time: F64? = none) {
-        queue(Int(kind as U8), canvas: canvas, at: time, modifiers: modifiers, first: Vector2(F32(letter.map { $0.codePoint } ?? 0), 0), value: F64(character.map { $0.codePoint } ?? 0), code: Int(key as U16), device: isRepeat ? 1 : 0)
+        queue(kind, canvas: canvas, at: time, modifiers: modifiers, first: Vector2(F32(letter.map { $0.codePoint } ?? 0), 0), value: F64(character.map { $0.codePoint } ?? 0), code: Int(key as U16), device: isRepeat ? 1 : 0)
     }
 
     /// A mouse button going down or up.
     public fn mouseButton(_ kind: PlatformEventKind, canvas: Int, button: MouseButton, at position: Vector2, clicks: Int = 1, modifiers: KeyModifiers = .None) {
-        queue(Int(kind as U8), canvas: canvas, modifiers: modifiers, first: position, code: Int(button as U8), device: clicks)
+        queue(kind, canvas: canvas, modifiers: modifiers, first: position, code: Int(button as U8), device: clicks)
     }
 
     /// The mouse moving.
     public fn mouseMove(canvas: Int, to position: Vector2, by delta: Vector2, modifiers: KeyModifiers = .None) {
-        queue(30, canvas: canvas, modifiers: modifiers, first: position, second: delta)
+        queue(.MouseMoved, canvas: canvas, modifiers: modifiers, first: position, second: delta)
     }
 
     /// A finger, by the browser's identifier; `isCanceled` is a touch the
-    /// browser took away.
-    public fn touch(_ kind: PlatformEventKind, canvas: Int, identifier: Int, at position: Vector2, pressure: F64 = 1, isCanceled: Bool = false) {
-        queue(Int(kind as U8), canvas: canvas, first: position, value: pressure, code: isCanceled ? 1 : 0, device: identifier)
+    /// browser took away. It presses in full unless told how hard, and not at
+    /// all as it is lifted.
+    public fn touch(_ kind: PlatformEventKind, canvas: Int, identifier: Int, at position: Vector2, pressure: F64? = none, isCanceled: Bool = false) {
+        queue(kind, canvas: canvas, first: position, value: pressure ?? (kind == .TouchUp ? 0 : 1), code: isCanceled ? 1 : 0, device: identifier)
     }
 
     /// Text typed, or a composition's pre-edit text with its caret.
     public fn text(_ kind: PlatformEventKind, canvas: Int, _ text: String, caret: Int = 0) {
         isComposing = kind == .TextEditing && !text.isEmpty
-        queue(Int(kind as U8), canvas: canvas, value: F64(hold(text)), code: caret)
+        queue(kind, canvas: canvas, value: F64(hold(text)), code: caret)
     }
 
     /// Files dropped on a canvas, with any text, bracketed as the listener
-    /// brackets them; nothing where the canvas takes no drops.
+    /// brackets them: a drop of neither is a drag that was canceled. Nothing
+    /// where the canvas takes no drops.
     public fn drop(canvas: Int, files: String[], text: String? = none, at position: Vector2 = Vector2.zero) {
         if canvases[canvas]?.acceptsDrops != true {
             return
         }
 
-        queue(82, canvas: canvas, first: position)
+        if canvases[canvas]?.dragged == none {
+            queue(.DropBegin, canvas: canvas, first: position)
+        }
+
+        canvases[canvas]?.dragged = none
         for name in files {
             held.append(name)
-            queue(80, canvas: canvas, first: position, value: F64(hold(name)))
+            queue(.DropFile, canvas: canvas, first: position, value: F64(hold(name)))
         }
 
-        if let dropped = text {
-            queue(81, canvas: canvas, first: position, value: F64(hold(dropped)))
+        if let dropped = text, !dropped.isEmpty {
+            queue(.DropText, canvas: canvas, first: position, value: F64(hold(dropped)))
         }
 
-        queue(83, canvas: canvas, first: position)
+        queue(files.isEmpty && (text ?? "").isEmpty ? .DropCanceled : .DropComplete, canvas: canvas, first: position)
+    }
+
+    /// Something dragged over a canvas, and not dropped yet: `drop` drops it.
+    /// Nothing where the canvas takes no drops.
+    ///
+    /// ```sable
+    /// let host = FakeWebHost()
+    /// let canvas = host.createCanvas(selector: none)
+    /// host.setAcceptsDrops(canvas, true)
+    /// host.drag(over: canvas, at: .zero)
+    /// host.drop(canvas: canvas, files: [])
+    /// // The canvas's size, the drag, and that nothing came of it.
+    /// assert(host.queuedCount == 3)
+    /// ```
+    public fn drag(over canvas: Int, at position: Vector2) {
+        guard var found = canvases[canvas], found.acceptsDrops else {
+            return
+        }
+
+        queue(found.dragged == none ? .DropBegin : .DropMoved, canvas: canvas, first: position)
+        found.dragged = position
+        canvases[canvas] = found
     }
 
     /// The page's own event: hidden, visible, unloading, memory pressure. Where
@@ -980,14 +1104,14 @@ public final class FakeWebHost: WebHost {
             isPageHidden = kind == .PageHidden
         }
 
-        queue(Int(kind as U8), canvas: 0, value: value)
+        queue(kind, canvas: 0, value: value)
         if kind == .PageHidden || kind == .PageUnloading || kind == .MemoryPressure && value > 0 {
             frameCallback?(milliseconds)
         }
     }
 
     /// A paste, bringing text, which is the format `text/plain` too, other
-    /// formats as text, and an RGBA8 image.
+    /// formats as text, and an RGBA8 image: queues `ClipboardChanged`.
     public fn paste(text: String, formats: [String: String] = [:], image: U8[] = [], size: Int2 = Int2.zero) {
         pastedText = text
         clipboardFormats = formats
@@ -997,6 +1121,7 @@ public final class FakeWebHost: WebHost {
 
         clipboardPixels = image
         clipboardImageSize = image.isEmpty ? .zero : size
+        queue(.ClipboardChanged, canvas: 0)
     }
 
     /// The browser saying what its battery is.
@@ -1088,13 +1213,16 @@ public final class FakeWebHost: WebHost {
         found.queuedSize = found.clientSize
         found.queuedPixels = pixelSize
         canvases[canvas] = found
-        queue(4, canvas: canvas, first: Vector2(F32(found.clientSize.x), F32(found.clientSize.y)), second: Vector2(F32(pixelSize.x), F32(pixelSize.y)))
+        queue(.WindowResized, canvas: canvas, first: Vector2(F32(found.clientSize.x), F32(found.clientSize.y)), second: Vector2(F32(pixelSize.x), F32(pixelSize.y)))
     }
 }
 
 // What the fake knows of a canvas.
 struct FakeCanvas {
     var clientSize: Int2
+
+    // Where something is dragged over it.
+    var dragged: Vector2? = none
 
     // The sizes last told of.
     var queuedSize: Int2 = .zero

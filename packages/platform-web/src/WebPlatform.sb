@@ -88,6 +88,7 @@ public final class WebPlatform: Platform {
     /// run a frame. Phones often close a tab without asking, so save too.
     public var asksBeforeLeaving: Bool = false {
         didSet {
+            checkUsable()
             host.setAsksBeforeLeaving(asksBeforeLeaving)
         }
     }
@@ -100,6 +101,7 @@ public final class WebPlatform: Platform {
     /// them; and Ctrl+V among them is a paste no longer.
     public var ownedChords: WebChord[] = [] {
         didSet {
+            checkUsable()
             host.setOwnedChords(ownedChords)
         }
     }
@@ -114,6 +116,11 @@ public final class WebPlatform: Platform {
     /// byte short of 2 GB. A program has 4 GB of memory at the most, and a file
     /// is in it once and in the page's too.
     public static let largestFile: Int = 0x7FFF_FFFF
+
+    // How many files the page holds of the last pump, those of a window that
+    // had closed among them, and where in those each of `droppedFiles` is.
+    var parkedFiles: Int = 0
+    var droppedAt: Int[] = []
 
     // The reads of dropped files that are not over.
     var fileReads: (read: Int, answer: Promise<U8[]?, Never>)[] = []
@@ -141,7 +148,7 @@ public final class WebPlatform: Platform {
         clipboard = WebClipboard(host: host)
         power = WebPowerInfo(host: host)
         powerWatch = PowerWatch(power)
-        textInput = WebTextInput(host: host)
+        textInput = WebTextInput(host: host, input: webInput)
         host.initialize()
         if !options.ownedChords.isEmpty {
             ownedChords = options.ownedChords
@@ -185,7 +192,7 @@ public final class WebPlatform: Platform {
     }
 
     /// What the page's media queries say the user prefers, as of the last
-    /// pump. Polled each pump (two cached `matchMedia` reads), and a change
+    /// pump. Polled each pump (the page keeps its queries), and a change
     /// queues `SystemColorSchemeChanged` in that pump's events.
     public var colorScheme: SystemColorScheme => storedScheme
 
@@ -304,8 +311,9 @@ public final class WebPlatform: Platform {
     public fn readDroppedFile(_ index: Int, limit: Int = WebPlatform.largestFile) -> Promise<U8[]?, Never> {
         checkUsable()
         let answer = Promise<U8[]?, Never>()
-        let isTooLarge = host.droppedFileSize(index) > limit.min(other: WebPlatform.largestFile)
-        let read = isTooLarge ? 0 : host.readDroppedFile(index)
+        let isThere = index >= 0 && index < droppedFiles.count
+        let isRead = isThere && droppedFiles[index].size <= limit.min(other: WebPlatform.largestFile)
+        let read = isRead ? host.readDroppedFile(droppedAt[index]) : 0
         if read == 0 {
             answer.succeed(none)
         } else {
@@ -364,7 +372,9 @@ public final class WebPlatform: Platform {
 
         // Last pump's files, let go before this pump's are taken: a file
         // held past the frame that was told of it is one nobody will read.
-        host.clearDroppedFiles(droppedFiles.count)
+        host.clearDroppedFiles(parkedFiles)
+        parkedFiles = 0
+        droppedAt = []
         droppedFiles = []
         answerFileReads()
         var taken = 0
@@ -381,7 +391,6 @@ public final class WebPlatform: Platform {
             events.post(.notificationPressed(id, windowId: Notifications.bringForward(windows, preferring: 0), at: clock.now))
         }
 
-        takeDroppedFiles()
         webInput.pollGamepads(events, at: clock.now)
 
         // Before the drain, so that a change is in this pump's events.
@@ -457,7 +466,7 @@ public final class WebPlatform: Platform {
         }
 
         disposed = true
-        loop.stop()
+        loop.end()
         webLifecycle.stopping()
         requests.close()
         center.dispose()
@@ -498,40 +507,43 @@ public final class WebPlatform: Platform {
         return false
     }
 
-    fn takeDroppedFiles() {
-        let count = host.droppedFileCount
-        if count == 0 {
-            return
-        }
-
-        droppedFiles = (0..<count).map { WebDroppedFile(name: host.droppedFileName($0), size: host.droppedFileSize($0), type: host.droppedFileType($0)) }.toArray()
-    }
-
     fn translate(_ record: WebEventRecord) {
         let at = clock.instant(record.milliseconds)
         let window = record.windowId
         if window != 0 && !isOpen(window) {
-            // Its string is let go of all the same.
-            if record.kind == 22 || record.kind == 23 || record.kind == 80 || record.kind == 81 {
+            // Its string is let go of all the same, and a file after this pump.
+            if let kind = record.platformKind, kind == .TextInput || kind == .TextEditing || kind == .DropFile || kind == .DropText {
                 _ = host.takeString(record.stringHandle)
+                parkedFiles += kind == .DropFile ? 1 : 0
             }
 
             return
         }
 
-        match record.kind {
-            case 200 => { suspend() }
-            case 201 => { webLifecycle.enterForeground() }
-            case 202 => { webLifecycle.stopping() }
-            case 203 => { webLifecycle.reportMemoryPressure(record.value >= 2 ? .Critical : (record.value >= 1 ? .Warning : .Normal)) }
-            case 204 => { center.answered() }
-            case 91  => { center.pressed(host.takeString(record.stringHandle)) }
-            case 20, 21 => {
+        if let kind = record.pageKind {
+            match kind {
+                case .PageHidden            => { suspend() }
+                case .PageVisible           => { webLifecycle.enterForeground() }
+                case .PageUnloading         => { webLifecycle.stopping() }
+                case .MemoryPressure        => { webLifecycle.reportMemoryPressure(record.value >= 2 ? .Critical : (record.value >= 1 ? .Warning : .Normal)) }
+                case .NotificationsAnswered => { center.answered() }
+            }
+
+            return
+        }
+
+        guard let kind = record.platformKind else {
+            return
+        }
+
+        match kind {
+            case .NotificationPressed => { center.pressed(host.takeString(record.stringHandle)) }
+            case .KeyDown, .KeyUp => {
                 // A key the table does not name is dropped, not posted as
                 // Unknown: an unknown press with no release is worse for
                 // whatever tracks keys than one that never came.
                 if record.key != .Unknown {
-                    if record.kind == 20 {
+                    if kind == .KeyDown {
                         let isRepeat = webInput.wentDown(record.key, isRepeat: record.isRepeat)
                         post(.keyboard(.KeyDown, windowId: window, at: at, key: record.key, modifiers: record.modifiers, isRepeat: isRepeat, character: record.character, letter: record.letter))
                     } else {
@@ -541,61 +553,67 @@ public final class WebPlatform: Platform {
                     }
                 }
             }
-            case 22 => { post(.textInput(windowId: window, at: at, text: host.takeString(record.stringHandle))) }
-            case 23 => { post(.textEditing(windowId: window, at: at, text: host.takeString(record.stringHandle), selectionStart: record.code, selectionLength: record.device)) }
-            case 30 => { post(.mouseMoved(windowId: window, at: at, position: record.first, delta: record.second, modifiers: record.modifiers, tool: record.pointerTool, pressure: record.pointerPressure, tilt: record.tilt)) }
-            case 31, 32 => {
+            case .TextInput   => { post(.textInput(windowId: window, at: at, text: host.takeString(record.stringHandle))) }
+            case .TextEditing => { post(.textEditing(windowId: window, at: at, text: host.takeString(record.stringHandle), selectionStart: record.code, selectionLength: record.device)) }
+            case .MouseMoved  => { post(.mouseMoved(windowId: window, at: at, position: record.first, delta: record.second, modifiers: record.modifiers, tool: record.pointerTool, pressure: record.pointerPressure, tilt: record.tilt)) }
+            case .MouseButtonDown, .MouseButtonUp => {
                 if record.mouseButton != .None {
-                    post(.mouseButton(record.kind == 31 ? .MouseButtonDown : .MouseButtonUp, windowId: window, at: at, button: record.mouseButton, position: record.first, clickCount: record.clickCount, modifiers: record.modifiers, tool: record.pointerTool, pressure: record.pointerPressure, tilt: record.tilt))
+                    post(.mouseButton(kind, windowId: window, at: at, button: record.mouseButton, position: record.first, clickCount: record.clickCount, modifiers: record.modifiers, tool: record.pointerTool, pressure: record.pointerPressure, tilt: record.tilt))
                 }
             }
-            case 33 => { post(.mouseWheel(windowId: window, at: at, position: record.first, delta: record.second, modifiers: record.modifiers, isNotched: record.code != 0)) }
-            case 34 => {
+            case .MouseWheel => { post(.mouseWheel(windowId: window, at: at, position: record.first, delta: record.second, modifiers: record.modifiers, isNotched: record.code != 0)) }
+            case .TrackpadPinched => {
                 if record.value > 0 {
                     post(.trackpadPinched(windowId: window, at: at, position: record.first, scale: record.value, modifiers: record.modifiers))
                 }
             }
-            case 40 => {
+            case .TouchDown => {
                 if let finger = touches.begin(record.touchIdentifier, at: record.first) {
                     post(.touch(.TouchDown, windowId: window, at: at, finger: finger, position: record.first, pressure: record.value))
                 }
             }
-            case 41 => {
+            case .TouchMoved => {
                 if let moved = touches.move(record.touchIdentifier, to: record.first) {
                     post(.touch(.TouchMoved, windowId: window, at: at, finger: moved.finger, position: record.first, delta: moved.delta, pressure: record.value))
                 }
             }
-            case 42 => {
+            case .TouchUp => {
                 if let finger = touches.end(record.touchIdentifier) {
                     post(.touch(.TouchUp, windowId: window, at: at, finger: finger, position: record.first, pressure: record.value, isCanceled: record.isCanceled))
                 }
             }
-            case 4 => {
+            case .WindowResized => {
                 let client = record.first
                 let pixels = record.second
                 post(.windowResized(windowId: window, at: at, size: Int2(I32(client.x), I32(client.y)), pixelSize: Int2(I32(pixels.x), I32(pixels.y))))
             }
             // devicePixelRatio has the user's scale in it, so a canvas has no
             // content scale on top (WebWindow.contentScale).
-            case 11 => { post(.windowDpiChanged(windowId: window, at: at, dpiScale: record.value, contentScale: 1)) }
-            case 6 => {
+            case .WindowDpiChanged => { post(.windowDpiChanged(windowId: window, at: at, dpiScale: record.value, contentScale: 1)) }
+            case .WindowFocusLost => {
                 // Every finger first.
                 current?.liftTouches(at: at)
                 webInput.liftKeys()
                 post(.window(.WindowFocusLost, windowId: window, at: at))
             }
-            case 80 => { post(.drop(file: FilePath(host.takeString(record.stringHandle)), windowId: window, at: at, position: record.first)) }
-            case 81 => { post(.drop(.DropText, windowId: window, at: at, text: host.takeString(record.stringHandle), position: record.first)) }
-            case 82, 83, 85, 86 => {
-                // The drag round a group carries a position and no text.
-                post(.drop(U8(record.kind) as PlatformEventKind, windowId: window, at: at, text: "", position: record.first))
+            case .DropFile => {
+                // The page keeps a file for each of these, in their order.
+                let file = parkedFiles
+                parkedFiles += 1
+                if post(.drop(file: FilePath(host.takeString(record.stringHandle)), windowId: window, at: at, position: record.first)) {
+                    droppedAt.append(file)
+                    droppedFiles.append(WebDroppedFile(name: host.droppedFileName(file), size: host.droppedFileSize(file), type: host.droppedFileType(file)))
+                }
             }
-            case 60, 63 => { post(.application(U8(record.kind) as PlatformEventKind, at: at)) }
-            case 1, 2, 5, 10, 12, 13, 14, 17 => {
-                // Shown, hidden, focus gained, close asked, mouse in and out,
-                // full screen come to or left, the safe area another:
-                // who, and nothing else.
-                post(.window(U8(record.kind) as PlatformEventKind, windowId: window, at: at))
+            case .DropText => { post(.drop(.DropText, windowId: window, at: at, text: host.takeString(record.stringHandle), position: record.first)) }
+            case .DropBegin, .DropComplete, .DropMoved, .DropCanceled => {
+                // The drag round a group carries a position and no text.
+                post(.drop(kind, windowId: window, at: at, text: "", position: record.first))
+            }
+            case .DisplaysChanged, .ClipboardChanged => { post(.application(kind, at: at)) }
+            case .WindowShown, .WindowHidden, .WindowFocusGained, .WindowCloseRequested, .WindowMouseEntered, .WindowMouseLeft, .WindowModeChanged, .WindowSafeAreaChanged => {
+                // Who, and nothing else.
+                post(.window(kind, windowId: window, at: at))
             }
             case _ => { }
         }

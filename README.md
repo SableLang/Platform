@@ -294,7 +294,8 @@ simulator and in headless Chromium. These have not been tried:
 - **XR:** no real headset, only Monado's simulated one.
 - **Audio:** tests check it, but nobody has judged it by ear. On Linux and
   Windows it has not run with a sound card, and on iOS not at all.
-- **Browsers:** none but Chromium.
+- **Browsers:** none but Chromium. Chrome and Edge from 111, Firefox from 111
+  and Safari from 16.4 are meant to work.
 - **Metal:** not on an Intel Mac.
 - **OpenGL:** not on Windows, Android or in a browser. macOS is not supported,
   as its OpenGL stops at 4.1.
