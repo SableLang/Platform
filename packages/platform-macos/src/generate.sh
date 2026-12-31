@@ -169,6 +169,8 @@ messages="$messages,-[NSButton setKeyEquivalent:],-[NSAlert runModal],-[NSSavePa
 messages="$messages,-[NSAlert setAccessoryView:],-[NSAlert buttons],-[NSAlert window],-[NSAlert layout],-[NSWindow endSheet:returnCode:]"
 messages="$messages,-[NSWindow performKeyEquivalent:],-[NSButton setButtonType:],-[NSButton setState:],-[NSButton state],-[NSWindow attachedSheet]"
 
+messages="$messages,-[NSButton setAccessibilityLabel:],-[NSButton accessibilityLabel],+[NSScreen mainScreen]"
+
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/Foundation.framework/Headers/NSRange.h" \
     "$frameworks/AppKit.framework/Headers/AppKit.h" \

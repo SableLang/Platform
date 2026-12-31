@@ -74,7 +74,8 @@ public final class MacWindow: Window, PixelPresenter {
     // Whether what is behind it shows where its picture is not opaque.
     let isClear: Bool
 
-    // The status item it is shown below, and whether it was asked to close.
+    // The status item it is shown below, and whether it was asked to close
+    // already, since the last pump, or is closed by the application itself.
     let statusItem: Int?
     var isLeaving: Bool = false
     var takesDrops: Bool = false
@@ -92,6 +93,9 @@ public final class MacWindow: Window, PixelPresenter {
     // user made else is what is wanted.
     var isAsking: Bool = false
     var isAskingZoom: Bool = false
+
+    // Where it was before it filled the work area by itself, and what it filled.
+    var filled: (before: CGRect, area: CGRect)? = none
 
     // What was last told of, once it is made: how it was to begin with is no
     // change.
@@ -415,6 +419,10 @@ public final class MacWindow: Window, PixelPresenter {
                 return wanted == .ExclusiveFullscreen ? .ExclusiveFullscreen : .BorderlessFullscreen
             }
 
+            if let own = filled {
+                return isAt(own.area) ? .Maximized : .Windowed
+            }
+
             // One that cannot be resized says it is zoomed always.
             if !canResize || !hasFrame || isAskingZoom {
                 return .Windowed
@@ -440,6 +448,40 @@ public final class MacWindow: Window, PixelPresenter {
         }
     }
 
+    fn isNear(_ one: F64, _ other: F64) -> Bool => one - other < 1 && other - one < 1
+
+    fn isAt(_ area: CGRect) -> Bool {
+        unsafe {
+            let now = window.frame()
+            return isNear(now.origin.x, area.origin.x) && isNear(now.origin.y, area.origin.y) && isNear(now.size.width, area.size.width) && isNear(now.size.height, area.size.height)
+        }
+    }
+
+    // Fills the display's work area, or goes back to where it was: what AppKit
+    // does not do for a window without a frame or that cannot be resized.
+    fn fill(_ isFilling: Bool) {
+        unsafe {
+            let before = window.frame()
+            // The resize is told of once it is over.
+            isAskingZoom = true
+            if isFilling {
+                if let screen = window.screen() ?? NSScreen.mainScreen() {
+                    let area = MacPlaces.fromAppKit(MacDisplays.rect(window.contentRectForFrameRect(screen.visibleFrame())), under: MacDisplays.height)
+                    setContent(Int2(area.x.rounded() as I32, area.y.rounded() as I32), held(Int2(area.width.rounded() as I32, area.height.rounded() as I32)))
+                    filled = (before: before, area: window.frame())
+                }
+            } else if let own = filled {
+                filled = none
+                window.setFrame(own.before, display: true)
+            }
+
+            isAskingZoom = false
+        }
+
+        sizeChanged()
+        modeChanged()
+    }
+
     // Asks AppKit for the mode that is wanted, a step at a time: it hears
     // nothing while it moves in or out of full screen, and only a window that is
     // shown moves there.
@@ -463,7 +505,11 @@ public final class MacWindow: Window, PixelPresenter {
                     switchDisplay()
                     modeChanged()
                 } else if mode != wanted {
-                    window.zoom(.null)
+                    if filled != none || !canResize || !hasFrame {
+                        fill(wanted == .Maximized)
+                    } else {
+                        window.zoom(.null)
+                    }
                 }
             }
         }
@@ -474,7 +520,9 @@ public final class MacWindow: Window, PixelPresenter {
     public var displayMode: DisplayMode? {
         get {
             checkOpen()
-            return switched?.mode ?? askedDisplay
+            let all = session.displays.displays
+            let index = displayIndex
+            return mode.displayMode(asked: askedDisplay, switched: switched?.mode, current: index < all.count ? all[index].currentMode : none)
         }
         set {
             checkOpen()
@@ -809,24 +857,9 @@ public final class MacWindow: Window, PixelPresenter {
             checkOpen()
             if newValue != askedCursor {
                 askedCursor = newValue
-                holdPointer()
+                session.holdPointer()
                 redrawCursor()
             }
-        }
-    }
-
-    // Lets the mouse move the pointer, or only this window: while it has the
-    // keyboard, so that another application's pointer is its own.
-    fn holdPointer() {
-        let isFree = askedCursor != .Relative || !(session.focused === self)
-        unsafe {
-            if !isFree {
-                // Where a press is this window's.
-                let middle = size
-                _ = appKit.graphics.CGWarpMouseCursorPosition(global(Vector2(F32(middle.x) / 2, F32(middle.y) / 2)))
-            }
-
-            _ = appKit.graphics.CGAssociateMouseAndMouseCursorPosition(isFree ? 1 : 0)
         }
     }
 
@@ -837,23 +870,21 @@ public final class MacWindow: Window, PixelPresenter {
         return CGPoint(x: (area.x + place.x) as F64, y: (area.y + place.y) as F64)
     }
 
-    /// Puts the pointer at a place in it.
+    /// Puts the pointer at a place in it. Not while it is held, for this window
+    /// or another (`CursorMode.Relative`).
     @discardable
     public fn movePointer(to position: Vector2) -> Bool {
         checkOpen()
-        if askedCursor == .Relative || !position.x.isFinite || !position.y.isFinite {
+        if askedCursor == .Relative || session.pointer.isHeld || !position.x.isFinite || !position.y.isFinite {
             return false
         }
 
-        unsafe {
-            if appKit.graphics.CGWarpMouseCursorPosition(global(position)) as Int != 0 {
-                return false
-            }
-
-            // Else the mouse is not heard for a quarter of a second.
-            _ = appKit.graphics.CGAssociateMouseAndMouseCursorPosition(1)
+        if !session.pointer.warp(to: global(position)) {
+            return false
         }
 
+        // Else the mouse is not heard for a quarter of a second.
+        session.pointer.hold(false)
         session.now = .now()
         pointerMoved(to: position, modifiers: session.modifiers)
         return true
@@ -983,7 +1014,7 @@ public final class MacWindow: Window, PixelPresenter {
         shown.take(image, in: pixelSize)
         guard let whole = shown.image else { return false }
         return pool {
-            guard let plain = appKit.bitmap(whole) else { return false }
+            guard let plain = appKit.bitmap(whole, hasAlpha: isClear) else { return false }
             defer {
                 appKit.release(plain.raw)
             }
@@ -1025,6 +1056,7 @@ public final class MacWindow: Window, PixelPresenter {
         }
 
         isShown = true
+        isLeaving = false
         session.now = .now()
         session.events.post(.window(.WindowShown, windowId: id, at: session.now))
         pool {
@@ -1054,7 +1086,11 @@ public final class MacWindow: Window, PixelPresenter {
             }
         }
 
-        if wanted != .Windowed {
+        if statusItem != none {
+            session.watchPresses()
+        }
+
+        if wanted != .Windowed || isAsking {
             mode = wanted
         }
     }
@@ -1084,6 +1120,7 @@ public final class MacWindow: Window, PixelPresenter {
             return
         }
 
+        isLeaving = true
         switchBack()
         dismissPopups()
         pool {
@@ -1107,6 +1144,9 @@ public final class MacWindow: Window, PixelPresenter {
         session.events.post(.window(.WindowHidden, windowId: id, at: session.now))
         if beside != none {
             forgetPlace()
+        }
+
+        if beside != none || statusItem != none {
             session.watchPresses()
         }
     }
@@ -1191,7 +1231,8 @@ public final class MacWindow: Window, PixelPresenter {
     }
 
     // As the panel of a status item, which goes with a press beside it: that is
-    // no end of the application, whatever windows it has.
+    // no end of the application, whatever windows it has. Once for a press,
+    // which AppKit may tell of as the item's and as the keyboard lost.
     fn askPanelToClose() {
         if !isLeaving {
             isLeaving = true
