@@ -164,7 +164,7 @@ Object.defineProperty(globalThis, "navigator", {
 
 function fire(element, type, event) {
     for (const listener of listeners.get(keyOf(element, type)) ?? []) {
-        listener({ preventDefault() { }, ...event });
+        listener({ preventDefault() { }, timeStamp: 0, ...event });
     }
 }
 
@@ -351,6 +351,8 @@ const calls = {
     droppedFileName: ["droppedFileName"],
     readDroppedFile: ["readDroppedFile"],
     droppedFileSize: ["droppedFileSize"],
+    droppedFileType: ["droppedFileType"],
+    fileReadSize: ["fileReadSize"],
     takeDroppedFile: ["takeDroppedFile"],
     clearDroppedFiles: ["clearDroppedFiles"]
 };
@@ -865,14 +867,14 @@ platform.drainEvents(buffer);
 const [readA, readB] = [platform.readDroppedFile(0), platform.readDroppedFile(1)];
 equal(platform.readDroppedFile(2), 0, "a file that is not there is not read");
 platform.clearDroppedFiles(2);
-equal(platform.droppedFileSize(readA), -1, "a file is not read at once, and is kept past its frame");
+equal(platform.fileReadSize(readA), -1, "a file is not read at once, and is kept past its frame");
 await new Promise(resolve => setImmediate(resolve));
-equal(platform.droppedFileSize(readA), 3, "…and says its size once it is");
+equal(platform.fileReadSize(readA), 3, "…and says its size once it is");
 const contents = new Uint8Array(3);
 check(platform.takeDroppedFile(readA, contents), "…and is copied");
 equal(contents.join(), "1,2,3", "…whole");
-equal(platform.droppedFileSize(readA), -2, "…and forgotten");
-equal(platform.droppedFileSize(readB), -2, "one that cannot be read says so");
+equal(platform.fileReadSize(readA), -2, "…and forgotten");
+equal(platform.fileReadSize(readB), -2, "one that cannot be read says so");
 
 // ── A drain smaller than the queue keeps the rest, in order ──────────────────────────────────
 
@@ -2034,5 +2036,192 @@ platform.setClientSize(boxed, 320, 240);
 equal(`${framed.style.width} ${framed.style.height}`, "350px 270px", "…with the border and padding on it where CSS counts them");
 platform.destroyCanvas(boxed);
 platform.drainEvents(buffer);
+
+// ── Moves folded on a transformed canvas (#1492) ─────────────────────────────────────────────
+
+{
+    // Laid out at 300 by 200, and shown at half that.
+    const scaled = makeElement("canvas");
+    scaled.computed = { width: "300px", height: "200px", boxSizing: "content-box" };
+    scaled.getBoundingClientRect = () => ({ left: 0, top: 0, width: 150, height: 100 });
+    document.querySelector = selector => (selector === "#scaled" ? scaled : inner(selector));
+    const drawn = platform.createCanvas("#scaled");
+    document.querySelector = inner;
+    queued();
+    const at = clientX => ({ clientX, clientY: clientX / 2, pressure: 0, timeStamp: 1 });
+    fire(scaled, "pointermove", {
+        pointerType: "mouse", pointerId: 1, button: -1, buttons: 0, offsetX: 60, offsetY: 30, ...at(30),
+        getCoalescedEvents: () => [at(10), at(20), at(30)]
+    });
+    const moves = queued();
+    equal(moves.map(move => `${move.x},${move.y}`).join(" "), "20,10 40,20 60,30", "each folded move is where it was");
+    equal(moves.map(move => move.dx).join(), "0,20,20", "…and as far from the one before");
+    platform.destroyCanvas(drawn);
+    queued();
+}
+
+{
+    const place = platform.createCanvas("#view");
+    queued();
+
+    // ── The time a thing happened, and not when it was handled (#1494) ───────────────────────
+
+    const times = () => {
+        const found = [];
+        const count = platform.drainEvents(buffer);
+
+        for (let index = 0; index < count; index++) {
+            found.push(`${kindNames.get(buffer[index * RECORD])}@${buffer[index * RECORD + 2]}`);
+        }
+
+        return found.join(" ");
+    };
+    platform.setCandidateArea(place, 100, 200, 3, 20);
+    platform.activateTextInput(place);
+    const field = document.activeElement;
+    equal(`${field.style.left} ${field.style.top}`, "100px 200px", "an area told before the text input was ever on is the field's place (#1490)");
+    times();
+    fire(field, "keydown", { code: "KeyA", key: "a", timeStamp: 10 });
+    field.value = "a";
+    fire(field, "input", { inputType: "insertText", timeStamp: 11 });
+    fire(field, "keyup", { code: "KeyA", key: "a", timeStamp: 12 });
+    fire(field, "compositionstart", { timeStamp: 13 });
+    fire(field, "compositionupdate", { data: "b", timeStamp: 14 });
+    fire(field, "compositionend", { data: "b", timeStamp: 15 });
+    fire(field, "blur", { relatedTarget: null, timeStamp: 16 });
+    fire(field, "focus", { relatedTarget: null, timeStamp: 17 });
+    equal(times(), "keyDown@10 textInput@11 keyUp@12 textEditing@14 textEditing@15 textInput@15 windowFocusLost@16 windowFocusGained@17", "a field's events are of the time they happened");
+    platform.deactivateTextInput();
+    fire(canvasElement, "blur", { relatedTarget: null, timeStamp: 20 });
+    fire(canvasElement, "focus", { relatedTarget: null, timeStamp: 21 });
+    fire(document, "visibilitychange", { timeStamp: 22 });
+    fire(globalThis, "pagehide", { persisted: true, timeStamp: 23 });
+    fire(globalThis, "pageshow", { persisted: true, timeStamp: 24 });
+    fire(document, "freeze", { timeStamp: 25 });
+    fire(document, "resume", { timeStamp: 26 });
+    equal(times(), "windowFocusLost@20 windowFocusGained@21 pageVisible@22 pageHidden@23 pageVisible@24 memoryPressure@25 memoryPressure@26", "…and the page's");
+
+    // ── Caps Lock on a Mac, whose events are its light's (#1495) ─────────────────────────────
+
+    const caps = type => {
+        fire(canvasElement, type, { code: "CapsLock", key: "CapsLock", timeStamp: 1 });
+        return kinds();
+    };
+    equal([caps("keydown"), caps("keyup")].join("; "), "keyDown; keyUp", "Caps Lock is as any other key");
+    navigator.platform = "MacIntel";
+    equal([caps("keydown"), caps("keyup")].join("; "), "keyDown keyUp; keyDown keyUp", "…and on a Mac pressed and let go at each change of its light");
+    platform.activateTextInput(place);
+    queued();
+
+    for (const type of ["keydown", "keyup"]) {
+        fire(document.activeElement, type, { code: "CapsLock", key: "CapsLock", timeStamp: 1 });
+        equal(kinds(), "keyDown keyUp", "…in the text field too");
+    }
+
+    platform.deactivateTextInput();
+    navigator.maxTouchPoints = 5;
+    equal(caps("keydown"), "keyDown", "…and not on an iPad, which calls itself a Mac");
+    delete navigator.maxTouchPoints;
+    delete navigator.platform;
+    queued();
+
+    // ── A paste into the page's own field (#1493) ────────────────────────────────────────────
+
+    const pasteInto = (target, text, more = {}) => fire(document, "paste", {
+        target, clipboardData: { types: ["text/plain"], getData: () => text, items: [] }, ...more
+    });
+    pasteInto(canvasElement, "for the program");
+    equal(kinds(), "clipboardChanged", "a paste on the canvas is the program's");
+    const search = makeElement("input");
+    pasteInto(search, "for the page");
+    pasteInto({ tagName: "DIV", isContentEditable: true }, "for the page");
+    pasteInto(makeElement("div"), "for the page", { composedPath: () => [search] });
+    equal(kinds(), "", "one into a field of the page's own is not");
+    equal(platform.clipboardText(), "for the program", "…nor what it brought");
+
+    // ── The motion without the system's acceleration (#1491) ─────────────────────────────────
+
+    const asks = [];
+    let refusal = null;
+    canvasElement.requestPointerLock = (...options) => {
+        asks.push(JSON.stringify(options));
+        return refusal && options.length > 0 ? Promise.reject(refusal) : Promise.resolve();
+    };
+    platform.requestPointerLock(place);
+    await turn();
+    equal(asks.splice(0).join(" "), '[{"unadjustedMovement":true}]', "a lock is asked for with the device's own motion");
+    refusal = new DOMException("no", "NotSupportedError");
+    platform.requestPointerLock(place);
+    await turn();
+    equal(asks.splice(0).join(" "), '[{"unadjustedMovement":true}] []', "…and without where there is none");
+    platform.requestPointerLock(place);
+    platform.exitPointerLock();
+    await turn();
+    equal(asks.splice(0).length, 1, "…but not once it was given up");
+    refusal = new DOMException("no", "NotAllowedError");
+    platform.requestPointerLock(place);
+    await turn();
+    equal(asks.splice(0).length, 1, "…nor where the lock itself is refused");
+    platform.exitPointerLock();
+    platform.destroyCanvas(place);
+    queued();
+}
+
+// ── The two pairs of motors, each for its own time (#1496) ───────────────────────────────────
+
+{
+    const clock = performance.now;
+    const [later, cancel] = [globalThis.setTimeout, globalThis.clearTimeout];
+    let time = 1000;
+    let next = null;
+    performance.now = () => time;
+    globalThis.setTimeout = (call, delay) => (next = { call, at: time + delay });
+    globalThis.clearTimeout = timer => { if (timer === next) next = null; };
+    const pass = () => {
+        const { call, at } = next;
+        time = at;
+        next = null;
+        call();
+    };
+    const said = () => effects.splice(0).map(([, { duration, strongMagnitude, leftTrigger }]) => `${duration}:${strongMagnitude}/${leftTrigger}`).join(" ");
+    platform.stopRumble(1);
+    effects.length = 0;
+    platform.rumble(1, 1, 1, 5000);
+    platform.rumbleTriggers(1, 0.5, 0.5, 50);
+    equal(said(), "5000:1/0 50:1/0.5", "a click of the triggers in a long rumble is one effect for the click");
+    pass();
+    equal(said(), "4950:1/0", "…and one for the rest of the rumble");
+    equal(next, null, "…which is the last");
+    platform.rumbleTriggers(1, 0.5, 0.5, 5000);
+    said();
+    platform.rumble(1, 0, 0, 0);
+    equal(said(), "5000:0/0.5", "a rumble of no time stops the main motors alone");
+    platform.rumble(1, 1, 1, 100);
+    platform.stopRumble(1);
+    equal(next, null, "all stopped, nothing goes on");
+    said();
+    platform.rumble(1, 1, 1, 0);
+    equal(said(), "0:0/0", "and one of no time plays nothing");
+    performance.now = clock;
+    [globalThis.setTimeout, globalThis.clearTimeout] = [later, cancel];
+}
+
+// ── A dropped file's size, before any of it is read (#1488) ──────────────────────────────────
+
+{
+    let read = 0;
+    const place = platform.createCanvas("#view");
+    platform.setAcceptsDrops(place, true);
+    fire(canvasElement, "drop", {
+        dataTransfer: { files: [{ name: "film.mp4", size: 8 * 2 ** 30, type: "video/mp4", arrayBuffer: () => { read++; return Promise.resolve(new ArrayBuffer(0)); } }], getData: () => "" },
+        offsetX: 1, offsetY: 2
+    });
+    equal(platform.droppedFileSize(0), 8 * 2 ** 30, "a dropped file's size is File.size");
+    equal(platform.droppedFileType(0), "video/mp4", "…and its type File.type");
+    equal(platform.droppedFileSize(1) + platform.droppedFileType(1), "0", "…and none of one that is not there");
+    equal(read, 0, "…with none of it read");
+    platform.clearDroppedFiles(1);
+    platform.destroyCanvas(place);
+}
 
 console.log(`${passed} assertions passed`);

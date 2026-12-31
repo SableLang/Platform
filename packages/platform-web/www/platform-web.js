@@ -1006,9 +1006,16 @@ export function requestPointerLock(handle) {
 
     state.pointerLockCanvas = handle;
     state.pointerLockAsked = canvas.element;
-    const request = canvas.element.requestPointerLock;
-    const result = request?.call(canvas.element);
-    result?.catch?.(() => { });
+
+    // Without the system's acceleration, as the program is promised; and with it where the browser or
+    // the system knows no other, unless the lock was given up meanwhile.
+    const ask = options => canvas.element.requestPointerLock?.(...options);
+    ask([{ unadjustedMovement: true }])?.catch?.(error => {
+        if (error?.name === "NotSupportedError" && state.pointerLockCanvas === handle) {
+            state.pointerLockAsked = canvas.element;
+            ask([])?.catch?.(() => { });
+        }
+    });
 }
 
 /** Lets the pointer go, and has a lock that was asked for and is granted later let go of too. */
@@ -1252,32 +1259,37 @@ function attach(canvas) {
 
         const [x, y] = pointInCanvas(canvas, event);
 
-        // Under pointer lock the position is frozen and movementX/Y is the real device motion,
-        // which is the entire point of the mode. Differencing positions there reads the lock, not
+        // Under pointer lock the position is frozen and movementX/Y is the device's motion (without
+        // the system's acceleration where the browser can, requestPointerLock), which is the entire
+        // point of the mode. Differencing positions there reads the lock, not
         // the mouse.
         const locked = document.pointerLockElement === element;
         const previous = canvas.lastPointer;
 
-        let [fromX, fromY] = previous ?? [x, y];
+        // With none before it, a move is from where it is.
+        let [fromX, fromY] = previous ?? [];
 
         // A browser folds the moves since the last frame into one event, and gives them here, the
         // event itself the last: a pen's stroke has its curve in them. Their place is found from
         // the event's, since the offset of a folded one is not reliably on the canvas.
+        // The offset is in the canvas's own pixels and the other in the viewport's, which a transform
+        // tells apart.
         const folded = event.getCoalescedEvents?.() ?? [];
+        const [across, down] = folded.length > 1 && !locked ? boxOf(element).scale : [1, 1];
 
         for (const move of folded.length > 1 ? folded.slice(0, -1) : []) {
-            const atX = locked ? x : x + move.clientX - event.clientX;
-            const atY = locked ? y : y + move.clientY - event.clientY;
+            const atX = locked ? x : x + (move.clientX - event.clientX) / across;
+            const atY = locked ? y : y + (move.clientY - event.clientY) / down;
             push(Kind.mouseMoved, canvas.handle, move.timeStamp, modifiersOf(event), atX, atY,
-                locked ? (move.movementX || 0) : atX - fromX, locked ? (move.movementY || 0) : atY - fromY, pressureOf(move), 0, 0, penOf(move));
+                locked ? (move.movementX || 0) : atX - (fromX ?? atX), locked ? (move.movementY || 0) : atY - (fromY ?? atY), pressureOf(move), 0, 0, penOf(move));
             fromX = atX;
             fromY = atY;
         }
 
         // The event's own movement is the sum of theirs.
         const last = folded.length > 1 ? folded[folded.length - 1] : event;
-        const dx = locked ? (last.movementX || 0) : x - fromX;
-        const dy = locked ? (last.movementY || 0) : y - fromY;
+        const dx = locked ? (last.movementX || 0) : x - (fromX ?? x);
+        const dy = locked ? (last.movementY || 0) : y - (fromY ?? y);
 
         canvas.lastPointer = [x, y];
 
@@ -1430,6 +1442,10 @@ function attach(canvas) {
     // ── Keyboard ─────────────────────────────────────────────────────────────────────────────
 
     on(canvas, element, "keydown", event => {
+        if (tellsOfCapsLock(canvas.handle, event)) {
+            return;
+        }
+
         push(Kind.keyDown, canvas.handle, event.timeStamp, modifiersOf(event),
             letterOf(event), 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
 
@@ -1443,6 +1459,10 @@ function attach(canvas) {
     });
 
     on(canvas, element, "keyup", event => {
+        if (tellsOfCapsLock(canvas.handle, event)) {
+            return;
+        }
+
         push(Kind.keyUp, canvas.handle, event.timeStamp, modifiersOf(event),
             letterOf(event), 0, 0, 0, 0, keyOf(event), 0);
     });
@@ -1460,7 +1480,7 @@ function attach(canvas) {
             return;
         }
 
-        push(Kind.windowFocusGained, canvas.handle, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+        push(Kind.windowFocusGained, canvas.handle, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
     });
 
     on(canvas, element, "blur", event => {
@@ -1468,7 +1488,7 @@ function attach(canvas) {
             return;
         }
 
-        focusLost(canvas.handle);
+        focusLost(canvas.handle, event.timeStamp);
     });
 
     // ── Drag and drop ────────────────────────────────────────────────────────────────────────
@@ -1614,17 +1634,39 @@ function isTextInputField(element) {
     return !!element && element === state.textInput;
 }
 
+/** Whether the user types into an element. */
+function isEditable(element) {
+    return !!element && (element.isContentEditable === true || ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName));
+}
+
 /** Whether a canvas's text input is open and holds the focus. */
 function holdsTextInput(canvas) {
     return state.textInputCanvas === canvas.handle && isTextInputField(document.activeElement);
 }
 
-function focusLost(handle) {
+/**
+ * On a Mac Caps Lock tells of its light alone, a keydown as it comes on and a keyup as it goes out: a
+ * press and a release each time, as platform-macos has it, so that it is not held while it is lit.
+ * False for every other key, and for a touch screen's Apple device, whose keyboard is another's.
+ */
+function tellsOfCapsLock(handle, event) {
+    if (keyOf(event) !== Keys.CapsLock || !isApple() || (navigator.maxTouchPoints ?? 0) > 1) {
+        return false;
+    }
+
+    for (const kind of [Kind.keyDown, Kind.keyUp]) {
+        push(kind, handle, event.timeStamp, modifiersOf(event), 0, 0, 0, 0, 0, Keys.CapsLock, 0);
+    }
+
+    return true;
+}
+
+function focusLost(handle, timeStamp) {
     // The modifier latch is cleared here on purpose. A user who alt-tabs away releases alt
     // somewhere the page never hears about, and a latch that kept it set would leave every
     // subsequent click looking alt-held.
     state.modifiers = 0;
-    push(Kind.windowFocusLost, handle, performance.now(), 0, 0, 0, 0, 0, 0, 0, 0);
+    push(Kind.windowFocusLost, handle, timeStamp, 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
 // The two sides of each modifier as its left one, and no locks.
@@ -1961,9 +2003,9 @@ function attachDocumentListeners() {
         if (state.staysAwake) askForWakeLock();
     });
 
-    onPage(document, "visibilitychange", () => {
+    onPage(document, "visibilitychange", event => {
         push(isPageHidden() ? Kind.pageHidden : Kind.pageVisible,
-            0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+            0, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         if (isPageHidden()) runLastFrame();
     });
 
@@ -1975,13 +2017,13 @@ function attachDocumentListeners() {
     // does come back, pageshow says so with `persisted` too.
     onPage(globalThis, "pagehide", event => {
         push(event.persisted ? Kind.pageHidden : Kind.pageUnloading,
-            0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+            0, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         runLastFrame();
     });
 
     onPage(globalThis, "pageshow", event => {
         if (event.persisted && document.visibilityState !== "hidden") {
-            push(Kind.pageVisible, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+            push(Kind.pageVisible, 0, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         }
     });
 
@@ -2001,14 +2043,14 @@ function attachDocumentListeners() {
     // The one memory signal a page gets, and only in Chromium. `performance.memory` is a
     // heuristic and this is not: the browser is telling us it is about to discard the tab.
     // At the document, where the Page Lifecycle specification fires it, and it does not bubble.
-    onPage(document, "freeze", () => {
-        push(Kind.memoryPressure, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 2, 0, 0);
+    onPage(document, "freeze", event => {
+        push(Kind.memoryPressure, 0, event.timeStamp, state.modifiers, 0, 0, 0, 0, 2, 0, 0);
         runLastFrame();
     });
 
     // It was not discarded, and runs again.
-    onPage(document, "resume", () => {
-        push(Kind.memoryPressure, 0, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+    onPage(document, "resume", event => {
+        push(Kind.memoryPressure, 0, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
     });
 
     if (globalThis.matchMedia) {
@@ -2056,6 +2098,9 @@ function attachDocumentListeners() {
         // into the field as well would have it typed a second time. A field of the page's own is not ours.
         if (isTextInputField(event.target)) {
             event.preventDefault();
+        } else if (isEditable(event.composedPath?.()[0] ?? event.target)) {
+            // Nor is what it brought: that is for the field it went into.
+            return;
         }
 
         const data = event.clipboardData;
@@ -2317,7 +2362,7 @@ function ensureTextInput() {
         // The caret sits at the end of the pre-edit string: no browser reports where inside a
         // composition it actually is, and the end is where every IME puts it in practice.
         // Counted in characters, as the program counts, and not in UTF-16 units.
-        pushText(Kind.textEditing, state.textInputCanvas, performance.now(), state.modifiers,
+        pushText(Kind.textEditing, state.textInputCanvas, event.timeStamp, state.modifiers,
             0, 0, text, [...text].length);
     });
 
@@ -2329,10 +2374,10 @@ function ensureTextInput() {
             return;
         }
 
-        endComposition();
+        endComposition(event.timeStamp);
 
         if (event.data) {
-            pushText(Kind.textInput, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, event.data, 0);
+            pushText(Kind.textInput, state.textInputCanvas, event.timeStamp, state.modifiers, 0, 0, event.data, 0);
         }
 
         input.value = "";
@@ -2349,7 +2394,7 @@ function ensureTextInput() {
         // Not a paste, which the paste listener has kept for the clipboard, and nothing of a field that
         // is closing: what is left in it then is a composition abandoned.
         if (input.value && event.inputType !== "insertFromPaste" && state.textInputCanvas !== 0 && !state.closingTextInput) {
-            pushText(Kind.textInput, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, input.value, 0);
+            pushText(Kind.textInput, state.textInputCanvas, event.timeStamp, state.modifiers, 0, 0, input.value, 0);
         }
 
         input.value = "";
@@ -2358,7 +2403,7 @@ function ensureTextInput() {
     // Keys still have to reach the game while a text field is open — Escape closes the chat box,
     // Enter sends it — and the canvas is not focused, so they are forwarded from here.
     input.addEventListener("keydown", event => {
-        if (state.textInputCanvas === 0) {
+        if (state.textInputCanvas === 0 || tellsOfCapsLock(state.textInputCanvas, event)) {
             return;
         }
 
@@ -2400,7 +2445,7 @@ function ensureTextInput() {
     });
 
     input.addEventListener("keyup", event => {
-        if (state.textInputCanvas === 0) {
+        if (state.textInputCanvas === 0 || tellsOfCapsLock(state.textInputCanvas, event)) {
             return;
         }
 
@@ -2421,13 +2466,13 @@ function ensureTextInput() {
 
     input.addEventListener("blur", event => {
         if (state.canvases.has(state.textInputCanvas) && !fromOrToItsCanvas(event.relatedTarget)) {
-            focusLost(state.textInputCanvas);
+            focusLost(state.textInputCanvas, event.timeStamp);
         }
     });
 
     input.addEventListener("focus", event => {
         if (state.canvases.has(state.textInputCanvas) && !fromOrToItsCanvas(event.relatedTarget)) {
-            push(Kind.windowFocusGained, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, 0, 0, 0, 0, 0);
+            push(Kind.windowFocusGained, state.textInputCanvas, event.timeStamp, state.modifiers, 0, 0, 0, 0, 0, 0, 0);
         }
     });
 
@@ -2461,14 +2506,15 @@ export function activateTextInput(handle, purpose = 0, traits = 0) {
     input.enterKeyHint = (traits & 8) !== 0 ? "enter" : "";
     input.value = "";
     offerTextInput(input, true);
+    placeTextInput(canvas);
     input.focus({ preventScroll: true });
     return true;
 }
 
 /** Says that nothing is being composed any more. */
-function endComposition() {
+function endComposition(timeStamp) {
     state.composing = false;
-    pushText(Kind.textEditing, state.textInputCanvas, performance.now(), state.modifiers, 0, 0, "", 0);
+    pushText(Kind.textEditing, state.textInputCanvas, timeStamp, state.modifiers, 0, 0, "", 0);
 }
 
 /**
@@ -2478,7 +2524,7 @@ function endComposition() {
  */
 export function deactivateTextInput() {
     if (state.composing) {
-        endComposition();
+        endComposition(performance.now());
     }
 
     const canvas = state.canvases.get(state.textInputCanvas);
@@ -2507,12 +2553,26 @@ export function deactivateTextInput() {
 /** Puts the invisible field where the caret is, so the candidate window opens under it. */
 export function setCandidateArea(handle, x, y, width, height) {
     const canvas = state.canvases.get(handle);
-    const input = state.textInput;
 
-    if (!canvas || !input) {
+    if (!canvas) {
         return;
     }
 
+    // Kept for when the text input is opened, where it is not.
+    canvas.candidateArea = [x, y, width, height];
+
+    if (state.textInputCanvas === handle) {
+        placeTextInput(canvas);
+    }
+}
+
+function placeTextInput(canvas) {
+    if (!canvas.candidateArea) {
+        return;
+    }
+
+    const [x, y, width, height] = canvas.candidateArea;
+    const input = state.textInput;
     const { left, top, scale } = boxOf(canvas.element);
 
     Object.assign(input.style, {
@@ -2697,13 +2757,12 @@ export function gamepadName(index) {
 }
 
 // What each pad was last asked to play, for the main motors and the triggers' apart, with when it
-// ends.
+// ends, and the timer that goes on with the longer.
 const rumbles = new WeakMap();
 
 /**
- * Plays both pairs of motors as one effect: a pad plays one at a time, so an effect for the triggers
- * alone would stop the main motors, and the other way round. The pair not asked for goes on as it
- * was, and ends with this effect, or not before it is over.
+ * Runs one pair of motors, and the other on as it was. A pad plays one effect at a time, so both pairs
+ * are in it (playMotors).
  */
 function playRumble(index, pair, first, second, milliseconds) {
     const actuator = gamepadSlots()[index]?.vibrationActuator;
@@ -2712,28 +2771,42 @@ function playRumble(index, pair, first, second, milliseconds) {
         return false;
     }
 
-    const now = performance.now();
-    const playing = rumbles.get(actuator) ?? { main: [0, 0, 0], triggers: [0, 0, 0] };
-    playing[pair] = [first, second, now + milliseconds];
+    const playing = rumbles.get(actuator) ?? { main: [0, 0, 0], triggers: [0, 0, 0], next: 0 };
+    playing[pair] = [first, second, performance.now() + milliseconds];
     rumbles.set(actuator, playing);
+    playMotors(actuator, playing);
+    return true;
+}
 
-    const magnitude = (motors, at) => motors[2] > now ? motors[at] : 0;
+/** Plays what both pairs have, until the first of them is over, and then what is left of the other. */
+function playMotors(actuator, playing) {
+    clearTimeout(playing.next);
+    const now = performance.now();
+    const left = motors => Math.max(0, motors[2] - now);
+    const running = [left(playing.main), left(playing.triggers)].filter(time => time > 0);
+    const duration = running.length > 0 ? Math.min(...running) : 0;
+    const magnitude = (motors, at) => left(motors) > 0 ? motors[at] : 0;
     const effect = {
-        duration: milliseconds,
-        strongMagnitude: pair === "main" ? first : magnitude(playing.main, 0),
-        weakMagnitude: pair === "main" ? second : magnitude(playing.main, 1)
+        duration,
+        strongMagnitude: magnitude(playing.main, 0),
+        weakMagnitude: magnitude(playing.main, 1)
     };
 
-    if (hasTriggerRumble(index)) {
-        effect.leftTrigger = pair === "triggers" ? first : magnitude(playing.triggers, 0);
-        effect.rightTrigger = pair === "triggers" ? second : magnitude(playing.triggers, 1);
+    if (runsTriggers(actuator)) {
+        effect.leftTrigger = magnitude(playing.triggers, 0);
+        effect.rightTrigger = magnitude(playing.triggers, 1);
         actuator.playEffect("trigger-rumble", effect).catch(() => { });
     } else {
         actuator.playEffect("dual-rumble", effect).catch(() => { });
     }
 
-    return true;
+    if (Math.max(...running) > duration) {
+        // Not before the first is over, or its last moment would be played again.
+        playing.next = setTimeout(() => playMotors(actuator, playing), Math.ceil(duration));
+    }
 }
+
+const runsTriggers = actuator => !!actuator?.playEffect && !!actuator.effects?.includes("trigger-rumble");
 
 /** Rumble of the main motors, where the pad and the browser both have it. */
 export function rumble(index, low, high, milliseconds) {
@@ -2747,14 +2820,14 @@ export function rumbleTriggers(index, left, right, milliseconds) {
 
 /** Whether the triggers have motors: `trigger-rumble` is among the actuator's effects, in Chromium. */
 export function hasTriggerRumble(index) {
-    const actuator = gamepadSlots()[index]?.vibrationActuator;
-    return !!actuator?.playEffect && !!actuator.effects?.includes("trigger-rumble");
+    return runsTriggers(gamepadSlots()[index]?.vibrationActuator);
 }
 
 export function stopRumble(index) {
     const actuator = gamepadSlots()[index]?.vibrationActuator;
 
     if (actuator) {
+        clearTimeout(rumbles.get(actuator)?.next);
         rumbles.delete(actuator);
         actuator.reset?.().catch(() => { });
     }
@@ -2904,9 +2977,9 @@ export function closeNotification(tag) {
 // ── Dropped files ────────────────────────────────────────────────────────────────────────────
 //
 // Parked in arrival order, matching the order of the dropFile events in the same drain. The event
-// carries the name because that is all PlatformEvent has room for and all a UI needs to decide
-// whether it wants the file; the bytes are asked for separately, and asynchronously, because
-// reading a File is a Promise and always was.
+// carries the name because that is all PlatformEvent has room for; the size and the type, by which a
+// program decides whether it wants the file, are asked for beside it, and the bytes separately, and
+// asynchronously, because reading a File is a Promise and always was.
 
 export function droppedFileCount() {
     return state.droppedFiles.length;
@@ -2914,6 +2987,16 @@ export function droppedFileCount() {
 
 export function droppedFileName(index) {
     return state.droppedFiles[index]?.name ?? "";
+}
+
+/** A parked File's size in bytes, which the browser knows with nothing read. */
+export function droppedFileSize(index) {
+    return state.droppedFiles[index]?.size ?? 0;
+}
+
+/** Its MIME type, by its name's extension, or nothing where the browser knows none. */
+export function droppedFileType(index) {
+    return state.droppedFiles[index]?.type ?? "";
 }
 
 /**
@@ -2948,7 +3031,7 @@ export function readDroppedFile(index) {
 }
 
 /** How many bytes a read brought; -1 while it goes on, and -2 where it failed. */
-export function droppedFileSize(id) {
+export function fileReadSize(id) {
     const read = state.fileReads.get(id);
     return !read || read.failed ? -2 : read.bytes?.length ?? -1;
 }

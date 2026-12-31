@@ -34,13 +34,32 @@ import * as platform from "./platform-web.js";
 
 const encoder = new TextEncoder();
 
+// The program that the page runs, from its `initialize` to its `shutDown`: platform-web.js has one
+// ring, one frame loop and one set of listeners, which are the page's.
+let running = null;
+
+function takePage(program) {
+    if (running !== null && running !== program) {
+        throw new Error("This page runs a Sable program already, and platform-web.js is one program's: put the other in an <iframe>, or shut the first down.");
+    }
+
+    running = program;
+}
+
 /**
  * The imports of a program built with BrowserWebHost, by module and name:
  * `{ platformWeb: { … } }`, for the loader's `imports`. `program` is the
  * loader's Program: its memory and exports are read when a call is made.
  * Spread it into an object of the page's own imports (`env`) to give both.
+ *
+ * A page has one program at a time: this throws while another runs, and so does the start of one
+ * whose imports were made before the other started.
  */
 export function imports(program) {
+    if (running !== null) {
+        takePage(program);
+    }
+
     let held = new Uint8Array(0);
 
     const text = (address, count) => (count < 0 ? null : program.string(address, count));
@@ -60,8 +79,14 @@ export function imports(program) {
 
     return {
         platformWeb: {
-            initialize: () => platform.initialize(),
-            shutDown: () => platform.shutDown(),
+            initialize: () => {
+                takePage(program);
+                platform.initialize();
+            },
+            shutDown: () => {
+                running = null;
+                platform.shutDown();
+            },
             isPageHidden: () => platform.isPageHidden(),
             setAsksBeforeLeaving: asks => platform.setAsksBeforeLeaving(asks),
             drainEvents: (address, count) => platform.drainEvents(doubles(address, count)),
@@ -148,8 +173,10 @@ export function imports(program) {
             closeNotification: (tag, count) => platform.closeNotification(text(tag, count)),
             droppedFileCount: () => platform.droppedFileCount(),
             droppedFileName: index => hold(platform.droppedFileName(index)),
+            droppedFileSize: index => platform.droppedFileSize(index),
+            droppedFileType: index => hold(platform.droppedFileType(index)),
             readDroppedFile: index => platform.readDroppedFile(index),
-            droppedFileSize: id => platform.droppedFileSize(id),
+            fileReadSize: id => platform.fileReadSize(id),
             takeDroppedFile: (id, address, count) => platform.takeDroppedFile(id, bytes(address, count)),
             clearDroppedFiles: count => platform.clearDroppedFiles(count),
 

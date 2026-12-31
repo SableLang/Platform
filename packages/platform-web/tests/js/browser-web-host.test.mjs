@@ -31,6 +31,10 @@ globalThis.document = {
     get title() { return titles.at(-1) ?? ""; },
     querySelector: () => null,
     addEventListener() { },
+    removeEventListener() { },
+    // For the element that measures what a phone covers.
+    createElement: () => ({ style: {}, setAttribute() { }, remove() { }, addEventListener() { } }),
+    body: { appendChild() { } },
     activeElement: null
 };
 globalThis.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040 };
@@ -38,6 +42,7 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() { }, removeE
 const frames = [];
 globalThis.requestAnimationFrame = callback => frames.push(callback);
 globalThis.cancelAnimationFrame = () => { };
+globalThis.addEventListener = globalThis.removeEventListener = () => { };
 const opened = [];
 globalThis.open = url => { opened.push(url); return {}; };
 Object.defineProperty(globalThis, "navigator", {
@@ -197,5 +202,25 @@ check(source.includes('@export("js", "platformWebWoken")'), "…which the module
 
 // The import names in the doc comment's page are the script's.
 check(source.includes('import { imports } from "./browser-web-host.js"'), "BrowserWebHost's doc comment loads this script by its name");
+
+// A page has one program: another is told so, before it takes the first one's events (#1489).
+const says = body => {
+    try {
+        body();
+        return "";
+    } catch (error) {
+        return error.message;
+    }
+};
+host.shutDown();
+const other = { ...program };
+const second = imports(other).platformWeb;
+host.initialize();
+host.initialize();
+check(says(() => second.initialize()).includes("one program's"), "a program started while another runs is refused");
+check(says(() => imports({ ...program })).includes("one program's"), "…and so are the imports of a third");
+host.shutDown();
+equal(says(() => second.initialize()), "", "once the first is over, the page is the other's");
+second.shutDown();
 
 console.log(`${passed} checks passed`);
