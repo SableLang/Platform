@@ -342,9 +342,27 @@ const workletSource = `registerProcessor("platform-capture", class extends Audio
         this.size = options.processorOptions.frames * this.channels;
         this.block = new Float32Array(this.size);
         this.filled = 0;
+        this.isEnded = false;
+
+        // Asked to stop: what is no whole message yet is one too, and null
+        // says that there is nothing after it.
+        this.port.onmessage = () => {
+            this.isEnded = true;
+
+            if (this.filled > 0) {
+                const rest = this.block.slice(0, this.filled);
+                this.port.postMessage(rest, [rest.buffer]);
+            }
+
+            this.port.postMessage(null);
+        };
     }
 
     process([input]) {
+        if (this.isEnded) {
+            return false;
+        }
+
         const frames = input[0]?.length ?? 0;
 
         for (let frame = 0; frame < frames; frame++) {
@@ -398,6 +416,8 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
         stream: null,
         source: null,
         processor: null,
+        // The worklets asked to stop, whose last messages are on their way.
+        ending: new Set(),
         // Whether the context has the worklet's script: a promise, once asked.
         worklet: null
     });
@@ -660,14 +680,26 @@ function connectCapture(state, hasWorklet) {
     const { context, channels } = state;
 
     if (hasWorklet) {
-        state.processor = new AudioWorkletNode(context, "platform-capture", {
+        const processor = new AudioWorkletNode(context, "platform-capture", {
             channelCount: channels,
             channelCountMode: "explicit",
             processorOptions: { channels, frames: workletFrames }
         });
 
-        state.processor.port.onmessage = ({ data }) =>
-            hear(state, data.length / channels, (frame, channel) => data[frame * channels + channel]);
+        state.processor = processor;
+
+        processor.port.onmessage = ({ data }) => {
+            if (data) {
+                hear(state, data.length / channels, (frame, channel) => data[frame * channels + channel]);
+                return;
+            }
+
+            // Stopped, and all it heard was taken.
+            processor.port.onmessage = null;
+            state.ending.delete(processor);
+            restCapture(state);
+        };
+
         state.source.connect(state.processor);
         state.processor.connect(context.destination);
         return;
@@ -710,7 +742,20 @@ export function captureRead(handle, samples) {
     return frames;
 }
 
-/** Stops capturing and lets the microphone go. What was captured stays to be read. */
+/** Rests the context once nothing is heard by it, nor on its way from it. */
+function restCapture(state) {
+    const isWanted = () => state.request !== null || state.stream !== null || state.ending.size > 0;
+
+    if (!isWanted()) {
+        rest(state.context, isWanted);
+    }
+}
+
+/**
+ * Stops capturing and lets the microphone go. What was captured stays to be
+ * read. The last of it is still on its way from the audio thread, and is there
+ * once the page has taken its messages.
+ */
 export function captureStop(handle) {
     const state = captures.get(handle);
 
@@ -724,7 +769,8 @@ export function captureStop(handle) {
         state.processor.onaudioprocess = null;
 
         if (state.processor.port) {
-            state.processor.port.onmessage = null;
+            state.ending.add(state.processor);
+            state.processor.port.postMessage(null);
         }
 
         state.processor.disconnect();
@@ -741,7 +787,7 @@ export function captureStop(handle) {
         state.stream = null;
     }
 
-    rest(state.context, () => state.request !== null || state.stream !== null);
+    restCapture(state);
 }
 
 /** Stops, and closes the context. */
@@ -750,6 +796,12 @@ export function captureClose(handle) {
 
     if (state) {
         captureStop(handle);
+
+        for (const processor of state.ending) {
+            processor.port.onmessage = null;
+        }
+
+        state.ending.clear();
         captures.delete(handle);
         letGo(state.context.close());
     }
