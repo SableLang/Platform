@@ -3,6 +3,7 @@ module Platform
 import Sable.Interop
 import Sable.IO
 import Sable.Text
+import Sable.Time
 
 /// One running copy of an application for each user: the first holds it, and
 /// a later one hands it what it was started with and ends.
@@ -52,6 +53,7 @@ import Sable.Text
 public final class SingleInstance {
     let lock: FileHandle
     let inbox: FilePath
+    var polling: DesktopPolling = DesktopPolling()
 
     init(_ lock: FileHandle, _ inbox: FilePath) {
         self.lock = lock
@@ -62,6 +64,9 @@ public final class SingleInstance {
     /// another runs, which has been handed the paths and the URLs. Throws where the
     /// folder cannot be written, and then says nothing of whether another
     /// runs.
+    ///
+    /// Names that differ in the case of a letter alone are two, on a disk that
+    /// ignores it too.
     ///
     /// The paths are made absolute against this process's folder, and the URLs
     /// are left as they are. `folder` is where the lock is kept, for a test:
@@ -106,25 +111,17 @@ public final class SingleInstance {
         return none
     }
 
-    // What Windows keeps for its devices, with an extension or without.
-    static let devices: String[] = ["con", "prn", "aux", "nul"]
-
-    // A name as a folder's, on any system: without the characters one cannot
-    // have, dots at its end (which Windows drops, and which alone name the
-    // folder itself or the one above) and the names of Windows' devices. A
-    // name that is changed has a number made of it after it, or two would be
-    // one.
-    static fn safe(_ name: String) -> String {
+    // A name as a folder's, on any system: without what one cannot have
+    // (FolderName), and dots at its end (which Windows drops, and which alone
+    // name the folder itself or the one above). One that is changed, or that a
+    // disk may take for another's (the case of a letter, an accent written in
+    // two ways), has a number made of it after it, or two would be one.
+    package static fn safe(_ name: String) -> String {
         let asked = name.trimmed()
-        var text = ""
-        for character in asked {
-            text += "/\\:*?\"<>|".contains(character) || character.codePoint < 0x20 || character.codePoint == 0x7F ? "_" : "\(character)"
-        }
-
-        let stem = "\(text.split(".", maxSplits: 1)[0])".trimmed().lowercased()
-        let isPort = (stem.hasPrefix("com") || stem.hasPrefix("lpt")) && stem.scalars.count == 4
-        if text == asked && !text.hasSuffix(".") && !devices.contains(stem) && !isPort {
-            return "\(text)"
+        let text = FolderName.replacing(asked)
+        let isPlain = asked.utf8.toArray().allSatisfy { $0 < 0x80 && !($0 >= 0x41 && $0 <= 0x5A) }
+        if isPlain && text == asked && !text.hasSuffix(".") && !FolderName.isDevice(text) {
+            return text
         }
 
         // FNV-1a.
@@ -158,12 +155,15 @@ public final class SingleInstance {
         var bytes: U8[] = []
         bytes.append(contentsOf: (token ?? "").utf8)
         bytes.append(0)
+        // Which each is, before it: a scheme alone does not tell.
         for path in paths {
+            bytes.append(fileMark)
             bytes.append(contentsOf: try path.absolute().bytes)
             bytes.append(0)
         }
 
         for url in urls {
+            bytes.append(urlMark)
             bytes.append(contentsOf: url.utf8)
             bytes.append(0)
         }
@@ -230,7 +230,8 @@ public final class SingleInstance {
                 if isToken {
                     start.activationToken = .fromUtf8Lossy(part)
                 } else {
-                    start.opened.append(OpenTarget(bytes: part))
+                    let given = part[1...]
+                    start.opened.append(part[0] == urlMark ? .Url(.fromUtf8Lossy(given)) : .File(FilePath(bytes: given)))
                 }
 
                 isToken = false
@@ -242,8 +243,48 @@ public final class SingleInstance {
         return all
     }
 
+    /// Posts what was handed over since it was last asked, a few times a second
+    /// at most: a `ReopenRequested` for a start with nothing to open, and an
+    /// `OpenRequested` for each path and URL of another. Gives the last
+    /// activation token among them, for the window that is brought to the front.
+    /// The platform does it as it pumps.
+    ///
+    /// ```sable
+    /// import Sable.Time
+    ///
+    /// let folder = try! Temp.directory()
+    /// let first = try! SingleInstance.claim("Editor", urls: ["den://open/7"], in: folder.path)!
+    /// let events = PlatformEventBuffer()
+    /// assert(first.pump(at: .origin, into: events) == none)
+    /// assert(events.drain().map { $0.target } == [.Url("den://open/7")])
+    /// first.release()
+    /// ```
+    public fn pump(at now: Instant, into events: PlatformEventBuffer) -> String? {
+        if !polling.isDue(at: now) {
+            return none
+        }
+
+        var token: String? = none
+        for start in handed() {
+            token = start.activationToken ?? token
+            if start.opened.isEmpty {
+                events.post(.application(.ReopenRequested, at: now))
+            }
+
+            for target in start.opened {
+                events.post(.open(target, at: now))
+            }
+        }
+
+        return token
+    }
+
     /// Lets another be the first. The platform does it as it is disposed of.
     public fn release() {
         lock.close()
     }
 }
+
+// What is before each thing handed over in the inbox's file.
+let fileMark: U8 = 0x66
+let urlMark: U8 = 0x75
