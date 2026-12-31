@@ -101,4 +101,5 @@ for number, (label, name, start) in enumerate([
 print("}")
 END
 mv "$work/table.sb" "$here/GamepadLayoutTable.sb"
-exec "$sable" fmt "$here/GamepadLayoutTable.sb"
+# Not with exec, which would leave $work behind: the trap is this shell's.
+"$sable" fmt "$here/GamepadLayoutTable.sb"

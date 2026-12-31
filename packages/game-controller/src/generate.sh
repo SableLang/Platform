@@ -33,7 +33,7 @@ messages="$messages,-[GCControllerDirectionPad setValueForXAxis:yAxis:],-[GCCont
 messages="$messages,-[GCControllerElement isBoundToSystemGesture],-[GCControllerElement setPreferredSystemGestureState:],-[GCDeviceBattery batteryLevel],-[GCDeviceBattery batteryState]"
 messages="$messages,-[GCDeviceLight setColor:],-[GCColor initWithRed:green:blue:],-[GCMotion hasRotationRate],-[GCMotion sensorsRequireManualActivation],-[GCMotion setSensorsActive:],-[GCMotion rotationRate],-[GCMotion acceleration]"
 messages="$messages,-[GCDeviceHaptics supportedLocalities],-[GCDeviceHaptics createEngineWithLocality:],-[NSSet containsObject:]"
-messages="$messages,-[CHHapticEngine startAndReturnError:],-[CHHapticEngine createPlayerWithPattern:error:],-[CHHapticEngine setPlaysHapticsOnly:],-[CHHapticEventParameter initWithParameterID:value:]"
+messages="$messages,-[CHHapticEngine startAndReturnError:],-[CHHapticEngine createPlayerWithPattern:error:],-[CHHapticEngine setPlaysHapticsOnly:],-[CHHapticEngine setAutoShutdownEnabled:],-[CHHapticEventParameter initWithParameterID:value:]"
 messages="$messages,-[CHHapticEvent initWithEventType:parameters:relativeTime:duration:],-[CHHapticPattern initWithEvents:parameters:error:],-[CHHapticPatternPlayer startAtTime:error:],-[CHHapticPatternPlayer stopAtTime:error:]"
 
 "$sable" bindgen --objc "$frameworks/GameController.framework/Headers/GameController.h" \
