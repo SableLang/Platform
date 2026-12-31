@@ -26,8 +26,9 @@ extension WebGpuDevice {
     /// `features.maxTextureSize3D`), of one or
     /// four samples, and of a format the device has for each of its usages
     /// (`formatSupport`), or it throws `Unsupported`. A block-compressed one is whole
-    /// blocks across and down at its top level, and a `Texture1D` has one
-    /// level: `Unsupported` where not, since other backends make both.
+    /// blocks across and down at its top level, a `Texture1D` has one level and
+    /// is not drawn into, and one of several samples has one layer:
+    /// `Unsupported` where not, since other backends make them.
     public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
         checkOpen()
         try description.validate()
@@ -60,6 +61,14 @@ extension WebGpuDevice {
             throw .Unsupported("Texture '\(description.name)' is one-dimensional with \(description.effectiveMipLevels) mip levels. WebGPU gives such a texture one: make it a 2D texture a texel high.")
         }
 
+        if description.dimension == .Texture1D && description.usage.contains(.ColorTarget) {
+            throw .Unsupported("Texture '\(description.name)' is one-dimensional and a color target. WebGPU draws into none: make it a 2D texture a texel high.")
+        }
+
+        if description.sampleCount > 1 && description.arrayLayers > 1 {
+            throw .Unsupported("Texture '\(description.name)' has \(description.sampleCount) samples and \(description.arrayLayers) array layers. WebGPU gives a multisampled texture one: make a texture for each.")
+        }
+
         let handle = try binding.createTexture(try WebGpuConversions.toWebGpu(description))
         let record = WebGpuTexture(handle: handle, description: description, owned: true)
         return state.withLock { TextureHandle($0.textures.insert(record)) }
@@ -70,9 +79,7 @@ extension WebGpuDevice {
     ///
     /// A view of a combined depth-stencil texture is two in WebGPU, and both
     /// are made where the texture's usage wants both: attached, it is the
-    /// depth and the stencil; sampled, it is the depth. One of the depth's
-    /// own format (`Depth32Float`) is only sampled, and traps where it is
-    /// attached.
+    /// depth and the stencil; sampled, it is the depth.
     ///
     /// A view of a cube's faces, six or a multiple of it, is bound as a
     /// `TextureCube` or a `TextureCubeArray`, and as well as a
@@ -80,45 +87,20 @@ extension WebGpuDevice {
     /// view of a texture with `Storage` in its usage is sampled and attached
     /// and not stored to, since WebGPU stores to no sRGB format.
     public fn createTextureView(_ asked: TextureViewDescription) throws(GraphicsError) -> TextureViewHandle {
-        let texture = asked.texture
-        let format = asked.format
-        let baseMipLevel = asked.baseMipLevel
-        let mipLevelCount = asked.mipLevelCount
-        let baseArrayLayer = asked.baseArrayLayer
-        let arrayLayerCount = asked.arrayLayerCount
         checkOpen()
+        let texture = asked.texture
         let target = try resolveTexture(texture, "a view's texture")
         let description = target.description
-        let levels = description.effectiveMipLevels
-        if baseMipLevel < 0 || baseMipLevel >= levels {
-            throw .Invalid("Texture '\(description.name)' has \(levels) mip level(s), so a view cannot start at level \(baseMipLevel).")
-        }
-
-        if baseArrayLayer < 0 || baseArrayLayer >= description.arrayLayers {
-            throw .Invalid("Texture '\(description.name)' has \(description.arrayLayers) array layer(s), so a view cannot start at layer \(baseArrayLayer).")
-        }
-
-        if mipLevelCount < 0 || mipLevelCount > levels - baseMipLevel {
-            throw .Invalid("Texture '\(description.name)' has \(levels) mip level(s), so a view cannot take \(mipLevelCount) from level \(baseMipLevel).")
-        }
-
-        if arrayLayerCount < 0 || arrayLayerCount > description.arrayLayers - baseArrayLayer {
-            throw .Invalid("Texture '\(description.name)' has \(description.arrayLayers) array layer(s), so a view cannot take \(arrayLayerCount) from layer \(baseArrayLayer).")
-        }
-
-        let viewFormat = format == .Undefined ? description.format : format
+        let covered = try asked.filled(from: description)
+        let viewFormat = covered.format
+        let layers = covered.arrayLayerCount
         if viewFormat != description.format && !target.viewsTwin {
             throw .Unsupported("A view of '\(description.name)' asked for \(viewFormat), and an image of this swapchain, which is \(description.format), can be viewed as nothing else here.")
         }
 
-        if let why = description.whyNoView(as: viewFormat) {
-            throw .Invalid(why)
-        }
-
-        let layers = arrayLayerCount > 0 ? arrayLayerCount : description.arrayLayers - baseArrayLayer
         let dimension = WebGpuConversions.toWebGpu(description.viewDimension(layers: layers))
         var descriptor = WgpuTextureViewDescriptor(format: try WebGpuFormats.require(viewFormat, for: description.name), dimension: dimension,
-            baseMipLevel: baseMipLevel, mipLevelCount: mipLevelCount > 0 ? mipLevelCount : levels - baseMipLevel, baseArrayLayer: baseArrayLayer, arrayLayerCount: layers,
+            baseMipLevel: covered.baseMipLevel, mipLevelCount: covered.mipLevelCount, baseArrayLayer: covered.baseArrayLayer, arrayLayerCount: layers,
             aspect: .All, label: asked.debugName(of: description.name))
         if viewFormat.isSrgb && description.usage.contains(.Storage) {
             descriptor.usage = WebGpuConversions.toWebGpu(description.usage & ~TextureUsage.Storage)
@@ -130,7 +112,7 @@ extension WebGpuDevice {
             handle = try binding.createTextureView(target.handle, descriptor)
             attachment = handle
         } else {
-            let attached = viewFormat == description.format && description.usage.contains(.DepthStencilTarget)
+            let attached = description.usage.contains(.DepthStencilTarget)
             if attached {
                 attachment = try binding.createTextureView(target.handle, descriptor)
                 handle = attachment
@@ -166,8 +148,8 @@ extension WebGpuDevice {
             }
         }
 
-        let record = WebGpuTextureView(texture: texture, handle: handle, attachment: attachment, format: viewFormat, dimension: dimension, faces: faces, width: (description.width >> baseMipLevel).max(other: 1),
-            height: (description.height >> baseMipLevel).max(other: 1), levels: descriptor.mipLevelCount, layers: layers, slices: description.slices(atLevel: baseMipLevel))
+        let record = WebGpuTextureView(texture: texture, handle: handle, attachment: attachment, format: viewFormat, dimension: dimension, faces: faces, width: (description.width >> covered.baseMipLevel).max(other: 1),
+            height: (description.height >> covered.baseMipLevel).max(other: 1), levels: descriptor.mipLevelCount, layers: layers, slices: description.slices(atLevel: covered.baseMipLevel))
         return state.withLock { TextureViewHandle($0.views.insert(record)) }
     }
 
@@ -613,7 +595,7 @@ extension WebGpuDevice {
 
     // The binding knows a buffer by its object, and the caller by its name.
     static fn unread(_ name: String, _ error: GraphicsError) -> GraphicsError {
-        let said = "'\(name)' could not be read back: \(error.description())"
+        let said = "'\(name)' could not be read back. \(error.description())"
         match error {
             case .Unsupported(_) => return .Unsupported(said)
             case .Invalid(_)     => return .Invalid(said)
