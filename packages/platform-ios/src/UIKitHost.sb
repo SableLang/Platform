@@ -46,10 +46,17 @@ public final class UIKitHost: IosHost {
     var frame: (() -> Void)? = none
 
     // Who waits for the document picker, and the NSURLs picked, kept while
-    // what they name may be used.
+    // what they name may be used, with those the application was opened with.
     var picked: ((String[]) -> Void)? = none
-    var files: ObjCObject[] = []
-    var saves: Int = 0
+    var files: UIKitFile[] = []
+
+    // What the picker that is up has to move, gone as it is let go of: read by
+    // nothing.
+    // sable:allow unused_internal
+    var saving: IosEmptyFile? = none
+
+    // UIKit's functions that say whether a setting is on, each looked up once.
+    var settings: [String: () -> CBool] = [:]
 
     // The controller and its view, which are never let go of.
     init(_ uiKit: UIKitFrameworks) {
@@ -212,9 +219,6 @@ public final class UIKitHost: IosHost {
         }
     }
 
-    /// The screen's the window is on, the way up it is.
-    public var screenPixels: Int2 => IosPlatform.pixels(screenSize, scale: scale)
-
     /// The screen's the window is on.
     public var refreshRate: Int {
         get {
@@ -311,14 +315,16 @@ public final class UIKitHost: IosHost {
 
     // What one of UIKit's functions of nothing answers.
     fn isOn(_ name: String) -> Bool {
-        unsafe {
-            do {
-                let ask: () -> CBool = try uiKit.uiKit.function(name)
-                return ask()
-            } catch {
-                return false
-            }
+        if let known = settings[name] {
+            return known()
         }
+
+        guard let ask = unsafe { try? uiKit.uiKit.function(name) as () -> CBool } else {
+            return false
+        }
+
+        settings[name] = ask
+        return ask()
     }
 
     /// Shows the image in a layer over the Metal one, and what is seen beside
@@ -530,13 +536,16 @@ public final class UIKitHost: IosHost {
         guard let found = data, !found.raw.isNull else { return none }
         unsafe {
             let count = Int(found.length())
-            let start = RawPtr<U8>(address: found.bytes().address)
-            var bytes: U8[] = []
-            for index in 0..<count {
-                bytes.append((start + index).load())
+            var bytes = U8[](repeating: 0, count: count)
+            if count > 0 {
+                bytes.withMutablePointer { to in
+                    unsafe {
+                        to.moveInitialize(from: RawPtr(address: found.bytes().address), count: count)
+                    }
+                }
             }
 
-            return bytes as U8[]
+            return bytes
         }
     }
 
@@ -627,7 +636,8 @@ public final class UIKitHost: IosHost {
 
     /// Sends `openURL:` without asking `canOpenURL:` first, which says no to
     /// a scheme the Info.plist does not name whatever is installed: so false
-    /// is for a text that is no URL alone.
+    /// is for a text that is no URL alone. Few are none to `NSURL`, and whether
+    /// this one has a scheme is looked at before (`IosPlatform.openUrl`).
     public fn openUrl(_ url: String) -> Bool {
         unsafe {
             guard let parsed = NSURL.URLWithString(UIKitFrameworks.string(url)) else { return false }
@@ -717,16 +727,19 @@ public final class UIKitHost: IosHost {
         }
 
         unsafe {
-            let made = UIDocumentPickerViewController(raw: uiKit.allocated("UIDocumentPickerViewController"))
             let picker: UIDocumentPickerViewController
             if pick.kind == .Save {
-                guard let empty = emptyFile(pick.fileName) else { return false }
-                picker = made.initForExportingURLs(NSArray.array().arrayByAddingObject(empty.raw).raw, asCopy: false)
+                guard let empty = try? IosEmptyFile(pick.fileName, in: FilePath(temporaryPath)) else { return false }
+                saving = empty
+                let url = NSURL.fileURLWithPath(UIKitFrameworks.string("\(empty.path)"), isDirectory: false)
+                picker = UIDocumentPickerViewController(raw: uiKit.allocated("UIDocumentPickerViewController")).initForExportingURLs(NSArray.array().arrayByAddingObject(url.raw).raw, asCopy: false)
             } else {
-                picker = made.initForOpeningContentTypes(types(of: pick).raw, asCopy: false)
+                picker = UIDocumentPickerViewController(raw: uiKit.allocated("UIDocumentPickerViewController")).initForOpeningContentTypes(types(of: pick).raw, asCopy: false)
                 picker.setAllowsMultipleSelection(pick.kind == .Files)
             }
 
+            // UIKit's own once it is presented.
+            uiKit.autorelease(picker.raw)
             picker.setDelegate(controller.raw)
             if let directory = pick.directory {
                 picker.setDirectoryURL(.fileURLWithPath(UIKitFrameworks.string(directory), isDirectory: true))
@@ -766,38 +779,17 @@ public final class UIKitHost: IosHost {
         }
     }
 
-    // An empty file of the name for the picker to move to where the person
-    // says, in a folder of its own, so that it takes no other's place.
-    unsafe fn emptyFile(_ name: String) -> NSURL? {
-        saves += 1
-        let folder = FilePath(temporaryPath).appending("platform-save-\(saves)")
-        let file = folder.appending(FilePath(name).fileName ?? "Untitled")
-        do {
-            try Directory.create(folder, recursive: true)
-            try File.writeBytes(file, [])
-        } catch {
-            return none
-        }
-
-        unsafe {
-            return .fileURLWithPath(UIKitFrameworks.string("\(file)"), isDirectory: false)
-        }
-    }
-
     // What the picker answers its delegate; none for one that was canceled.
     unsafe fn chose(_ urls: NSArray?) {
         let waiting = picked
         picked = none
+        // Moved from by now, or not to be.
+        saving = none
         var paths: String[] = []
         unsafe {
             if let found = urls {
                 for index in 0..<Int(found.count()) {
-                    let url = NSURL(raw: found.objectAtIndex(index as CUnsignedLong))
-                    if url.startAccessingSecurityScopedResource() {
-                        files.append(uiKit.objc.retain(ObjCObject(raw: url.raw)))
-                    }
-
-                    paths.append(UIKitFrameworks.text(url.path()))
+                    paths.append(claimed(NSURL(raw: found.objectAtIndex(index as CUnsignedLong))))
                 }
             }
         }
@@ -805,15 +797,25 @@ public final class UIKitHost: IosHost {
         waiting?(paths)
     }
 
+    // The path of a file, which may be read from here on, outside the container
+    // too, until it is given back.
+    unsafe fn claimed(_ url: NSURL) -> String {
+        unsafe {
+            let path = UIKitFrameworks.text(url.path())
+            if url.startAccessingSecurityScopedResource() {
+                files.append(UIKitFile(path: path, url: uiKit.objc.retain(ObjCObject(raw: url.raw))))
+            }
+
+            return path
+        }
+    }
+
     // A URL the system opens the application with, as an event has it: a
-    // file's path, or the text. A file outside the container may be read from
-    // here on, for as long as the application runs: when it is done with one
-    // is not known.
+    // file's path, or the text.
     unsafe fn given(_ url: NSURL) -> String? {
         unsafe {
             if url.isFileURL() {
-                _ = url.startAccessingSecurityScopedResource()
-                return UIKitFrameworks.text(url.path())
+                return claimed(url)
             }
 
             guard let text = url.absoluteString() else { return none }
@@ -860,17 +862,26 @@ public final class UIKitHost: IosHost {
         }
     }
 
-    /// `stopAccessingSecurityScopedResource` of each.
+    /// `stopAccessingSecurityScopedResource`, as often as it was claimed.
+    public fn releaseFile(_ path: String) {
+        release(where: { $0.path == path })
+    }
+
+    /// The same of each.
     public fn releaseFiles() {
-        for file in files {
+        release(where: { _ in true })
+    }
+
+    fn release(where isDone: (UIKitFile) -> Bool) {
+        for file in files where isDone(file) {
             unsafe {
-                NSURL(raw: file.raw).stopAccessingSecurityScopedResource()
+                NSURL(raw: file.url.raw).stopAccessingSecurityScopedResource()
             }
 
-            uiKit.objc.release(file)
+            uiKit.objc.release(file.url)
         }
 
-        files = []
+        files = files.filter { !isDone($0) }
     }
 
     /// Dismisses it with no animation of its own; one still sliding in goes
@@ -878,6 +889,7 @@ public final class UIKitHost: IosHost {
     public fn dismissDialog() {
         UIKitBlocks.clear()
         picked = none
+        saving = none
         UIKitBlocks(uiKit: uiKit).dismiss(over: controller)
     }
 
@@ -956,7 +968,8 @@ public final class UIKitHost: IosHost {
     }
 
     /// Pauses it, and asks the run loop to go on with it once the time has
-    /// passed.
+    /// passed: in its common modes too, or it would wait for the end of a scroll
+    /// of something of UIKit's.
     public fn restFrames(for time: Duration) {
         if frame == none {
             return
@@ -965,7 +978,7 @@ public final class UIKitHost: IosHost {
         unsafe {
             cancelWake()
             link?.setPaused(true)
-            NSObject(raw: controller.raw).performSelector(uiKit.objc.selector("platformWake:").raw, withObject: .null, afterDelay: time / .seconds(1))
+            IosDelay.send(uiKit.objc.selector("platformWake:"), to: ObjCObject(raw: controller.raw), after: time, from: uiKit.foundation)
         }
     }
 
@@ -1005,6 +1018,13 @@ public final class UIKitHost: IosHost {
             current()
         }
     }
+}
+
+// A file outside the container that may be used: its path, and the NSURL that
+// says so, held.
+struct UIKitFile {
+    let path: String
+    let url: ObjCObject
 }
 
 // Pixels the system reads where they are, by the number it gives back when it

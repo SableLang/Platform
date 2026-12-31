@@ -37,7 +37,8 @@ messages="+[NSString stringWithUTF8String:],-[NSString UTF8String]"
 # The device, the screen, power and the thermal state.
 messages="$messages,+[UIDevice currentDevice],-[UIDevice model],-[UIDevice systemName],-[UIDevice systemVersion]"
 messages="$messages,-[UIDevice setBatteryMonitoringEnabled:],-[UIDevice batteryLevel],-[UIDevice batteryState]"
-messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen maximumFramesPerSecond],-[UIScreen potentialEDRHeadroom],-[UIScreen currentEDRHeadroom]"
+messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen maximumFramesPerSecond],-[UIScreen potentialEDRHeadroom],-[UIScreen currentEDRHeadroom],-[UIScreen nativeScale]"
+messages="$messages,-[UIApplication preferredContentSizeCategory]"
 messages="$messages,+[NSProcessInfo processInfo],-[NSProcessInfo thermalState],-[NSProcessInfo isLowPowerModeEnabled]"
 
 # Files.
@@ -46,53 +47,43 @@ messages="$messages,+[NSFileManager defaultManager],-[NSFileManager URLsForDirec
 
 # The clipboard and URLs.
 messages="$messages,+[UIPasteboard generalPasteboard],-[UIPasteboard hasStrings],-[UIPasteboard string],-[UIPasteboard setString:],-[UIPasteboard setItems:]"
+messages="$messages,-[UIPasteboard hasImages],-[UIPasteboard image],-[UIImage size],-[UIImage scale],-[UIImage drawAtPoint:]"
+messages="$messages,-[UIPasteboard dataForPasteboardType:],-[UIPasteboard setData:forPasteboardType:],-[NSData bytes],-[NSData length]"
 messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication isIdleTimerDisabled],-[UIApplication setIdleTimerDisabled:]"
 messages="$messages,+[NSDictionary dictionary],+[NSArray array],+[NSData dataWithBytes:length:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"
 
 # The scene, the window and the view.
 messages="$messages,-[UISceneConfiguration initWithName:sessionRole:],-[UISceneConfiguration setDelegateClass:],-[UISceneSession role]"
-messages="$messages,-[UIWindow initWithWindowScene:],-[UIWindow setWindowScene:],-[UIWindow setRootViewController:],-[UIWindow makeKeyAndVisible]"
+messages="$messages,-[UIWindow initWithWindowScene:],-[UIWindow setWindowScene:],-[UIWindow setRootViewController:],-[UIWindow makeKeyAndVisible],-[UIWindow windowScene],-[UIWindowScene screen]"
 messages="$messages,-[UIViewController setView:],-[UIViewController setNeedsStatusBarAppearanceUpdate],-[UIViewController setNeedsUpdateOfHomeIndicatorAutoHidden]"
 messages="$messages,-[UIViewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures],-[UIViewController setNeedsUpdateOfSupportedInterfaceOrientations]"
 messages="$messages,-[UIView initWithFrame:],-[UIView setMultipleTouchEnabled:],-[UIView setOpaque:],-[UIView setBackgroundColor:],-[UIView bounds],-[UIView layer]"
-messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection],-[UIScreen traitCollection],-[UIWindowScene traitCollection],-[UIWindow setOverrideUserInterfaceStyle:]"
-messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle]"
+messages="$messages,-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection],-[UIScreen traitCollection],-[UIWindowScene traitCollection],-[UIWindow setOverrideUserInterfaceStyle:]"
+messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle],-[UITraitCollection displayScale]"
 messages="$messages,+[UIColor blackColor],-[UIResponder becomeFirstResponder],-[UIResponder resignFirstResponder]"
 messages="$messages,-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:],-[CALayer setFrame:],-[CALayer setContents:],-[CALayer setContentsRect:]"
 messages="$messages,+[CATransaction begin],+[CATransaction setDisableActions:],+[CATransaction commit]"
 
 # The frame loop.
-messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:]"
+messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:],-[CADisplayLink setPreferredFramesPerSecond:]"
 messages="$messages,+[NSRunLoop mainRunLoop]"
-messages="$messages,-[NSObject performSelector:withObject:afterDelay:],-[NSObject performSelectorOnMainThread:withObject:waitUntilDone:]"
+messages="$messages,-[NSObject performSelector:withObject:afterDelay:],-[NSObject performSelector:withObject:afterDelay:inModes:],-[NSObject performSelectorOnMainThread:withObject:waitUntilDone:]"
 messages="$messages,+[NSObject cancelPreviousPerformRequestsWithTarget:selector:object:]"
 
 # Touches, keys and the keyboard.
-messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce],-[UITouch timestamp]"
+messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce],-[UITouch timestamp],-[UIEvent coalescedTouchesForTouch:]"
 messages="$messages,-[UIPress key],-[UIPress timestamp],-[NSProcessInfo systemUptime],-[UIKey keyCode],-[UIKey modifierFlags],-[UIKey characters],-[UIKey charactersIgnoringModifiers]"
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
 messages="$messages,-[UIResponder reloadInputViews],-[UIResponder isFirstResponder],-[UIViewController presentedViewController]"
 
 # A message box.
-messages="$messages,-[CADisplayLink setPreferredFramesPerSecond:]"
-messages="$messages,-[UIPasteboard hasImages]"
-messages="$messages,-[UIPasteboard image],-[UIImage size],-[UIImage scale],-[UIImage drawAtPoint:]"
-messages="$messages,-[UIPasteboard dataForPasteboardType:]"
-messages="$messages,-[UIPasteboard setData:forPasteboardType:]"
-messages="$messages,-[NSData bytes]"
-messages="$messages,-[NSData length]"
-messages="$messages,-[UIWindow windowScene]"
-messages="$messages,-[UIWindowScene screen]"
-messages="$messages,-[UITraitCollection displayScale]"
-messages="$messages,-[UIScreen nativeScale]"
-messages="$messages,-[UIApplication preferredContentSizeCategory]"
-messages="$messages,-[UIEvent coalescedTouchesForTouch:]"
+messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
 
 # Files the person picks.
 messages="$messages,-[UIDocumentPickerViewController initForOpeningContentTypes:asCopy:],-[UIDocumentPickerViewController initForExportingURLs:asCopy:]"
 messages="$messages,-[UIDocumentPickerViewController setDelegate:],-[UIDocumentPickerViewController setAllowsMultipleSelection:],-[UIDocumentPickerViewController setDirectoryURL:]"
-messages="$messages,+[UTType typeWithFilenameExtension:],+[UTType typeWithIdentifier:],-[NSArray arrayByAddingObject:]"
+messages="$messages,+[UTType typeWithFilenameExtension:],+[UTType typeWithIdentifier:],-[UTType identifier],-[NSArray arrayByAddingObject:]"
 messages="$messages,+[NSURL fileURLWithPath:isDirectory:],-[NSURL startAccessingSecurityScopedResource],-[NSURL stopAccessingSecurityScopedResource]"
 
 # What the system opens the application with.
@@ -101,9 +92,8 @@ messages="$messages,-[NSURL isFileURL],-[NSURL absoluteString]"
 
 # A mouse or a trackpad.
 messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:],-[UIGestureRecognizer state]"
-messages="$messages,+[NSNumber numberWithInteger:],-[UTType identifier],-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
+messages="$messages,+[NSNumber numberWithInteger:],-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
 messages="$messages,-[UIPanGestureRecognizer translationInView:],-[UIPanGestureRecognizer setTranslation:inView:]"
-messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
 
 # The spelling checker.
 messages="$messages,-[NSString length],+[UITextChecker availableLanguages],+[UITextChecker learnWord:],-[UITextChecker ignoreWord:]"

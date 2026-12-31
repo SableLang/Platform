@@ -132,9 +132,22 @@ expect '^KeyUp B$'
 expect '^clipboard copied 🎈$'
 
 # Turned upright, and out of Display P3: its red is 200, 60, 60 there.
+expect '^picture copied$'
 expect '^photo 20x40, Rgba8\(r: 21[0-9], g: 4[0-9], b: 5[0-9], a: 255\) over Rgba8\(r: [56][0-9], g: [56][0-9], b: 20[0-9], a: 255\)$'
 expect '^answered .*Yes$'
+expect '^picked nothing$'
+
+# On its side: wider than it is high.
+expect '^WindowResized [89][0-9][0-9]x[34][0-9][0-9], '
+
+# With a gamepad plugged in, whose buttons are only read, frames go on.
+if said | grep '^GamepadConnected' >/dev/null; then
+    echo "run.sh: a gamepad is connected, so no rest was looked for"
+else
+    expect '^rested$'
+fi
+
 expect '^WindowFocusLost$'
 expect '^Suspending$'
 expect '^Resumed$'
-echo "run.sh: the window ran, and was told of touches, typing, keys, an answer and a suspension"
+echo "run.sh: the window ran, and was told of touches, typing, keys, answers, a turn, a rest and a suspension"

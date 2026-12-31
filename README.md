@@ -288,7 +288,9 @@ How to build and open a web example is at the top of its `package.sb`.
 The tests run on macOS, Linux and Windows, on an Android emulator, on an iOS
 simulator and in headless Chromium. These have not been tried:
 
-- **Phones:** no real phone or tablet.
+- **Phones:** no real phone or tablet. On the iOS simulator nobody has picked
+  a file or saved one, opened a URL or been opened with one, canceled a message
+  box that was up, or used a mouse.
 - **XR:** no real headset, only Monado's simulated one.
 - **Audio:** tests check it, but nobody has judged it by ear. On Linux and
   Windows it has not run with a sound card, and on iOS not at all.

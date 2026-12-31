@@ -48,6 +48,25 @@
     XCTAssertTrue([yes waitForExistenceWithTimeout:60], @"no message box came up");
     [yes tap];
 
+    // The system's file picker, put away with nothing picked.
+    XCTNSPredicateExpectation *answered = [[XCTNSPredicateExpectation alloc] initWithPredicate:[NSPredicate predicateWithFormat:@"exists == NO"] object:yes];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[answered] timeout:60], XCTWaiterResultCompleted, @"the message box stayed");
+    [application typeKey:@"p" modifierFlags:XCUIKeyModifierNone];
+    XCUIElement *cancel = application.buttons[@"Cancel"];
+    XCTAssertTrue([cancel waitForExistenceWithTimeout:60], @"no file picker came up: %@", application.debugDescription);
+    [cancel tap];
+    XCTNSPredicateExpectation *gone = [[XCTNSPredicateExpectation alloc] initWithPredicate:[NSPredicate predicateWithFormat:@"exists == NO"] object:cancel];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[gone] timeout:60], XCTWaiterResultCompleted, @"the file picker stayed");
+
+    // Held on its side, with a small picture over the color, and back.
+    [application typeKey:@"t" modifierFlags:XCUIKeyModifierNone];
+    [NSThread sleepForTimeInterval:3];
+    XCTAttachment *turned = [XCTAttachment attachmentWithScreenshot:application.screenshot];
+    turned.lifetime = XCTAttachmentLifetimeKeepAlways;
+    [self addAttachment:turned];
+    [application typeKey:@"t" modifierFlags:XCUIKeyModifierNone];
+    [NSThread sleepForTimeInterval:3];
+
     // Away and back.
     [XCUIDevice.sharedDevice pressButton:XCUIDeviceButtonHome];
     XCTAssertTrue([application waitForState:XCUIApplicationStateRunningBackgroundSuspended timeout:60] || application.state == XCUIApplicationStateRunningBackground);
