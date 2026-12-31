@@ -30,12 +30,23 @@ struct GpuPictures {
         var ramp: Ramp? = none
     }
 
-    // The frame a window last drew a picture in, and where in its pixels: a
-    // frame drawn only in part (`retire(within:)`) has replaced it only where
-    // it would have drawn it.
+    // The frame a window last drew a picture in, and each place in its pixels
+    // that shows it: a frame drawn only in part (`retire(within:)`) has
+    // replaced it only where it would have drawn it.
     struct Use {
         var frame: Int
-        var placed: Vector4
+        var placed: Vector4[]
+    }
+
+    // Some of a list's commands, from one to another, at so many pixels to a
+    // unit, and the table of the list's images.
+    struct Part {
+        var from: Int
+        var to: Int
+        var scale: F32
+        var images: ImageTable?
+
+        fn recorded(_ list: DrawList) -> DrawList => DrawListPart.of(list, from, to, images)
     }
 
     // What a ramp is kept by: its stops, hashed twice, and how many.
@@ -67,6 +78,11 @@ struct GpuPictures {
     // was last drawn in.
     var extents: [DrawListPart.Key: (area: Area, used: Int)] = [:]
     var next: Int = 0
+
+    // What the frame shows that software is to draw, once it is known that
+    // the frame is not to be drawn whole in software: each picture's part and
+    // where its corner is in the window.
+    var wanted: (id: Int, part: Part, x: F32, y: F32)[] = []
 
     // The largest texture there may be, across or down.
     var largest: Int = GpuInk.rampWidth
@@ -137,13 +153,13 @@ struct GpuPictures {
     // All a part draws, whatever clip it is in, as the part recorded on its
     // own says the first time it is seen, kept by its key: from the pixel
     // its key's places are taken from, `x` and `y` in the window.
-    mutating fn extent(_ key: DrawListPart.Key, _ list: DrawList, _ from: Int, _ to: Int, _ placing: Matrix3x2, _ x: Int, _ y: Int) -> Area {
+    mutating fn extent(_ key: DrawListPart.Key, _ list: DrawList, _ part: Part, _ x: Int, _ y: Int) -> Area {
         if let known = extents[key] {
             extents[key]!.used = frame
             return known.area
         }
 
-        let bounds = placing.transform(DrawListPart.of(list, from, to).bounds)
+        let bounds = Matrix3x2(scale: Vector2(part.scale, part.scale)).transform(part.recorded(list).bounds)
         var made = Area(key: key, x: 0, y: 0, width: 0, height: 0)
         if !bounds.isEmpty && bounds.minX > -1e9 && bounds.maxX < 1e9 && bounds.minY > -1e9 && bounds.maxY < 1e9 {
             let left = Int(bounds.minX.floor())
@@ -155,24 +171,59 @@ struct GpuPictures {
         return made
     }
 
-    // What the software back end draws of a part, `placing` putting its
-    // area's corner at the canvas's.
-    mutating fn software(_ area: Area, _ list: DrawList, _ from: Int, _ to: Int, _ placing: Matrix3x2, _ back: inout SoftwareBackEnd) -> Int {
+    // What the software back end draws of a part, its area's corner at `x`
+    // and `y` of the window: drawn with the rest that is wanted
+    // (`drawWanted`), where it is not kept.
+    mutating fn software(_ area: Area, _ part: Part, _ x: F32, _ y: F32) -> Int {
         if let found = byArea[area] {
             kept[found]!.used = frame
             return found
         }
 
-        var canvas = Canvas(width: area.width, height: area.height)
-        canvas.transform = placing
-        back.replay(DrawListPart.of(list, from, to), into: &canvas)
-        drawn += 1
-        return add(Picture(pixels: canvas.premultipliedImage, used: frame, area: area))
+        let id = add(Picture(pixels: none, used: frame, area: area))
+        wanted.append((id: id, part: part, x: x, y: y))
+        return id
     }
 
-    // Says where in the window being drawn what software drew is.
-    mutating fn place(_ id: Int, _ edges: Vector4) {
-        kept[id]!.uses[window] = Use(frame: frame, placed: edges)
+    // Draws what the frame wants of software and does not have.
+    mutating fn drawWanted(_ list: DrawList, _ back: inout SoftwareBackEnd) {
+        for one in wanted {
+            let area = kept[one.id]!.area!
+            var canvas = Canvas(width: area.width, height: area.height)
+            canvas.transform = Matrix3x2(scale: Vector2(one.part.scale, one.part.scale)) * Matrix3x2(translation: Vector2(-one.x, -one.y))
+            back.replay(one.part.recorded(list), into: &canvas)
+            kept[one.id]!.pixels = canvas.premultipliedImage
+            drawn += 1
+        }
+
+        wanted.removeAll()
+    }
+
+    // Forgets what was wanted for a frame that is not to be drawn so.
+    mutating fn forgetWanted() {
+        for one in wanted {
+            byArea.remove(kept[one.id]!.area!)
+            kept.remove(one.id)
+        }
+
+        wanted.removeAll()
+    }
+
+    // Says where in the window being drawn what software drew is: there too,
+    // where the frame shows it more than once, or drew only within some
+    // rectangles and it is still shown outside them.
+    mutating fn place(_ id: Int, _ edges: Vector4, within parts: Vector4[]?) {
+        var use = kept[id]!.uses[window] ?? Use(frame: frame, placed: [])
+        if use.frame != frame {
+            use.placed = use.placed.filter { !GpuPictures.replaced($0, parts) }
+            use.frame = frame
+        }
+
+        if !use.placed.contains(edges) {
+            use.placed.append(edges)
+        }
+
+        kept[id]!.uses[window] = use
     }
 
     // Forgets a window that is gone: what only it drew is let go of with the
@@ -209,9 +260,14 @@ struct GpuPictures {
             if let area = picture.area {
                 var left = picture.uses.count
                 if let use = picture.uses[window] {
-                    if use.frame < frame && GpuPictures.replaced(use.placed, parts) {
-                        kept[id]!.uses.remove(window)
-                        left -= 1
+                    if use.frame < frame {
+                        let shown = use.placed.filter { !GpuPictures.replaced($0, parts) }
+                        if shown.isEmpty {
+                            kept[id]!.uses.remove(window)
+                            left -= 1
+                        } else {
+                            kept[id]!.uses[window]!.placed = shown
+                        }
                     }
                 }
 
