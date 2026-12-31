@@ -85,6 +85,9 @@ public final class VulkanCommandList: CommandList {
 
     var groups: DebugGroupNesting = DebugGroupNesting()
 
+    // What a call's structs are put in, emptied for the next: see `emptied`.
+    let scratch: CArena = CArena()
+
     /// How deep the debug groups are nested, a render pass's own label not
     /// counted.
     public var debugGroupDepth: Int => groups.depth
@@ -125,7 +128,7 @@ public final class VulkanCommandList: CommandList {
         // have them has the barrier once there is such a buffer.
         writesForHost = writesForHost || kind.canDispatch && device.hasStorageForHost.load()
         if writesForHost {
-            let arena = CArena()
+            let arena = emptied()
             let barrier = arena.put(VkMemoryBarrier(srcAccessMask: [.VK_ACCESS_MEMORY_WRITE_BIT], dstAccessMask: [.VK_ACCESS_HOST_READ_BIT]))
             unsafe {
                 api.vkCmdPipelineBarrier(buffer, [.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT], [.VK_PIPELINE_STAGE_HOST_BIT], [], 1, barrier, 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
@@ -174,13 +177,7 @@ public final class VulkanCommandList: CommandList {
             fatalError(odd)
         }
 
-        let made: (TextureViewHandle) -> (format: PixelFormat, samples: Int) = { handle in
-            let view = trapping { () throws(GraphicsError) in try device.resolve(handle) }
-            let texture = trapping { () throws(GraphicsError) in try device.resolve(view.texture) }
-            return (format: view.format, samples: texture.description.sampleCount)
-        }
-
-        if let odd = description.oddSamples(made) {
+        if let odd = description.oddSamples({ made(of: $0) }) {
             fatalError(odd)
         }
 
@@ -196,8 +193,7 @@ public final class VulkanCommandList: CommandList {
             usingRenderPassObject = true
         }
 
-        passFormats = description.formats(made)
-
+        description.formats(into: &passFormats) { made(of: $0) }
         formatsAgree = false
         bound = none
         bindings.beginPass()
@@ -509,7 +505,7 @@ public final class VulkanCommandList: CommandList {
         requireTracing("writeCompactedSize")
         let measured = trapping { () throws(GraphicsError) in try device.resolve(structure) }
         let resolved = bounds(pool, index, 1, of: .CompactedSize)
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdWriteAccelerationStructuresPropertiesKHR(buffer, 1, arena.put(measured.handle), .VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, resolved.handle, U32(index))
         }
@@ -559,7 +555,7 @@ public final class VulkanCommandList: CommandList {
     }
 
     fn wait(_ sources: VkPipelineStageFlags, _ readers: VkPipelineStageFlags, _ memory: VkMemoryBarrier) {
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdPipelineBarrier(buffer, sources, readers, [], 1, arena.put(memory), 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
         }
@@ -577,8 +573,10 @@ public final class VulkanCommandList: CommandList {
         let nothing: VkAccessFlags = []
         var source: VkPipelineStageFlags = []
         var destination: VkPipelineStageFlags = []
-        var bufferBarriers: VkBufferMemoryBarrier[] = []
-        var imageBarriers: VkImageMemoryBarrier[] = []
+        let arena = emptied()
+        let bufferBarriers = barriers.buffers.isEmpty ? .null : arena.room(barriers.buffers.count, VkBufferMemoryBarrier())
+        let imageBarriers = barriers.textures.isEmpty ? .null : arena.room(barriers.textures.count, VkImageMemoryBarrier())
+        var index = 0
         for barrier in barriers.buffers {
             let resolved = trapping { () throws(GraphicsError) in try device.resolve(barrier.buffer) }
             bindings.requireBarrier(barrier, resolved.description)
@@ -592,9 +590,16 @@ public final class VulkanCommandList: CommandList {
                 destination = destination | (VulkanBarriers.stage(of: barrier.after) & stages)
             }
 
-            bufferBarriers.append(VkBufferMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
-                srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination, buffer: resolved.handle, offset: 0, size: .max))
+            let made = VkBufferMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
+                srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination, buffer: resolved.handle, offset: 0, size: .max)
+            unsafe {
+                bufferBarriers.store(made, at: index)
+            }
+
+            index += 1
         }
+
+        index = 0
 
         for barrier in barriers.textures {
             let texture = trapping { () throws(GraphicsError) in try device.resolve(barrier.texture) }
@@ -611,15 +616,19 @@ public final class VulkanCommandList: CommandList {
 
             let range = VkImageSubresourceRange(aspectMask: VulkanFormats.aspect(of: texture.description.format), baseMipLevel: U32(barrier.baseMipLevel), levelCount: barrier.mipLevelCount > 0 ? U32(barrier.mipLevelCount) : .max,
                 baseArrayLayer: U32(barrier.baseArrayLayer), layerCount: barrier.arrayLayerCount > 0 ? U32(barrier.arrayLayerCount) : .max)
-            imageBarriers.append(VkImageMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
+            let made = VkImageMemoryBarrier(srcAccessMask: half == .Acquire ? nothing : VulkanBarriers.sourceAccess(of: barrier.before) & accesses, dstAccessMask: half == .Release ? nothing : VulkanBarriers.access(of: barrier.after) & accesses,
                 oldLayout: VulkanBarriers.layout(of: barrier.before, for: texture.description), newLayout: VulkanBarriers.layout(of: barrier.after, for: texture.description), srcQueueFamilyIndex: families.source, dstQueueFamilyIndex: families.destination,
-                image: texture.handle, subresourceRange: range))
+                image: texture.handle, subresourceRange: range)
+            unsafe {
+                imageBarriers.store(made, at: index)
+            }
+
+            index += 1
         }
 
-        let arena = CArena()
         unsafe {
             api.vkCmdPipelineBarrier(buffer, source == [] ? [.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT] : source, destination == [] ? [.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT] : destination, [],
-                0, RawPtr<VkMemoryBarrier>.null, U32(bufferBarriers.count), arena.array(bufferBarriers), U32(imageBarriers.count), arena.array(imageBarriers))
+                0, RawPtr<VkMemoryBarrier>.null, U32(barriers.buffers.count), bufferBarriers, U32(barriers.textures.count), imageBarriers)
         }
     }
 
@@ -653,7 +662,7 @@ public final class VulkanCommandList: CommandList {
         bindings.requireRange("copyBuffer", from.description, sourceOffset, size, for: .CopySource)
         bindings.requireRange("copyBuffer", to.description, destinationOffset, size, for: .CopyDestination)
         noteWritten(to)
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdCopyBuffer(buffer, from.handle, to.handle, 1, arena.put(VkBufferCopy(srcOffset: U64(sourceOffset), dstOffset: U64(destinationOffset), size: U64(size))))
         }
@@ -675,7 +684,7 @@ public final class VulkanCommandList: CommandList {
         }
 
         holds(from, sourceOffset, texture, destination, size)
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdCopyBufferToImage(buffer, from.handle, texture.handle, VulkanBarriers.layout(of: .CopyDestination, for: texture.description), 1, arena.put(VulkanCommandList.copyRegion(texture, destination, sourceOffset, size)))
         }
@@ -694,7 +703,7 @@ public final class VulkanCommandList: CommandList {
         bindings.requireUse("copyTextureToBuffer", to.description, .CopyDestination)
         holds(to, destinationOffset, texture, source, size)
         noteWritten(to)
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdCopyImageToBuffer(buffer, texture.handle, VulkanBarriers.layout(of: .CopySource, for: texture.description), to.handle, 1, arena.put(VulkanCommandList.copyRegion(texture, source, destinationOffset, size)))
         }
@@ -725,7 +734,7 @@ public final class VulkanCommandList: CommandList {
         let copy = VkImageCopy(srcSubresource: VulkanCommandList.imageLayers(from, source, size), srcOffset: VkOffset3D(x: source.origin.x, y: source.origin.y, z: source.origin.z),
             dstSubresource: VulkanCommandList.imageLayers(to, destination, size), dstOffset: VkOffset3D(x: destination.origin.x, y: destination.origin.y, z: destination.origin.z),
             extent: VkExtent3D(width: U32(size.x), height: U32(size.y), depth: depth))
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdCopyImage(buffer, from.handle, VulkanBarriers.layout(of: .CopySource, for: from.description), to.handle, VulkanBarriers.layout(of: .CopyDestination, for: to.description), 1, arena.put(copy))
         }
@@ -754,7 +763,7 @@ public final class VulkanCommandList: CommandList {
             transfer(VkImageMemoryBarrier(srcAccessMask: [.VK_ACCESS_TRANSFER_WRITE_BIT], dstAccessMask: [.VK_ACCESS_TRANSFER_READ_BIT], oldLayout: destination, newLayout: source, srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED, image: resolved.handle, subresourceRange: above))
             let blit = VkImageBlit(srcSubresource: VkImageSubresourceLayers(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], mipLevel: U32(level - 1), baseArrayLayer: 0, layerCount: layers), srcOffsets: [VkOffset3D(), VulkanCommandList.corner(description, level - 1)],
                 dstSubresource: VkImageSubresourceLayers(aspectMask: [.VK_IMAGE_ASPECT_COLOR_BIT], mipLevel: U32(level), baseArrayLayer: 0, layerCount: layers), dstOffsets: [VkOffset3D(), VulkanCommandList.corner(description, level)])
-            let arena = CArena()
+            let arena = emptied()
             unsafe {
                 api.vkCmdBlitImage(buffer, resolved.handle, source, resolved.handle, destination, 1, arena.put(blit), .VK_FILTER_LINEAR)
             }
@@ -774,7 +783,7 @@ public final class VulkanCommandList: CommandList {
 
     // A barrier between two copies.
     fn transfer(_ image: VkImageMemoryBarrier) {
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdPipelineBarrier(buffer, [.VK_PIPELINE_STAGE_TRANSFER_BIT], [.VK_PIPELINE_STAGE_TRANSFER_BIT], [], 0, RawPtr<VkMemoryBarrier>.null, 0, RawPtr<VkBufferMemoryBarrier>.null, 1, arena.put(image))
         }
@@ -829,12 +838,19 @@ public final class VulkanCommandList: CommandList {
         closeLabel()
     }
 
+    // The list's arena with nothing in it, for one call: nothing of the last
+    // call's is read by then, as Vulkan copies what it is given.
+    fn emptied() -> CArena {
+        scratch.reset()
+        return scratch
+    }
+
     fn openLabel(_ name: String) {
         if !device.validationEnabled || api.PFN_vkCmdBeginDebugUtilsLabelEXT == none {
             return
         }
 
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdBeginDebugUtilsLabelEXT(buffer, arena.put(VkDebugUtilsLabelEXT(pLabelName: arena.label(name.isEmpty ? VulkanCommandList.unnamedGroup : name))))
         }
@@ -857,7 +873,7 @@ public final class VulkanCommandList: CommandList {
             return
         }
 
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdInsertDebugUtilsLabelEXT(buffer, arena.put(VkDebugUtilsLabelEXT(pLabelName: arena.label(name))))
         }
@@ -870,9 +886,10 @@ public final class VulkanCommandList: CommandList {
     }
 
     fn beginDynamic(_ description: RenderPassDescription, _ area: VkRect2D) {
-        let arena = CArena()
-        var attachments: VkRenderingAttachmentInfo[] = []
-        for attachment in description.colorAttachments {
+        let arena = emptied()
+        let attachments = description.colorAttachments.isEmpty ? .null : arena.room(description.colorAttachments.count, VkRenderingAttachmentInfo())
+        for index in 0..<description.colorAttachments.count {
+            let attachment = description.colorAttachments[index]
             let view = trapping { () throws(GraphicsError) in try device.resolve(attachment.view) }
             let attached = trapping { () throws(GraphicsError) in try device.attachment(attachment.view, slice: attachment.depthSlice) }
             var info = VkRenderingAttachmentInfo(imageView: attached, imageLayout: .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, loadOp: VulkanEnums.toVulkan(attachment.load), storeOp: VulkanEnums.toVulkan(attachment.store),
@@ -885,7 +902,9 @@ public final class VulkanCommandList: CommandList {
                 info.resolveImageLayout = .VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
             }
 
-            attachments.append(info)
+            unsafe {
+                attachments.store(info, at: index)
+            }
         }
 
         var depth = RawPtr<VkRenderingAttachmentInfo>.null
@@ -925,7 +944,7 @@ public final class VulkanCommandList: CommandList {
             }
         }
 
-        let info = VkRenderingInfo(renderArea: area, layerCount: 1, colorAttachmentCount: U32(attachments.count), pColorAttachments: arena.array(attachments), pDepthAttachment: depth, pStencilAttachment: stencil)
+        let info = VkRenderingInfo(renderArea: area, layerCount: 1, colorAttachmentCount: U32(description.colorAttachments.count), pColorAttachments: attachments, pDepthAttachment: depth, pStencilAttachment: stencil)
         device.beginRendering(buffer, arena.put(info))
     }
 
@@ -964,7 +983,7 @@ public final class VulkanCommandList: CommandList {
 
         let pass = trapping { () throws(GraphicsError) in try device.renderPasses.pass(RenderPassKey(color: keys, depth: depthKey)) }
         let framebuffer = device.renderPasses.framebuffer(pass, views, width: extent.width, height: extent.height)
-        let arena = CArena()
+        let arena = emptied()
         unsafe {
             api.vkCmdBeginRenderPass(buffer, arena.put(VkRenderPassBeginInfo(renderPass: pass, framebuffer: framebuffer, renderArea: area, clearValueCount: U32(clears.count), pClearValues: arena.array(clears))), .VK_SUBPASS_CONTENTS_INLINE)
         }
@@ -1032,6 +1051,13 @@ public final class VulkanCommandList: CommandList {
     fn extent(_ description: RenderPassDescription) -> VkExtent2D {
         let size = size(of: description.colorAttachments.isEmpty ? description.depthStencil!.view : description.colorAttachments[0].view)
         return VkExtent2D(width: U32(size.x), height: U32(size.y))
+    }
+
+    // A view's format, and its texture's samples.
+    fn made(of handle: TextureViewHandle) -> (format: PixelFormat, samples: Int) {
+        let view = trapping { () throws(GraphicsError) in try device.resolve(handle) }
+        let texture = trapping { () throws(GraphicsError) in try device.resolve(view.texture) }
+        return (format: view.format, samples: texture.description.sampleCount)
     }
 
     // An attachment's size, at its view's level.

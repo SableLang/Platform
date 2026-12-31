@@ -67,9 +67,14 @@ public final class VulkanDevice: GraphicsDevice {
     // there keeps nothing of the lock's, and that such a record is only
     // changed as its owner's thread or this lock has it.
     let state: Mutex<DeviceState> = Mutex(DeviceState())
+
+    // Held by the one submission being made, across the driver's call. It is
+    // taken before the state's lock and a queue's, and never with one held.
+    let submissions: Mutex<Int> = Mutex(0)
     let queueList: HardwareQueue[]
     let sharedFamilies: U32[]
     let refusedCall: String?
+    let refusedResult: VkResult?
     let logger: Logger?
 
     /// The instance the device was made on.
@@ -148,6 +153,7 @@ public final class VulkanDevice: GraphicsDevice {
         presenting = options.surface
         hasSwapchains = VulkanDevice.extensionNames(adapter, options.surface.canPresent, options.requiredDeviceExtensions).contains(VulkanFeatures.swapchain)
         refusedCall = options.refusedCall
+        refusedResult = options.refusedResult
         logger = options.logger
         framesInFlight = options.framesInFlight.max(other: 1)
         poolResets = (0..<framesInFlight).map { _ in Atomic(0) }
@@ -639,6 +645,8 @@ public final class VulkanDevice: GraphicsDevice {
             return .VK_SUCCESS
         }
 
+        // One that uses what was destroyed has to be there to be waited for.
+        awaitSubmission()
         let waited = withEveryQueue(0) {
             unsafe {
                 return api.vkDeviceWaitIdle(handle)
@@ -749,6 +757,7 @@ public final class VulkanDevice: GraphicsDevice {
             return
         }
 
+        awaitSubmission()
         // A lost device is let go of all the same.
         _ = withEveryQueue(0) {
             unsafe {
@@ -1032,7 +1041,17 @@ public final class VulkanDevice: GraphicsDevice {
     // and where asked, the queue's timeline. Only the graphics queue takes
     // the present chain: it is the queue that presents, and the acquire's
     // stage is one only it has. A lost device is given nothing.
+    //
+    // The driver is given it without the device's lock, which every lookup of
+    // a handle needs, and may take milliseconds: what is submitted is made and
+    // its serial taken under that lock, and what came of it kept under it
+    // again. `submissions` is held throughout, so the queues are given
+    // submissions in the order of their serials.
     fn submit(to submitter: VulkanQueue, _ lists: VulkanCommandList[:], waitingFor waits: TimelinePoint[:], produce: Bool) -> TimelinePoint {
+        return submissions.withLock { (_: inout Int) in submitNext(to: submitter, lists, waitingFor: waits, produce: produce) }
+    }
+
+    fn submitNext(to submitter: VulkanQueue, _ lists: VulkanCommandList[:], waitingFor waits: TimelinePoint[:], produce: Bool) -> TimelinePoint {
         let queue = submitter.queue
         let arena = CArena()
         var buffers: VkCommandBuffer[] = []
@@ -1040,19 +1059,20 @@ public final class VulkanDevice: GraphicsDevice {
             buffers.append(list.buffer)
         }
 
-        return unsafe {
+        var signal = VkSemaphore.null
+        var reached: U64 = 0
+        let made: (VkSubmitInfo, InFlightSubmission)? = unsafe {
             state.withLock { (s: inout DeviceState) in
                 precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
                 reap(&s)
                 if s.loss != none {
-                    return .empty
+                    return none
                 }
 
                 var waitSemaphores: VkSemaphore[] = []
                 var waitStages: VkPipelineStageFlags[] = []
                 var waitValues: U64[] = []
                 var consumed: VkSemaphore[] = []
-                var signal = VkSemaphore.null
                 let presenting = queue === graphics
                 if presenting {
                     for wait in takePendingWaits(&s) {
@@ -1090,7 +1110,7 @@ public final class VulkanDevice: GraphicsDevice {
                 }
 
                 let wantsPoint = produce && queue.hasTimeline
-                let reached = wantsPoint ? queue.issued + 1 : 0
+                reached = wantsPoint ? queue.issued + 1 : 0
                 var signalSemaphores: VkSemaphore[] = []
                 var signalValues: U64[] = []
                 if !signal.raw.isNull {
@@ -1110,13 +1130,8 @@ public final class VulkanDevice: GraphicsDevice {
                         signalSemaphoreValueCount: U32(signalValues.count), pSignalSemaphoreValues: arena.array(signalValues))))
                 }
 
-                let result = issue(&s, queue, info, consumed, arena)
-                requireUnlessLost(result, "vkQueueSubmit")
-                if result != .VK_SUCCESS {
-                    return .empty
-                }
-
-                let serial = s.issued
+                let submission = take(&s, consumed)
+                let serial = submission.serial
                 for list in lists {
                     s.slotSerials[list.slot] = s.slotSerials[list.slot].max(other: serial)
                     for change in list.queryChanges {
@@ -1131,11 +1146,28 @@ public final class VulkanDevice: GraphicsDevice {
                     }
                 }
 
-                if presenting {
+                return (info, submission)
+            }
+        }
+
+        guard let (info, submission) = made else {
+            return .empty
+        }
+
+        let result = give(queue, info, submission, arena)
+        requireUnlessLost(result, "vkQueueSubmit")
+        return unsafe {
+            state.withLock { (s: inout DeviceState) in
+                keep(&s, submission, result)
+                if s.loss != none {
+                    return .empty
+                }
+
+                if queue === graphics {
                     s.lastSignaled = signal
                 }
 
-                if !wantsPoint {
+                if reached == 0 {
                     return .empty
                 }
 
@@ -1194,21 +1226,28 @@ public final class VulkanDevice: GraphicsDevice {
     // the present is to follow (the acquires, and the last submission since)
     // and signals the image's own semaphore, which the present waits on. No
     // present is expected after it, so no submission signals for one. The
-    // submission's result: one that failed signals nothing.
+    // submission's result: one that failed signals nothing and waited for
+    // nothing, so what it was to wait for is waited for by the next.
     fn handOver(signaling presentable: VkSemaphore) -> VkResult {
+        return submissions.withLock { (_: inout Int) in handOverNext(signaling: presentable) }
+    }
+
+    fn handOverNext(signaling presentable: VkSemaphore) -> VkResult {
         let arena = CArena()
-        return unsafe {
+        var waits: PendingWait[] = []
+        let made: (VkSubmitInfo, InFlightSubmission)? = unsafe {
             state.withLock { (s: inout DeviceState) in
                 precondition(!s.disposed, "The Vulkan device was used after it was disposed.")
                 reap(&s)
                 if s.loss != none {
-                    return .VK_ERROR_DEVICE_LOST
+                    return none
                 }
 
                 var waitSemaphores: VkSemaphore[] = []
                 var waitStages: VkPipelineStageFlags[] = []
                 var consumed: VkSemaphore[] = []
-                for wait in takePendingWaits(&s) {
+                waits = takePendingWaits(&s)
+                for wait in waits {
                     waitSemaphores.append(wait.semaphore)
                     waitStages.append(wait.stage)
                     if wait.pooled {
@@ -1219,9 +1258,27 @@ public final class VulkanDevice: GraphicsDevice {
                 s.presentExpected = false
                 let info = VkSubmitInfo(waitSemaphoreCount: U32(waitSemaphores.count), pWaitSemaphores: arena.array(waitSemaphores), pWaitDstStageMask: arena.array(waitStages),
                     signalSemaphoreCount: 1, pSignalSemaphores: arena.put(presentable))
-                return issue(&s, graphics, info, consumed, arena, refusal: "vkQueueSubmit for a present")
+                return (info, take(&s, consumed))
             }
         }
+
+        guard let (info, submission) = made else {
+            return .VK_ERROR_DEVICE_LOST
+        }
+
+        let result = give(graphics, info, submission, arena, refusal: "vkQueueSubmit for a present")
+        unsafe {
+            state.withLock { (s: inout DeviceState) in
+                keep(&s, submission, result)
+                if result != .VK_SUCCESS && s.loss == none {
+                    // Before those of an acquire made meanwhile.
+                    waits.append(contentsOf: s.pendingWaits)
+                    s.pendingWaits = waits
+                }
+            }
+        }
+
+        return result
     }
 
     // What the next graphics submission waits for: the acquires', and the
@@ -1254,31 +1311,63 @@ public final class VulkanDevice: GraphicsDevice {
         }
     }
 
-    // Submits a batch with the next serial's fence, holding the queue's
-    // lock (the caller holds the device's), and gives the result; the serial
-    // is then the last issued. `consumed` are the device's semaphores it waits
-    // on, spare again once it is done; `refusal` is what the options call it.
-    fn issue(_ s: inout DeviceState, _ queue: HardwareQueue, _ info: VkSubmitInfo, _ consumed: VkSemaphore[], _ arena: CArena, refusal: String = "vkQueueSubmit") -> VkResult {
+    // The next submission, with its serial and its fence, in flight and not
+    // given to the driver yet: the serial is then the last issued. `consumed`
+    // are the device's semaphores it waits on, spare again once it is done.
+    fn take(_ s: inout DeviceState, _ consumed: VkSemaphore[]) -> InFlightSubmission {
         let fence = takeFence(&s)
-        let submitted = arena.put(info)
-        let result = refuses(refusal) ? .VK_ERROR_DEVICE_LOST : queue.locked {
-            unsafe {
-                return api.vkQueueSubmit(queue.handle, 1, submitted, fence)
+        s.issued += 1
+        let submission = InFlightSubmission(serial: s.issued, fence: fence, consumed: consumed)
+        s.inFlight.append(submission)
+        s.slotSerials[s.slot] = s.issued
+        return submission
+    }
+
+    // Submits it, holding the queue's lock and not the device's. `refusal` is
+    // what the options call it, which refuse one.
+    fn give(_ queue: HardwareQueue, _ info: VkSubmitInfo, _ submission: InFlightSubmission, _ arena: CArena, refusal: String = "vkQueueSubmit") -> VkResult {
+        if refuses(refusal) {
+            let isFirst = state.withLock { (s: inout DeviceState) in
+                let was = s.submitRefused
+                s.submitRefused = true
+                return !was
+            }
+
+            if isFirst {
+                return refusedResult ?? VkResult.VK_ERROR_DEVICE_LOST
             }
         }
 
+        let submitted = arena.put(info)
+        return queue.locked {
+            unsafe {
+                return api.vkQueueSubmit(queue.handle, 1, submitted, submission.fence)
+            }
+        }
+    }
+
+    // Keeps what came of a submission. One the driver refused waited for
+    // nothing and signals nothing: it is done, and its fence spare.
+    fn keep(_ s: inout DeviceState, _ submission: InFlightSubmission, _ result: VkResult) {
         if result == .VK_ERROR_DEVICE_LOST {
-            lose(&s, "vkQueueSubmit")
+            if s.loss == none && !s.disposed {
+                lose(&s, "vkQueueSubmit")
+            }
+
+            return
         }
 
+        // Gone where the device was found lost meanwhile.
+        guard let at = s.inFlight.firstIndex(where: { $0.serial == submission.serial }) else {
+            return
+        }
+
+        s.inFlight[at].isGiven = true
         if result != .VK_SUCCESS {
-            return result
+            s.inFlight[at].fence = .null
+            s.inFlight[at].consumed = []
+            s.spareFences.append(submission.fence)
         }
-
-        s.issued += 1
-        s.inFlight.append(InFlightSubmission(serial: s.issued, fence: fence, consumed: consumed))
-        s.slotSerials[s.slot] = s.issued
-        return result
     }
 
     // An unsignaled fence: a spare one, reset, or a new one. One a thread
@@ -1311,6 +1400,14 @@ public final class VulkanDevice: GraphicsDevice {
     fn areDone(_ s: inout DeviceState, _ serials: U64[]) -> Bool {
         reap(&s)
         for submission in s.inFlight where serials.contains(submission.serial) {
+            if !submission.isGiven {
+                return false
+            }
+
+            if submission.fence.raw.isNull {
+                continue
+            }
+
             unsafe {
                 if api.vkGetFenceStatus(handle, submission.fence) != .VK_SUCCESS {
                     return false
@@ -1321,6 +1418,11 @@ public final class VulkanDevice: GraphicsDevice {
         return true
     }
 
+    // Waits for the submission another thread may be giving to the driver.
+    fn awaitSubmission() {
+        submissions.withLock { (_: inout Int) in () }
+    }
+
     // Marks the submissions that are done, oldest first, up to the first
     // that is not, and gives back their fences and the semaphores they
     // waited on.
@@ -1328,6 +1430,16 @@ public final class VulkanDevice: GraphicsDevice {
         var done = 0
         while done < s.inFlight.count {
             let submission = s.inFlight[done]
+            if !submission.isGiven {
+                break
+            }
+
+            if submission.fence.raw.isNull {
+                s.completed = submission.serial
+                done += 1
+                continue
+            }
+
             var status = VkResult.VK_SUCCESS
             unsafe {
                 status = refuses("vkGetFenceStatus") ? .VK_ERROR_DEVICE_LOST : api.vkGetFenceStatus(handle, submission.fence)
@@ -1363,8 +1475,15 @@ public final class VulkanDevice: GraphicsDevice {
 
     // Waits until every submission up to the serial is done. The fences are
     // waited on without the device's lock, so other threads go on recording
-    // and submitting meanwhile.
+    // and submitting meanwhile. One another thread is still giving to the
+    // driver has a fence once that thread is done.
     fn waitUntilComplete(_ serial: U64) {
+        if state.withLock({ (s: inout DeviceState) in
+            s.inFlight.contains { !$0.isGiven && $0.serial <= serial }
+        }) {
+            awaitSubmission()
+        }
+
         var fences: VkFence[] = []
         unsafe {
             state.withLock { (s: inout DeviceState) in
@@ -1373,7 +1492,7 @@ public final class VulkanDevice: GraphicsDevice {
                     reap(&s)
                 }
 
-                for submission in s.inFlight where submission.serial <= serial {
+                for submission in s.inFlight where submission.serial <= serial && !submission.fence.raw.isNull {
                     fences.append(submission.fence)
                 }
 

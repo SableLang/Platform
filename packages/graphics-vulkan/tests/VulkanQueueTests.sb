@@ -7,6 +7,8 @@ module VulkanQueueTests
 // family.
 
 import Sable.Concurrency
+import Sable.IO
+import Sable.Math.Geometry
 import Sable.Testing
 import Platform.Graphics
 import Platform.Graphics.Vulkan
@@ -364,5 +366,132 @@ fn aSubmitWaitsForWhoeverHoldsTheQueue() throws {
         thread!.join()
         expect(!isEarly.load())
         device.waitIdle()
+    }
+}
+
+// The driver takes a submission without the lock a lookup needs (#1909): a
+// queue held here holds the submission up, and nothing else.
+@test
+fn aLookupDoesNotWaitForASubmit() throws {
+    try VulkanTestDevice.run { device in
+        let queue = device.graphicsQueue as! VulkanQueue
+        let buffer = try device.createBuffer(BufferDescription(size: 64, usage: .CopyDestination, name: "looked up"))
+        let list = device.beginCommandList(.Graphics, name: "held up")
+        list.finish()
+        let before = device.submittedSerial
+        let isGiven = Atomic(false)
+        var thread: JoinHandle<Void, Never>? = none
+        queue.withLock { _ in
+            thread = unsafe {
+                Thread.spawn {
+                    queue.submit([list])
+                    isGiven.store(true)
+                }
+            }
+
+            // Its serial is taken, and the driver's call waits for the queue.
+            while device.submittedSerial == before {
+                Thread.yield()
+            }
+
+            let meanwhile = device.beginCommandList(.Graphics, name: "meanwhile")
+            meanwhile.clearBuffer(buffer, offset: 0, size: 64)
+            meanwhile.finish()
+            meanwhile.dispose()
+            expect(!isGiven.load() && device.completedSerial <= before)
+        }
+
+        thread!.join()
+        device.waitIdle()
+        expect(device.completedSerial == before + 1)
+        device.destroy(buffer)
+    }
+}
+
+// Waiting for what another thread is still giving to the driver is waiting
+// for that first.
+@test
+fn aFrameWaitsForASubmissionOnItsWayToTheDriver() throws {
+    var options = VulkanDeviceOptions()
+    options.framesInFlight = 1
+    try VulkanTestDevice.run(options) { device in
+        let buffer = try device.createBuffer(BufferDescription(size: 1 << 20, usage: .CopyDestination, name: "cleared"))
+        for _ in 0..<50 {
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: "cleared")
+            list.clearBuffer(buffer, offset: 0, size: 1 << 20)
+            list.finish()
+            let before = device.submittedSerial
+            let other = unsafe {
+                Thread.spawn { device.graphicsQueue.submit([list]) }
+            }
+
+            while device.submittedSerial == before {
+                Thread.yield()
+            }
+
+            device.endFrame()
+            device.beginFrame()
+            expect(device.completedSerial > before)
+            device.endFrame()
+            other.join()
+        }
+
+        device.destroy(buffer)
+    }
+}
+
+// CI runs these tests a second time with MoltenVK's queues in families of
+// their own, as a discrete GPU has them (#1894). This is what fails where they
+// are not after all, and the others would prove nothing new.
+@test
+fn theFamiliesDifferWhereTheDriverWasToldToSplitThem() throws {
+    try skip(if: Environment.variable("MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES") != "1", "no driver was told to split its queue families")
+    try VulkanTestDevice.run { device in
+        let families = [device.graphicsQueue, device.computeQueue, device.transferQueue].map { ($0 as! VulkanQueue).family }.toArray()
+        expect(families[0] != families[1] && families[1] != families[2] && families[0] != families[2], "\(families)")
+        expect(device.features.hasAsyncCompute)
+    }
+}
+
+// A buffer and a texture filled on one queue and read on another, which
+// between two families takes both halves of the transfer.
+@test(arguments: [(QueueKind.Transfer, QueueKind.Graphics), (.Transfer, .Compute), (.Compute, .Graphics), (.Graphics, .Compute)])
+fn whatOneQueueWroteIsReadOnAnother(_ from: QueueKind, _ to: QueueKind) throws {
+    try VulkanTestDevice.run { device in
+        try timelines(device)
+        let bytes = (0..<4096).map { U8.truncating($0 * 13) }.toArray()
+        let source = try device.createBuffer(BufferDescription(size: 4096, usage: .CopySource, access: .HostUpload, name: "source"))
+        let middle = try device.createBuffer(BufferDescription(size: 4096, usage: [.CopySource, .CopyDestination], name: "middle"))
+        let picture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 16, usage: [.CopySource, .CopyDestination], name: "picture"))
+        let ofBuffer = try device.createBuffer(BufferDescription(size: 4096, usage: .CopyDestination, access: .HostReadback, name: "of the buffer"))
+        let ofPicture = try device.createBuffer(BufferDescription(size: 4096, usage: .CopyDestination, access: .HostReadback, name: "of the picture"))
+        try device.write(source, offset: 0, bytes)
+        let handed = BarrierGroup(buffers: [BufferBarrier(buffer: middle, before: .CopyDestination, after: .CopySource, sourceQueue: from, destinationQueue: to)],
+            textures: [TextureBarrier(texture: picture, before: .CopyDestination, after: .CopySource, sourceQueue: from, destinationQueue: to)])
+        let writes = device.beginCommandList(from, name: "writes")
+        writes.barrier(BarrierGroup(textures: [TextureBarrier(picture, .Undefined, .CopyDestination)]))
+        writes.copyBuffer(source, sourceOffset: 0, to: middle, destinationOffset: 0, size: 4096)
+        writes.copyBufferToTexture(source, sourceOffset: 0, to: TextureRegion(texture: picture), size: Int3(64, 16, 1))
+        writes.barrier(handed)
+        writes.finish()
+        let written = queue(device, from).submit([writes], waitingFor: [])
+        let reads = device.beginCommandList(to, name: "reads")
+        reads.barrier(handed)
+        reads.copyBuffer(middle, sourceOffset: 0, to: ofBuffer, destinationOffset: 0, size: 4096)
+        reads.copyTextureToBuffer(TextureRegion(texture: picture), size: Int3(64, 16, 1), to: ofPicture, destinationOffset: 0)
+        reads.finish()
+        _ = queue(device, to).submit([reads], waitingFor: [written])
+        device.waitIdle()
+        for readback in [ofBuffer, ofPicture] {
+            var read = U8[](repeating: 0, count: 4096)
+            try device.read(readback, offset: 0, into: &read)
+            expect(read == bytes)
+            device.destroy(readback)
+        }
+
+        device.destroy(picture)
+        device.destroy(middle)
+        device.destroy(source)
     }
 }
