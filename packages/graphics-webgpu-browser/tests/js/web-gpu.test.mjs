@@ -71,6 +71,7 @@ function thing(name, members = {}) {
 }
 
 let lose;
+let shown;
 let onError;
 const canvas = { width: 300, height: 150 };
 
@@ -91,7 +92,7 @@ function browser({ adapter = true, features = ["indirect-first-instance", "somet
     });
     const gpu = { requestAdapter: async wanted => { asked.push(["gpu", "requestAdapter", plain(wanted)]); return adapter ? found : null; }, getPreferredCanvasFormat: () => "bgra8unorm" };
     Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
-    canvas.getContext = kind => kind === "webgpu" && context ? thing("context", { canvas }) : null;
+    canvas.getContext = kind => kind === "webgpu" && context ? thing("context", shown = { canvas }) : null;
     globalThis.document = { querySelector: selector => selector === '[data-platform-canvas="3"]' ? canvas : null };
 }
 
@@ -295,6 +296,20 @@ test("configuring sizes the canvas, and only where it differs", async () => {
 });
 
 // ── A stream ─────────────────────────────────────────────────────────────────────────────────
+
+test("the canvas's texture is the current one until the page is drawn", async () => {
+    const device = await filled();
+    const acquire = written.get("AcquireSurfaceTexture");
+    const number = new DataView(acquire.buffer, acquire.byteOffset).getUint32(8, true);
+    let texture = {};
+    shown.getCurrentTexture = () => texture;
+    web.run(device, acquire);
+    assert.equal(web.isCurrentTexture(device, number), true);
+    texture = {};
+    assert.equal(web.isCurrentTexture(device, number), false);
+    web.run(device, acquire);
+    assert.equal(web.isCurrentTexture(device, number), true);
+});
 
 test("an object made is there for the calls after it, and gone once released", async () => {
     const device = await filled();

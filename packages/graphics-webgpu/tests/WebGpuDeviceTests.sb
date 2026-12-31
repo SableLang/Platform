@@ -170,7 +170,7 @@ fn aViewOutsideItsTextureIsRefused() throws {
 // A view of a combined depth-stencil format is sampled as depth.
 @test
 fn aDepthStencilViewIsOneOfEachPlaneAndOneOfTheDepth() throws {
-    let binding = FakeWebGpuBinding()
+    let binding = FakeWebGpuBinding(features: [.Depth32FloatStencil8])
     let gpu = device(binding)
     let all = Int(WgpuTextureAspect.All as U32)
     let depthOnly = Int(WgpuTextureAspect.DepthOnly as U32)
@@ -1012,18 +1012,30 @@ fn aDeviceDisposedBeforeItsListReleasesWhatItRecorded() throws {
     expect(binding.calls.count == calls)
 }
 
-// A binding that cannot wait (a browser) has waited for nothing, so nothing
-// is released early.
+// WebGPU keeps what submitted work names, so a wait that is none (a browser's)
+// lets go of what was destroyed too, but for what a list still to submit holds
+// (#1231).
 @test
-fn aWaitThatCannotWaitReleasesNothing() throws {
+fn aBindingThatCannotWaitLetsGoAtWaitIdle() throws {
     let binding = FakeWebGpuBinding()
     binding.canWait = false
     let gpu = device(binding)
-    let buffer = try gpu.createBuffer(BufferDescription(size: 64, usage: .Vertex, name: "Mesh"))
-    gpu.destroy(buffer)
-    binding.clear()
+    for _ in 0..<100 {
+        gpu.destroy(try gpu.createBuffer(BufferDescription(size: 256, usage: .Vertex, name: "Mesh")))
+        gpu.waitIdle()
+        expect(binding.liveObjects == 0)
+    }
+
+    let held = try gpu.createBuffer(BufferDescription(size: 256, usage: .CopyDestination, name: "Held"))
+    let list = gpu.beginCommandList(.Graphics, name: "Later")
+    list.clearBuffer(held, offset: 0, size: 256)
+    gpu.destroy(held)
     gpu.waitIdle()
-    expect(binding.ofName("Release").isEmpty)
+    expect(binding.liveObjects == 1)
+    list.finish()
+    gpu.graphicsQueue.submit([list])
+    gpu.waitIdle()
+    expect(binding.liveObjects == 0)
 }
 
 @test
@@ -1419,7 +1431,7 @@ fn aDisposedDeviceMakesNothing(_ kind: Int) throws {
     (TextureDescription(format: .Rgba8UNorm, width: 8, height: 1, usage: .Sampled, mipLevels: 0, dimension: .Texture1D, name: "wood"), "2D texture"),
 ])
 fn aTextureWebGpuAloneRefusesIsUnsupported(_ description: TextureDescription, _ advice: String) throws {
-    let binding = FakeWebGpuBinding()
+    let binding = FakeWebGpuBinding(features: [.TextureCompressionBc])
     let gpu = device(binding)
     let error = require(expectThrows(GraphicsError.self) { _ = try gpu.createTexture(description) })
     match error {
@@ -1556,4 +1568,110 @@ fn aWriteThatBreaksALimitIsUnsupported() throws {
     }
 
     expect(binding.ofName("CreateBindGroup").isEmpty)
+}
+
+// What formatSupport denies is not left to the implementation, which would
+// call it a mistake (#1456).
+@test(arguments: [
+    (PixelFormat.Bc7RgbaUNorm, TextureUsage.Sampled, 1),
+    (.Depth32FloatStencil8, .DepthStencilTarget, 1),
+    (.Rgba8UNormSrgb, .Storage, 1),
+    (.Rgba8SNorm, .ColorTarget, 1),
+    (.R32UInt, .ColorTarget, 4),
+])
+fn aTextureOfAFormatTheDeviceLacksIsUnsupported(_ format: PixelFormat, _ usage: TextureUsage, _ samples: Int) {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createTexture(TextureDescription(format: format, width: 8, height: 8, usage: usage, sampleCount: samples, name: "Odd")) }
+    let said = error?.description() ?? ""
+    expect(isUnsupported(error) && said.contains("'Odd'") && said.contains("\(format)") && said.contains(samples > 1 ? "Multisampled" : "\(usage)"), said)
+    expect(binding.ofName("CreateTexture").isEmpty)
+}
+
+// WebGPU holds a texture to what its binding may filter, and not the sampler
+// alone (#1229).
+@test(arguments: [false, true])
+fn aFloat32ViewNeedsAnUnfilterableBinding(_ filters: Bool) throws {
+    let gpu = device(FakeWebGpuBinding(features: filters ? [.Float32Filterable] : []))
+    let texture = try gpu.createTexture(TextureDescription(format: .R32Float, width: 8, height: 8, usage: .Sampled, name: "Heights"))
+    let view = try gpu.createTextureView(texture)
+    for type in [DescriptorSampleType.Float, .UnfilterableFloat] {
+        let layout = try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment, sampleType: type)], name: "Material"))
+        let set = try gpu.createDescriptorSet(layout, name: "Material")
+        if filters || type == .UnfilterableFloat {
+            try gpu.updateDescriptorSet(set, [DescriptorWrite.texture(0, view)])
+        } else {
+            refused(saying: "UnfilterableFloat") { try gpu.updateDescriptorSet(set, [DescriptorWrite.texture(0, view)]) }
+        }
+    }
+}
+
+// A program that lost its device hears of it at the next acquire or present,
+// and is not ended for what a list wanted meanwhile (#1453).
+@test(arguments: [0, 1, 2])
+fn whatCannotBeMadeOnALostDeviceIsLeftOut(_ what: Int) throws {
+    let binding = FakeWebGpuBinding(hasSurface: true)
+    let log = FakeLogger()
+    var options = WebGpuDeviceOptions()
+    options.logger = log
+    options.pushConstantSlotsPerFrame = 1
+    let gpu = WebGpuDevice(binding, options)
+    let chain = try gpu.createSwapchain(SwapchainDescription(surface: .windowless, size: Int2(8, 8)))
+    let levels = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Sampled, .ColorTarget, .CopySource, .CopyDestination], mipLevels: 0, name: "A"))
+    let other = try gpu.createTexture(TextureDescription(format: .R32Float, width: 8, height: 8, usage: .CopyDestination, name: "B"))
+    let layout = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 16)], name: "Pushes"))
+    let pipeline = try gpu.createComputePipeline(ComputePipelineDescription(compute: try gpu.createShader(.Compute, [1, 2, 3, 4], name: "C"), layout: layout, name: "Pushing"))
+    fn lose() {
+        binding.lossReason = "unplugged"
+        binding.refusal = "the device was lost"
+    }
+
+    let list = gpu.beginCommandList(.Graphics, name: "Frame")
+    if what == 0 {
+        lose()
+        list.copyTexture(TextureRegion(texture: levels), to: TextureRegion(texture: other), size: Int3(8, 8, 1))
+    } else if what == 1 {
+        list.generateMipLevels(levels)
+    } else {
+        list.bindPipeline(pipeline)
+        for _ in 0..<2 {
+            list.pushConstants(.Compute, offset: 0, U8[](repeating: 1, count: 16))
+            list.dispatch(1)
+        }
+    }
+
+    list.finish()
+    if what > 0 {
+        lose()
+    }
+
+    let live = binding.liveObjects
+    gpu.graphicsQueue.submit([list])
+    let said = log.messages(at: .Error)
+    expect(said.count == 1 && said[0].contains("the device was lost"), "\(said)")
+    expect(binding.liveObjects == live, "\(binding.liveObjects) and not \(live)")
+    binding.nextSurfaceStatus = .Lost
+    expect(chain.acquireNextImage().status == .DeviceLost)
+    gpu.dispose()
+}
+
+// And what was made before a refusal is let go of, at whichever it came.
+@test
+fn mipLevelsThatAreRefusedLeaveNothingBehind() throws {
+    for made in 0..<9 {
+        let binding = FakeWebGpuBinding()
+        let gpu = device(binding)
+        let texture = try gpu.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Sampled, .ColorTarget, .CopySource, .CopyDestination], mipLevels: 0, name: "A"))
+        let list = gpu.beginCommandList(.Graphics, name: "Frame")
+        list.generateMipLevels(texture)
+        list.finish()
+        binding.lossReason = "unplugged"
+        binding.refusal = "no"
+        binding.refusalAfter = made
+        gpu.graphicsQueue.submit([list])
+        expect(binding.refusal == none, "\(made)")
+        gpu.destroy(texture)
+        gpu.dispose()
+        expect(binding.liveObjects == 0, "\(made): \(binding.liveObjects)")
+    }
 }

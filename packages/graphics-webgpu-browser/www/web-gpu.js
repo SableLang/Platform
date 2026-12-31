@@ -42,7 +42,7 @@ export const enums = {
         2: "depth-clip-control", 3: "depth32float-stencil8", 4: "texture-compression-bc",
         6: "texture-compression-etc2", 7: "texture-compression-astc", 9: "timestamp-query",
         10: "indirect-first-instance", 11: "shader-f16", 12: "rg11b10ufloat-renderable", 13: "bgra8unorm-storage",
-        14: "float32-filterable"
+        14: "float32-filterable", 18: "subgroups"
     },
     VertexFormat: {
         3: "uint8x4", 9: "unorm8x4", 12: "snorm8x4", 14: "uint16x2", 15: "uint16x4", 20: "unorm16x2",
@@ -624,6 +624,20 @@ export function run(device, stream) {
     }
 
     return failure;
+}
+
+/**
+ * Whether the canvas's texture is the object of that number still. The browser expires it as it
+ * draws the page, and gives another from then on.
+ */
+export function isCurrentTexture(device, texture) {
+    const gpu = devices.get(device);
+
+    try {
+        return !!gpu.context && gpu.context.getCurrentTexture() === gpu.objects[texture];
+    } catch {
+        return false;
+    }
 }
 
 /** Writes bytes into a buffer, which copies them before it returns. */

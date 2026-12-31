@@ -62,6 +62,7 @@ export function imports(program) {
             hasFeature: (device, feature) => gpu.hasFeature(device, feature),
             canvasFormat: device => gpu.canvasFormat(device),
             run: (device, address, count) => hold(gpu.run(device, bytes(address, count))),
+            isCurrentTexture: (device, texture) => gpu.isCurrentTexture(device, texture),
             writeBuffer: (device, buffer, offset, address, count) => gpu.writeBuffer(device, buffer, offset, bytes(address, count)),
             takeError: device => hold(gpu.takeError(device)),
             lossReason: device => hold(gpu.lossReason(device)),
