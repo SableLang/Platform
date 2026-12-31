@@ -3,6 +3,7 @@ module Platform.Video.VideoToolbox
 import Platform.Native
 import Platform.Video
 import Sable.Interop
+import Sable.Math.Geometry
 import Sable.Time
 
 /// A decoder of VideoToolbox's: `VideoToolboxBackend` makes them.
@@ -21,6 +22,12 @@ public final class VideoToolboxDecoder: VideoDecoder {
     let frameworks: VideoFrameworks
     let importer: (any VideoImageImporter)?
     let setup: VideoSetup
+
+    // The size `format` says: VP9's packets may go on in another.
+    var size: Int2
+
+    // Whether the system took the video once, so that its bytes are good.
+    var wasOpened: Bool = false
     var order: PictureOrder<VideoToolboxPicture>
     var format: CMVideoFormatDescriptionRef = .null
     var session: VTDecompressionSessionRef = .null
@@ -43,6 +50,7 @@ public final class VideoToolboxDecoder: VideoDecoder {
         self.configuration = configuration
         self.importer = importer
         setup = try .read(configuration)
+        size = setup.size
         order = PictureOrder(reorder: setup.reorder)
         try open()
     }
@@ -88,7 +96,7 @@ public final class VideoToolboxDecoder: VideoDecoder {
                     (frameworks.constant("kCMFormatDescriptionExtension_FullRangeVideo"), frameworks.constant(setup.color.isFullRange ? "kCFBooleanTrue" : "kCFBooleanFalse")),
                 ])
                 let made = arena.put(CMVideoFormatDescriptionRef.null)
-                status = calls.CMVideoFormatDescriptionCreate(.null, codec, configuration.size.x, configuration.size.y, extensions, made)
+                status = calls.CMVideoFormatDescriptionCreate(.null, codec, size.x, size.y, extensions, made)
                 format = made.load()
                 for object in [extensions.raw, atoms.raw, record.raw, name.raw] {
                     frameworks.release(object)
@@ -130,10 +138,40 @@ public final class VideoToolboxDecoder: VideoDecoder {
 
         if status != 0 {
             session = .null
-            throw .Unsupported("This system has no decoder for the video, which is \(configuration.codec) of \(configuration.size.x)×\(configuration.size.y) pixels and \(setup.bitDepth) bits a channel: error \(status).")
+            throw refusal(status)
         }
 
+        wasOpened = true
+
         isHardware = asksHardware()
+    }
+
+    // Why the system made no session.
+    fn refusal(_ status: CInt) -> VideoError {
+        let what = "\(configuration.codec) of \(size.x)×\(size.y) pixels and \(setup.bitDepth) bits a channel"
+        if status == kVTCouldNotFindVideoDecoderErr || status == kVTVideoDecoderUnsupportedDataFormatErr {
+            return .Unsupported("This system has no decoder for the video, which is \(what): error \(status).")
+        }
+
+        let isBusy = status == kVTVideoDecoderNotAvailableNowErr || status == kVTVideoDecoderRemovedErr || status == kVTSessionMalfunctionErr
+        if isBusy || wasOpened {
+            return .Refused("The system does not give its decoder of \(configuration.codec) now: error \(status). It may at another time.")
+        }
+
+        return .Invalid("The system could not make a decoder for the video, which is \(what): error \(status). Its setup bytes may be damaged.")
+    }
+
+    // Goes on in the size a key frame of VP9 has, where it is another: with a
+    // description and a session of that. The pictures waiting stay.
+    fn follow(_ packet: VideoPacket) {
+        guard let found = Vp9KeyFrame.size(packet.data), found != size else {
+            return
+        }
+
+        close()
+        frameworks.release(format.raw)
+        format = .null
+        size = found
     }
 
     // Whether the session says it is hardware.
@@ -154,10 +192,9 @@ public final class VideoToolboxDecoder: VideoDecoder {
         }
     }
 
-    /// Takes the next packet, and decodes it. One that cannot be decoded
-    /// because it leans on what was before the key frame begun with, and is
-    /// shown before that, is passed over: a film gone to the middle of has
-    /// those.
+    /// Takes the next packet, and decodes it. A picture shown before the key
+    /// frame begun with is passed over, whether it could be decoded or not: a
+    /// film gone to the middle of has those, which lean on what was not given.
     public fn decode(_ packet: VideoPacket) throws(VideoError) {
         try check()
         if isEnded {
@@ -170,6 +207,10 @@ public final class VideoToolboxDecoder: VideoDecoder {
 
         if packet.data.isEmpty {
             throw .Invalid("The packet at \(packet.time) has no bytes.")
+        }
+
+        if configuration.codec == .Vp9 && packet.isKeyFrame {
+            follow(packet)
         }
 
         if session.isNull {
@@ -196,8 +237,12 @@ public final class VideoToolboxDecoder: VideoDecoder {
             throw .Invalid("The packet at \(packet.time) cannot be decoded: error \(status).")
         }
 
-        if !image.isNull {
-            order.insert(VideoToolboxPicture(frameworks, image, packet, setup.color.matrix, importer), at: packet.time)
+        // Decoded from what the session kept of before a reset, it may be the
+        // wrong one.
+        if packet.time < start {
+            frameworks.release(image)
+        } else if !image.isNull {
+            order.insert(VideoToolboxPicture(frameworks, image, packet, setup.color, isSaid: configuration.color != none, importer), at: packet.time)
         }
     }
 

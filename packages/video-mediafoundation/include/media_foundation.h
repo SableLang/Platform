@@ -405,6 +405,8 @@ typedef struct DeviceCalls {
     HRESULT (WINAPI *CreatePixelShader)(Device *self, const void *code, size_t size, void *linkage, ComObject **shader);
     void *others[8];
     HRESULT (WINAPI *CreateQuery)(Device *self, const QueryShape *shape, ComObject **query);
+    void *fromCreatePredicate[14];
+    HRESULT (WINAPI *GetDeviceRemovedReason)(Device *self);
 } DeviceCalls;
 
 struct Device {
@@ -417,6 +419,7 @@ SAME(DeviceCalls, CreateRenderTargetView, ID3D11DeviceVtbl, CreateRenderTargetVi
 SAME(DeviceCalls, CreateVertexShader, ID3D11DeviceVtbl, CreateVertexShader);
 SAME(DeviceCalls, CreatePixelShader, ID3D11DeviceVtbl, CreatePixelShader);
 SAME(DeviceCalls, CreateQuery, ID3D11DeviceVtbl, CreateQuery);
+SAME(DeviceCalls, GetDeviceRemovedReason, ID3D11DeviceVtbl, GetDeviceRemovedReason);
 
 /* ID3D11Multithread. */
 typedef struct Multithread Multithread;
