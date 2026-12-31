@@ -45,10 +45,11 @@ export const enums = {
         14: "float32-filterable", 18: "subgroups"
     },
     VertexFormat: {
-        3: "uint8x4", 9: "unorm8x4", 12: "snorm8x4", 14: "uint16x2", 15: "uint16x4", 20: "unorm16x2",
-        21: "unorm16x4", 23: "snorm16x2", 24: "snorm16x4", 26: "float16x2", 27: "float16x4", 28: "float32",
+        3: "uint8x4", 6: "sint8x4", 9: "unorm8x4", 12: "snorm8x4", 14: "uint16x2", 15: "uint16x4",
+        17: "sint16x2", 18: "sint16x4", 20: "unorm16x2", 21: "unorm16x4", 23: "snorm16x2", 24: "snorm16x4", 26: "float16x2", 27: "float16x4", 28: "float32",
         29: "float32x2", 30: "float32x3", 31: "float32x4", 32: "uint32", 33: "uint32x2", 34: "uint32x3",
-        35: "uint32x4", 36: "sint32", 37: "sint32x2", 38: "sint32x3", 39: "sint32x4"
+        35: "uint32x4", 36: "sint32", 37: "sint32x2", 38: "sint32x3", 39: "sint32x4",
+        40: "unorm10-10-10-2"
     },
     TextureDimension: { 1: "1d", 2: "2d", 3: "3d" },
     TextureViewDimension: { 1: "1d", 2: "2d", 3: "2d-array", 4: "cube", 5: "cube-array", 6: "3d" },
