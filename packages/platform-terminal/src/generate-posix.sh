@@ -32,12 +32,20 @@ case $system in
     Darwin | macos)
         out=$here/MacOSBinding.sb
         name=macos
-        set -- -isysroot "$(xcrun --show-sdk-path)"
+        if [ "$(uname -s)" != Darwin ]; then
+            echo "the binding for macOS is made on macOS, from its SDK" >&2
+            exit 2
+        fi
+        set -- -D PLATFORM_MACOS -isysroot "$(xcrun --show-sdk-path)"
         ;;
     Linux | linux)
         out=$here/LinuxBinding.sb
         name=linux
-        set -- -D _GNU_SOURCE
+        if [ "$(uname -s)" != Linux ] && [ -z "${LINUX_SYSROOT:-}" ]; then
+            echo "set LINUX_SYSROOT to a directory with a Linux's usr/include: this system's headers are not Linux's" >&2
+            exit 2
+        fi
+        set -- -D PLATFORM_LINUX -D _GNU_SOURCE
         if [ -n "${LINUX_SYSROOT:-}" ]; then
             set -- "$@" --target=x86_64-unknown-linux-gnu --sysroot="$LINUX_SYSROOT"
         fi

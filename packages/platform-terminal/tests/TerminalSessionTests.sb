@@ -30,6 +30,10 @@ final class QuietDevice: TerminalDevice {
     let taken: Atomic<Int> = Atomic(0)
     let lentWhileWriting: Mutex<TerminalSession?> = Mutex(none)
 
+    // Whether it takes its time to be begun, and is doing so.
+    let isHeldUp: Atomic<Bool> = Atomic(false)
+    let isBeginning: Atomic<Bool> = Atomic(false)
+
     // Its size, by its columns; and what tells of another, as a console does.
     let columns: Atomic<Int> = Atomic(0)
     let resizing: Mutex<Teller?> = Mutex(none)
@@ -46,6 +50,11 @@ final class QuietDevice: TerminalDevice {
         }
 
         begun.add(1)
+        while isHeldUp.load() {
+            isBeginning.store(true)
+            Thread.sleep(.milliseconds(1))
+        }
+
         resizing.withLock { $0 = Teller(tell: resized) }
     }
 
@@ -253,4 +262,85 @@ fn aSizeThatChangedWhileTheTerminalWasLentIsToldAndNoOther() async throws {
     await session.stop()
     expect(await session.inbox.event() == .Continued)
     expect(await session.inbox.event() == none)
+}
+
+// (#2046)
+@test
+fn aStartThatFailsLeavesNoOneWaitingForAnEvent() async throws {
+    let device = QuietDevice()
+    let session = TerminalSession(device, SystemTerminalOptions())
+    try await session.start()
+    await session.stop()
+    device.refusals.store(1)
+    await expectThrows(IoError.self) { try await session.start() }
+    expect(!session.isStarted)
+    expect(await session.inbox.event() == none)
+}
+
+// (#2048)
+@test
+fn aReadOfAStoppedTerminalEndsNothingOfTheNextStart() async throws {
+    let session = TerminalSession(QuietDevice(), SystemTerminalOptions())
+    let isOver = Atomic(false)
+    let reading = Task.detached {
+        while !isOver.load() {
+            _ = try? await session.read()
+            await Task.yield()
+        }
+    }
+
+    for _ in 0..<200 {
+        try await session.start()
+        session.inbox.resume()
+        // None where the inbox was ended after it was reopened.
+        expect(await session.inbox.event() == .Continued)
+        session.inbox.resume()
+        await Task.yield()
+        expect(await session.inbox.event() == .Continued)
+        await session.stop()
+    }
+
+    isOver.store(true)
+    await reading.value
+}
+
+// (#2049)
+@test(skip(if: Sable.Core.Platform.operatingSystem == .Windows, "Windows has no SIGCONT"))
+fn aTerminalLentAsItIsTakenAgainIsLent() async throws {
+    let device = QuietDevice()
+    let session = TerminalSession(device, SystemTerminalOptions())
+    try await session.start()
+    device.isHeldUp.store(true)
+    Signals.raise(.Continue)
+    while !device.isBeginning.load() {
+        await Task.yield()
+    }
+
+    let lending = Task.detached { (try? await session.lend()) != none }
+    while try await session.write([1]) {
+        await Task.yield()
+    }
+
+    device.isHeldUp.store(false)
+    expect(await lending.value)
+    expect(session.isLent)
+    expect(try await !session.write([1]))
+    // Lent already, that is nothing.
+    try await session.lend()
+    try await session.takeBack()
+    expect(!session.isLent)
+    expect(try await session.write([1]))
+    await session.stop()
+}
+
+// (#2047)
+@test(skip(if: Sable.Core.Platform.operatingSystem == .Windows, "Windows has no signal that cannot be caught"))
+fn aSignalThatCannotBeCaughtIsNoneToEndOn() async throws {
+    let device = QuietDevice()
+    var options = SystemTerminalOptions()
+    options.endsOn = [.Kill]
+    let session = TerminalSession(device, options)
+    let error = await expectThrows(IoError.self) { try await session.start() }
+    expect(error?.description().contains("cannot be caught") ?? false)
+    expect(!session.isStarted && device.begun.load() == 0)
 }

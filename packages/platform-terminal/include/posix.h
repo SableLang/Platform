@@ -10,6 +10,14 @@
    field names of its own, is asserted to be laid out as theirs. */
 #pragma once
 
+/* The system the binding is for, as the script was asked: with another's
+   headers every number here would be the wrong system's. */
+#if defined(PLATFORM_MACOS) && !defined(__APPLE__)
+#error "The binding for macOS is made from macOS's headers."
+#elif defined(PLATFORM_LINUX) && !defined(__linux__)
+#error "The binding for Linux is made from Linux's headers: set LINUX_SYSROOT."
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -124,6 +132,8 @@ static const int setModeNow = TCSANOW;
 static const tcflag_t inputCooking = BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON;
 static const tcflag_t localLines = ICANON;
 static const tcflag_t localEcho = ECHO | ECHONL;
+/* Of the two, that what is typed is shown: the other shows line ends alone. */
+static const tcflag_t localShown = ECHO;
 static const tcflag_t localExtended = IEXTEN;
 static const tcflag_t localSignals = ISIG;
 static const int controlLeast = VMIN;

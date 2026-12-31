@@ -40,7 +40,7 @@ package final class TerminalSession: Sendable {
 
     package var isStarted: Bool => state.withLock { (state: inout TerminalSessionState) in state.phase != .Stopped }
 
-    var isLent: Bool => state.withLock { (state: inout TerminalSessionState) in state.isLent }
+    package var isLent: Bool => state.withLock { (state: inout TerminalSessionState) in state.isLent }
 
     var farewell: U8[] {
         get {
@@ -90,7 +90,13 @@ package final class TerminalSession: Sendable {
 
         if !isStarted {
             inbox.reopen()
-            try await hold()
+            do {
+                try await hold()
+            } catch {
+                // As stop() left it.
+                inbox.end()
+                throw error
+            }
         }
     }
 
@@ -118,17 +124,37 @@ package final class TerminalSession: Sendable {
             changing.unlock()
         }
 
-        if !isStarted {
-            throw .Unsupported(what: "lending a terminal that is not started")
+        if isLent {
+            return
         }
 
-        leave(for: .Away)
-        await letGo()
+        // From here on the task that holds it does not take it again, as it may
+        // be about to (arrive).
+        let isHad = state.withLock { (state: inout TerminalSessionState) in
+            state.isLending = state.phase != .Stopped
+            return state.isLending
+        }
+
+        if isHad {
+            leave(for: .Away)
+            await letGo()
+        }
+
         // Typed at whom it is lent to, they come to this program as well.
         let ignored = try? Signals.on([.Interrupt, .Quit])
-        state.withLock { (state: inout TerminalSessionState) in
-            state.isLent = true
-            state.ignored = ignored
+        let isLent = state.withLock { (state: inout TerminalSessionState) in
+            state.isLending = false
+            // Or that task ended the session, as it could not have it again.
+            if state.phase == .Away {
+                state.isLent = true
+                state.ignored = ignored
+            }
+
+            return state.isLent
+        }
+
+        if !isLent {
+            throw .Unsupported(what: "lending a terminal that is not started")
         }
 
         if ignored != none {
@@ -153,7 +179,10 @@ package final class TerminalSession: Sendable {
             do {
                 try await hold()
             } catch {
-                ConsoleEvents.shared?.loanBegins()
+                if state.withLock({ (state: inout TerminalSessionState) in state.ignored != none }) {
+                    ConsoleEvents.shared?.loanGoesOn()
+                }
+
                 throw error
             }
         }
@@ -254,11 +283,11 @@ package final class TerminalSession: Sendable {
     }
 
     // It is the program's again, or for the first time: whether it still may
-    // be, not having been stopped meanwhile.
+    // be, not having been stopped or lent meanwhile.
     fn arrive(again: Bool, _ undone: TerminalRestoration?) -> Bool {
         let size = device.size
         let (isStill, resized) = state.withLock { (state: inout TerminalSessionState) in
-            if again && state.phase == .Stopped {
+            if state.isLending || again && state.phase == .Stopped {
                 return (false, false)
             }
 
@@ -537,6 +566,12 @@ package final class TerminalSession: Sendable {
                 }
 
                 if let bytes = try device.take() {
+                    if bytes.isEmpty {
+                        // Its end, and under the lock: of the start it was read
+                        // in, and of none after it.
+                        inbox.end()
+                    }
+
                     return .Take(bytes)
                 }
 
@@ -544,13 +579,7 @@ package final class TerminalSession: Sendable {
             }
 
             match step {
-                case .Take(let bytes) => {
-                    if bytes.isEmpty {
-                        inbox.end()
-                    }
-
-                    return bytes
-                }
+                case .Take(let bytes) => return bytes
                 case .Over => {
                     // The word may have been for whoever reads now.
                     device.wake()
@@ -610,6 +639,9 @@ struct TerminalSessionState {
     var undone: TerminalRestoration? = none
     var size: TerminalSize? = none
     var isLent: Bool = false
+
+    // Whether it is being lent: the task that holds it has still to end.
+    var isLending: Bool = false
 
     // Read by nothing: held while the terminal is lent, so that the two are
     // heard, and do nothing.
