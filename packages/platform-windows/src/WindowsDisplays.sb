@@ -1,6 +1,7 @@
 module Platform.Windows
 
 import Platform
+import Sable.Collections
 import Sable.Drawing
 import Sable.Interop
 import Sable.Math.Geometry
@@ -23,15 +24,23 @@ public final class WindowsDisplays: Displays {
     let calls: WindowsCalls
     let library: WindowsBrightness? = .open()
 
-    // The ids given, by the device and the display on it.
-    var known: (key: String, id: U32)[] = []
-    var lastId: U32 = 0
+    var ids: DisplayIds = DisplayIds()
 
     // What was last read of the displays' names and brightness, and when: each
     // is a question to the driver, and a renderer asks every frame.
     var paths: WindowsDisplayPath[] = []
     var bright: WindowsOutput[] = []
     var readAt: Instant? = none
+
+    // Which reading the windows were last told of.
+    var lookedAt: Instant? = none
+
+    // Each device's modes, which are asked for one by one, until the displays
+    // change; and whether they were of a display in HDR.
+    var modes: [String: (isHdr: Bool, all: DisplayMode[])] = [:]
+
+    /// How many modes Windows was asked for.
+    package private(set) var listed: Int = 0
 
     init(_ calls: WindowsCalls) {
         self.calls = calls
@@ -42,46 +51,46 @@ public final class WindowsDisplays: Displays {
         get {
             refresh()
             let all = monitors()
-            var found: DisplayInfo[] = []
-            var here: (key: String, id: U32)[] = []
-            for (index, monitor) in all.enumerated() {
+            let named = all.map { monitor in
                 let device = WindowsDisplays.text(monitor.info.szDevice)
-                let path = paths.first { $0.device == device }
-                let key = "\(device) \(path?.path ?? "")"
-                var id = known.first { $0.key == key }.map { $0.id }
-                if id == none {
-                    lastId += 1
-                    id = lastId
-                }
+                return (device: device, path: paths.first { $0.device == device })
+            }.toArray()
 
-                here.append((key: key, id: id!))
-                found.append(describe(monitor, device, path, index: index, id: id!))
-            }
-
-            // One that is gone is another display when it comes back.
-            known = here
-            return found
+            let given = ids.given(to: named.map { (device: $0.device, path: $0.path?.path ?? "") }.toArray())
+            return all.indices.map { describe(all[$0], named[$0].device, named[$0].path, index: $0, id: given[$0]) }.toArray()
         }
     }
 
     fn describe(_ monitor: (handle: RawPtr<HMONITOR__>, info: tagMONITORINFOEXW), _ device: String, _ path: WindowsDisplayPath?, index: Int, id: U32) -> DisplayInfo {
         let isHdr = brightness(on: monitor.handle).isHdr
-        var modes: DisplayMode[] = []
+        let bounds = WindowsDisplays.rect(monitor.info.rcMonitor)
+        let current = setting(device, ENUM_CURRENT_SETTINGS).map { WindowsDisplays.mode($0, isHdr: isHdr) } ?? DisplayMode(size: Int2(bounds.width as I32, bounds.height as I32), refreshRate: 0, isHdr: isHdr)
+        let name = path?.name ?? ""
+        return DisplayInfo(id: id, index: index, name: name.isEmpty ? "Display \(index + 1)" : name, bounds: bounds, workArea: WindowsDisplays.rect(monitor.info.rcWork), dpiScale: 1, contentScale: scale(of: monitor.handle), currentMode: current, modes: modes(of: device, isHdr: isHdr), isPrimary: (monitor.info.dwFlags as Int & MONITORINFOF_PRIMARY) != 0)
+    }
+
+    fn modes(of device: String, isHdr: Bool) -> DisplayMode[] {
+        if let known = modes[device], known.isHdr == isHdr {
+            return known.all
+        }
+
+        var all: DisplayMode[] = []
+        var seen: Set<DisplayMode> = Set()
         var number = 0
         while let mode = setting(device, number as CUnsignedLong) {
             let made = WindowsDisplays.mode(mode, isHdr: isHdr)
             // One of fewer colors is the same to a swapchain.
-            if mode.bits == 32 && !modes.contains(made) {
-                modes.append(made)
+            if mode.bits == 32 && !seen.contains(made) {
+                seen.insert(made)
+                all.append(made)
             }
 
             number += 1
         }
 
-        let bounds = WindowsDisplays.rect(monitor.info.rcMonitor)
-        let current = setting(device, ENUM_CURRENT_SETTINGS).map { WindowsDisplays.mode($0, isHdr: isHdr) } ?? DisplayMode(size: Int2(bounds.width as I32, bounds.height as I32), refreshRate: 0, isHdr: isHdr)
-        let name = path?.name ?? ""
-        return DisplayInfo(id: id, index: index, name: name.isEmpty ? "Display \(index + 1)" : name, bounds: bounds, workArea: WindowsDisplays.rect(monitor.info.rcWork), dpiScale: 1, contentScale: scale(of: monitor.handle), currentMode: current, modes: modes, isPrimary: (monitor.info.dwFlags as Int & MONITORINFOF_PRIMARY) != 0)
+        listed += number
+        modes[device] = (isHdr: isHdr, all: all)
+        return all
     }
 
     /// The display Windows calls primary.
@@ -192,12 +201,35 @@ public final class WindowsDisplays: Displays {
         return (device: WindowsDisplays.text(info.szDevice), mode: mode)
     }
 
+    /// What is to be done for a window whose display was switched, if it was, to
+    /// have another switched, or the same to another mode: which device is given
+    /// back first, since nobody would after, and whether there is anything to
+    /// switch.
+    ///
+    /// ```sable
+    /// import Platform
+    /// import Sable.Math.Geometry
+    ///
+    /// let mode = DisplayMode(size: Int2(800, 600), refreshRate: 60, isHdr: false)
+    /// let turn = WindowsDisplays.turn(from: (device: "1", mode: mode), to: (device: "2", mode: mode))
+    /// assert(turn.former == "1" && turn.isNeeded)
+    /// ```
+    package static fn turn(from now: (device: String, mode: DisplayMode)?, to wanted: (device: String, mode: DisplayMode)) -> (former: String?, isNeeded: Bool) {
+        guard let now = now else {
+            return (former: none, isNeeded: true)
+        }
+
+        return (former: now.device == wanted.device ? none : now.device, isNeeded: now.device != wanted.device || now.mode != wanted.mode)
+    }
+
     // Switches a device to a mode, until the program ends or to none again.
-    fn change(_ device: String, to wanted: DisplayMode?) -> Bool {
+    // Windows' answer: DISP_CHANGE_SUCCESSFUL (0), or why it would not.
+    fn change(_ device: String, to wanted: DisplayMode?) -> Int {
+        modes[device] = none
         return Win32.wide(device).withPointer { name in
             guard let mode = wanted else {
                 unsafe {
-                    return calls.user.ChangeDisplaySettingsExW(name, .null, .null, CDS_FULLSCREEN as CUnsignedLong, .null) as Int == DISP_CHANGE_SUCCESSFUL
+                    return calls.user.ChangeDisplaySettingsExW(name, .null, .null, CDS_FULLSCREEN as CUnsignedLong, .null) as Int
                 }
             }
 
@@ -214,7 +246,7 @@ public final class WindowsDisplays: Displays {
 
             return Memory.withPointer(to: &asked) { place in
                 unsafe {
-                    calls.user.ChangeDisplaySettingsExW(name, RawPtr(address: place.address), .null, CDS_FULLSCREEN as CUnsignedLong, .null) as Int == DISP_CHANGE_SUCCESSFUL
+                    calls.user.ChangeDisplaySettingsExW(name, RawPtr(address: place.address), .null, CDS_FULLSCREEN as CUnsignedLong, .null) as Int
                 }
             }
         }
@@ -222,9 +254,26 @@ public final class WindowsDisplays: Displays {
 
     static let readInterval: Duration = .seconds(1)
 
-    // Has the names and the brightness read again when next asked.
+    // Has all of it read again when next asked.
     fn changed() {
         readAt = none
+        modes = [:]
+    }
+
+    // How often the brightness is looked at where nobody asks for it: Windows
+    // tells nobody of the user's changing it.
+    static let watchInterval: Duration = .seconds(2)
+
+    // Whether the brightness was read since this was last asked, which it is
+    // now where that is long ago.
+    fn hasNews(at now: Instant) -> Bool {
+        if readAt.map({ now - $0 >= WindowsDisplays.watchInterval }) ?? true {
+            refresh()
+        }
+
+        let isNew = readAt != lookedAt
+        lookedAt = readAt
+        return isNew
     }
 
     fn refresh() {
@@ -234,7 +283,8 @@ public final class WindowsDisplays: Displays {
         }
 
         readAt = now
-        paths = WindowsDisplayPath.read(calls)
+        // What cannot be read now is as it was.
+        paths = WindowsDisplayPath.read(calls) ?? paths
         bright = library?.outputs() ?? []
     }
 

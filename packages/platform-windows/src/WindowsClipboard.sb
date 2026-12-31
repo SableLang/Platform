@@ -8,9 +8,11 @@ import Sable.Text
 
 /// Windows' clipboard: text, images, files, and data of any MIME type.
 ///
-/// Text is `CF_UNICODETEXT`, an image both `PNG`, which browsers and Office
+/// Text is `CF_UNICODETEXT`, whose lines end with a carriage return too: it is
+/// put there with them, and read without. An image is both `PNG`, which browsers and Office
 /// have, and `CF_DIB`, which everything has, and files a `CF_HDROP`, as
-/// Explorer copies them. Any other type is a format Windows is told of by the
+/// Explorer copies them. `text/html` is `HTML Format` and `text/rtf` is `Rich
+/// Text Format`, as Office has them. Any other type is a format Windows is told of by the
 /// type's own name, which another program of this kind finds it by.
 ///
 /// ```sable
@@ -49,14 +51,14 @@ public final class WindowsClipboard: Clipboard {
     /// Whether there is an image this can read.
     public var hasImage: Bool => WindowsClipboard.imageTypes.contains { has(format(of: $0)) }
 
-    /// The text on the clipboard, or none where there is none.
+    /// The text on the clipboard, or none where there is none. Its lines end
+    /// with a line feed alone, as they did in `setText`.
     public fn text() -> String? {
         guard let bytes = read(CF_UNICODETEXT) else {
             return none
         }
 
-        let units = WindowsClipboard.units(bytes)
-        let text = String.fromUtf16Lossy(units[0..<(units.firstIndex(of: 0) ?? units.count)].toArray())
+        let text = WindowsClipboard.text(of: bytes)
         return text.isEmpty ? none : text
     }
 
@@ -91,7 +93,7 @@ public final class WindowsClipboard: Clipboard {
     /// has no such type for them.
     ///
     /// False, with nothing changed, for a type that is empty or has a NUL in
-    /// it, an image of no pixels, and a file whose path is empty or has a NUL
+    /// it, an `image/bmp` that is none, an image of no pixels, and a file whose path is empty or has a NUL
     /// in it. A type the text, the image or the files are offered as is theirs.
     @discardable
     public fn setContents(_ contents: ClipboardContents) -> Bool {
@@ -128,7 +130,8 @@ public final class WindowsClipboard: Clipboard {
                 continue
             }
 
-            formats.append((format, format == CF_UNICODETEXT ? WindowsClipboard.bytes(of: .fromUtf8Lossy(bytes)) : type == "image/bmp" ? WindowsClipboard.dib(ofBmp: bytes) : bytes))
+            guard let made = WindowsClipboard.encoded(bytes, as: type) else { return false }
+            formats.append((format, made))
         }
 
         guard let api = api, WindowsFileClipboard.open(api, owner: session.messenger.address) else {
@@ -189,12 +192,22 @@ public final class WindowsClipboard: Clipboard {
             return none
         }
 
-        return format == CF_DIB ? WindowsClipboard.bmp(ofDib: bytes) : bytes
+        return format == CF_DIB ? WindowsClipboard.bmp(ofDib: bytes) : type == "text/html" ? HtmlFormat.fragment(in: bytes) : bytes
+    }
+
+    // Data of a type as Windows has it; none for a BMP that is none.
+    static fn encoded(_ bytes: U8[], as type: String) -> U8[]? {
+        return match type {
+            case "text/plain", "text/plain;charset=utf-8" => WindowsClipboard.bytes(of: .fromUtf8Lossy(bytes))
+            case "image/bmp"                              => dib(ofBmp: bytes)
+            case "text/html"                              => HtmlFormat.wrapped(bytes)
+            case _                                        => bytes
+        }
     }
 
     /// Puts data of a MIME type on the clipboard, in place of what was there.
     /// False, with nothing changed, for a type that is empty or has a NUL in
-    /// it, which is none.
+    /// it, which is none, and for an `image/bmp` that is none.
     @discardable
     public fn setData(_ data: U8[:], format: String) -> Bool {
         if format.isEmpty || format.contains("\0") {
@@ -215,6 +228,8 @@ public final class WindowsClipboard: Clipboard {
             case "text/plain", "text/plain;charset=utf-8" => CF_UNICODETEXT
             case "image/bmp"                              => CF_DIB
             case "image/png"                              => named("PNG")
+            case "text/html"                              => named(HtmlFormat.name)
+            case "text/rtf"                               => named("Rich Text Format")
             case _                                        => named(type)
         }
     }
@@ -280,12 +295,12 @@ public final class WindowsClipboard: Clipboard {
     // Something pastes a format that was offered: it is made now. The
     // clipboard is open, by whoever pastes.
     fn render(_ format: CUnsignedInt) {
-        guard let api = api, let (type, image) = offered[format], let bytes = ClipboardImage.encoded(image, as: type) else {
+        guard let api = api, let (type, image) = offered[format], let bytes = ClipboardImage.encoded(image, as: type).flatMap({ WindowsClipboard.encoded($0, as: type) }) else {
             return
         }
 
         made += 1
-        _ = WindowsFileClipboard.put(api, format, format == CF_DIB ? WindowsClipboard.dib(ofBmp: bytes) : bytes)
+        _ = WindowsFileClipboard.put(api, format, bytes)
     }
 
     // The program ends: all that was offered is made, for those who paste it
@@ -330,15 +345,35 @@ public final class WindowsClipboard: Clipboard {
         return bytes
     }
 
+    // The text of what the clipboard or a drag has of one, up to its NUL.
+    package static fn text(of bytes: U8[]) -> String {
+        let units = units(bytes)
+        return String.fromUtf16Lossy(units[0..<(units.firstIndex(of: 0) ?? units.count)].toArray()).replacing("\r\n", with: "\n")
+    }
+
     static fn units(_ bytes: U8[]) -> U16[] => (0..<bytes.count / 2).map { bytes[$0 * 2] as U16 | (bytes[$0 * 2 + 1] as U16 << 8) }
 
-    /// A CF_DIB of a BMP file: what is after the file's own header.
-    package static fn dib(ofBmp bytes: U8[]) -> U8[] => bytes.count > 14 ? bytes[14...].toArray() : []
+    /// A CF_DIB of a BMP file: what is after the file's own header, the pixels
+    /// at once after its description, its masks and its colors, as nothing in a
+    /// CF_DIB says where they are. None of what is no BMP.
+    package static fn dib(ofBmp bytes: U8[]) -> U8[]? {
+        guard bytes.count > 14 && bytes[0] == 0x42 && bytes[1] == 0x4D, let head = head(ofDib: bytes[14...].toArray()) else {
+            return none
+        }
 
-    /// A BMP file of a CF_DIB, with the header that says where its pixels are:
-    /// after its description, its masks and its colors. None of one that is
-    /// too short to have any.
-    package static fn bmp(ofDib bytes: U8[]) -> U8[]? {
+        let pixels = number(bytes, 10)
+        if pixels < 14 + head || pixels > bytes.count {
+            return none
+        }
+
+        var dib = bytes[14..<(14 + head)].toArray()
+        dib.append(contentsOf: bytes[pixels...])
+        return dib
+    }
+
+    // How long the description of a CF_DIB is, with its masks and its colors;
+    // none where it is too short to have them.
+    static fn head(ofDib bytes: U8[]) -> Int? {
         if bytes.count < 40 {
             return none
         }
@@ -353,14 +388,17 @@ public final class WindowsClipboard: Clipboard {
 
         // A header of 40 bytes has its masks after it, and a longer one in it.
         let masks = size != 40 ? 0 : compression == 3 ? 12 : compression == 6 ? 16 : 0
-        let start = 14 + size + masks + colors * 4
-        let whole = bytes.count + 14
-        if size < 40 || start > whole {
-            return none
-        }
+        let head = size + masks + colors * 4
+        return size < 40 || head > bytes.count ? none : head
+    }
 
+    /// A BMP file of a CF_DIB, with the header that says where its pixels are:
+    /// after its description, its masks and its colors. None of one that is
+    /// too short to have any.
+    package static fn bmp(ofDib bytes: U8[]) -> U8[]? {
+        guard let head = head(ofDib: bytes) else { return none }
         var file: U8[] = [0x42, 0x4D]
-        for value in [whole, 0, start] {
+        for value in [bytes.count + 14, 0, head + 14] {
             for shift in [0, 8, 16, 24] {
                 file.append(((value >> shift) & 0xFF) as U8)
             }

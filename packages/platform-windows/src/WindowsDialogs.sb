@@ -7,12 +7,15 @@ import Sable.IO
 
 /// Windows' file pickers and message boxes.
 ///
-/// A picker answers when the user does, and the platform goes on pumping while
-/// it is on screen: the task waiting for one must not be what stops the frame
-/// loop. A message box is modal, and answers at once. Where no picker can be
-/// shown, the answer is what Cancel answers: nothing chosen.
+/// Either answers when the user does, and the platform goes on pumping while it
+/// is on screen, on a thread of its own: the task waiting for one must not be
+/// what stops the frame loop. Its owner takes no input meanwhile. Where no
+/// picker can be shown, the answer is what Cancel answers: nothing chosen.
 ///
-/// Either is shown from the platform's thread alone. Asked for from another
+/// A message box has the options' title as its bold first line, and the
+/// program's name as its caption.
+///
+/// Either is asked for from the platform's thread alone. Asked for from another
 /// thread, as a task awaiting one usually is, it is shown at the platform's
 /// next pump; asked for after the platform is disposed, or still waiting or on
 /// screen when it is, the answer is nothing chosen, and `None` for a message
@@ -50,13 +53,13 @@ public final class WindowsDialogs: NativeDialogs {
     /// platform's next pump.
     package var waiting: Int => queue.withLock { $0.requests.count }
 
-    /// How many pickers are on screen.
+    /// How many dialogs are on screen.
     package var onScreen: Int => queue.withLock { $0.shown.count }
 
-    /// From now on a picker is taken as shown without asking Windows for it:
+    /// From now on a dialog is taken as shown without asking Windows for it:
     /// for a test, which could not put it away.
-    package fn holdPickers() {
-        queue.withLock { (waiting: inout DialogQueue) in waiting.holdsPickers = true }
+    package fn holdDialogs() {
+        queue.withLock { (waiting: inout DialogQueue) in waiting.holdsDialogs = true }
     }
 
     /// Whether a dialog asked for with this owner would be shown over a
@@ -90,13 +93,26 @@ public final class WindowsDialogs: NativeDialogs {
     /// the options' `defaultButton`, or the first, and Escape the last. `None`
     /// where Windows would not show one.
     public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
-        let answer = Promise<MessageBoxResult, Never>()
-        let request = onOwnerThread(show: {
-            let result = WindowsCalls.shared.map { WindowsMessageBox.show($0, options, owner: RawPtr(address: self.handle(of: owner))) }
-            answer.succeed(result ?? .None)
-        }, refuse: { _ = answer.succeed(.None) })
+        return await answer("Message box", owner: owner, orElse: .None) { above in
+            guard let calls = WindowsCalls.shared else { return .None }
+            calls.beAwareOfScale()
+            return WindowsMessageBox.show(calls, options, owner: RawPtr(address: above))
+        }
+    }
 
-        return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: { self.withdraw(request) })
+    /// What a name typed without an extension is given in a save picker with
+    /// these filters: the first extension of the first, which Windows changes
+    /// with the one its user chooses. None where that takes every file.
+    ///
+    /// ```sable
+    /// let filters = [FileFilter(name: "Images", extensions: ["*.png", "jpg"]), FileFilter(name: "Any", extensions: [])]
+    /// assert(WindowsDialogs.defaultExtension(of: filters) == "png")
+    /// assert(WindowsDialogs.defaultExtension(of: [filters[1]]) == none)
+    /// ```
+    package static fn defaultExtension(of filters: FileFilter[]) -> String? {
+        guard let first = filters.first else { return none }
+        let pattern = pattern(of: first).split(";")[0]
+        return pattern == "*.*" ? none : pattern.trimmingPrefix("*.")
     }
 
     /// A filter as Windows' pattern: its extensions as `*.png`, joined by `;`;
@@ -120,33 +136,39 @@ public final class WindowsDialogs: NativeDialogs {
 
     // Shows a picker and waits for what was chosen.
     async fn show(_ kind: WindowsPicker.Kind, _ options: FileDialogOptions, owner: U32?) -> FilePath[] {
-        let chosen = Promise<FilePath[], Never>()
+        let logger = logger
+        return await answer("File picker", owner: owner, orElse: []) { WindowsPicker(kind: kind, options: options, owner: $0).show(logger) }
+    }
+
+    // Has a dialog shown on a thread of its own, which Windows keeps until its
+    // user answers, and waits for that. `ask` is given the owner's HWND.
+    async fn answer<T: Sendable>(_ name: String, owner: U32?, orElse nothing: T, _ ask: @escaping @Sendable (Int) -> T) -> T {
+        let chosen = Promise<T, Never>()
         let id = queue.withLock { (waiting: inout DialogQueue) in
-            waiting.lastPicker += 1
-            return waiting.lastPicker
+            waiting.lastShown += 1
+            return waiting.lastShown
         }
 
-        let logger = logger
         let request = onOwnerThread(show: {
             let isHeld = unsafe {
                 self.queue.withLock { (waiting: inout DialogQueue) in
-                    waiting.shown.append(ShownPicker(id: id, refuse: { _ = chosen.succeed([]) }))
-                    return waiting.holdsPickers
+                    waiting.shown.append(ShownDialog(id: id, refuse: { _ = chosen.succeed(nothing) }))
+                    return waiting.holdsDialogs
                 }
             }
 
             if !isHeld {
-                let picker = WindowsPicker(kind: kind, options: options, owner: self.handle(of: owner))
-                Thread.spawn(name: "File picker") { _ = chosen.succeed(picker.show(logger)) }.detach()
+                let above = self.handle(of: owner)
+                Thread.spawn(name: name) { _ = chosen.succeed(ask(above)) }.detach()
             }
-        }, refuse: { _ = chosen.succeed([]) })
+        }, refuse: { _ = chosen.succeed(nothing) })
 
-        let paths = await withTaskCancellationHandler(operation: { await chosen.value() }, onCancel: { self.withdraw(request) })
+        let answer = await withTaskCancellationHandler(operation: { await chosen.value() }, onCancel: { self.withdraw(request) })
         queue.withLock { (waiting: inout DialogQueue) in
             waiting.shown = waiting.shown.filter { $0.id != id }
         }
 
-        return paths
+        return answer
     }
 
     // Shows a dialog now on the platform's thread, and from another at the
@@ -212,7 +234,7 @@ public final class WindowsDialogs: NativeDialogs {
     // As the platform is disposed: refuses what still waits, what is on
     // screen, and all that is asked for from now on.
     fn close() {
-        let (abandoned, pickers) = unsafe {
+        let (abandoned, shown) = unsafe {
             queue.withLock { (waiting: inout DialogQueue) in
                 let taken = (waiting.requests, waiting.shown)
                 waiting.requests = []
@@ -223,8 +245,8 @@ public final class WindowsDialogs: NativeDialogs {
             }
         }
 
-        for picker in pickers {
-            picker.refuse()
+        for dialog in shown {
+            dialog.refuse()
         }
 
         for request in abandoned {
@@ -265,17 +287,17 @@ struct DialogQueue {
     var lastRequest: Int = 0
     var isOpen: Bool = true
 
-    // The pickers on screen.
-    var shown: ShownPicker[] = []
-    var lastPicker: Int = 0
+    // Those on screen.
+    var shown: ShownDialog[] = []
+    var lastShown: Int = 0
 
-    // Whether a picker is taken as shown and Windows not asked: a test's,
-    // which has no hand to put one away.
-    var holdsPickers: Bool = false
+    // Whether one is taken as shown and Windows not asked: a test's, which has
+    // no hand to put one away.
+    var holdsDialogs: Bool = false
 }
 
-// A picker on screen, and what answers it where the platform goes first.
-struct ShownPicker {
+// A dialog on screen, and what answers it where the platform goes first.
+struct ShownDialog {
     let id: Int
     let refuse: () -> ()
 }

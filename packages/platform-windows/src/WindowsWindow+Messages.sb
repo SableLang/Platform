@@ -12,7 +12,7 @@ extension WindowsWindow {
     fn hear(_ message: Int, _ first: Int, _ second: Int) -> CLongLong? {
         match message {
             case WM_CLOSE => {
-                session.askToClose(self)
+                session.askToClose(self, at: session.now)
                 return 0
             }
             case WM_QUERYENDSESSION => { return session.askToEnd(isForced: (second & ENDSESSION_CRITICAL) != 0) }
@@ -37,6 +37,12 @@ extension WindowsWindow {
                 // too, which closes nothing: 'second' is the thread.
                 if first == 0 && !session.isOfThisProgram(thread: second) {
                     session.dismissPopups(but: none)
+                    // It is to find the display as it was. A dialog of this one's
+                    // goes with its owner, which so stays for that.
+                    if switched != none {
+                        switchBack()
+                        show(SW_MINIMIZE)
+                    }
                 }
             }
             case WM_SIZE => {
@@ -52,8 +58,9 @@ extension WindowsWindow {
                 scaled(second)
                 return 0
             }
-            case WM_ENTERSIZEMOVE => { hold(true) }
-            case WM_EXITSIZEMOVE  => { hold(false) }
+            // The window's own menu has a loop of its own, as a held edge has.
+            case WM_ENTERSIZEMOVE, WM_ENTERMENULOOP => { hold(true) }
+            case WM_EXITSIZEMOVE, WM_EXITMENULOOP   => { hold(false) }
             case WM_TIMER => {
                 if first == WindowsWindow.heldTimer as Int {
                     session.step()
@@ -69,10 +76,14 @@ extension WindowsWindow {
                 return 0
             }
             case WM_SYSCOMMAND => {
-                // Alt alone would open the window's menu, and the display is
-                // to stay on where it is kept so.
+                // Alt alone would open the window's menu.
                 let command = first & 0xFFF0
                 if command == SC_KEYMENU as Int {
+                    return 0
+                }
+
+                // A film goes on: the screen saver, or the display going dark.
+                if session.isKeptAwake && (command == SC_SCREENSAVE as Int || command == SC_MONITORPOWER as Int) {
                     return 0
                 }
 
@@ -187,7 +198,10 @@ extension WindowsWindow {
             return 0
         }
 
-        if least == none && most == none {
+        // Windows holds a maximized window to the work area where it has a
+        // caption and may be sized, and has any other cover the taskbar.
+        let isHeld = hasFrame && canResize
+        if least == none && most == none && isHeld {
             return none
         }
 
@@ -197,14 +211,21 @@ extension WindowsWindow {
         unsafe {
             let limits = RawPtr<tagMINMAXINFO>(address: place)
             var held = limits.load()
+            if !isHeld, let monitor = session.displays.monitor(of: handle) {
+                held.ptMaxPosition.x = monitor.rcWork.left - monitor.rcMonitor.left
+                held.ptMaxPosition.y = monitor.rcWork.top - monitor.rcMonitor.top
+                held.ptMaxSize.x = monitor.rcWork.right - monitor.rcWork.left
+                held.ptMaxSize.y = monitor.rcWork.bottom - monitor.rcWork.top
+            }
+
             if let size = least {
-                held.ptMinTrackSize.x = size.x as CLong + wide
-                held.ptMinTrackSize.y = size.y as CLong + high
+                held.ptMinTrackSize.x = WindowsWindow.fitting(size.x as Int + wide as Int) as CLong
+                held.ptMinTrackSize.y = WindowsWindow.fitting(size.y as Int + high as Int) as CLong
             }
 
             if let size = most {
-                held.ptMaxTrackSize.x = size.x as CLong + wide
-                held.ptMaxTrackSize.y = size.y as CLong + high
+                held.ptMaxTrackSize.x = WindowsWindow.fitting(size.x as Int + wide as Int) as CLong
+                held.ptMaxTrackSize.y = WindowsWindow.fitting(size.y as Int + high as Int) as CLong
             }
 
             limits.store(held)
@@ -271,7 +292,7 @@ extension WindowsWindow {
         placePopups()
         if was == SIZE_MINIMIZED {
             session.events.post(.window(.WindowRestored, windowId: id, at: session.now))
-            if fullScreen == .ExclusiveFullscreen {
+            if fullScreen != none {
                 switchDisplay()
                 fill()
             }
@@ -314,12 +335,19 @@ extension WindowsWindow {
     /// where either is another, a `DisplaysChanged` says so. A popup is where
     /// its owner is, which tells of it.
     package fn displayChanged(white: F32, headroom: F32) {
+        if takeLight(white: white, headroom: headroom) {
+            session.events.post(.application(.DisplaysChanged, at: session.now))
+        }
+    }
+
+    // Whether this is not what was last told of its display.
+    fn takeLight(white: F32, headroom: F32) -> Bool {
         if !isMade || beside != none || (white == toldLight.white && headroom == toldLight.headroom) {
-            return
+            return false
         }
 
         toldLight = (white: white, headroom: headroom)
-        session.events.post(.application(.DisplaysChanged, at: session.now))
+        return true
     }
 
     fn tellPlace() {
@@ -386,10 +414,11 @@ extension WindowsWindow {
         }
     }
 
-    // The window's edge or its title bar is held, and Windows keeps the thread
-    // until it is let go: a timer has it draw where nothing else happens.
+    // The window's edge or its title bar is held, or its menu is open, and
+    // Windows keeps the thread until it is let go: a timer has it draw where
+    // nothing else happens.
     fn hold(_ isHeld: Bool) {
-        session.isHeld = isHeld
+        session.held = isHeld ? id : session.held == id ? none : session.held
         if isHeld {
             session.dismissPopups(but: none)
         }
@@ -424,11 +453,7 @@ extension WindowsWindow {
         session.down.removeAll()
         session.isControlMadeUp = false
         highSurrogate = 0
-        letGo()
-        for (finger, place) in touches.clear() {
-            session.events.post(.touch(.TouchUp, windowId: id, at: session.now, finger: finger, position: place, isCanceled: true))
-        }
-
+        letGoOfAll()
         unsafe {
             if askedCursor.confinesPointer || askedCursor == .Relative {
                 _ = calls.user.ClipCursor(.null)
@@ -437,10 +462,13 @@ extension WindowsWindow {
 
         session.lifecycle.setForeground(false)
         session.events.post(.window(.WindowFocusLost, windowId: id, at: session.now))
-        // Another program is to find the display as it was.
-        if switched != none {
-            switchBack()
-            show(SW_MINIMIZE)
+    }
+
+    // Its buttons are let go of, and its fingers lifted.
+    fn letGoOfAll() {
+        letGo()
+        for (finger, place) in touches.clear() {
+            session.events.post(.touch(.TouchUp, windowId: id, at: session.now, finger: finger, position: place, isCanceled: true))
         }
     }
 

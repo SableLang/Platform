@@ -470,6 +470,7 @@ BOOL WINAPI SwapBuffers(HDC device);
 HGLRC WINAPI wglCreateContext(HDC device);
 BOOL WINAPI wglDeleteContext(HGLRC context);
 HGLRC WINAPI wglGetCurrentContext(void);
+HDC WINAPI wglGetCurrentDC(void);
 BOOL WINAPI wglMakeCurrent(HDC device, HGLRC context);
 #ifndef PLATFORM_WINDOWS_SDK
 PROC WINAPI wglGetProcAddress(LPCSTR name);
