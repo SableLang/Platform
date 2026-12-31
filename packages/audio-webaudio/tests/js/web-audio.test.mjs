@@ -62,7 +62,7 @@ class AudioContext {
         browser.contextsLeft--;
         this.sampleRate = options?.sampleRate ?? browser.hardwareRate;
         this.currentTime = 0;
-        this.state = "suspended";
+        this.state = browser.allowsSound ? "running" : "suspended";
         this.destination = new Node("destination");
         this.nodes = [];
         contexts.push(this);
@@ -910,4 +910,98 @@ test("a page that may not load the worklet's script has the old node", async () 
     assert.equal(audio.captureAvailable(handle), 4);
     audio.captureClose(handle);
     delete globalThis.AudioWorkletNode;
+});
+
+// ── At rest, and heard whole ─────────────────────────────────────────────────────────────────
+
+test("a context rests while nothing uses it", async () => {
+    const handle = audio.create(48000, 1, 480, 4);
+    const [output] = contexts;
+    assert.equal(output.state, "suspended", "opened");
+    audio.resume(handle);
+    assert.equal(output.state, "running", "a click reaches the browser");
+    await settled();
+    assert.equal(output.state, "suspended", "and it rests again");
+    audio.start(handle, () => { });
+    audio.stop(handle);
+    audio.resume(handle);
+    await settled();
+    assert.equal(output.state, "suspended", "stopped");
+    audio.resume(handle);
+    audio.start(handle, () => { });
+    await settled();
+    assert.equal(output.state, "running", "started right after a click");
+    audio.resume(handle);
+    audio.close(handle);
+    await settled();
+    assert.equal(output.state, "closed");
+
+    const microphone = audio.captureCreate(48000, 1, 64);
+    const heard = contexts.at(-1);
+    assert.equal(heard.state, "suspended", "a microphone opened");
+    audio.captureStart(microphone);
+    questions.at(-1).refuse(new Error("NotAllowedError"));
+    await settled();
+    assert.equal(heard.state, "suspended", "and refused");
+    assert.deepEqual(rejections, []);
+});
+
+test("the shortest queue that is granted does not run dry", () => {
+    // As WebAudioBackend grants them at 48 kHz, played 128 frames at a time.
+    for (const [frames, blocks] of [[64, 8], [128, 4], [256, 3], [480, 2]]) {
+        timers.clear();
+        const output = started({ frames, blocks });
+        const { period } = [...timers.values()][0];
+        let played = 0;
+
+        for (let turn = 1; turn <= 2500; turn++) {
+            tick();
+            const now = Math.floor((turn * period * 48) / 128) * 128;
+            output.context.play(now - played);
+            played = now;
+        }
+
+        assert.equal(audio.underruns(output.handle), 0, `${blocks} of ${frames}`);
+    }
+});
+
+test("a delivery resampled up is half of the ring at most", async () => {
+    for (const [rate, frames] of [[48000, 2048], [16000, 512], [8000, 256]]) {
+        browser.microphoneRate = browser.hardwareRate = rate;
+        const { handle, context } = await capturing({ buffered: 4096 });
+        assert.equal(context.processor.frames, frames);
+        const samples = new Float32Array(4096);
+
+        for (let turn = 0; turn < 10; turn++) {
+            deliver(context, frames);
+            deliver(context, frames);
+            audio.captureRead(handle, samples);
+        }
+
+        assert.equal(audio.captureOverruns(handle), 0, `at ${rate} Hz`);
+        audio.captureClose(handle);
+    }
+});
+
+test("a microphone started again hears nothing of the session before", async () => {
+    for (const [heard, granted] of [[24000, 48000], [16000, 48000], [48000, 16000], [44100, 16000], [48000, 48000]]) {
+        browser.microphoneRate = browser.hardwareRate = heard;
+        const { handle, context } = await capturing({ buffered: 64, rate: granted });
+        const session = value => {
+            const inputBuffer = new AudioBuffer(1, 10);
+            inputBuffer.planes[0].fill(value);
+            context.processor.onaudioprocess({ inputBuffer });
+            const samples = new Float32Array(64);
+            return samples.subarray(0, audio.captureRead(handle, samples));
+        };
+
+        assert.ok(session(1).every(sample => Math.abs(sample - 1) < 1e-6));
+        audio.captureStop(handle);
+        audio.captureStart(handle);
+        questions.at(-1).allow(stream());
+        await settled();
+        const second = session(-1);
+        assert.ok(second.length > 0 && second.every(sample => Math.abs(sample + 1) < 1e-6), `${heard} to ${granted}: ${second}`);
+        audio.captureClose(handle);
+    }
 });

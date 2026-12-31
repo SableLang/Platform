@@ -84,6 +84,12 @@ export function isAvailable() {
     return !!contextConstructor();
 }
 
+/** Rests an output's context while it has no timer. */
+function restOutput(state) {
+    state.rested ||= state.context.state === "running";
+    rest(state.context, () => state.timer !== null);
+}
+
 /** Opens an AudioContext, stopped. Returns a handle, or 0 if the browser opened none. */
 export function create(sampleRate, channels, blockFrames, blockCount) {
     const context = openContext(sampleRate);
@@ -93,8 +99,7 @@ export function create(sampleRate, channels, blockFrames, blockCount) {
     }
 
     const handle = nextOutput++;
-
-    outputs.set(handle, {
+    const state = {
         context,
         channels,
         blockFrames,
@@ -107,15 +112,17 @@ export function create(sampleRate, channels, blockFrames, blockCount) {
         // While the browser allows no sound: when, by the page's clock, the
         // next silent block begins; null while it does.
         silentFrom: null,
-        // Until when, by the page's clock, a context stop() rested is given to
-        // wake, with nothing rendered to be thrown away meanwhile.
+        // Until when, by the page's clock, a running context that was rested is
+        // given to wake, with nothing rendered to be thrown away meanwhile.
         wakingUntil: 0,
         rested: false,
         underruns: 0,
         timer: null,
         scheduled: []
-    });
+    };
 
+    outputs.set(handle, state);
+    restOutput(state);
     return handle;
 }
 
@@ -134,12 +141,20 @@ export function underruns(handle) {
     return state ? state.underruns : 0;
 }
 
-/** Resumes the context. A browser starts it suspended until a user gesture. */
+/**
+ * Resumes the context. A browser starts it suspended until a user gesture. One
+ * that is stopped is resumed too, as Safari lets it sound from then on, and
+ * rested again.
+ */
 export function resume(handle) {
     const state = outputs.get(handle);
 
     if (state) {
-        letGo(state.context.resume());
+        Promise.resolve(state.context.resume()).then(() => {
+            if (state.timer === null && state.context.state !== "closed") {
+                restOutput(state);
+            }
+        }, () => { });
     }
 }
 
@@ -239,8 +254,7 @@ export function stop(handle) {
     if (state.timer !== null) {
         clearInterval(state.timer);
         state.timer = null;
-        state.rested = isRunning(handle);
-        rest(state.context, () => state.timer !== null);
+        restOutput(state);
     }
 
     for (const node of state.scheduled.splice(0)) {
@@ -324,7 +338,8 @@ export function close(handle) {
 const captures = new Map();
 let nextCapture = 1;
 
-// How many frames the browser delivers at a time: about 43 ms at 48 kHz.
+// How many frames the browser delivers at a time without a worklet, at most:
+// about 43 ms at 48 kHz.
 // Smaller buffers are permitted, and are where a ScriptProcessorNode starts
 // glitching on a busy page's thread.
 const captureFrames = 2048;
@@ -395,8 +410,7 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
     }
 
     const handle = nextCapture++;
-
-    captures.set(handle, {
+    const state = {
         context,
         // What the program was granted. The context may come to run at another
         // rate (`listen`), and what it hears is resampled to this one.
@@ -420,8 +434,10 @@ export function captureCreate(sampleRate, channels, bufferedFrames) {
         ending: new Set(),
         // Whether the context has the worklet's script: a promise, once asked.
         worklet: null
-    });
+    };
 
+    captures.set(handle, state);
+    restCapture(state);
     return handle;
 }
 
@@ -534,6 +550,7 @@ export function captureStart(handle) {
         if (state.request === request) {
             state.request = null;
             state.failure = error?.name || "Error";
+            restCapture(state);
         }
     });
 }
@@ -542,13 +559,19 @@ export function captureStart(handle) {
  * Makes the stream a source of the context, or of another: Firefox connects no
  * microphone to a context of another rate than its own. The next is opened at
  * the rate the track says it has, and the last at the browser's own. Throws the
- * first refusal where none takes it.
+ * first refusal where none takes it. What is resampled is so from here on: of
+ * the session before it holds nothing.
  */
 function listen(state) {
     let refusal;
 
+    const resample = context => {
+        state.resample = context.sampleRate === state.rate ? null : resampler(context.sampleRate, state.rate, state.channels);
+    };
+
     try {
         state.source = state.context.createMediaStreamSource(state.stream);
+        resample(state.context);
         return;
     } catch (error) {
         refusal = error;
@@ -574,7 +597,7 @@ function listen(state) {
         letGo(context.resume());
         state.context = context;
         state.worklet = null;
-        state.resample = context.sampleRate === state.rate ? null : resampler(context.sampleRate, state.rate, state.channels);
+        resample(context);
         return;
     }
 
@@ -653,12 +676,15 @@ function addWorklet(context) {
     return context.audioWorklet.addModule(url).then(() => { given(); return true; }, () => { given(); return false; });
 }
 
-/** Puts frames of a block in the ring, what it has room for; `sample` gives a frame's channel. */
-function hear(state, frames, sample) {
+/**
+ * Puts frames of a block in the ring, what it has room for, resampled where the
+ * session is; `sample` gives a frame's channel.
+ */
+function hear(state, resample, frames, sample) {
     const { ring, channels } = state;
 
-    if (state.resample) {
-        const heard = state.resample(frames, sample);
+    if (resample) {
+        const heard = resample(frames, sample);
         frames = heard.length / channels;
         sample = (frame, channel) => heard[frame * channels + channel];
     }
@@ -677,7 +703,7 @@ function hear(state, frames, sample) {
 }
 
 function connectCapture(state, hasWorklet) {
-    const { context, channels } = state;
+    const { context, channels, resample } = state;
 
     if (hasWorklet) {
         const processor = new AudioWorkletNode(context, "platform-capture", {
@@ -690,7 +716,7 @@ function connectCapture(state, hasWorklet) {
 
         processor.port.onmessage = ({ data }) => {
             if (data) {
-                hear(state, data.length / channels, (frame, channel) => data[frame * channels + channel]);
+                hear(state, resample, data.length / channels, (frame, channel) => data[frame * channels + channel]);
                 return;
             }
 
@@ -705,12 +731,20 @@ function connectCapture(state, hasWorklet) {
         return;
     }
 
-    state.processor = context.createScriptProcessor(captureFrames, channels, channels);
+    // Two deliveries fit in the ring at least, and one resampled up is longer.
+    const room = (state.ring.length / channels) * (context.sampleRate / state.rate);
+    let frames = captureFrames;
+
+    while (resample && frames > 256 && frames * 2 > room) {
+        frames /= 2;
+    }
+
+    state.processor = context.createScriptProcessor(frames, channels, channels);
 
     state.processor.onaudioprocess = event => {
         const input = event.inputBuffer;
         const heard = Array.from({ length: channels }, (_, channel) => input.getChannelData(channel));
-        hear(state, input.length, (frame, channel) => heard[channel][frame]);
+        hear(state, resample, input.length, (frame, channel) => heard[channel][frame]);
     };
 
     // Connected to the destination, as the worklet is, because one with no
