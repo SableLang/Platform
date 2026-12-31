@@ -11,6 +11,11 @@ import Sable.IO
 import Sable.Process
 import Sable.Testing
 
+// What a device tells its size.
+struct Teller: Sendable {
+    let tell: @Sendable (TerminalSize) -> Void
+}
+
 // A terminal that is typed nothing, may refuse to be begun, and stops the
 // session it was given just as a read is about to wait.
 @immutable
@@ -25,21 +30,36 @@ final class QuietDevice: TerminalDevice {
     let taken: Atomic<Int> = Atomic(0)
     let lentWhileWriting: Mutex<TerminalSession?> = Mutex(none)
 
-    var size: TerminalSize? => none
+    // Its size, by its columns; and what tells of another, as a console does.
+    let columns: Atomic<Int> = Atomic(0)
+    let resizing: Mutex<Teller?> = Mutex(none)
+
+    var size: TerminalSize? => columns.load() == 0 ? none : TerminalSize(columns: columns.load(), rows: 24)
     var isStandardInput: Bool => false
 
     fn undoneAtEnd() -> TerminalRestoration? => none
 
-    fn begin(interruptsAsInput: Bool, mouse: Bool, _ inbox: TerminalInbox) throws(IoError) {
+    fn begin(interruptsAsInput: Bool, mouse: Bool, resized: @escaping @Sendable (TerminalSize) -> Void) throws(IoError) {
         if refusals.load() > 0 {
             refusals.add(-1)
             throw .Unsupported(what: "a terminal that is busy")
         }
 
         begun.add(1)
+        resizing.withLock { $0 = Teller(tell: resized) }
     }
 
-    fn end() { }
+    fn resize(to columns: Int) {
+        self.columns.store(columns)
+        if let teller = resizing.withLock({ $0 }), let size = size {
+            teller.tell(size)
+        }
+    }
+
+    fn end() {
+        resizing.withLock { $0 = none }
+    }
+
     fn take() throws(IoError) -> U8[]? => none
 
     // Whoever wakes it does so before anyone waits, so that `moved` is all
@@ -135,15 +155,30 @@ fn aTerminalThatCannotBeTakenBackIsLentStillAndCanBeLater() async throws {
 
 // A signal is told of by a thread of the runtime's, a moment after it came.
 // Told of once the terminal is back, it would end this program.
-@test
-fn anInterruptTypedWhileTheTerminalWasLentNeverEndsTheProgram() async throws {
+// Nor in a task that is canceled (#1498).
+@test(arguments: [false, true])
+fn anInterruptTypedWhileTheTerminalWasLentNeverEndsTheProgram(isCanceled: Bool) async throws {
     let session = TerminalSession(QuietDevice(), SystemTerminalOptions())
     try await session.start()
-    for _ in 0..<2000 {
-        try await session.lend()
-        Signals.raise(.Interrupt)
-        try await session.takeBack()
+    let loop = Task.detached {
+        if isCanceled {
+            while !Task.isCanceled {
+                await Task.yield()
+            }
+        }
+
+        for _ in 0..<2000 {
+            try! await session.lend()
+            Signals.raise(.Interrupt)
+            try! await session.takeBack()
+        }
     }
+
+    if isCanceled {
+        loop.cancel()
+    }
+
+    await loop.value
 
     expect(session.isStarted)
     await session.stop()
@@ -197,4 +232,25 @@ fn aWriteEndsAsTheTerminalStopsBeingThePrograms() async throws {
     await session.stop()
     expect(try await !session.write([1]), "stopped")
     expect(device.taken.load() == 6)
+}
+
+// A console tells of its size itself, and the session has to know (#1499).
+@test
+fn aSizeThatChangedWhileTheTerminalWasLentIsToldAndNoOther() async throws {
+    let device = QuietDevice()
+    device.columns.store(80)
+    let session = TerminalSession(device, SystemTerminalOptions())
+    try await session.start()
+    device.resize(to: 100)
+    expect(await session.inbox.event() == .Resized(TerminalSize(columns: 100, rows: 24)))
+    try await session.lend()
+    device.resize(to: 80)
+    try await session.takeBack()
+    expect(await session.inbox.event() == .Continued)
+    expect(await session.inbox.event() == .Resized(TerminalSize(columns: 80, rows: 24)))
+    try await session.lend()
+    try await session.takeBack()
+    await session.stop()
+    expect(await session.inbox.event() == .Continued)
+    expect(await session.inbox.event() == none)
 }
