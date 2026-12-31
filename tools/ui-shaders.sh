@@ -1,10 +1,10 @@
 #!/bin/sh
-# Writes packages/platform-ui/src/UiShaders.sb from packages/platform-ui/shaders/ui.rvn,
+# Writes packages/platform-ui/shaders/compiled from packages/platform-ui/shaders/ui.rvn,
 # which Raven (https://github.com/SableLang/Raven) compiles to SPIR-V, to
 # Metal's source, since Metal compiles source as the program runs, and to WGSL
 # for WebGPU, from UiUniform. The vertex stage is compiled as it is and with
-# Turns. Each is kept as Base64, as a package has no way to carry a file
-# into a program. Run it after changing the shaders, and commit both.
+# Turns. UiShaders.sb embeds each in the program. Run it after changing the
+# shaders, and commit both.
 #
 # RAVEN names the compiler, where it is not `raven` on the PATH: 01b0b42 or
 # later, built by `sable build --release` in its repository. For Metal it opens
@@ -24,19 +24,11 @@ raven=$(command -v "${RAVEN:-raven}") || {
 case $raven in /*) ;; *) raven=$PWD/$raven ;; esac
 cd "$(dirname "$0")/../packages/platform-ui"
 if [ "${1:-}" = check ]; then
-    RAVEN=$raven exec "../../tools/check-generated.sh" tools/ui-shaders.sh packages/platform-ui/src/UiShaders.sb
+    cd ../..
+    RAVEN=$raven exec tools/check-generated.sh tools/ui-shaders.sh packages/platform-ui/shaders/compiled/*
 fi
-out=src/UiShaders.sb
 made=$(mktemp -d)
 trap 'rm -rf "$made"' EXIT
-
-constant() {
-    printf '\n    static let %sBase64: String =\n' "$2"
-    base64 <"$1" | tr -d '\n' | fold -w 100 | awk '
-        NR > 1 { printf "        \"%s\" +\n", line }
-        { line = $0 }
-        END { printf "        \"%s\"\n", line }'
-}
 
 # A shader for a target, with Turns true or false: compile <target> <shader> <turns>
 compile() {
@@ -52,45 +44,14 @@ for module in "$made"/spirv-*/*.spv; do
     spirv-val "$module"
 done
 
-{
-    cat <<'SABLE'
-module Platform.Ui
-
-import Platform.Graphics
-import Sable.Text
-
-// The GPU back end's shaders, in what the device says it takes: as SPIR-V
-// for Vulkan, as Metal's source, and as WGSL for WebGPU, in a browser and out
-// of one.
-// Written by tools/ui-shaders.sh from shaders/ui.rvn; not to be edited.
-struct UiShaders {
-    // What there are shaders in.
-    static let dialects: ShaderDialect = [.SpirV, .Msl, .Wgsl]
-
-    static fn vertex(_ dialects: ShaderDialect) -> U8[] => pick(dialects, vertexBase64, metalVertexBase64, wgslVertexBase64)
-
-    // The vertex shader of quads that are turned (`GpuTurn`).
-    static fn turned(_ dialects: ShaderDialect) -> U8[] => pick(dialects, turnedBase64, metalTurnedBase64, wgslTurnedBase64)
-
-    static fn fragment(_ dialects: ShaderDialect) -> U8[] => pick(dialects, fragmentBase64, metalFragmentBase64, wgslFragmentBase64)
-
-    // WGSL first: a WebGPU that takes SPIR-V too has no push constants, which
-    // the SPIR-V here has, and what is pushed is a uniform block in the WGSL.
-    static fn pick(_ dialects: ShaderDialect, _ spirV: String, _ metal: String, _ wgsl: String) -> U8[] {
-        return decode(dialects.contains(.Wgsl) ? wgsl : dialects.contains(.SpirV) ? spirV : metal)
-    }
-
-    static fn decode(_ text: String) -> U8[] => try! Base64.decode(text)
-SABLE
-    constant "$made/spirv-false/Ui.vert.spv" vertex
-    constant "$made/spirv-true/Ui.vert.spv" turned
-    constant "$made/spirv-false/Ui.frag.spv" fragment
-    constant "$made/metal-false/Ui.vert.metal" metalVertex
-    constant "$made/metal-true/Ui.vert.metal" metalTurned
-    constant "$made/metal-false/Ui.frag.metal" metalFragment
-    constant "$made/wgsl-false/UiUniform.vert.wgsl" wgslVertex
-    constant "$made/wgsl-true/UiUniform.vert.wgsl" wgslTurned
-    constant "$made/wgsl-false/UiUniform.frag.wgsl" wgslFragment
-    echo "}"
-} >"$out.new"
-mv "$out.new" "$out"
+out=shaders/compiled
+mkdir -p "$out"
+# Those of one language: keep <target> <shader> <ending>
+keep() {
+    cp "$made/$1-false/$2.vert.$3" "$out/vertex.$3"
+    cp "$made/$1-true/$2.vert.$3" "$out/turned.$3"
+    cp "$made/$1-false/$2.frag.$3" "$out/fragment.$3"
+}
+keep spirv Ui spv
+keep metal Ui metal
+keep wgsl UiUniform wgsl
