@@ -2440,7 +2440,11 @@ function ensureTextInput() {
 // type email or url takes characters away and gives no caret.
 const purposes = [["text", "text"], ["password", "text"], ["text", "decimal"], ["text", "email"], ["text", "url"], ["text", "tel"]];
 
-export function activateTextInput(handle, purpose = 0) {
+// A TextCapitalization, as `autocapitalize` has it.
+const capitals = ["off", "sentences", "words", "characters"];
+
+/** `traits` has the capitals in two bits, and above them whether words are corrected and lines many. */
+export function activateTextInput(handle, purpose = 0, traits = 0) {
     const canvas = state.canvases.get(handle);
 
     if (!canvas) {
@@ -2450,6 +2454,11 @@ export function activateTextInput(handle, purpose = 0) {
     state.textInputCanvas = handle;
     const input = ensureTextInput();
     [input.type, input.inputMode] = purposes[purpose] ?? purposes[0];
+    input.autocapitalize = capitals[traits & 3];
+    input.spellcheck = (traits & 4) !== 0;
+    // Safari's own, and Chromium's since 2025: an attribute, since no property is everywhere.
+    input.setAttribute("autocorrect", input.spellcheck ? "on" : "off");
+    input.enterKeyHint = (traits & 8) !== 0 ? "enter" : "";
     input.value = "";
     offerTextInput(input, true);
     input.focus({ preventScroll: true });
