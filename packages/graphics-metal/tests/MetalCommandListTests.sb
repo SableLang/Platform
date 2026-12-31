@@ -7,6 +7,8 @@ module MetalCommandListTests
 // balanced, and a depth-stencil texture's depth copied to a buffer. Read back,
 // pixel by pixel, under the validation layer.
 
+import Metal
+import Sable.Interop
 import Sable.Math.Geometry
 import Sable.Testing
 import Platform.Graphics
@@ -641,6 +643,36 @@ fn aDrawAllocatesNothing() throws {
     }
 }
 
+// The same of a dispatch, with the set, the offset and the constants anew.
+@test
+fn aDispatchAllocatesNothing() throws {
+    try MetalTestDevice.run { device in
+        let set = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "numbers"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [set], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "numbers"))
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, TestShaders.compute, name: "multiply"), layout: layout, name: "multiply", workgroupSize: Int3(64, 1, 1)))
+        let numbers = try device.createBuffer(BufferDescription(size: 256, usage: .Storage, name: "numbers"))
+        let bound = try device.createDescriptorSet(set, name: "numbers")
+        try device.updateDescriptorSet(bound, [DescriptorWrite.storage(0, numbers)])
+        let bytes: U8[] = [1, 0, 0, 0]
+        let list = device.beginCommandList(.Compute, name: "dispatches")
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, bound)
+        list.pushConstants(.Compute, offset: 0, bytes)
+        list.dispatch(1)
+        let before = Runtime.memoryStatistic(0)
+        for _ in 0..<1000 {
+            list.pushConstants(.Compute, offset: 0, bytes)
+            list.dispatch(1)
+        }
+
+        let made = Runtime.memoryStatistic(0) - before
+        expect(made < 100, "\(made) allocations in 1000 dispatches")
+        list.finish()
+        device.computeQueue.submit([list])
+        device.waitIdle()
+    }
+}
+
 // Each level is the average of the one above it (MipLevels).
 @test
 fn mipLevelsAreMade() throws {
@@ -702,6 +734,7 @@ fn aListIsHeldToItsKind() throws {
         expectPanic("cannot dispatch") { copies.bindPipeline(.null) }
         expectPanic("cannot dispatch") { copies.dispatch(1) }
         expectPanic("cannot dispatch") { copies.dispatchIndirect(.null) }
+        expectPanic("cannot dispatch") { copies.resetQueries(.null, first: 0, count: 1) }
         expectPanic("cannot dispatch") { copies.dispatchBase(baseX: 0, baseY: 0, groupsX: 1, groupsY: 1) }
         expectPanic("cannot dispatch") { copies.buildAccelerationStructure(.null, AccelerationStructureBuildInput(kind: .BottomLevel), scratch: .null) }
         let compute = device.beginCommandList(.Compute, name: "compute")
@@ -756,5 +789,107 @@ fn severalThreadsUseItAtOnce() throws {
 fn aCopyNoBackendDoesIsRefused(_ refused: CopyRefusal) throws {
     _ = try MetalTestDevice.run { device in
         expectPanic(refused.message) { try? refused.record(on: device) }
+    }
+}
+
+// What the null device refuses, Metal does as it likes with (#1413, #1421).
+@test
+fn whatAListIsGivenIsHeldToWhatItWasMadeFor() throws {
+    try MetalTestDevice.run { device in
+        let few = try device.createBuffer(BufferDescription(size: 64, usage: .Uniform, name: "few"))
+        let mixed = try device.createBuffer(BufferDescription(size: 64, usage: [.Vertex, .Index, .Indirect, .CopySource, .CopyDestination], name: "mixed"))
+        let sampled = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, name: "sampled"))
+        let target = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .ColorTarget, name: "target"))
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "none"))
+        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, TestShaders.vertex, name: "vertex"), fragment: try device.createShader(.Fragment, TestShaders.fragment, name: "fragment"), layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], depthStencil: .disabled, name: "plain"))
+        let list = device.beginCommandList(.Graphics, name: "wrong")
+        expectPanic("not CopyDestination") { list.clearBuffer(few, offset: 0, size: 4) }
+        expectPanic("not CopySource") { list.copyBuffer(few, sourceOffset: 0, to: mixed, destinationOffset: 0, size: 4) }
+        expectPanic("'sampled', which was made for Sampled and not CopyDestination") { list.copyBufferToTexture(mixed, sourceOffset: 0, to: TextureRegion(sampled), size: Int3(1, 1, 1)) }
+        expectPanic("not CopySource") { list.copyTextureToBuffer(TextureRegion(sampled), size: Int3(1, 1, 1), to: mixed, destinationOffset: 0) }
+        expectPanic("not CopySource") { list.copyTexture(TextureRegion(sampled), to: TextureRegion(target), size: Int3(1, 1, 1)) }
+        expectPanic("'sampled'") { list.barrier(BarrierGroup(textures: [TextureBarrier(texture: sampled, before: .ShaderRead, after: .Undefined)])) }
+        expectPanic("'sampled'") { list.barrier(BarrierGroup(textures: [TextureBarrier(texture: sampled, before: .Undefined, after: .ColorTarget)])) }
+        expectPanic("level 1") { list.barrier(BarrierGroup(textures: [TextureBarrier(texture: sampled, before: .Undefined, after: .ShaderRead, baseMipLevel: 1)])) }
+        expectPanic("'few'") { list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: few, before: .UniformRead, after: .IndirectArgument)])) }
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: target, before: .Undefined, after: .ColorTarget)]))
+        list.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: try device.createTextureView(target))], name: "pass"))
+        list.bindPipeline(pipeline)
+        expectPanic("not Vertex") { list.bindVertexBuffer(0, few) }
+        expectPanic("not Index") { list.bindIndexBuffer(few) }
+        expectPanic("at 64 of 'mixed', which is 64 bytes") { list.bindVertexBuffer(0, mixed, offset: 64) }
+        expectPanic("no multiple of 4") { list.bindIndexBuffer(mixed, format: .UInt32, offset: 2) }
+        expectPanic("not Indirect") { list.drawIndirect(few, offset: 0, drawCount: 1) }
+        expectPanic("of 4 draw(s) of 16 bytes, 16 apart from 16, of 'mixed'") { list.drawIndirect(mixed, offset: 16, drawCount: 4, stride: 16) }
+        list.endRenderPass()
+        let empty = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .StorageBuffer, stages: .Compute)], name: "numbers"))
+        list.bindPipeline(try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, TestShaders.compute, name: "multiply"), layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [empty], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 4)], name: "numbers")), name: "multiply", workgroupSize: Int3(64, 1, 1))))
+        expectPanic("dispatchIndirect on 'wrong' of 12 bytes at 56, of 'mixed'") { list.dispatchIndirect(mixed, offset: 56) }
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+    }
+}
+
+@test
+fn aSetOrPushThePipelineHasNoPlaceForTraps() throws {
+    try MetalTestDevice.run { device in
+        fn layout(_ kind: DescriptorKind, _ name: String) throws -> DescriptorSetLayoutHandle => try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: kind, stages: .Compute)], name: name))
+        let wanted = try layout(.StorageBuffer, "wanted")
+        let pushed = try device.createPipelineLayout(PipelineLayoutDescription(sets: [wanted], pushConstants: [PushConstantRange(stages: .Compute, offset: 0, size: 8)], name: "pushed"))
+        let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, TestShaders.compute, name: "add"), layout: pushed, name: "cull", workgroupSize: Int3(64, 1, 1)))
+        let other = try device.createDescriptorSet(try layout(.UniformBuffer, "uniforms"), name: "other")
+        let list = device.beginCommandList(.Compute, name: "odd")
+        list.bindPipeline(pipeline)
+        expectPanic("'uniforms'") { list.bindDescriptorSet(.PerFrame, other) }
+        expectPanic("PerDraw") { list.bindDescriptorSet(.PerDraw, other) }
+        expectPanic("pushConstants on 'odd'") { list.pushConstants(.Compute, offset: 4, [1, 2, 3, 4, 5, 6, 7, 8]) }
+        expectPanic("pushConstants on 'odd'") { list.pushConstants(.Vertex, offset: 0, [1, 2, 3, 4]) }
+        list.pushConstants(.Compute, offset: 4, [1, 2, 3, 4])
+        list.finish()
+        device.computeQueue.submit([list])
+        device.waitIdle()
+    }
+}
+
+// Work of the caller's own, with Metal's own calls, between two of the list's
+// (#1425).
+@test
+fn theCallersOwnEncoderIsInOrder() throws {
+    try MetalTestDevice.run { device in
+        let from = try device.createBuffer(BufferDescription(size: 1 << 22, usage: [.CopySource, .CopyDestination], name: "from"))
+        let back = try device.createBuffer(BufferDescription(size: 1 << 22, usage: [.CopySource, .CopyDestination], access: .HostReadback, name: "back"))
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 2, usage: [.Sampled, .CopyDestination], mipLevels: 2, name: "small"))
+        let view = try device.createTextureView(TextureViewDescription(texture: texture, baseMipLevel: 1, mipLevelCount: 1))
+        let ours = try device.native(from)
+        let theirs = try device.native(back)
+        unsafe {
+            expect((try device.native(texture)).width() == 4 && (try device.native(view)).width() == 2 && ours.length() >= 1 << 22)
+        }
+
+        let list = device.beginCommandList(.Graphics, name: "own") as! MetalCommandList
+        list.clearBuffer(from, offset: 0, size: 1 << 22)
+        list.encodeNative { commands, waits, update in
+            unsafe {
+                let blit = commands.blitCommandEncoder()!
+                for fence in waits {
+                    blit.waitForFence(fence)
+                }
+
+                blit.fillBuffer(ours, range: _NSRange(location: 0, length: 1 << 22), value: 7)
+                blit.updateFence(update)
+                blit.asMTLCommandEncoder.endEncoding()
+            }
+        }
+
+        list.copyBuffer(from, sourceOffset: 0, to: back, destinationOffset: 0, size: 1 << 22)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.waitIdle()
+        var last: U8[] = [0, 0, 0, 0]
+        try device.read(back, offset: (1 << 22) - 4, into: &last)
+        expect(last == [7, 7, 7, 7] && !theirs.isNull, "\(last)")
+        device.destroy(from)
+        expect(expectThrows(GraphicsError.self) { _ = try device.native(from) } != none)
     }
 }

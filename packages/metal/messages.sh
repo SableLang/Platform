@@ -43,8 +43,10 @@ bind MTLComputePipelineReflection bindings
 bind MTLBinding name type index isUsed isArgument access
 bind MTLBufferBinding bufferDataSize bufferStructType
 bind MTLStructType members
-bind MTLStructMember name offset dataType argumentIndex arrayType
-bind MTLArrayType arrayLength elementType argumentIndexStride
+bind MTLStructMember name offset dataType argumentIndex arrayType structType pointerType textureReferenceType
+bind MTLArrayType arrayLength elementType argumentIndexStride stride elementStructType elementPointerType elementTextureReferenceType
+bind MTLPointerType access
+bind MTLTextureReferenceType access
 
 each MTLStencilDescriptor stencilCompareFunction stencilFailureOperation depthFailureOperation \
     depthStencilPassOperation readMask writeMask

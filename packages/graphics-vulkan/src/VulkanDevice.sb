@@ -101,6 +101,14 @@ public final class VulkanDevice: GraphicsDevice {
     /// device. A swapchain whose surface was taken away makes it again.
     public internal(set) var surface: VkSurfaceKHR
 
+    // Whether that was taken away, so that the next swapchain on it, or a
+    // resize of the one there is, makes another, and whether one did.
+    var surfaceLost: Bool = false
+    var surfaceRemade: Bool = false
+
+    // Whether a buffer was made that a shader writes and the host reads.
+    let hasStorageForHost: Atomic<Bool> = Atomic(false)
+
     /// How many frames the GPU may be behind the host.
     public let framesInFlight: Int
 
@@ -781,7 +789,7 @@ public final class VulkanDevice: GraphicsDevice {
 
         free(everything)
         renderPasses.dispose()
-        savePipelineCache()
+        closePipelineCache()
         unsafe {
             for semaphore in semaphores {
                 api.vkDestroySemaphore(handle, semaphore, RawPtr<VkAllocationCallbacks>.null)
@@ -1065,6 +1073,7 @@ public final class VulkanDevice: GraphicsDevice {
                     }
 
                     let producer = self.queue(for: point.queue)
+                    precondition(!producer.hasTimeline || point.value <= producer.issued, "A submission to the \(submitter.kind) queue waits for point \(point.value) of the \(point.queue) queue, which has only issued \(producer.issued). A TimelinePoint may only be one a submitter handed back: the GPU would wait for it, and say nothing.")
                     // One of this queue's own is waited for too: that batches
                     // start in their order makes nothing they wrote seen.
                     if !producer.hasTimeline {
@@ -1293,6 +1302,22 @@ public final class VulkanDevice: GraphicsDevice {
         }
     }
 
+    // Whether the submissions of these serials are done. Those of other queues
+    // given before may not be, so each past the first that is not is asked
+    // itself.
+    fn areDone(_ s: inout DeviceState, _ serials: U64[]) -> Bool {
+        reap(&s)
+        for submission in s.inFlight where serials.contains(submission.serial) {
+            unsafe {
+                if api.vkGetFenceStatus(handle, submission.fence) != .VK_SUCCESS {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
     // Marks the submissions that are done, oldest first, up to the first
     // that is not, and gives back their fences and the semaphores they
     // waited on.
@@ -1440,6 +1465,21 @@ public final class VulkanDevice: GraphicsDevice {
         }
     }
 
+    // Lets go of what every other swapchain on the device's surface has of it,
+    // as that is about to be made again: each then has to be resized.
+    fn teardownChains(besides one: VulkanSwapchain) {
+        let links = unsafe {
+            state.withLock { (s: inout DeviceState) in s.swapchains }
+        }
+
+        for link in links {
+            if let chain = link.chain, chain !== one, !chain.ownsSurface {
+                chain.teardown()
+                chain.unmake()
+            }
+        }
+    }
+
     // Whether the device has been disposed.
     var isDisposed: Bool => state.withLock { $0.disposed }
 
@@ -1544,6 +1584,11 @@ public final class VulkanDevice: GraphicsDevice {
             extensions.append(VulkanFeatures.timelineSemaphore)
         }
 
+        // Core in 1.2, and an extension's before.
+        for name in [VulkanFeatures.storage8, VulkanFeatures.float16Int8] where version < VulkanFeatures.version12 && adapter.extensions.contains(name) {
+            extensions.append(name)
+        }
+
         var once: String[] = []
         for name in extensions where !once.contains(name) {
             once.append(name)
@@ -1595,6 +1640,12 @@ public final class VulkanDevice: GraphicsDevice {
         enabled.shaderCullDistance = supported.shaderCullDistance
         enabled.sampleRateShading = supported.sampleRateShading
         enabled.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats
+        enabled.shaderInt16 = supported.shaderInt16
+        enabled.shaderImageGatherExtended = supported.shaderImageGatherExtended
+        enabled.shaderUniformBufferArrayDynamicIndexing = supported.shaderUniformBufferArrayDynamicIndexing
+        enabled.shaderSampledImageArrayDynamicIndexing = supported.shaderSampledImageArrayDynamicIndexing
+        enabled.shaderStorageBufferArrayDynamicIndexing = supported.shaderStorageBufferArrayDynamicIndexing
+        enabled.shaderStorageImageArrayDynamicIndexing = supported.shaderStorageImageArrayDynamicIndexing
         var info = VkDeviceCreateInfo(queueCreateInfoCount: U32(queueInfos.count), pQueueCreateInfos: arena.array(queueInfos), enabledExtensionCount: U32(extensions.count),
             ppEnabledExtensionNames: arena.texts(extensions), pEnabledFeatures: arena.put(enabled))
         // The feature structs, each chained before the last.
@@ -1612,6 +1663,26 @@ public final class VulkanDevice: GraphicsDevice {
 
             indexing.pNext = chain
             chain = arena.put(indexing).cast(to: Opaque.self)
+        }
+
+        if version >= AdapterSelection.minimumApiVersion {
+            var drawing = adapter.drawParameters
+            drawing.pNext = chain
+            var storage = adapter.storage16
+            storage.chain(arena.put(drawing))
+            chain = arena.put(storage).cast(to: Opaque.self)
+        }
+
+        if version >= VulkanFeatures.version12 || extensions.contains(VulkanFeatures.storage8) {
+            var storage = adapter.storage8
+            storage.pNext = chain
+            chain = arena.put(storage).cast(to: Opaque.self)
+        }
+
+        if version >= VulkanFeatures.version12 || extensions.contains(VulkanFeatures.float16Int8) {
+            var types = adapter.smallTypes
+            types.pNext = chain
+            chain = arena.put(types).cast(to: Opaque.self)
         }
 
         if extensions.contains(VulkanFeatures.dynamicRendering) || version >= VulkanFeatures.version13 {

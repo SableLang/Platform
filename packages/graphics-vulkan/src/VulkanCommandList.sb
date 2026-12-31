@@ -63,6 +63,10 @@ public final class VulkanCommandList: CommandList {
     var queryChanges: VulkanQueryChange[] = []
     var disposed: Bool = false
 
+    // Whether it wrote a buffer the host reads, so that it ends with a barrier
+    // to the host.
+    package private(set) var writesForHost: Bool = false
+
     // Whether it was submitted, which it is once: its buffer was begun for
     // one submission.
     var submitted: Bool = false
@@ -117,6 +121,17 @@ public final class VulkanCommandList: CommandList {
         }
 
         groups.finish(name)
+        // A shader's writes are found by no call here, so each list that could
+        // have them has the barrier once there is such a buffer.
+        writesForHost = writesForHost || kind.canDispatch && device.hasStorageForHost.load()
+        if writesForHost {
+            let arena = CArena()
+            let barrier = arena.put(VkMemoryBarrier(srcAccessMask: [.VK_ACCESS_MEMORY_WRITE_BIT], dstAccessMask: [.VK_ACCESS_HOST_READ_BIT]))
+            unsafe {
+                api.vkCmdPipelineBarrier(buffer, [.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT], [.VK_PIPELINE_STAGE_HOST_BIT], [], 1, barrier, 0, RawPtr<VkBufferMemoryBarrier>.null, 0, RawPtr<VkImageMemoryBarrier>.null)
+            }
+        }
+
         unsafe {
             require(api.vkEndCommandBuffer(buffer), "vkEndCommandBuffer")
         }
@@ -294,17 +309,11 @@ public final class VulkanCommandList: CommandList {
         refuseRecorded()
         let pipeline = requirePipeline("bindDescriptorSet")
         let descriptorSet = trapping { () throws(GraphicsError) in try device.resolve(descriptors) }
-        let kinds = descriptorSet.layout.dynamicKinds
-        precondition(kinds.count == dynamicOffsets.count, "Set \(slot) was bound with \(dynamicOffsets.count) dynamic offset(s), and its layout has \(kinds.count) dynamic buffer(s).")
-        for i in 0..<kinds.count {
-            let alignment = device.features.offsetAlignment(of: kinds[i])
-            precondition(Int(dynamicOffsets[i]) % alignment == 0, "Set \(slot) was bound with a dynamic offset of \(dynamicOffsets[i]) for a \(kinds[i]), and this device wants a multiple of \(alignment) (GraphicsDeviceFeatures.offsetAlignment).")
-        }
-
+        bindings.requireSet(slot, descriptorSet.layout.description, kinds: descriptorSet.layout.dynamicKinds, dynamicOffsets, of: pipeline.name, pipeline.layout.sets, device.features)
         var handle = descriptorSet.handle
         unsafe {
             Memory.withPointer(to: &handle) { sets in
-                dynamicOffsets.withPointer { api.vkCmdBindDescriptorSets(buffer, pipeline.bindPoint, pipeline.layout, U32(slot as U8), 1, sets, U32(dynamicOffsets.count), $0) }
+                dynamicOffsets.withPointer { api.vkCmdBindDescriptorSets(buffer, pipeline.bindPoint, pipeline.layout.handle, U32(slot as U8), 1, sets, U32(dynamicOffsets.count), $0) }
             }
         }
     }
@@ -312,8 +321,13 @@ public final class VulkanCommandList: CommandList {
     public fn pushConstants(_ stages: ShaderStage, offset: Int, _ data: U8[:]) {
         refuseRecorded()
         let pipeline = requirePipeline("pushConstants")
+        bindings.requirePush(stages, offset: offset, size: data.count, of: pipeline.name, pipeline.layout.pushConstants)
+        if data.isEmpty {
+            return
+        }
+
         unsafe {
-            data.withPointer { api.vkCmdPushConstants(buffer, pipeline.layout, VulkanEnums.toVulkan(stages), U32(offset), U32(data.count), $0.cast(to: Opaque.self)) }
+            data.withPointer { api.vkCmdPushConstants(buffer, pipeline.layout.handle, VulkanEnums.toVulkan(stages), U32(offset), U32(data.count), $0.cast(to: Opaque.self)) }
         }
     }
 
@@ -322,6 +336,7 @@ public final class VulkanCommandList: CommandList {
         requireDrawing("bindVertexBuffer")
         bindings.bindVertexBuffer(slot)
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(vertices) }
+        bindings.requireVertices(resolved.description, offset: offset)
         var handle = resolved.handle
         unsafe {
             Memory.withPointer(to: &handle) { buffers in
@@ -337,6 +352,7 @@ public final class VulkanCommandList: CommandList {
         requireDrawing("bindIndexBuffer")
         bindings.bindIndexBuffer()
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(indices) }
+        bindings.requireIndices(resolved.description, format, offset: offset)
         unsafe {
             api.vkCmdBindIndexBuffer(buffer, resolved.handle, U64(offset), VulkanEnums.toVulkan(format))
         }
@@ -360,6 +376,7 @@ public final class VulkanCommandList: CommandList {
         requireDraw("drawIndirect")
         requireMultiDraw(drawCount)
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
+        bindings.requireArguments("drawIndirect", resolved.description, offset: offset, count: drawCount, stride: stride, of: 16)
         unsafe {
             api.vkCmdDrawIndirect(buffer, resolved.handle, U64(offset), U32(drawCount), U32(stride))
         }
@@ -375,6 +392,7 @@ public final class VulkanCommandList: CommandList {
         requireDraw("drawIndexedIndirect", isIndexed: true)
         requireMultiDraw(drawCount)
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
+        bindings.requireArguments("drawIndexedIndirect", resolved.description, offset: offset, count: drawCount, stride: stride, of: 20)
         unsafe {
             api.vkCmdDrawIndexedIndirect(buffer, resolved.handle, U64(offset), U32(drawCount), U32(stride))
         }
@@ -388,6 +406,8 @@ public final class VulkanCommandList: CommandList {
 
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
         let counted = trapping { () throws(GraphicsError) in try device.resolve(count) }
+        bindings.requireArguments("drawIndexedIndirectCount", resolved.description, offset: offset, count: maxDrawCount, stride: stride, of: 20)
+        bindings.requireArguments("drawIndexedIndirectCount", counted.description, offset: countOffset, of: 4)
         // Core from 1.2; below it, only the extension's name is there.
         unsafe {
             if api.PFN_vkCmdDrawIndexedIndirectCount != none {
@@ -425,6 +445,7 @@ public final class VulkanCommandList: CommandList {
         refuseInPass("dispatched")
         _ = requireCompute("dispatchIndirect")
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(arguments) }
+        bindings.requireArguments("dispatchIndirect", resolved.description, offset: offset, of: 12)
         unsafe {
             api.vkCmdDispatchIndirect(buffer, resolved.handle, U64(offset))
         }
@@ -441,6 +462,10 @@ public final class VulkanCommandList: CommandList {
         var ranges: RawPtr<VkAccelerationStructureBuildRangeInfoKHR>[] = []
         for build in builds {
             let structure = trapping { () throws(GraphicsError) in try device.resolve(build.target) }
+            bindings.requireInput(build.input) { (buffer, role) in
+                (trapping { () throws(GraphicsError) in try device.addressed(buffer, role) }).description
+            }
+
             let (geometries, counts) = trapping { () throws(GraphicsError) in try device.describeGeometries(build.input, addressed: true) }
             let scratch = trapping { () throws(GraphicsError) in try device.address(of: build.scratch, "scratch") }
             var one = VulkanDevice.describeBuild(build.input, arena.array(geometries), U32(geometries.count))
@@ -539,6 +564,7 @@ public final class VulkanCommandList: CommandList {
         var imageBarriers: VkImageMemoryBarrier[] = []
         for barrier in barriers.buffers {
             let resolved = trapping { () throws(GraphicsError) in try device.resolve(barrier.buffer) }
+            bindings.requireBarrier(barrier, resolved.description)
             let families = ownership(barrier.sourceQueue, barrier.destinationQueue, resolved.description.name)
             let half = halfOf(families, barrier.sourceQueue)
             if half != .Acquire {
@@ -555,6 +581,7 @@ public final class VulkanCommandList: CommandList {
 
         for barrier in barriers.textures {
             let texture = trapping { () throws(GraphicsError) in try device.resolve(barrier.texture) }
+            bindings.requireBarrier(barrier, texture.description)
             let families = ownership(barrier.sourceQueue, barrier.destinationQueue, texture.description.name)
             let half = halfOf(families, barrier.sourceQueue)
             if half != .Acquire {
@@ -584,7 +611,8 @@ public final class VulkanCommandList: CommandList {
         refuseInPass("cleared a buffer")
         precondition(offset % 4 == 0 && size % 4 == 0, "clearBuffer of \(size) bytes at \(offset) in '\(name)': a buffer is cleared in whole words, at multiples of four.")
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(buffer) }
-        within(resolved, offset, size, "cleared")
+        bindings.requireRange("clearBuffer", resolved.description, offset, size, for: .CopyDestination)
+        noteWritten(resolved)
         // A fill of no bytes is an error in Vulkan.
         if size == 0 {
             return
@@ -605,8 +633,9 @@ public final class VulkanCommandList: CommandList {
             return
         }
 
-        within(from, sourceOffset, size, "copied")
-        within(to, destinationOffset, size, "copied")
+        bindings.requireRange("copyBuffer", from.description, sourceOffset, size, for: .CopySource)
+        bindings.requireRange("copyBuffer", to.description, destinationOffset, size, for: .CopyDestination)
+        noteWritten(to)
         let arena = CArena()
         unsafe {
             api.vkCmdCopyBuffer(buffer, from.handle, to.handle, 1, arena.put(VkBufferCopy(srcOffset: U64(sourceOffset), dstOffset: U64(destinationOffset), size: U64(size))))
@@ -620,6 +649,12 @@ public final class VulkanCommandList: CommandList {
         let texture = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
         if TextureRegion.isNothing(size, from: from.description.name, to: texture.description.name) {
             return
+        }
+
+        bindings.requireUse("copyBufferToTexture", from.description, .CopySource)
+        bindings.requireUse("copyBufferToTexture", texture.description, .CopyDestination)
+        if let why = TextureRegion.whyNoUpload(texture.description, on: kind) {
+            fatalError("copyBufferToTexture on '\(name)': \(why).")
         }
 
         holds(from, sourceOffset, texture, destination, size)
@@ -638,7 +673,10 @@ public final class VulkanCommandList: CommandList {
             return
         }
 
+        bindings.requireUse("copyTextureToBuffer", texture.description, .CopySource)
+        bindings.requireUse("copyTextureToBuffer", to.description, .CopyDestination)
         holds(to, destinationOffset, texture, source, size)
+        noteWritten(to)
         let arena = CArena()
         unsafe {
             api.vkCmdCopyImageToBuffer(buffer, texture.handle, VulkanBarriers.layout(of: .CopySource, for: texture.description), to.handle, 1, arena.put(VulkanCommandList.copyRegion(texture, source, destinationOffset, size)))
@@ -662,6 +700,8 @@ public final class VulkanCommandList: CommandList {
             fatalError("copyTexture on '\(name)': \(why).")
         }
 
+        bindings.requireUse("copyTexture", from.description, .CopySource)
+        bindings.requireUse("copyTexture", to.description, .CopyDestination)
         inside(from, source, size)
         inside(to, destination, from.description.format.copied(size, to: to.description.format))
         let depth = from.description.dimension == .Texture3D || to.description.dimension == .Texture3D ? U32(size.z) : 1
@@ -1013,13 +1053,10 @@ public final class VulkanCommandList: CommandList {
         return device.families(from: source, to: destination)
     }
 
-    // Buffers share blocks of memory, so what is past the end of one is
-    // another's.
-    fn within(_ buffer: VulkanBuffer, _ offset: Int, _ size: Int, _ did: String) {
-        let held = buffer.description
-        if offset < 0 || size < 0 || offset > held.size || size > held.size - offset {
-            fatalError("'\(name)' \(did) \(size) bytes at offset \(offset) of '\(held.name)', which is \(held.size) bytes.")
-        }
+    // The host reads what the GPU wrote once a barrier makes it so: a fence
+    // does not, coherent memory or not.
+    fn noteWritten(_ buffer: VulkanBuffer) {
+        writesForHost = writesForHost || buffer.description.access == .HostReadback
     }
 
     // A buffer holds a copy's padded rows, and a texture its texels.

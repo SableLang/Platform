@@ -61,10 +61,35 @@ public final class VulkanSwapchain: Swapchain {
     var owned: VkSurfaceKHR
     let ownsSurface: Bool
 
-    // Whether the surface was taken away, so that a resize makes another,
-    // and whether it has.
-    var surfaceLost: Bool = false
-    var surfaceRemade: Bool = false
+    // Whether a surface of its own was taken away, so that a resize makes
+    // another, and whether it has. The device keeps the same of its own.
+    var ownedLost: Bool = false
+    var ownedRemade: Bool = false
+
+    var surfaceLost: Bool {
+        get { return ownsSurface ? ownedLost : device.surfaceLost }
+        set {
+            if ownsSurface {
+                ownedLost = newValue
+            } else {
+                device.surfaceLost = newValue
+            }
+        }
+    }
+
+    var surfaceRemade: Bool {
+        get { return ownsSurface ? ownedRemade : device.surfaceRemade }
+        set {
+            if ownsSurface {
+                ownedRemade = newValue
+            } else {
+                device.surfaceRemade = newValue
+            }
+        }
+    }
+
+    // Whether an acquire gave up on an image, for the options' refused call.
+    var hasTimedOut: Bool = false
 
     // Whether it was made once, so that what is made after is a resize.
     var built: Bool = false
@@ -133,7 +158,7 @@ public final class VulkanSwapchain: Swapchain {
     init(_ device: VulkanDevice, _ description: SwapchainDescription) throws(GraphicsError) {
         self.device = device
         requestedGamut = description.gamut
-        if !device.hasSwapchains || device.surface.raw.isNull && description.surface == device.presenting {
+        if !device.hasSwapchains || device.surface.raw.isNull && !device.surfaceLost && description.surface == device.presenting {
             throw .Invalid("A swapchain was asked for on a device made without a surface, so without VK_KHR_swapchain. Give the window's SurfaceHandle to VulkanDeviceOptions.surface.")
         }
 
@@ -145,7 +170,7 @@ public final class VulkanSwapchain: Swapchain {
         owned = made
         window = description.surface
         ownsSurface = !made.raw.isNull
-        if made.raw.isNull && device.surface.raw.isNull {
+        if made.raw.isNull && device.surface.raw.isNull && !device.surfaceLost {
             throw .Invalid("This device has no surface, so it cannot present.")
         }
 
@@ -172,6 +197,8 @@ public final class VulkanSwapchain: Swapchain {
             try check(result, "vkCreateSemaphore")
             if ownsSurface {
                 try supported()
+            } else if surfaceLost {
+                try remakeSurface()
             }
 
             try build(description.size, description.format, description.presentMode, description.imageCount)
@@ -195,6 +222,9 @@ public final class VulkanSwapchain: Swapchain {
 
     /// The image acquired last, until it is presented.
     public var currentTexture: TextureHandle => imageAcquired && Int(currentImage) < images.count ? images[Int(currentImage)] : .null
+
+    // How long an acquire waits for an image, in nanoseconds: as long as Metal.
+    static var longestWait: U64 => 1_000_000_000
 
     public fn acquireNextImage() -> (status: SwapchainStatus, view: TextureViewHandle) {
         if disposed {
@@ -231,9 +261,12 @@ public final class VulkanSwapchain: Swapchain {
         var result = VkResult.VK_SUCCESS
         if device.refuses("vkAcquireNextImageKHR") && !surfaceRemade {
             result = .VK_ERROR_SURFACE_LOST_KHR
+        } else if device.refuses("vkAcquireNextImageKHR in time") && !hasTimedOut {
+            hasTimedOut = true
+            result = .VK_TIMEOUT
         } else {
             unsafe {
-                result = device.api.vkAcquireNextImageKHR(device.handle, handle, .max, semaphore, .null, index)
+                result = device.api.vkAcquireNextImageKHR(device.handle, handle, VulkanSwapchain.longestWait, semaphore, .null, index)
             }
         }
 
@@ -303,7 +336,8 @@ public final class VulkanSwapchain: Swapchain {
     fn told(_ result: VkResult, _ call: String) -> SwapchainStatus {
         heard(result, call)
         let status = VulkanSwapchain.status(of: result)
-        if status == .OutOfDate && result != .VK_ERROR_OUT_OF_DATE_KHR && result != .VK_ERROR_SURFACE_LOST_KHR {
+        // Nor is a wait that ran out: a window nobody is shown has no image free.
+        if status == .OutOfDate && result != .VK_ERROR_OUT_OF_DATE_KHR && result != .VK_ERROR_SURFACE_LOST_KHR && result != .VK_TIMEOUT {
             VulkanLog.swapchainCallFailed(device.logger, call: call, result: result.name)
         }
 
@@ -403,6 +437,10 @@ public final class VulkanSwapchain: Swapchain {
     fn remakeSurface() throws(GraphicsError) {
         _ = device.settle()
         teardown()
+        if !ownsSurface {
+            device.teardownChains(besides: self)
+        }
+
         let handle = window
         if ownsSurface {
             VulkanSurface.destroy(device.instance, owned)
@@ -544,13 +582,12 @@ public final class VulkanSwapchain: Swapchain {
 
     /// How the images' alpha is taken: as opaque where the surface allows
     /// it, else as the window system has it, else as the surface does; for a
-    /// window that is see-through, as what its colors are multiplied by first.
+    /// window that is see-through, as what its colors are multiplied by, and
+    /// as opaque only where that is all there is.
     public static fn chooseAlpha(_ offered: VkCompositeAlphaFlagsKHR, isTransparent: Bool = false) -> VkCompositeAlphaFlagBitsKHR {
-        if isTransparent && offered.contains(.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) {
-            return .VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
-        }
-
-        let order: VkCompositeAlphaFlagBitsKHR[] = [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, .VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR]
+        // MoltenVK has no premultiplied, and a Metal layer that is not opaque
+        // is that whichever of the others it is called.
+        let order: VkCompositeAlphaFlagBitsKHR[] = isTransparent ? [.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, .VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR, .VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR] : [.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, .VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR]
         for alpha in order where offered.contains(alpha) {
             return alpha
         }
@@ -612,17 +649,17 @@ public final class VulkanSwapchain: Swapchain {
         return count
     }
 
-    /// The surface's own size where it has one (0×0 for a minimized window
-    /// on some systems); else the size asked for, within its bounds, and
     /// 0×0 where a size of nothing was asked for: a window of no size, which
-    /// has no swapchain.
+    /// has no swapchain. Else the surface's own size where it has one (0×0 for
+    /// a minimized window on some systems), and else the size asked for, within
+    /// its bounds.
     public static fn chooseExtent(_ capabilities: VkSurfaceCapabilitiesKHR, _ size: Int2) -> VkExtent2D {
-        if capabilities.currentExtent.width != .max {
-            return capabilities.currentExtent
-        }
-
         if size.x <= 0 || size.y <= 0 {
             return VkExtent2D(width: 0, height: 0)
+        }
+
+        if capabilities.currentExtent.width != .max {
+            return capabilities.currentExtent
         }
 
         let width = U32(Int(size.x).max(other: 0)).clamped(to: capabilities.minImageExtent.width...capabilities.maxImageExtent.width.max(other: capabilities.minImageExtent.width))
@@ -719,6 +756,28 @@ public final class VulkanSwapchain: Swapchain {
         presentMode = VulkanEnums.presentMode(mode)
         let extent = VulkanSwapchain.chooseExtent(capabilities, wantedSize)
         let imageCount = VulkanSwapchain.chooseImageCount(capabilities, wantedCount)
+        var imageUsage = VulkanSwapchain.chooseUsage(capabilities.supportedUsageFlags)
+        for spare in [VkImageUsageFlags.VK_IMAGE_USAGE_SAMPLED_BIT, .VK_IMAGE_USAGE_TRANSFER_SRC_BIT] where imageUsage.contains(spare) && !takes(chosen.format, imageUsage) {
+            imageUsage = imageUsage & ~spare
+        }
+
+        // Known before there are images, at a size of nothing too: a renderer
+        // makes its pipelines with them.
+        format = VulkanFormats.fromVulkan(chosen.format)
+        gamut = VulkanSwapchain.gamut(of: chosen.colorSpace)
+        usage = .ColorTarget
+        if imageUsage.contains(.VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+            usage = usage | .CopyDestination
+        }
+
+        if imageUsage.contains(.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+            usage = usage | .CopySource
+        }
+
+        if imageUsage.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) {
+            usage = usage | .Sampled
+        }
+
         if extent.width == 0 || extent.height == 0 {
             // A surface of no size: no swapchain until it has one, and the
             // one there was kept, to make the next from.
@@ -728,11 +787,6 @@ public final class VulkanSwapchain: Swapchain {
         }
 
         isMinimized = false
-        var imageUsage = VulkanSwapchain.chooseUsage(capabilities.supportedUsageFlags)
-        for spare in [VkImageUsageFlags.VK_IMAGE_USAGE_SAMPLED_BIT, .VK_IMAGE_USAGE_TRANSFER_SRC_BIT] where imageUsage.contains(spare) && !takes(chosen.format, imageUsage) {
-            imageUsage = imageUsage & ~spare
-        }
-
         let transform = VulkanSwapchain.chooseTransform(capabilities)
 
         var info = VkSwapchainCreateInfoKHR(surface: surface, minImageCount: imageCount, imageFormat: chosen.format, imageColorSpace: chosen.colorSpace, imageExtent: extent, imageArrayLayers: 1,
@@ -767,23 +821,9 @@ public final class VulkanSwapchain: Swapchain {
             handle = swapchainOut.load()
         }
 
-        format = VulkanFormats.fromVulkan(chosen.format)
-        gamut = VulkanSwapchain.gamut(of: chosen.colorSpace)
         size = Int2(I32(extent.width), I32(extent.height))
         displayTransform = capabilities.currentTransform
         isTurnedBySystem = transform != capabilities.currentTransform
-        usage = .ColorTarget
-        if imageUsage.contains(.VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
-            usage = usage | .CopyDestination
-        }
-
-        if imageUsage.contains(.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
-            usage = usage | .CopySource
-        }
-
-        if imageUsage.contains(.VK_IMAGE_USAGE_SAMPLED_BIT) {
-            usage = usage | .Sampled
-        }
 
         var raw: VkImage[] = []
         unsafe {

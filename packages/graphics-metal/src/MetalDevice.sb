@@ -101,11 +101,14 @@ public final class MetalDevice: GraphicsDevice {
     /// where there were none, or they were of another GPU or macOS.
     public private(set) var pipelineCacheSeedBytes: Int = 0
 
-    /// How many times the device, as it was disposed, asked Metal to write its
-    /// pipelines to `MetalDeviceOptions.pipelineCachePath`: once, and again
-    /// while Metal refuses, as it does until it has compiled them; not at all
-    /// where no file can be written there.
+    /// How many times the device asked Metal to write its pipelines to
+    /// `MetalDeviceOptions.pipelineCachePath`, as it last saved them: once, and
+    /// again while Metal refuses, as it does until it has compiled them; not
+    /// at all where no file can be written there.
     public internal(set) var pipelineCacheWrites: Int = 0
+
+    // How many pipelines the archive had as it was last written.
+    var savedPipelines: Int = 0
 
     init(_ adapter: MetalAdapter, _ options: MetalDeviceOptions, graphics: MetalQueue, compute: MetalQueue, transfer: MetalQueue) {
         frameworks = adapter.frameworks
@@ -458,7 +461,7 @@ public final class MetalDevice: GraphicsDevice {
             return
         }
 
-        saveArchive()
+        savePipelineCache()
         var everything: RetiredObject[] = []
         var rest: RawPtr<Opaque>[] = []
         state.withLock { (s: inout MetalDeviceState) in
@@ -608,7 +611,7 @@ public final class MetalDevice: GraphicsDevice {
                         frameworks.release(raw)
                     }
                     case .Drawable(let raw) => {
-                        state.withLock { $0.alive[raw.address] = none }
+                        state.withLock { $0.lose(raw) }
                         frameworks.release(raw)
                     }
                     case .Told(let told) => told()
@@ -630,7 +633,7 @@ public final class MetalDevice: GraphicsDevice {
     // holds the lock.
     fn keepResident(_ s: inout MetalDeviceState, _ allocation: RawPtr<Opaque>) {
         if s.residency.isNull {
-            s.alive[allocation.address] = true
+            s.gain(allocation)
             return
         }
 
@@ -645,7 +648,7 @@ public final class MetalDevice: GraphicsDevice {
     // the lock.
     fn endResidency(_ s: inout MetalDeviceState, _ allocation: RawPtr<Opaque>) {
         if s.residency.isNull {
-            s.alive[allocation.address] = none
+            s.lose(allocation)
             return
         }
 
@@ -662,6 +665,11 @@ public final class MetalDevice: GraphicsDevice {
     // signals the queue's timeline. A lost device is given nothing: the lists
     // are let go of.
     fn submit(to queue: MetalQueue, _ lists: MetalCommandList[:], waitingFor waits: TimelinePoint[:]) -> TimelinePoint {
+        for point in waits {
+            let issued = self.queue(for: point.queue).issued
+            precondition(point.value <= issued, "A submission to the \(queue.kind) queue waits for point \(point.value) of the \(point.queue) queue, which has only issued \(issued). A TimelinePoint may only be one a submitter handed back: the GPU would wait for it, and say nothing.")
+        }
+
         var foreign: TimelinePoint[] = []
         for point in waits where !point.isEmpty && self.queue(for: point.queue) !== queue {
             foreign.append(point)
@@ -883,6 +891,27 @@ public final class MetalDevice: GraphicsDevice {
                     }
 
                     frameworks.release(buffer.raw)
+                }
+            }
+        }
+    }
+
+    // Whether the submissions of these serials are done, though older ones of
+    // other queues may not be.
+    fn areDone(_ serials: U64[]) -> Bool {
+        return call { () in
+            unsafe {
+                state.withLock { (s: inout MetalDeviceState) in
+                    reap(&s)
+                    for submission in s.inFlight where serials.contains(submission.serial) {
+                        unsafe {
+                            if submission.buffers[submission.buffers.count - 1].status() != .MTLCommandBufferStatusCompleted {
+                                return false
+                            }
+                        }
+                    }
+
+                    return true
                 }
             }
         }

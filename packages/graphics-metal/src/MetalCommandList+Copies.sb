@@ -13,9 +13,7 @@ extension MetalCommandList {
         refuseInPass("cleared a buffer")
         precondition(offset % 4 == 0 && size % 4 == 0, "clearBuffer of \(size) bytes at \(offset) in '\(name)': a buffer is cleared in whole words, at multiples of four.")
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(buffer) }
-        if offset < 0 || size < 0 || size > resolved.description.size - offset {
-            fatalError("'\(name)' cleared \(size) bytes at offset \(offset) of '\(resolved.description.name)', which is \(resolved.description.size) bytes.")
-        }
+        bindings.requireRange("clearBuffer", resolved.description, offset, size, for: .CopyDestination)
 
         // A fill of no bytes is an error in Metal.
         if size == 0 {
@@ -39,8 +37,8 @@ extension MetalCommandList {
             return
         }
 
-        within(from, sourceOffset, size)
-        within(to, destinationOffset, size)
+        bindings.requireRange("copyBuffer", from.description, sourceOffset, size, for: .CopySource)
+        bindings.requireRange("copyBuffer", to.description, destinationOffset, size, for: .CopyDestination)
         device.call { () in
             // A Mac's blit encoder copies whole words: what is not, a shader
             // copies, which is the tail alone where the offsets are.
@@ -75,12 +73,6 @@ extension MetalCommandList {
         }
     }
 
-    fn within(_ buffer: MetalBuffer, _ offset: Int, _ size: Int) {
-        if offset < 0 || size > buffer.description.size - offset {
-            fatalError("'\(name)' copied \(size) bytes at offset \(offset) of '\(buffer.description.name)', which is \(buffer.description.size) bytes.")
-        }
-    }
-
     public fn copyBufferToTexture(_ source: BufferHandle, sourceOffset: Int, to destination: TextureRegion, size: Int3) {
         refuseRecorded()
         refuseInPass("copied")
@@ -88,6 +80,12 @@ extension MetalCommandList {
         let texture = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
         if TextureRegion.isNothing(size, from: from.description.name, to: texture.description.name) {
             return
+        }
+
+        bindings.requireUse("copyBufferToTexture", from.description, .CopySource)
+        bindings.requireUse("copyBufferToTexture", texture.description, .CopyDestination)
+        if let why = TextureRegion.whyNoUpload(texture.description, on: kind) {
+            fatalError("copyBufferToTexture on '\(name)': \(why).")
         }
 
         device.call { () in
@@ -103,6 +101,9 @@ extension MetalCommandList {
         if TextureRegion.isNothing(size, from: texture.description.name, to: to.description.name) {
             return
         }
+
+        bindings.requireUse("copyTextureToBuffer", texture.description, .CopySource)
+        bindings.requireUse("copyTextureToBuffer", to.description, .CopyDestination)
 
         device.call { () in
             copy(texture, source, size, to: to.handle, destinationOffset, to.description.size)
@@ -138,6 +139,8 @@ extension MetalCommandList {
         refuseInPass("copied")
         let from = trapping { () throws(GraphicsError) in try device.resolve(source.texture) }
         let to = trapping { () throws(GraphicsError) in try device.resolve(destination.texture) }
+        bindings.requireUse("copyTexture", from.description, .CopySource)
+        bindings.requireUse("copyTexture", to.description, .CopyDestination)
         if TextureRegion.isNothing(size, from: from.description.name, to: to.description.name) {
             return
         }
@@ -151,9 +154,13 @@ extension MetalCommandList {
         }
 
         device.call { () in
-            if from.description.format == to.description.format {
-                haveLayers(from, source, size)
-                haveLayers(to, destination, size)
+            // One that ends in part of a block in one of the two, and in a whole
+            // one in the other, is no copy Metal has.
+            let written = from.description.format.copied(size, to: to.description.format)
+            haveLayers(from, source, size)
+            haveLayers(to, destination, written)
+            let ends = MetalCommandList.clipped(size, from.description, source) == MetalCommandList.clipped(written, to.description, destination)
+            if from.description.format == to.description.format && ends {
                 // Slices to slices are one copy; where either has layers, one
                 // each.
                 let isWhole = MetalCommandList.isVolume(from) && MetalCommandList.isVolume(to)
@@ -162,7 +169,7 @@ extension MetalCommandList {
                     let (sourceSlice, sourceOrigin) = MetalCommandList.piece(index, of: from, source)
                     let (destinationSlice, destinationOrigin) = MetalCommandList.piece(index, of: to, destination)
                     unsafe {
-                        blitEncoder().copyFromTexture(from.handle, sourceSlice: sourceSlice, sourceLevel: CUnsignedLong(source.mipLevel), sourceOrigin: sourceOrigin, sourceSize: MetalCommandList.size(piece),
+                        blitEncoder().copyFromTexture(from.handle, sourceSlice: sourceSlice, sourceLevel: CUnsignedLong(source.mipLevel), sourceOrigin: sourceOrigin, sourceSize: MetalCommandList.size(MetalCommandList.clipped(piece, from.description, source)),
                             toTexture: to.handle, destinationSlice: destinationSlice, destinationLevel: CUnsignedLong(destination.mipLevel), destinationOrigin: destinationOrigin)
                     }
                 }
@@ -174,9 +181,8 @@ extension MetalCommandList {
             // blocks are as many bytes, the bytes go by way of a buffer.
             let layout = from.description.format.copyLayout(width: Int(size.x), height: Int(size.y), depth: Int(size.z))
             let between = takeTransient(layout.byteCount)
-            let written = from.description.format.copied(size, to: to.description.format)
             copy(from, source, size, to: between.buffer, between.offset, .max)
-            copy(between.buffer, between.offset, .max, to: to, destination, MetalCommandList.clipped(written, to.description, destination))
+            copy(between.buffer, between.offset, .max, to: to, destination, written)
         }
     }
 
@@ -200,7 +206,7 @@ extension MetalCommandList {
         for index in 0..<(isWhole ? 1 : layout.imageCount) {
             let (slice, origin) = MetalCommandList.piece(index, of: texture, place)
             unsafe {
-                blitEncoder().copyFromBuffer(source, sourceOffset: CUnsignedLong(offset + index * layout.imagePitch), sourceBytesPerRow: CUnsignedLong(layout.rowPitch), sourceBytesPerImage: CUnsignedLong(layout.imagePitch), sourceSize: MetalCommandList.size(piece),
+                blitEncoder().copyFromBuffer(source, sourceOffset: CUnsignedLong(offset + index * layout.imagePitch), sourceBytesPerRow: CUnsignedLong(layout.rowPitch), sourceBytesPerImage: CUnsignedLong(layout.imagePitch), sourceSize: MetalCommandList.size(MetalCommandList.clipped(piece, texture.description, place)),
                     toTexture: texture.handle, destinationSlice: slice, destinationLevel: CUnsignedLong(place.mipLevel), destinationOrigin: origin, options: MetalCommandList.aspect(texture))
             }
         }
@@ -215,7 +221,7 @@ extension MetalCommandList {
         for index in 0..<(isWhole ? 1 : layout.imageCount) {
             let (slice, origin) = MetalCommandList.piece(index, of: texture, place)
             unsafe {
-                blitEncoder().copyFromTexture(texture.handle, sourceSlice: slice, sourceLevel: CUnsignedLong(place.mipLevel), sourceOrigin: origin, sourceSize: MetalCommandList.size(piece),
+                blitEncoder().copyFromTexture(texture.handle, sourceSlice: slice, sourceLevel: CUnsignedLong(place.mipLevel), sourceOrigin: origin, sourceSize: MetalCommandList.size(MetalCommandList.clipped(piece, texture.description, place)),
                     toBuffer: target, destinationOffset: CUnsignedLong(offset + index * layout.imagePitch), destinationBytesPerRow: CUnsignedLong(layout.rowPitch), destinationBytesPerImage: CUnsignedLong(layout.imagePitch), options: MetalCommandList.aspect(texture))
             }
         }
