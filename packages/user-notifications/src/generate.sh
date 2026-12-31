@@ -9,7 +9,7 @@
 # `check` writes nothing, and fails where what is committed is not what it
 # would write (tools/check-generated.sh).
 #
-# Runs on macOS with Xcode, over the SDK `xcrun` names; SABLE names the sable
+# Runs on macOS with Xcode, over the SDK `xcrun` names (tools/apple-sdk.sh); SABLE names the sable
 # to run. iOS has the same messages. The two that take a completion block are
 # not bound (Sable has no blocks): ObjCBlock makes the block, and
 # UserNotificationCenter sends them by hand. --internal keeps the declarations
@@ -21,7 +21,7 @@ if [ "${1:-}" = check ]; then
     exec "$here/../../../tools/check-generated.sh" packages/user-notifications/src/generate.sh packages/user-notifications/src/UserNotificationsBinding.sb
 fi
 sable=${SABLE:-sable}
-frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
+frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 
 messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSMutableArray addObject:]"
 messages="$messages,-[NSError code],-[NSError localizedDescription]"

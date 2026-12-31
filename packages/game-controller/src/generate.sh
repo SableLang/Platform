@@ -9,7 +9,7 @@
 # `check` writes nothing, and fails where what is committed is not what it
 # would write (tools/check-generated.sh).
 #
-# Runs on macOS with Xcode, over the SDK `xcrun` names; SABLE names the sable
+# Runs on macOS with Xcode, over the SDK `xcrun` names (tools/apple-sdk.sh); SABLE names the sable
 # to run. iOS has the same messages. --internal keeps the declarations the
 # module's own. `sable fix` takes out the types it writes and inference gives.
 set -eu
@@ -18,7 +18,7 @@ if [ "${1:-}" = check ]; then
     exec "$here/../../../tools/check-generated.sh" packages/game-controller/src/generate.sh packages/game-controller/src/GameControllerBinding.sb
 fi
 sable=${SABLE:-sable}
-frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
+frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 
 # The first is no "-": it would be an option.
 messages="+[NSArray array],-[NSString UTF8String],-[NSArray arrayByAddingObject:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"

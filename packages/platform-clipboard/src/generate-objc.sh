@@ -8,7 +8,7 @@
 # `check` writes nothing, and fails where what is committed is not what it
 # would write (tools/check-generated.sh).
 #
-# Runs on macOS, over the SDK `xcrun --show-sdk-path` names; SABLE names the
+# Runs on macOS, over the SDK `xcrun` names (tools/apple-sdk.sh); SABLE names the
 # sable to run. As platform-macos's generate.sh, which says how the
 # messages are named and sent and why nothing links with a framework.
 set -eu
@@ -17,7 +17,7 @@ if [ "${1:-}" = check ]; then
     exec "$here/../../../tools/check-generated.sh" packages/platform-clipboard/src/generate-objc.sh packages/platform-clipboard/src/MacOSBinding.sb
 fi
 sable=${SABLE:-sable}
-frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
+frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 
 messages="+[NSString stringWithUTF8String:],-[NSString dataUsingEncoding:],+[NSData dataWithBytes:length:],-[NSData bytes],-[NSData length]"
 messages="$messages,+[NSPasteboard generalPasteboard],+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally]"

@@ -6,11 +6,9 @@
 #     packages/platform-windows/src/generate-win32-gamepads.sh
 #     packages/platform-windows/src/generate-win32-gamepads.sh check
 #
-# `check` writes nothing. Off Windows it fails where what is committed is not
-# what this would write (tools/check-generated.sh). On Windows it has clang
-# compile the header with the SDK's own headers included, which fails where
-# the two disagree on a function, a constant or a struct. SABLE names the sable
-# to run, CLANG the clang.
+# `check` writes nothing, and fails where the header is not the Windows SDK's
+# or the binding not the header's (tools/check-win32.sh). SABLE names the sable
+# to run.
 #
 # --dynamic makes Win32GamepadsFunctions the table of every function, filled
 # as the program runs (GamepadCalls.sb): nothing links with an import
@@ -21,13 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 sable=${SABLE:-sable}
 header=$here/../include/win32-gamepads.h
 if [ "${1:-}" = check ]; then
-    if ! command -v cygpath > /dev/null; then
-        exec "$here/../../../tools/check-generated.sh" packages/platform-windows/src/generate-win32-gamepads.sh packages/platform-windows/src/Win32GamepadsBinding.sb
-    fi
-
-    header=$(cygpath -m "$header")
-    exec "${CLANG:-clang}" -fsyntax-only -x c -std=c17 -Wall -Werror=incompatible-pointer-types -Wno-inconsistent-dllimport \
-        -Wno-unused-const-variable -Wno-pragma-once-outside-header -D PLATFORM_WINDOWS_SDK "$header"
+    exec "$here/../../../tools/check-win32.sh" packages/platform-windows/src/generate-win32-gamepads.sh packages/platform-windows/include/win32-gamepads.h packages/platform-windows/src/Win32GamepadsBinding.sb
 fi
 
 "$sable" bindgen "$header" --dynamic Win32GamepadsFunctions --internal --module Platform.Windows -o "$here/Win32GamepadsBinding.sb"

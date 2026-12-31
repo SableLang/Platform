@@ -9,7 +9,7 @@
 # `check` writes nothing, and fails where what is committed is not what it
 # would write (tools/check-generated.sh).
 #
-# Runs on macOS, over the SDK `xcrun --show-sdk-path` names. SABLE names the
+# Runs on macOS, over the SDK `xcrun` names (tools/apple-sdk.sh). SABLE names the
 # sable to run. CI has no such check, as the SDK changes with the runner.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,7 +17,7 @@ if [ "${1:-}" = check ]; then
     exec "$here/../../../tools/check-generated.sh" packages/video-videotoolbox/src/generate.sh packages/video-videotoolbox/src/VideoToolboxBinding.sb
 fi
 sable=${SABLE:-sable}
-frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
+frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 video=$frameworks/VideoToolbox.framework/Headers
 media=$frameworks/CoreMedia.framework/Headers
 pixels=$frameworks/CoreVideo.framework/Headers

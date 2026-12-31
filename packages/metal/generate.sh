@@ -9,8 +9,8 @@
 # `check` writes nothing, and fails where what is committed is not what it
 # would write (tools/check-generated.sh).
 #
-# Runs on macOS, over the SDK `xcrun --show-sdk-path` names (the macOS 27 SDK
-# when last run); SABLE names the sable to run.
+# Runs on macOS, over the SDK `xcrun --show-sdk-path` names
+# (tools/apple-sdk.sh); SABLE names the sable to run.
 #
 # --bind names the messages one by one, so that nothing else of the
 # frameworks is bound: to send another, add it to its class below and run
@@ -29,7 +29,7 @@ if [ "${1:-}" = check ]; then
     exec "../../tools/check-generated.sh" packages/metal/generate.sh packages/metal/src/Metal.sb
 fi
 sable=${SABLE:-sable}
-frameworks=$(xcrun --show-sdk-path)/System/Library/Frameworks
+frameworks=$(../../tools/apple-sdk.sh macosx 27.3)/System/Library/Frameworks
 
 messages=""
 # bind <class> <messages...>: instance messages, or a class's with a leading +.

@@ -11,7 +11,7 @@
 # would write (tools/check-generated.sh).
 #
 # Runs on macOS with Xcode, over the SDK `xcrun --sdk iphonesimulator` names
-# (iOS 27.2's when last run); SABLE names the sable to run.
+# (tools/apple-sdk.sh); SABLE names the sable to run.
 #
 # --bind names the messages one by one, so that nothing else of the
 # frameworks' classes is bound; CFCGTypes.h is named for CGRect and CGPoint,
@@ -28,7 +28,7 @@ if [ "${1:-}" = check ]; then
     exec "$here/../../../tools/check-generated.sh" packages/platform-ios/src/generate.sh packages/platform-ios/src/UIKitBinding.sb packages/platform-ios/src/CoreGraphicsBinding.sb
 fi
 sable=${SABLE:-sable}
-sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+sdk=$("$here/../../../tools/apple-sdk.sh" iphonesimulator 27.2)
 frameworks=$sdk/System/Library/Frameworks
 target=--target=arm64-apple-ios17.0-simulator
 
