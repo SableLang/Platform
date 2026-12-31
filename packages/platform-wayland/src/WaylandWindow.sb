@@ -21,9 +21,12 @@ import Sable.Time
 ///
 /// Its title bar is the compositor's where that draws them
 /// (`zxdg_decoration_manager_v1`). Where it does not, as GNOME's does not, a
-/// plain one is drawn here, with the three buttons and no title. Or it is the
+/// plain one is drawn here, with no title and those of the three buttons that
+/// do something. Or it is the
 /// application's (`WindowOptions.titleBar`), and then nobody else draws one,
 /// nor its buttons.
+///
+/// The pointer stays the user's: `movePointer` is false on every compositor.
 ///
 /// Made by `WaylandPlatform.createWindow` on the platform's thread, and used
 /// from there alone.
@@ -93,6 +96,10 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     var pendingStates: Int[] = []
     var states: Int[] = []
     var isConfigured: Bool = false
+
+    // What of `XdgToplevel.WmCapabilities` the compositor does; none where it
+    // does not say, which is taken for all of it.
+    var capabilities: Int[]? = none
     var drawsItsFrame: Bool = false
 
     // Whether its picture's alpha counts (`WindowOptions.isTransparent`).
@@ -231,7 +238,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     // The displays, or the scale of one, are others.
     fn displaysChanged() {
         outputs.removeAll { address in
-            !session.displays.outputs.contains { $0.output.address == address }
+            !session.displays.all.contains { $0.output.address == address }
         }
 
         rescale()
@@ -252,6 +259,9 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         let before = pixelSize
         scale = next
         lay()
+
+        // The pointer's picture has the scale of what it is over.
+        cursorChanged?(self)
         session.events.post(.windowDpiChanged(windowId: id, at: session.now, dpiScale: dpiScale, contentScale: 1))
         if pixelSize != before {
             session.events.post(.windowResized(windowId: id, at: session.now, size: extent, pixelSize: pixelSize))
@@ -278,7 +288,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             tellInput()
         }
 
-        frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), closed: closedSides, isActive: isFocused, painted: painted)
+        frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), closed: closedSides, isActive: isFocused, offered: ([.Close, .Zoom, .Minimize] as TitleBarButton[]).filter { offers($0) }, painted: painted)
     }
 
     // Has the compositor take what was changed of it. There may be no next
@@ -390,10 +400,6 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             session.events.post(.window(.WindowModeChanged, windowId: id, at: session.now))
         }
 
-        if isOccluded && !before.isOccluded {
-            session.events.post(.window(.WindowOccluded, windowId: id, at: session.now))
-        }
-
         if before.isFirst {
             showNothing()
             gl?.follow(glTarget)
@@ -401,6 +407,12 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
         if before.isFirst || (before.isOccluded && !isOccluded) {
             session.events.post(.window(.WindowExposed, windowId: id, at: session.now))
+        }
+
+        // After it: one that opens where nobody sees it may be drawn to, and
+        // need not be.
+        if isOccluded && !before.isOccluded {
+            session.events.post(.window(.WindowOccluded, windowId: id, at: session.now))
         }
     }
 
@@ -427,6 +439,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             }
             case _ where opcode == XdgToplevel.Event.configureBounds => { bounds = Int2(values[0].integer as I32, values[1].integer as I32) }
             case _ where opcode == XdgToplevel.Event.close           => { askToClose() }
+            case _ where opcode == XdgToplevel.Event.wmCapabilities  => { capabilities = values[0].numbers }
             case _                                                   => { }
         }
     }
@@ -454,18 +467,22 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
     // Draws the frame here, or stops, by whose it is and the window's mode.
     fn updateFrame() {
+        let height = frame?.top ?? 0
         let isWanted = wantsDecoration && drawsItsFrame && !isIn(XdgToplevel.State.fullscreen)
         if !isWanted {
             frame?.close()
             frame = none
         } else if frame == none {
-            frame = WaylandFrame.make(session, content, hasBar: bar == .System, scheme: askedScheme, count: isMessage ? 1 : 3)
+            frame = WaylandFrame.make(session, content, hasBar: bar == .System, scheme: askedScheme)
             frame?.setOpacity(strength)
             frame?.whenOwed([weak self] {
                 self?.lay()
                 self?.commitState()
             })
+        }
 
+        // They are the bar's too.
+        if (frame?.top ?? 0) != height {
             tellLimits()
         }
     }
@@ -680,6 +697,12 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             checkOpen()
             canResize = newValue
             tellLimits()
+
+            // The bar has one button more, or less.
+            if frame?.title != none && isConfigured {
+                lay()
+            }
+
             commitState()
         }
     }
@@ -955,7 +978,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         set {
             checkOpen()
             if newValue != asksCursor {
-                asksCursor = constraintAsked.map { $0(self, newValue) } ?? (newValue.hidesPointer && newValue != .Relative ? .Hidden : .Normal)
+                asksCursor = constraintAsked.map { $0(self, newValue) } ?? asksCursor
                 cursorChanged?(self)
             }
         }
@@ -1229,6 +1252,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         pendingStates = []
         pendingSize = .zero
         bounds = .zero
+        capabilities = none
         outputs = []
         gl?.follow(glTarget)
     }
@@ -1290,7 +1314,9 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
         let side = given.width > given.height ? given.width : given.height
         let kept = WaylandBuffers(shm, memory, hasAlpha: true)
-        guard let made = icons.make(XdgToplevelIconManagerV1.createIcon, "xdg_toplevel_icon_v1"), let picture = kept.take(side, side) else {
+        guard let picture = kept.take(side, side), let made = icons.make(XdgToplevelIconManagerV1.createIcon, "xdg_toplevel_icon_v1") else {
+            kept.close()
+            session.logger?.warning("The icon of window \(id) was not set: there is no memory for a picture of \(side) by \(side) pixels.")
             return
         }
 
@@ -1485,6 +1511,8 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
                 isDark: (askedScheme ?? session.scheme) == .Dark,
                 isOverButtons: isOverButtons,
                 pressed: pressed,
+                canMinimize: offers(.Minimize),
+                canZoom: offers(.Zoom),
             )
         }
     }
@@ -1499,16 +1527,25 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
     }
 
+    // Whether a button of the title bar drawn here does something.
+    fn offers(_ button: TitleBarButton) -> Bool {
+        return match button {
+            case .Close    => true
+            case .Minimize => !isMessage && capabilities?.contains(XdgToplevel.WmCapabilities.minimize) != false
+            case .Zoom     => !isMessage && canResize && capabilities?.contains(XdgToplevel.WmCapabilities.maximize) != false
+        }
+    }
+
     // Does what a button of the title bar drawn here says.
     fn act(_ button: TitleBarButton) {
+        if !offers(button) {
+            return
+        }
+
         match button {
             case .Close    => { askToClose() }
             case .Minimize => { minimize() }
-            case .Zoom => {
-                if canResize {
-                    mode = mode == .Maximized ? .Windowed : .Maximized
-                }
-            }
+            case .Zoom     => { mode = mode == .Maximized ? .Windowed : .Maximized }
         }
     }
 

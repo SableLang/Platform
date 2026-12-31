@@ -26,7 +26,9 @@ sable=${SABLE:-sable}
 core=${WAYLAND_XML:-$(pkg-config --variable=pkgdatadir wayland-scanner)/wayland.xml}
 protocols=${WAYLAND_PROTOCOLS:-$(pkg-config --variable=pkgdatadir wayland-protocols)}
 layers=${WLR_LAYER_SHELL:-$(pkg-config --variable=pkgdatadir wlr-protocols)/unstable/wlr-layer-shell-unstable-v1.xml}
-python3 -I - "$core" "$protocols" "$layers" "$here/ext-background-effect-v1.xml" "$here/jinx-menu-v1.xml" > "$here/ProtocolsBinding.sb.new" <<'END'
+made=$(mktemp)
+trap 'rm -f "$made"' EXIT
+python3 -I - "$core" "$protocols" "$layers" "$here/ext-background-effect-v1.xml" "$here/jinx-menu-v1.xml" > "$made" <<'END'
 import os
 import re
 import sys
@@ -116,12 +118,14 @@ for path, names in wanted:
         name = interface.get("name")
         if name not in names:
             continue
-        version = min(names[name], int(interface.get("version")))
+        version = names[name]
+        if int(interface.get("version")) < version:
+            sys.exit("%s is of version %s in %s, and the package knows version %d: a newer file is needed" % (name, interface.get("version"), path, version))
 
-        # What is newer than the version asked for never comes, and the number
-        # of what is older does not change.
-        def known(kind):
-            return [e for e in interface.findall(kind) if int(e.get("since", "1")) <= version]
+        # What is newer than the version asked for never comes, and may not be
+        # sent; the number of what is older does not change.
+        def known(kind, parent=interface):
+            return [e for e in parent.findall(kind) if int(e.get("since", "1")) <= version]
 
         requests, events = known("request"), known("event")
         print("struct %s {" % pascal(name))
@@ -130,11 +134,11 @@ for path, names in wanted:
             print("\n    struct Event {")
             constants(events, "        ", "U32")
             print("    }")
-        for enum in interface.findall("enum"):
+        for enum in known("enum"):
             if enum.get("name") == "error":
                 continue
             print("\n    struct %s {" % pascal(enum.get("name")))
-            for entry in enum.findall("entry"):
+            for entry in known("entry", enum):
                 label = camel(entry.get("name"))
                 if label[0].isdigit():
                     label = "of" + label
@@ -155,5 +159,5 @@ print("\n".join(table))
 print("    ]")
 print("}")
 END
-mv "$here/ProtocolsBinding.sb.new" "$here/ProtocolsBinding.sb"
+cat "$made" > "$here/ProtocolsBinding.sb"
 "$sable" fmt "$here/ProtocolsBinding.sb"

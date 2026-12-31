@@ -1,0 +1,127 @@
+module Platform.Wayland
+
+import Sable.Interop
+import Sable.IO.{ Environment }
+
+// libxkbcommon as it is opened for the first keymap: its functions, its context
+// and the user's Compose table, whose file has thousands of lines.
+final class XkbTables {
+    let api: LibraryFunctions
+
+    // Read by nothing: held so that the library stays open for `api`.
+    // sable:allow unused_internal
+    let libraries: DynamicLibrary[]
+    let context: RawPtr<xkb_context>
+    let table: RawPtr<xkb_compose_table>
+
+    init(_ api: LibraryFunctions, _ libraries: DynamicLibrary[], _ context: RawPtr<xkb_context>, _ table: RawPtr<xkb_compose_table>) {
+        self.api = api
+        self.libraries = libraries
+        self.context = context
+        self.table = table
+    }
+
+    deinit {
+        unsafe {
+            if !table.isNull {
+                api.xkb_compose_table_unref(table)
+            }
+
+            api.xkb_context_unref(context)
+        }
+    }
+}
+
+/// What reads the compositor's keymaps: libxkbcommon, opened for the first and
+/// shared by all, since a compositor may give another each time the user's
+/// layout changes or a second keyboard types.
+package final class XkbLibrary {
+    let open: () -> (libraries: DynamicLibrary[]?, reason: String)
+    let compose: (() -> String)?
+    var tables: XkbTables? = none
+
+    /// The system's; or a test's, which says how it is opened, and gives the
+    /// text of a Compose table in place of the user's.
+    package init(open: @escaping () -> (libraries: DynamicLibrary[]?, reason: String) = {
+        unsafe {
+            WaylandLibraries.open([WaylandLibraries.xkbcommon], "The keyboard's library")
+        }
+    }, compose: (() -> String)? = none) {
+        self.open = open
+        self.compose = compose
+    }
+
+    /// The layout a keymap's text describes, or in a sentence why there is none.
+    package fn read(_ text: String) -> (layout: XkbLayout?, reason: String) {
+        let (ready, reason) = prepare()
+        guard let made = ready else {
+            return (layout: none, reason: reason)
+        }
+
+        unsafe {
+            let api = made.api
+            let keymap = text.withCString {
+                unsafe {
+                    api.xkb_keymap_new_from_string(made.context, $0.pointer, .XKB_KEYMAP_FORMAT_TEXT_V1, .XKB_KEYMAP_COMPILE_NO_FLAGS)
+                }
+            }
+
+            if keymap.isNull {
+                return (layout: none, reason: "libxkbcommon did not take the compositor's keymap.")
+            }
+
+            let waiting = made.table.isNull ? RawPtr<xkb_compose_state>.null : api.xkb_compose_state_new(made.table, .XKB_COMPOSE_STATE_NO_FLAGS)
+            return (layout: XkbLayout(self, api, keymap, api.xkb_state_new(keymap), waiting), reason: "")
+        }
+    }
+
+    fn prepare() -> (tables: XkbTables?, reason: String) {
+        if let made = tables {
+            return (tables: made, reason: "")
+        }
+
+        let (opened, reason) = open()
+        guard let libraries = opened else {
+            return (tables: none, reason: reason)
+        }
+
+        unsafe {
+            let api = LibraryFunctions(loader: { LibWayland.find($0, in: libraries) })
+            let context = api.xkb_context_new(.XKB_CONTEXT_NO_FLAGS)
+            if context.isNull {
+                return (tables: none, reason: "libxkbcommon could not begin.")
+            }
+
+            // Without a table for the user's language, keys are what they are.
+            let table = XkbLibrary.language { Environment.variable($0) }.withCString { locale in
+                unsafe {
+                    guard let given = compose?() else {
+                        return api.xkb_compose_table_new_from_locale(context, locale.pointer, .XKB_COMPOSE_COMPILE_NO_FLAGS)
+                    }
+
+                    return given.withCString { text in
+                        unsafe {
+                            api.xkb_compose_table_new_from_buffer(context, text.pointer, given.utf8.count as CSize, locale.pointer, .XKB_COMPOSE_FORMAT_TEXT_V1, .XKB_COMPOSE_COMPILE_NO_FLAGS)
+                        }
+                    }
+                }
+            }
+
+            let made = XkbTables(api, libraries, context, table)
+            tables = made
+            return (tables: made, reason: "")
+        }
+    }
+
+    /// The language of the text the user types, by the environment's variables,
+    /// as the C library finds it.
+    package static fn language(_ variable: (String) -> String?) -> String {
+        for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let value = variable(name), !value.isEmpty && !value.contains("\0") {
+                return value
+            }
+        }
+
+        return "C"
+    }
+}

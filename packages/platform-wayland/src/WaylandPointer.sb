@@ -26,11 +26,8 @@ final class WaylandPointer {
     var position: Vector2 = .zero
     var entered: Int = 0
 
-    // The button of a title bar drawn here that was pressed and not let go.
-    var barButton: TitleBarButton? = none
-
-    // The last press on a title bar.
-    var barClick: (window: U32, time: Instant)? = none
+    // What it does on a title bar.
+    let bar: WaylandBarPress
 
     // What came of the wheel since the last `frame`, by axis: x and y.
     var turned: WaylandWheel = WaylandWheel()
@@ -50,6 +47,7 @@ final class WaylandPointer {
         self.constraints = constraints
         self.modifiers = modifiers
         tracker = MouseTracker(clickTime: session.clickTime)
+        bar = WaylandBarPress(session, within: tracker.clickTime, near: tracker.clickDistance)
         self.relative = relative?.make(ZwpRelativePointerManagerV1.getRelativePointer, "zwp_relative_pointer_v1", [.New, .Object(object.address)])
         pinch = gestures?.make(ZwpPointerGesturesV1.getPinchGesture, "zwp_pointer_gesture_pinch_v1", [.New, .Object(object.address)])
         object.hear { opcode, values in self.hear(opcode, values) }
@@ -107,7 +105,7 @@ final class WaylandPointer {
 
         over = found
         applyCursor()
-        tellBar(found.window, found.part)
+        bar.tell(found.window, found.part, at: position)
         if found.part == .Content {
             session.events.post(.window(.WindowMouseEntered, windowId: found.window.id, at: session.now))
             moved(at: session.now)
@@ -132,9 +130,8 @@ final class WaylandPointer {
             session.events.post(.mouseWheel(windowId: last.window.id, at: session.now, position: position, delta: .zero, modifiers: modifiers(), scrollPhase: .Ended))
         }
 
-        barButton = none
-        last.window.isOverButtons = false
-        last.window.pressed = none
+        bar.cancel(last.window)
+        cursors.rest()
         if last.part == .Content {
             for event in tracker.clear(window: last.window.id, time: session.now) {
                 session.events.post(event)
@@ -155,16 +152,8 @@ final class WaylandPointer {
             }
         } else {
             applyCursor()
-            tellBar(window, part)
+            bar.tell(window, part, at: position)
         }
-    }
-
-    // What the pointer does at the buttons of a title bar drawn here, which
-    // whoever draws it shows.
-    fn tellBar(_ window: WaylandWindow, _ part: WaylandPart) {
-        let at = part == .Title ? window.frame?.button(at: position) : none
-        window.isOverButtons = at != none
-        window.pressed = at == barButton ? at : none
     }
 
     // How far the mouse went, whatever became of the pointer: what a window in
@@ -184,16 +173,11 @@ final class WaylandPointer {
             if isDown {
                 pressFrame(window, part, bit, at: time)
             } else if bit == 1 {
-                // As anywhere: let go beside it, a button does nothing.
-                let pressed = barButton
-                barButton = none
-                if let button = pressed, part == .Title && window.frame?.button(at: position) == button {
-                    window.act(button)
-                }
+                bar.end(window, part, at: position)
             }
 
             if !window.isClosed {
-                tellBar(window, part)
+                bar.tell(window, part, at: position)
             }
 
             return
@@ -202,7 +186,7 @@ final class WaylandPointer {
         // The title bar the application draws, but for a press with another
         // button held.
         if isDown && bit == 1 && held == 0 && window.isDragged(at: position) {
-            drag(window, at: time)
+            bar.drag(window, at: position, time)
             return
         }
 
@@ -210,53 +194,12 @@ final class WaylandPointer {
         moved(at: time)
     }
 
-    // A press on the frame drawn here. What it starts, a move, a resize or a
-    // menu, is the compositor's, which takes the pointer with it.
+    // A press on the frame drawn here, whose menu is the compositor's.
     fn pressFrame(_ window: WaylandWindow, _ part: WaylandPart, _ bit: Int, at time: Instant) {
-        guard let frame = window.frame, let top = window.toplevel, let seat = session.seat else {
-            return
-        }
-
-        let user: WaylandValue[] = [.Object(seat.address), .Int(session.serial)]
-        if part != .Title {
-            let edge = frame.edge(part, at: position, window.extent)
-            if bit == 1 && window.canResize && edge != 0 {
-                var values = user
-                values.append(.Int(edge))
-                top.send(XdgToplevel.resize, values)
-            }
-
-            return
-        }
-
-        if bit == 2 {
-            var values = user
-            values.append(.Int(position.x as Int))
-            values.append(.Int(position.y as Int - frame.top))
-            top.send(XdgToplevel.showWindowMenu, values)
-            return
-        }
-
-        if bit != 1 {
-            return
-        }
-
-        barButton = frame.button(at: position)
-        if barButton == none {
-            drag(window, at: time)
-        }
-    }
-
-    // A press on a title bar, whoever draws it: the window goes with the
-    // pointer, or with a second one soon after is as large as the screen.
-    fn drag(_ window: WaylandWindow, at time: Instant) {
-        let last = barClick
-        barClick = none
-        if let before = last, before.window == window.id && time - before.time <= tracker.clickTime {
-            window.act(.Zoom)
-        } else if let top = window.toplevel, let seat = session.seat {
-            barClick = (window: window.id, time: time)
-            top.send(XdgToplevel.move_, [.Object(seat.address), .Int(session.serial)])
+        if bit == 1 {
+            bar.begin(window, part, at: position, time)
+        } else if bit == 2 && part == .Title, let frame = window.frame, let top = window.toplevel, let seat = session.seat {
+            top.send(XdgToplevel.showWindowMenu, [.Object(seat.address), .Int(session.serial), .Int(position.x as Int), .Int(position.y as Int - frame.top)])
         }
     }
 
@@ -344,30 +287,30 @@ final class WaylandPointer {
         }
     }
 
+    // What is left of a mode by what the compositor has: whether it confines
+    // the pointer, and whether it tells how far the mouse went.
+    static fn possible(_ mode: CursorMode, confines: Bool, tellsMovement: Bool) -> CursorMode {
+        if mode == .Relative {
+            return confines && tellsMovement ? mode : .Normal
+        }
+
+        return mode.confinesPointer && !confines ? (mode.hidesPointer ? .Hidden : .Normal) : mode
+    }
+
     // Keeps the pointer in a window, or in its place, or lets it go: what is
     // left of the mode asked for where the compositor cannot.
-    fn constrain(_ window: WaylandWindow, _ mode: CursorMode) -> CursorMode {
+    fn constrain(_ window: WaylandWindow, _ asked: CursorMode) -> CursorMode {
         // One at a time is the protocol's rule.
         window.constraint?.end(ZwpLockedPointerV1.destroy)
         window.constraint = none
+        let mode = WaylandPointer.possible(asked, confines: constraints != none, tellsMovement: relative != none)
+        if mode != .Relative && !mode.confinesPointer {
+            return mode
+        }
+
         let user: WaylandValue[] = [.New, .Object(window.content.address), .Object(object.address), .Object(0), .Int(ZwpPointerConstraintsV1.Lifetime.persistent)]
-        if mode == .Relative {
-            if relative == none {
-                return .Normal
-            }
-
-            window.constraint = constraints?.make(ZwpPointerConstraintsV1.lockPointer, "zwp_locked_pointer_v1", user)
-            return window.constraint == none ? .Normal : .Relative
-        }
-
-        if mode.confinesPointer {
-            window.constraint = constraints?.make(ZwpPointerConstraintsV1.confinePointer, "zwp_confined_pointer_v1", user)
-            if window.constraint == none {
-                return mode.hidesPointer ? .Hidden : .Normal
-            }
-        }
-
-        return mode
+        window.constraint = mode == .Relative ? constraints?.make(ZwpPointerConstraintsV1.lockPointer, "zwp_locked_pointer_v1", user) : constraints?.make(ZwpPointerConstraintsV1.confinePointer, "zwp_confined_pointer_v1", user)
+        return window.constraint == none ? WaylandPointer.possible(asked, confines: false, tellsMovement: relative != none) : mode
     }
 
     fn close() {
