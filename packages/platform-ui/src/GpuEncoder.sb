@@ -163,6 +163,16 @@ struct GpuEncoder {
         var placing: Matrix3x2
     }
 
+    // A backdrop taken before the layer it is drawn in was begun: the filter of
+    // the list it was taken through, the pixels it is of, and the pass that
+    // ends with it.
+    struct Taken {
+        var filter: Int
+        var under: Vector4
+        var pass: Int
+    }
+
+    var taken: Taken? = none
     var state: State = State(transform: .identity, clip: Vector4(repeating: 0), round: .all)
     var open: Open[] = []
     var passes: GpuPass[] = []
@@ -301,6 +311,7 @@ struct GpuEncoder {
             tiles = turn == 0 ? row * row / 2 : 0
             full = false
             refused = false
+            taken = none
             self.scale = scale
             window = Vector4(0, 0, F32(width), F32(height))
             passes.removeAll(keepingCapacity: true)
@@ -311,6 +322,7 @@ struct GpuEncoder {
                 let source: GpuPass.Source = under.w < 1 ? .Ground : .Nothing
                 for cut in cuts where !full && !refused {
                     open.removeAll(keepingCapacity: true)
+                    taken = none
                     state = State(transform: Matrix3x2(scale: Vector2(scale, scale)), clip: cut, round: .all, canvas: window)
                     add(GpuQuad(kind: .Box, color: under, outer: RoundBox(edges: cut)), source, over: cut)
                     play(list)
@@ -430,11 +442,18 @@ struct GpuEncoder {
                 return end + 1
             }
             case .DrawBackdrop(let path, let filter) => {
-                if !backdrop(list, path, list.filter(at: filter)) {
+                if !backdrop(list, path, filter) {
                     refused = true
                 }
             }
-            case _ => { }
+            case .TakeBackdrop(let path, let filter) => {
+                if let under = pixels(of: path, list) {
+                    taken = Taken(filter: filter, under: under, pass: behind(under, list.filter(at: filter)))
+                }
+            }
+            case .PushMarker(_), .PopMarker => { }
+            // One of a kind not known here yet: software knows it.
+            default => { refused = true }
         }
 
         return index + 1
@@ -493,7 +512,7 @@ struct GpuEncoder {
         var index = from
         while index <= to {
             match list.command(at: index) {
-                case .DrawBackdrop(_, _) => return true
+                case .DrawBackdrop(_, _), .TakeBackdrop(_, _) => return true
                 case .PushLayer(_, let blend) => {
                     if blend != .SourceOver {
                         return true
@@ -519,7 +538,7 @@ struct GpuEncoder {
         var index = 0
         while index < list.count {
             match list.command(at: index) {
-                case .DrawBackdrop(_, _) => found.append(list.bounds(at: index))
+                case .DrawBackdrop(_, _), .TakeBackdrop(_, _) => found.append(list.bounds(at: index))
                 case .PushLayer(_, let blend) => {
                     let end = pop(of: index, in: list)
                     if mixes(blend) {
@@ -1394,7 +1413,7 @@ struct GpuEncoder {
                         return false
                     }
                 }
-                case .PushFilter(_), .DrawBackdrop(_, _) => return false
+                case .PushFilter(_), .DrawBackdrop(_, _), .TakeBackdrop(_, _) => return false
                 case .PushLayer(_, let blend) => {
                     if blend != .SourceOver {
                         return false
@@ -1640,18 +1659,43 @@ struct GpuEncoder {
 
     // ---- Backdrops ---------------------------------------------------------------------
 
-    // Ends the pass drawn so far, filters what it drew in the backdrop's
-    // bounds, a pass to each step, and goes on in the same image with the
-    // result drawn back inside the shape; says not where the GPU has no way
-    // to.
-    //
-    // As the software back end reads a backdrop: the bounds in whole pixels
-    // of the window, and nothing past them but their edge pixels taken again.
-    mutating fn backdrop(_ list: DrawList, _ path: DrawPath, _ filter: DrawFilter) -> Bool {
-        let placing = state.transform
-        let reach = placing.transform(list.geometry.bounds(path))
+    // What a backdrop reads, as the software back end does: the shape's bounds
+    // in whole pixels of the window, and nothing past them but their edge pixels
+    // taken again. None where there are none.
+    fn pixels(of path: DrawPath, _ list: DrawList) -> Vector4? {
+        let reach = state.transform.transform(list.geometry.bounds(path))
         let under = RoundBox.intersection(Vector4(reach.minX.floor(), reach.minY.floor(), reach.maxX.ceiling(), reach.maxY.ceiling()), state.canvas)
-        if !(under.z > under.x) || !(under.w > under.y) || filter.isIdentity {
+        return under.z > under.x && under.w > under.y ? under : none
+    }
+
+    // Ends the pass drawn so far, filters what it drew in those pixels, a pass
+    // to each step, and goes on in the same image; gives the pass that ends
+    // with the result.
+    mutating fn behind(_ under: Vector4, _ filter: DrawFilter) -> Int {
+        if readsBeneath {
+            let seen = self.under(under, beneath: true)
+            return chain(filter, under, seen, state.transform)
+        }
+
+        let drawn = building.removeLast()
+        passes.append(drawn)
+        let into = passes.count - 1
+        let from = chain(filter, under, into, state.transform)
+        var next = GpuPass(x: drawn.x, y: drawn.y, width: drawn.width, height: drawn.height)
+        next.onto = into
+        building.append(next)
+        return from
+    }
+
+    // Draws what is under the shape back inside it, filtered: what was taken
+    // of it before, or what it is over now. Says not where the GPU has no way
+    // to.
+    mutating fn backdrop(_ list: DrawList, _ path: DrawPath, _ index: Int) -> Bool {
+        let before = taken
+        taken = none
+        let placing = state.transform
+        let filter = list.filter(at: index)
+        guard let under = pixels(of: path, list), !filter.isIdentity else {
             return true
         }
 
@@ -1678,21 +1722,8 @@ struct GpuEncoder {
             back.inner.edges = Vector4(-under.x, -under.y, 0, 0)
         }
 
-        if readsBeneath {
-            let seen = self.under(under, beneath: true)
-            let made = chain(filter, under, seen, placing)
-            put(back, .Layer(made), over, through)
-            return true
-        }
-
-        let drawn = building.removeLast()
-        passes.append(drawn)
-        let into = passes.count - 1
-        let from = chain(filter, under, into, placing)
-        var next = GpuPass(x: drawn.x, y: drawn.y, width: drawn.width, height: drawn.height)
-        next.onto = into
-        building.append(next)
-        put(back, .Layer(from), over, through)
+        let isTaken = before?.filter == index && before?.under == under
+        put(back, .Layer(isTaken ? before!.pass : behind(under, filter)), over, through)
         return true
     }
 
@@ -1952,11 +1983,16 @@ struct GpuEncoder {
                 }
                 // On a canvas of its own it would read nothing of what is
                 // under it.
-                case .DrawBackdrop(_, _) => {
+                case .DrawBackdrop(_, _), .TakeBackdrop(_, _) => {
                     refused = true
                     return
                 }
-                case _ => { }
+                case .FillPath(_, _, _), .StrokePath(_, _, _), .DrawGlyphs(_, _, _, _, _), .DrawImage(_, _, _, _, _), .DrawShadow(_), .PushClip(_, _), .PopClip, .PushLayer(_, _), .PopLayer, .PushTransform(_), .PopTransform, .PushMarker(_), .PopMarker, .PushMask(_), .BeginMaskedContent, .PopMask, .PopFilter => { }
+                // Nor is one of a kind not known here in a part of the list.
+                default => {
+                    refused = true
+                    return
+                }
             }
         }
 
