@@ -90,7 +90,7 @@ public final class GlDevice: GraphicsDevice {
     /// What the profile can do, within the driver's own limits.
     public let features: GraphicsDeviceFeatures
 
-    public fn formatSupport(_ format: PixelFormat) -> FormatSupport => GlFormats.support(format, profile, features, hasFloatTargets: limits.hasFloatTargets, blendsFloat32: limits.blendsFloat32)
+    public fn formatSupport(_ format: PixelFormat) -> FormatSupport => GlFormats.support(format, profile, features, limits.compression, hasFloatTargets: limits.hasFloatTargets, blendsFloat32: limits.blendsFloat32)
 
     /// The one queue GL has, for graphics lists. The compute and transfer
     /// queues are other names of it, and `features.hasAsyncCompute` and `hasAsyncTransfer` say so.
@@ -129,8 +129,13 @@ public final class GlDevice: GraphicsDevice {
     /// cube maps filtered across their edges.
     ///
     /// Traps where the options' `denyList` has the GPU: `create` throws there.
+    /// And on a context that has a device already, until that is disposed: a
+    /// context takes one at a time, since each keeps what GL is set to and does
+    /// not see another change it. Two over one context through two
+    /// `NativeGlApi`s are not found out.
     public init(_ options: GlDeviceOptions) {
         gl = options.api
+        precondition(!gl.isTaken, "An OpenGL device was made on a context that has one already. Each keeps what GL is set to, and would draw with the other's program into its framebuffer. Dispose of the first, or make a context for the second.")
         present = options.present
         setSwapInterval = options.setSwapInterval
         windowSize = options.windowSize
@@ -160,6 +165,7 @@ public final class GlDevice: GraphicsDevice {
             submitter.owner = self
         }
 
+        gl.take(true)
         if profile.hasClipControl {
             gl.clipControl(origin: GL_UPPER_LEFT as U32, depth: GL_ZERO_TO_ONE as U32)
         }
@@ -185,6 +191,14 @@ public final class GlDevice: GraphicsDevice {
         logger?.info("OpenGL device created on '\(name)' (\(version)), \(profile), \(present == none ? "offscreen" : "presenting").")
     }
 
+    // Let go of with no dispose: its objects stay, and the context may have
+    // another device.
+    deinit {
+        if !disposed {
+            gl.take(false)
+        }
+    }
+
     // The GPU's name and its driver's version, or words for a driver that
     // says neither.
     static fn names(_ gl: any GlApi) -> (name: String, version: String) {
@@ -208,7 +222,11 @@ public final class GlDevice: GraphicsDevice {
     /// `swapInterval` a swapchain's present mode asks for. Throws
     /// `GraphicsError.Unsupported` for a context this backend cannot drive
     /// (see `NativeGlApi.init(context:)`), and for a GPU `denyList` has.
-    public static fn create(context: any GlContext, framesInFlight: Int = 2, denyList: GpuDenyList = .empty) throws(GraphicsError) -> GlDevice {
+    ///
+    /// The `logger` is told what GL says of its calls where the context is a
+    /// debug one (`GlContextRequest.debug`, `EglContextOptions.debug`), and
+    /// with `validation` what it refused where it is not.
+    public static fn create(context: any GlContext, framesInFlight: Int = 2, denyList: GpuDenyList = .empty, logger: Logger? = none, validation: Bool = false) throws(GraphicsError) -> GlDevice {
         context.makeCurrent()
         let api = try NativeGlApi(context: context)
         return try create(GlDeviceOptions(api: api, present: {
@@ -217,7 +235,7 @@ public final class GlDevice: GraphicsDevice {
             var presented = context
             presented.swapInterval = interval
             return presented.swapInterval
-        }, windowSize: { context.windowSize }, framesInFlight: framesInFlight, denyList: denyList))
+        }, windowSize: { context.windowSize }, framesInFlight: framesInFlight, denyList: denyList, logger: logger, validation: validation))
     }
 
     /// How many objects are alive, of every kind.
@@ -262,8 +280,9 @@ public final class GlDevice: GraphicsDevice {
     /// GL is told about where its memory should live, and a hint.
     ///
     /// Throws `GraphicsError.Unsupported` for a usage the profile has none of,
-    /// and `Refused` for one the driver has no memory for. Many say so only
-    /// when the memory is first used.
+    /// `OutOfMemory` for one the driver has no memory for, which many say only
+    /// when the memory is first used, and `Refused` for one it will not make
+    /// for another reason.
     public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
         try checkUsable()
         try description.validate()
@@ -273,6 +292,10 @@ public final class GlDevice: GraphicsDevice {
 
         if description.usage.contains(.Indirect) && !profile.hasIndirect {
             throw .Unsupported("Buffer '\(description.name)' is for indirect draws, which \(profile) has none of.")
+        }
+
+        if description.usage.contains(.ShaderDeviceAddress) {
+            throw .Unsupported("Buffer '\(description.name)' is for shaders to reach by its address, which no OpenGL gives: only what ray tracing needs asks for one. Ask features.hasRayTracing.")
         }
 
         try checkLoss(drainStrayErrors(), "Buffer '\(description.name)'")
@@ -295,7 +318,7 @@ public final class GlDevice: GraphicsDevice {
             gl.deleteBuffer(name)
             state.invalidate()
             try checkLoss([error], "Buffer '\(description.name)'")
-            let what = "Buffer '\(description.name)', \(description.size) bytes, could not be made: GL's error is 0x\(error:04X)"
+            let what = "Buffer '\(description.name)', \(description.size) bytes, could not be made: GL's error is \(GlDiagnostics.name(error))"
             throw error == GL_OUT_OF_MEMORY as U32 ? .OutOfMemory("\(what), out of memory.") : .Refused("\(what).")
         }
 
@@ -354,9 +377,10 @@ public final class GlDevice: GraphicsDevice {
     /// own filters are nearest: they count where it is bound with no sampler,
     /// for a shader that reads it with `texelFetch`.
     ///
-    /// Throws `GraphicsError.Invalid` for one larger than the driver makes,
-    /// `Unsupported` for one the profile has not, or the driver refuses, and
-    /// `Refused` for one it has no memory for.
+    /// Throws `GraphicsError.Unsupported` for one larger than the driver makes
+    /// or that the profile has not, or the driver refuses, `OutOfMemory` for
+    /// one it has no memory for, and `Invalid` for a description that is of no
+    /// texture.
     public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
         try checkUsable()
         try description.validate()
@@ -371,7 +395,7 @@ public final class GlDevice: GraphicsDevice {
             throw .Unsupported("Texture '\(description.name)' is a storage image, which \(profile) has none of. Ask features.hasCompute.")
         }
 
-        let format = try GlFormats.of(description.format, profile)
+        let format = try GlFormats.of(description.format, profile, limits.compression)
         try GlFormats.check(description, profile, hasFloatTargets: limits.hasFloatTargets)
         let target = try GlEnums.textureTarget(description, profile)
         try checkLoss(drainStrayErrors(), "Texture '\(description.name)'")
@@ -398,7 +422,7 @@ public final class GlDevice: GraphicsDevice {
             gl.deleteTexture(name)
             state.invalidate()
             try checkLoss([error], "Texture '\(description.name)'")
-            let what = "Texture '\(description.name)', \(description.width)×\(description.height)×\(depth) of \(description.format) at \(description.sampleCount) sample(s) and \(levels) level(s), could not be made: GL's error is 0x\(error:04X)"
+            let what = "Texture '\(description.name)', \(description.width)×\(description.height)×\(depth) of \(description.format) at \(description.sampleCount) sample(s) and \(levels) level(s), could not be made: GL's error is \(GlDiagnostics.name(error))"
             if error == GL_OUT_OF_MEMORY as U32 {
                 throw .OutOfMemory("\(what), out of memory.")
             }
@@ -435,6 +459,12 @@ public final class GlDevice: GraphicsDevice {
             if strayErrors.count < 16 {
                 strayErrors.append(error)
             }
+        }
+
+        // In the middle of a list they are of its calls so far, and what drained
+        // them has no use for them.
+        if diagnostics.reads && diagnostics.list != none {
+            diagnostics.tell(found)
         }
 
         return found
@@ -758,6 +788,10 @@ public final class GlDevice: GraphicsDevice {
             throw .Unsupported("Compute pipeline '\(description.name)' was asked for on \(profile), which has no compute shaders. Ask features.hasCompute and take the fullscreen-fragment path.")
         }
 
+        if description.dispatchBase {
+            throw .Unsupported("Compute pipeline '\(description.name)' was made for dispatchBase, and \(profile) numbers workgroups from zero. Ask features.hasDispatchBase, and pass the base in a push constant instead.")
+        }
+
         let layout = try resolve(description.layout)
         let compute = try GlDevice.stageOf(try resolve(description.compute), .Compute, description.name)
         let key = GlProgramKey(vertex: description.compute, fragment: .null, layout: description.layout)
@@ -1054,6 +1088,7 @@ public final class GlDevice: GraphicsDevice {
         }
 
         disposed = true
+        gl.take(false)
         gl.finish()
         if diagnostics.listens {
             gl.listen(none)
@@ -1151,18 +1186,36 @@ public final class GlDevice: GraphicsDevice {
     // Names an object for a debugger, where the profile has KHR_debug.
     fn label(_ identifier: U32, _ name: U32, _ text: String) {
         if !text.isEmpty && profile.hasDebugOutput {
-            gl.objectLabel(identifier, name, GlDevice.untilNul(text))
+            gl.objectLabel(identifier, name, GlDevice.told(text, below: limits.label))
         }
     }
 
     // A name for a debugger, up to a NUL where it has one: GL takes a C
-    // string, and a name is no reason to refuse what is named.
-    static fn untilNul(_ text: String) -> String {
-        guard let end = text.firstIndex(of: '\0') else {
-            return text
+    // string, and a name is no reason to refuse what is named. Nor is its
+    // length: GL refuses one of `limit` bytes or more, and a group it refuses
+    // is one whose end closes the group around it. Cut where a character ends.
+    static fn told(_ text: String, below limit: Int) -> String {
+        var kept = text
+        if let end = text.firstIndex(of: '\0') {
+            kept = "\(text[text.startIndex..<end])"
         }
 
-        return "\(text[text.startIndex..<end])"
+        if kept.utf8.count < limit {
+            return kept
+        }
+
+        var cut = ""
+        var room = limit - 1
+        for character in kept {
+            room -= "\(character)".utf8.count
+            if room < 0 {
+                break
+            }
+
+            cut += "\(character)"
+        }
+
+        return cut
     }
 
     // A shader, made for the stage it is linked as: GL compiles it as that

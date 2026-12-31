@@ -1781,3 +1781,200 @@ fn anExtensionTheDriverDoesNotListIsNotThere(_ profile: GlProfile) throws {
         expect(!gl.api.hasExtension("GL_PLATFORM_test"))
     }
 }
+
+// The short way to a device, with a logger (#1947).
+@test(arguments: [GlProfile.Core45, .Es32])
+fn aDeviceMadeOnAContextTellsItsLogger(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile, debug: true) { gl in
+        try skip(if: (gl.api.integer(GL_CONTEXT_FLAGS as U32) & GL_CONTEXT_FLAG_DEBUG_BIT) == 0, "EGL made a context that is no debug one")
+        gl.device.dispose()
+        let log = Logger("gl", sinks: [])
+        log.keepLines()
+        let device = try GlDevice.create(context: gl.context, logger: log, validation: true)
+        defer {
+            device.dispose()
+        }
+
+        gl.api.enable(0xFFFF)
+        expect(log.lines().contains { $0.contains("GL_INVALID_ENUM") }, "\(log.lines())")
+        _ = gl.api.getError()
+    }
+}
+
+// What follows gives a driver each state that no other test here does (#1972).
+
+// A triangle within the target, at a depth.
+fn within(_ depth: String) -> String {
+    return "#version 450 core\nvoid main() {\n    vec2 positions[3] = vec2[](vec2(-0.9, -0.9), vec2(0.9, -0.9), vec2(0.0, 0.9));\n    gl_Position = vec4(positions[gl_VertexID], \(depth), 1.0);\n}\n"
+}
+
+@test
+fn aWireframeTriangleHasNoMiddle() throws {
+    try OpenGlTestContext.run(.Core45) { (gl) throws in
+        let device = gl.device
+        expect(device.features.hasWireframe)
+        let made = try target(device, 32)
+        let lines = try pipeline(device, within("0.0"), white, try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "none")), rasterizer: RasterizerState(cull: .None, fill: .Wireframe))
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: made.view, clearColor: Vector4(0, 0, 0, 1))]))
+            commands.bindPipeline(lines)
+            commands.draw(3)
+            commands.endRenderPass()
+        }
+
+        let data = try pixels(device, made.texture, made.readback, 32)
+        expect(pixel(data, 32, x: 16, y: 12) == [0, 0, 0, 255], "The middle is not drawn.")
+        var drawn = 0
+        for at in 0..<(32 * 32) where data[at * 4] == 255 {
+            drawn += 1
+        }
+
+        // Three lines of up to thirty pixels each.
+        expect(drawn > 30 && drawn < 150, "\(drawn)")
+        noErrors(gl)
+    }
+}
+
+@test
+fn aTrianglePastTheFarPlaneIsDrawnWhereDepthIsClamped() throws {
+    try OpenGlTestContext.run(.Core45) { (gl) throws in
+        let device = gl.device
+        expect(device.features.hasDepthClamp)
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "none"))
+        for clamps in [false, true] {
+            let made = try target(device, 32)
+            let far = try pipeline(device, within("1.5"), white, layout, rasterizer: RasterizerState(cull: .None, depthClamp: clamps))
+            submit(device) { commands in
+                commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: made.view, clearColor: Vector4(0, 0, 0, 1))]))
+                commands.bindPipeline(far)
+                commands.draw(3)
+                commands.endRenderPass()
+            }
+
+            let middle = pixel(try pixels(device, made.texture, made.readback, 32), 32, x: 16, y: 12)
+            expect(middle[0] == (clamps ? 255 : 0), "clamped \(clamps): \(middle)")
+        }
+
+        noErrors(gl)
+    }
+}
+
+// Red, then blue in the same plane, which is no nearer; and green, which its
+// bias brings nearer.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn aBiasTellsTwoTrianglesOfOnePlaneApart(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let layout = try pushedLayout(device)
+        let vertex = try device.createShader(.Vertex, bytes(within("0.5")), name: "plane")
+        let fragment = try device.createShader(.Fragment, bytes(pushedColor), name: "pushed")
+        var state = DepthStencilState.standard
+        state.depthCompare = .Less
+        fn pipeline(_ bias: F32) throws(GraphicsError) -> PipelineHandle {
+            return try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], rasterizer: RasterizerState(cull: .None, depthBias: bias), depthStencil: state, depthFormat: .Depth32Float, name: "biased by \(bias)"))
+        }
+
+        let plain = try pipeline(0)
+        let nearer = try pipeline(-16)
+        for (last, expected) in [(plain, [255, 0, 0, 255] as U8[]), (nearer, [0, 255, 0, 255])] {
+            let made = try target(device, 32)
+            let depth = try device.createTextureView(try device.createTexture(TextureDescription(format: .Depth32Float, width: 32, height: 32, usage: .DepthStencilTarget, name: "depth")))
+            submit(device) { commands in
+                commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: made.view)], depthStencil: DepthStencilAttachment(view: depth, clearDepth: 1)))
+                commands.bindPipeline(plain)
+                commands.pushConstants(.Fragment, offset: 0, floats([1, 0, 0, 1]))
+                commands.draw(3)
+                commands.bindPipeline(last)
+                commands.pushConstants(.Fragment, offset: 0, floats([0, 1, 0, 1]))
+                commands.draw(3)
+                commands.endRenderPass()
+            }
+
+            let middle = pixel(try pixels(device, made.texture, made.readback, 32), 32, x: 16, y: 12)
+            expect(middle == expected, "\(middle)")
+        }
+
+        noErrors(gl)
+    }
+}
+
+// Draws a triangle over a target of 8 by 8 that samples one texture through a
+// sampler, and gives a pixel of it.
+fn sampling(_ device: GlDevice, _ fragment: String, _ view: TextureViewHandle, _ sampler: SamplerDescription) throws -> U8[] {
+    let made = try target(device, 8)
+    let material = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment)], name: "material"))
+    let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [material], name: "sampled"))
+    let triangle = try pipeline(device, everywhere, fragment, layout)
+    let descriptors = try device.createDescriptorSet(material, name: "material")
+    var write = DescriptorWrite.texture(0, view)
+    write.sampler = try device.createSampler(sampler)
+    try device.updateDescriptorSet(descriptors, [write])
+    submit(device) { commands in
+        commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: made.view)]))
+        commands.bindPipeline(triangle)
+        commands.bindDescriptorSet(.PerMaterial, descriptors)
+        commands.draw(3)
+        commands.endRenderPass()
+    }
+
+    return pixel(try pixels(device, made.texture, made.readback, 8), 8, x: 4, y: 4)
+}
+
+// The map holds 0.5: 0.25 is before it, and 0.75 is not.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn aDepthTextureIsComparedAgainst(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        let map = try device.createTextureView(try device.createTexture(TextureDescription(format: .Depth32Float, width: 4, height: 4, usage: [.DepthStencilTarget, .Sampled], name: "map")))
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colorAttachments: [], depthStencil: DepthStencilAttachment(view: map, clearDepth: 0.5)))
+            commands.endRenderPass()
+        }
+
+        let compared = "#version 450 core\nlayout(set = 2, binding = 0) uniform sampler2DShadow map;\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(texture(map, vec3(0.5, 0.5, 0.25)), texture(map, vec3(0.5, 0.5, 0.75)), 0.0, 1.0); }\n"
+        var sampler = SamplerDescription.pointClamp
+        sampler.compare = .LessEqual
+        let seen = try sampling(device, compared, map, sampler)
+        expect(seen == [255, 0, 0, 255], "\(seen)")
+        noErrors(gl)
+    }
+}
+
+// Black, and white past its edge.
+@test(arguments: [GlProfile.Core45, GlProfile.Es32])
+fn aTextureReadPastItsEdgeIsItsBorder(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        let device = gl.device
+        expect(device.features.hasBorderColors)
+        let texture = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.ColorTarget, .Sampled], name: "black"))
+        let view = try device.createTextureView(texture)
+        submit(device) { commands in
+            commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: view, clearColor: Vector4(0, 0, 0, 1))]))
+            commands.endRenderPass()
+        }
+
+        let edges = "#version 450 core\nlayout(set = 2, binding = 0) uniform sampler2D black;\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(texture(black, vec2(0.5)).r, texture(black, vec2(2.0, 0.5)).r, texture(black, vec2(0.5, -2.0)).r, 1.0); }\n"
+        var sampler = SamplerDescription.pointClamp
+        sampler.addressU = .ClampToBorder
+        sampler.addressV = .ClampToBorder
+        sampler.border = .OpaqueWhite
+        let seen = try sampling(device, edges, view, sampler)
+        expect(seen == [0, 255, 255, 255], "\(seen)")
+        noErrors(gl)
+    }
+}
+
+@test(arguments: [GlProfile.Core45, GlProfile.Es32, GlProfile.Es30])
+fn aMarkerIsTaken(_ profile: GlProfile) throws {
+    try OpenGlTestContext.run(profile) { (gl) throws in
+        submit(gl.device) { commands in
+            commands.pushDebugGroup("frame")
+            commands.insertDebugMarker("here")
+            // Longer than any driver takes, which cuts it.
+            commands.insertDebugMarker("long ".repeated(20_000))
+            commands.popDebugGroup()
+        }
+
+        noErrors(gl)
+    }
+}

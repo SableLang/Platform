@@ -23,21 +23,27 @@ import Platform.Graphics.OpenGL
 /// // 3.2 twice, with word of a reset and without, and then 3.0.
 /// assert(context.profile == .Es30 && egl.count("CreateContext") == 3)
 /// ```
-public final class RecordingEglApi: EglApi {
+public final class RecordingEglApi: EglApi, GlCallRecorder {
     // What is current on each thread that has something.
     var current: [Int: Int] = [:]
 
     /// The thread the calls to come are on, as far as what is current goes: a
     /// test's number for it. A context that is current on another is refused.
     public var thread: Int = 0
-    var errors: Int[] = []
-    var errorCursor: Int = 0
+
+    // The error of the last call, which EGL keeps one of, and those the calls
+    // to be refused are to leave.
+    var error: Int = EGL_SUCCESS
+    var told: Int[] = []
 
     /// Every call, in order.
     public private(set) var calls: GlCall[] = []
 
     /// The display `eglGetDisplay` answers: `EGL_NO_DISPLAY` for none.
     public var displayHandle: Int = 0x100
+
+    /// Whether the library has `eglGetPlatformDisplay`, under either name.
+    public var hasPlatformDisplay: Bool = true
 
     /// Whether `eglInitialize` succeeds.
     public var initializes: Bool = true
@@ -107,60 +113,37 @@ public final class RecordingEglApi: EglApi {
     /// Its own.
     public let users: EglDisplayUsers = EglDisplayUsers()
 
-    /// The calls' names, in order.
-    public var names: String[] {
-        get {
-            var all: String[] = []
-            for call in calls {
-                all.append(call.name)
-            }
-
-            return all
-        }
-    }
-
-    /// The calls of a name, in order.
-    public fn named(_ name: String) -> GlCall[] {
-        var found: GlCall[] = []
-        for call in calls {
-            if call.name == name {
-                found.append(call)
-            }
-        }
-
-        return found
-    }
-
-    /// How many calls of a name there were.
-    public fn count(_ name: String) -> Int => named(name).count
-
-    /// The one call of a name; traps where there was not exactly one.
-    public fn single(_ name: String) -> GlCall {
-        let found = named(name)
-        precondition(found.count == 1, "\(found.count) calls of \(name), not one: \(calls)")
-        return found[0]
-    }
-
-    /// Whether a call of the first name came before any of the second.
-    public fn precedes(_ first: String, _ second: String) -> Bool {
-        guard let a = names.firstIndex(of: first) else {
-            return false
-        }
-
-        guard let b = names.firstIndex(of: second) else {
-            return false
-        }
-
-        return a < b
-    }
-
-    /// Makes the next `eglGetError` answer a code.
+    /// The error that the next call to be refused leaves, after those told
+    /// before it. Told of none, a context or a window's surface leaves
+    /// `EGL_BAD_MATCH`, a context that is another thread's `EGL_BAD_ACCESS`,
+    /// and any other `EGL_SUCCESS`, as of a driver that gives no reason.
     public fn fail(_ code: Int) {
-        errors.append(code)
+        told.append(code)
     }
 
+    /// Forgets the calls so far.
+    public fn clear() {
+        calls = []
+    }
+
+    // Each call but eglGetError leaves its own error, or that there was none.
     fn record(_ name: String, _ arguments: String[] = []) {
         calls.append(GlCall(name: name, arguments: arguments))
+        error = EGL_SUCCESS
+    }
+
+    // The call just recorded is refused.
+    fn refuse(_ code: Int = EGL_SUCCESS) {
+        error = told.isEmpty ? code : told.remove(at: 0)
+    }
+
+    // The same where it did not succeed.
+    fn answered(_ succeeds: Bool) -> Bool {
+        if !succeeds {
+            refuse()
+        }
+
+        return succeeds
     }
 
     static fn list(_ values: Int[:]) -> String {
@@ -174,17 +157,23 @@ public final class RecordingEglApi: EglApi {
 
     public fn display(_ native: Int) -> Int {
         record("GetDisplay", ["\(native)"])
+        _ = answered(displayHandle != EGL_NO_DISPLAY.address)
         return displayHandle
     }
 
-    public fn platformDisplay(_ platform: Int, native: Int) -> Int {
+    public fn platformDisplay(_ platform: Int, native: Int) -> Int? {
+        if !hasPlatformDisplay {
+            return none
+        }
+
         record("GetPlatformDisplay", ["\(platform)", "\(native)"])
+        _ = answered(displayHandle != EGL_NO_DISPLAY.address)
         return displayHandle
     }
 
     public fn initialize(_ display: Int) -> (major: Int, minor: Int)? {
         record("Initialize", ["\(display)"])
-        return initializes ? version : none
+        return answered(initializes) ? version : none
     }
 
     @discardable
@@ -195,7 +184,7 @@ public final class RecordingEglApi: EglApi {
 
     public fn bindApi(_ api: Int) -> Bool {
         record("BindApi", ["\(api)"])
-        return bindsApi
+        return answered(bindsApi)
     }
 
     public fn queryString(_ display: Int, _ name: Int) -> String? {
@@ -205,7 +194,7 @@ public final class RecordingEglApi: EglApi {
 
     public fn chooseConfig(_ display: Int, _ attributes: Int[:], room: Int) -> Int[]? {
         record("ChooseConfig", ["\(display)", RecordingEglApi.list(attributes)])
-        if !choosesConfig {
+        if !answered(choosesConfig) {
             return none
         }
 
@@ -219,7 +208,7 @@ public final class RecordingEglApi: EglApi {
 
     public fn configAttribute(_ display: Int, _ config: Int, _ attribute: Int) -> Int? {
         record("GetConfigAttrib", ["\(display)", "\(config)", "\(attribute)"])
-        if !reportsConfigAttributes {
+        if !answered(reportsConfigAttributes) {
             return none
         }
 
@@ -229,7 +218,12 @@ public final class RecordingEglApi: EglApi {
     public fn createContext(_ display: Int, _ config: Int, share: Int, _ attributes: Int[:]) -> Int {
         record("CreateContext", ["\(display)", "\(config)", "\(share)", RecordingEglApi.list(attributes)])
         let isRefused = !makesRobustContexts && attributes.contains(EGL_CONTEXT_OPENGL_ROBUST_ACCESS)
-        return isRefused || refusedMinorVersions.contains(RecordingEglApi.minorOf(attributes)) ? EGL_NO_CONTEXT.address : context
+        if isRefused || refusedMinorVersions.contains(RecordingEglApi.minorOf(attributes)) {
+            refuse(EGL_BAD_MATCH)
+            return EGL_NO_CONTEXT.address
+        }
+
+        return context
     }
 
     public fn createWindowSurface(_ display: Int, _ config: Int, window: Int, _ attributes: Int[:]) -> Int {
@@ -237,7 +231,7 @@ public final class RecordingEglApi: EglApi {
         if enforcesWindowFormat {
             if let visual = configAttributes[EGL_NATIVE_VISUAL_ID] {
                 if windowFormat != visual {
-                    fail(EGL_BAD_MATCH)
+                    refuse(EGL_BAD_MATCH)
                     return EGL_NO_SURFACE.address
                 }
             }
@@ -270,7 +264,7 @@ public final class RecordingEglApi: EglApi {
 
     public fn makeCurrent(_ display: Int, draw: Int, read: Int, context: Int) -> Bool {
         record("MakeCurrent", ["\(display)", "\(draw)", "\(read)", "\(context)"])
-        if !makesCurrent {
+        if !answered(makesCurrent) {
             return false
         }
 
@@ -280,7 +274,7 @@ public final class RecordingEglApi: EglApi {
         }
 
         if current.contains(where: { $0.0 != thread && $0.1 == context }) {
-            fail(EGL_BAD_ACCESS)
+            refuse(EGL_BAD_ACCESS)
             return false
         }
 
@@ -295,18 +289,19 @@ public final class RecordingEglApi: EglApi {
 
     public fn swapBuffers(_ display: Int, _ surface: Int) -> Bool {
         record("SwapBuffers", ["\(display)", "\(surface)"])
-        return swaps
+        return answered(swaps)
     }
 
     @discardable
     public fn swapInterval(_ display: Int, _ interval: Int) -> Bool {
         record("SwapInterval", ["\(display)", "\(interval)"])
-        return takesSwapInterval
+        return answered(takesSwapInterval)
     }
 
     @discardable
     public fn releaseThread() -> Bool {
         record("ReleaseThread")
+        current[thread] = none
         return true
     }
 
@@ -321,13 +316,10 @@ public final class RecordingEglApi: EglApi {
     }
 
     public fn getError() -> Int {
-        record("GetError")
-        if errorCursor < errors.count {
-            errorCursor += 1
-            return errors[errorCursor - 1]
-        }
-
-        return EGL_SUCCESS
+        calls.append(GlCall(name: "GetError", arguments: []))
+        let said = error
+        error = EGL_SUCCESS
+        return said
     }
 
     // The minor version an attribute list asks for: 0 where it says none.
