@@ -24,16 +24,129 @@ final class SystemAlsaStream: AudioStream {
             // Waiting for a card that another program has is not wanted, and
             // waiting for one to play is.
             _ = alsa.calls.snd_pcm_nonblock(pcm, 0)
-            let latency = (queuedFrames * 1_000_000 / format.sampleRate).clamped(to: 1000...10_000_000)
-            let set = alsa.calls.snd_pcm_set_params(pcm, .SND_PCM_FORMAT_FLOAT_LE, .SND_PCM_ACCESS_RW_INTERLEAVED, CUnsignedInt(channels), CUnsignedInt(format.sampleRate), 1, CUnsignedInt(latency))
+            let set = recording ? hear(format, queuedFrames) : play(format, queuedFrames)
             if set < 0 {
                 _ = alsa.calls.snd_pcm_close(pcm)
-                throw alsa.refusal(Int(set), "set '\(name)' to \(format)")
+                throw alsa.refusal(set, "set '\(name)' to \(format)")
             }
 
-            if recording {
-                _ = alsa.calls.snd_pcm_start(pcm)
+            let started = recording ? Int(alsa.calls.snd_pcm_start(pcm)) : 0
+            if started < 0 {
+                _ = alsa.calls.snd_pcm_close(pcm)
+                throw alsa.refusal(started, "start '\(name)'")
             }
+        }
+    }
+
+    // Sets the PCM to play the format, with as many frames queued.
+    fn play(_ format: AudioFormat, _ queuedFrames: Int) -> Int {
+        let latency = (queuedFrames * 1_000_000 / format.sampleRate).clamped(to: 1000...10_000_000)
+        return unsafe { Int(alsa.calls.snd_pcm_set_params(pcm, .SND_PCM_FORMAT_FLOAT_LE, .SND_PCM_ACCESS_RW_INTERLEAVED, CUnsignedInt(channels), CUnsignedInt(format.sampleRate), 1, CUnsignedInt(latency))) }
+    }
+
+    // Sets the PCM to record the format, with as many frames queued for a
+    // reader that is late, but to tell it of each 10 ms, or as near as the card
+    // has it: snd_pcm_set_params makes that a quarter of the queue.
+    fn hear(_ format: AudioFormat, _ queuedFrames: Int) -> Int {
+        let block = snd_pcm_uframes_t((format.sampleRate / 100).max(other: 1))
+        let calls = alsa.calls
+        let arena = CArena()
+        unsafe {
+            let hardware = arena.put(RawPtr<snd_pcm_hw_params_t>.null)
+            let made = Int(calls.snd_pcm_hw_params_malloc(hardware))
+            if made < 0 {
+                return made
+            }
+
+            let params = hardware.load()
+            defer {
+                unsafe {
+                    calls.snd_pcm_hw_params_free(params)
+                }
+            }
+
+            let period = arena.put(block)
+            let queue = arena.put(snd_pcm_uframes_t(queuedFrames))
+            let steps: (() -> CInt)[] = [
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_any(pcm, params)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_rate_resample(pcm, params, 1)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_access(pcm, params, .SND_PCM_ACCESS_RW_INTERLEAVED)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_format(pcm, params, .SND_PCM_FORMAT_FLOAT_LE)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_channels(pcm, params, CUnsignedInt(channels))
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_rate(pcm, params, CUnsignedInt(format.sampleRate), 0)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_period_size_near(pcm, params, period, .null)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params_set_buffer_size_near(pcm, params, queue)
+                    }
+                },
+                {
+                    unsafe {
+                        calls.snd_pcm_hw_params(pcm, params)
+                    }
+                },
+            ]
+
+            for step in steps {
+                let status = Int(step())
+                if status < 0 {
+                    return status
+                }
+            }
+        }
+
+        return wake(at: block)
+    }
+
+    // Has a wait for the PCM end once it has so many frames.
+    fn wake(at frames: snd_pcm_uframes_t) -> Int {
+        let calls = alsa.calls
+        let arena = CArena()
+        unsafe {
+            let software = arena.put(RawPtr<snd_pcm_sw_params_t>.null)
+            let made = Int(calls.snd_pcm_sw_params_malloc(software))
+            if made < 0 {
+                return made
+            }
+
+            let params = software.load()
+            defer {
+                unsafe {
+                    calls.snd_pcm_sw_params_free(params)
+                }
+            }
+
+            let found = Int(calls.snd_pcm_sw_params_current(pcm, params))
+            let set = found < 0 ? found : Int(calls.snd_pcm_sw_params_set_avail_min(pcm, params, frames))
+            return set < 0 ? set : Int(calls.snd_pcm_sw_params(pcm, params))
         }
     }
 
@@ -102,9 +215,10 @@ final class SystemAlsaStream: AudioStream {
                 return none
             }
 
-            // Recovered, it is only ready to be started.
-            _ = alsa.calls.snd_pcm_start(pcm)
-            return 0
+            // Recovered, it is only ready to be started; one that goes on, as
+            // after a wait that was only interrupted, is in no state to be.
+            let started = Int(alsa.calls.snd_pcm_start(pcm))
+            return started < 0 && started != -AlsaLibrary.badState ? none : 0
         }
     }
 
