@@ -19,6 +19,7 @@
 #include <propsys.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <avrt.h>
 #define CONSTANT(name, type, value) \
     static const type our##name = value; \
     _Static_assert((type)(name) == (type)(value), #name " is not " #value)
@@ -112,6 +113,10 @@ void WINAPI CoTaskMemFree(LPVOID memory);
 HANDLE WINAPI CreateEventW(LPSECURITY_ATTRIBUTES security, BOOL manual, BOOL signaled, LPCWSTR name);
 BOOL WINAPI CloseHandle(HANDLE handle);
 DWORD WINAPI WaitForSingleObject(HANDLE handle, DWORD milliseconds);
+
+/* The service that keeps an audio thread on time (avrt.dll). */
+HANDLE WINAPI AvSetMmThreadCharacteristicsW(LPCWSTR task, DWORD *index);
+BOOL WINAPI AvRevertMmThreadCharacteristics(HANDLE handle);
 
 /* The interfaces, each a pointer to its table of functions, as C has them;
    what a method's argument is that nothing here gives is a void *. */
