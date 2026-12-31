@@ -32,7 +32,7 @@ messages="$messages,-[GCControllerDirectionPad xAxis],-[GCControllerDirectionPad
 messages="$messages,-[GCControllerDirectionPad setValueForXAxis:yAxis:],-[GCControllerButtonInput setValue:],-[GCControllerAxisInput value],-[GCControllerButtonInput value],-[GCControllerButtonInput isPressed]"
 messages="$messages,-[GCControllerElement isBoundToSystemGesture],-[GCControllerElement setPreferredSystemGestureState:],-[GCDeviceBattery batteryLevel],-[GCDeviceBattery batteryState]"
 messages="$messages,-[GCDeviceLight setColor:],-[GCColor initWithRed:green:blue:],-[GCMotion hasRotationRate],-[GCMotion sensorsRequireManualActivation],-[GCMotion setSensorsActive:],-[GCMotion rotationRate],-[GCMotion acceleration]"
-messages="$messages,-[GCMotion setAcceleration:],-[GCMotion setRotationRate:],-[GCDeviceHaptics supportedLocalities],-[GCDeviceHaptics createEngineWithLocality:],-[NSSet containsObject:]"
+messages="$messages,-[GCDeviceHaptics supportedLocalities],-[GCDeviceHaptics createEngineWithLocality:],-[NSSet containsObject:]"
 messages="$messages,-[CHHapticEngine startAndReturnError:],-[CHHapticEngine createPlayerWithPattern:error:],-[CHHapticEngine setPlaysHapticsOnly:],-[CHHapticEventParameter initWithParameterID:value:]"
 messages="$messages,-[CHHapticEvent initWithEventType:parameters:relativeTime:duration:],-[CHHapticPattern initWithEvents:parameters:error:],-[CHHapticPatternPlayer startAtTime:error:],-[CHHapticPatternPlayer stopAtTime:error:]"
 
