@@ -30,4 +30,8 @@ void enchant_broker_free_dict(EnchantBroker *broker, EnchantDict *dict);
 int enchant_dict_check(EnchantDict *dict, const char *word, long len);
 char **enchant_dict_suggest(EnchantDict *dict, const char *word, long len, size_t *out_n_suggs);
 void enchant_dict_free_string_list(EnchantDict *dict, char **string_list);
+
+/* Why the last call on the dictionary failed, the dictionary's own until the
+   next; null for one that did not. */
+const char *enchant_dict_get_error(EnchantDict *dict);
 void enchant_dict_add(EnchantDict *dict, const char *word, long len);

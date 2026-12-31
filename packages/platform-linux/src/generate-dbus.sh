@@ -16,10 +16,10 @@
 #
 # dbus.h is bound with what it includes from dbus/, and --dynamic makes
 # DBusFunctions the table of every function, filled from the libdbus-1 opened
-# as the program runs (DBusNotificationBus.sb): nothing links with it.
-# TRUE and FALSE are defined ahead of it, so that it does not define them, and
-# NULL, which bindgen binds of any C header, is taken out: SDL's binding, in
-# the same module, has it. --internal keeps the declarations the module's own.
+# as the program runs (SessionBus.sb): nothing links with it.
+# TRUE and FALSE are defined ahead of it, so that it does not define them.
+# NULL is taken out where bindgen writes it, since nothing here reads it: a
+# bindgen that leaves it out has nothing taken. --internal keeps the declarations the module's own.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1:-}" = check ]; then
