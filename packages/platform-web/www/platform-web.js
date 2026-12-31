@@ -1393,7 +1393,7 @@ function attach(canvas) {
 
     on(canvas, element, "keydown", event => {
         push(Kind.keyDown, canvas.handle, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
+            letterOf(event), 0, 0, 0, characterOf(event), keyOf(event), event.repeat ? 1 : 0);
 
         // Tab moves focus out of the canvas, F-keys open browser UI and others scroll the page.
         // Suppressed while the canvas has focus, except for the ones a user needs to keep: reload,
@@ -1406,7 +1406,7 @@ function attach(canvas) {
 
     on(canvas, element, "keyup", event => {
         push(Kind.keyUp, canvas.handle, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), 0);
+            letterOf(event), 0, 0, 0, 0, keyOf(event), 0);
     });
 
     // ── Focus ────────────────────────────────────────────────────────────────────────────────
@@ -1707,6 +1707,23 @@ function nameOf(event) {
 
 function keyOf(event) {
     return Keys[nameOf(event)] ?? 0;
+}
+
+/**
+ * The code point of what is on a key, in a chord too, or 0. A browser says it with the modifiers held:
+ * Shift's capital is its letter all the same, and what else Shift, AltGr or a Mac's Option makes of a key
+ * is not what is on it.
+ */
+function letterOf(event) {
+    const key = (event.key ?? "").toLowerCase();
+    const point = key.codePointAt(0) ?? 0;
+
+    if (point < 0x20 || point === 0x7f || key.length !== String.fromCodePoint(point).length || event.isComposing) {
+        return 0;
+    }
+
+    const isThird = (event.getModifierState?.("AltGraph") ?? false) || (event.altKey && isApple());
+    return isThird || (event.shiftKey && key.toUpperCase() === key) ? 0 : point;
 }
 
 /**
@@ -2320,7 +2337,7 @@ function ensureTextInput() {
         state.composedKeys.delete(key);
         state.fieldKeyHeard = key !== 0;
         push(Kind.keyDown, state.textInputCanvas, event.timeStamp, modifiers,
-            0, 0, 0, 0, characterOf(event), key, event.repeat ? 1 : 0);
+            letterOf(event), 0, 0, 0, characterOf(event), key, event.repeat ? 1 : 0);
 
         if (isOwned(event) || opensBrowserUi(event)) {
             event.preventDefault();
@@ -2355,7 +2372,7 @@ function ensureTextInput() {
         }
 
         push(Kind.keyUp, state.textInputCanvas, event.timeStamp, modifiersOf(event),
-            0, 0, 0, 0, 0, keyOf(event), 0);
+            letterOf(event), 0, 0, 0, 0, keyOf(event), 0);
     });
 
     // While the field holds the focus it is the window's: the focus leaving it for anywhere but its

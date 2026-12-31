@@ -488,6 +488,21 @@ for (const [what, press, types] of [
     equal(buffer[8], types, `${what} types ${types}`);
 }
 
+// What is on the key, which a shortcut goes by, in a chord too.
+for (const [what, press, letter] of [
+    ["a letter", { key: "z" }, 0x7a],
+    ["Shift's letter", { key: "Z", shiftKey: true }, 0x7a],
+    ["Ctrl+Z", { key: "z", ctrlKey: true }, 0x7a],
+    ["Ctrl+Shift+Z", { key: "Z", ctrlKey: true, shiftKey: true }, 0x7a],
+    ["Shift's sign", { key: "!", shiftKey: true }, 0],
+    ["AltGr's character", { key: "@", ctrlKey: true, altKey: true, getModifierState: altGraph }, 0],
+    ["Escape", { key: "Escape" }, 0],
+]) {
+    fire(canvasElement, "keydown", { code: "KeyY", timeStamp: 1, getModifierState: () => false, ...press });
+    platform.drainEvents(buffer);
+    equal(buffer[4], letter, `${what} is ${letter} on the key`);
+}
+
 // ── Wheel: three units, one contract ─────────────────────────────────────────────────────────
 
 fire(canvasElement, "wheel", { deltaMode: 1, deltaX: 0, deltaY: -3, offsetX: 10, offsetY: 20, timeStamp: 1 });

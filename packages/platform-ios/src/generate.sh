@@ -69,7 +69,7 @@ messages="$messages,+[NSObject cancelPreviousPerformRequestsWithTarget:]"
 
 # Touches, keys and the keyboard.
 messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce],-[UITouch timestamp]"
-messages="$messages,-[UIPress key],-[UIPress timestamp],-[NSProcessInfo systemUptime],-[UIKey keyCode],-[UIKey modifierFlags],-[UIKey characters]"
+messages="$messages,-[UIPress key],-[UIPress timestamp],-[NSProcessInfo systemUptime],-[UIKey keyCode],-[UIKey modifierFlags],-[UIKey characters],-[UIKey charactersIgnoringModifiers]"
 messages="$messages,+[NSNotificationCenter defaultCenter],-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotification userInfo],-[NSValue CGRectValue]"
 
 messages="$messages,-[UIResponder reloadInputViews],-[UIResponder isFirstResponder],-[UIViewController presentedViewController]"
