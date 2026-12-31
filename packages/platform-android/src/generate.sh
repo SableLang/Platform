@@ -47,7 +47,7 @@ fi
 
 sysroot=$(echo "$ndk"/toolchains/llvm/prebuilt/*/sysroot)
 include=$sysroot/usr/include
-"$sable" bindgen "$include/jni.h" "$include/android/native_activity.h" "$include/android/native_window.h" \
+"$sable" bindgen "$include/jni.h" "$include/android/native_activity.h" "$include/android/native_window.h" "$include/android/window.h" \
     "$include/android/rect.h" "$include/android/input.h" "$include/android/keycodes.h" "$include/android/looper.h" \
     "$include/android/choreographer.h" "$include/android/log.h" \
     --dynamic AndroidLibrary --internal --module Platform.Android -o "$here/AndroidBinding.sb" \

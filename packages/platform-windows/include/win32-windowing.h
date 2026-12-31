@@ -728,3 +728,24 @@ SAME(WinTaskDialog, width, TASKDIALOGCONFIG, cxWidth);
 HRESULT WINAPI TaskDialogIndirect(const TASKDIALOGCONFIG *config, int *button, int *radio, BOOL *verified);
 CONSTANT(TDF_ALLOW_DIALOG_CANCELLATION, unsigned int, 8);
 CONSTANT(TDF_POSITION_RELATIVE_TO_WINDOW, unsigned int, 0x1000);
+
+/* The taskbar's button of a window. */
+typedef struct WinTaskbar WinTaskbar;
+typedef struct WinTaskbarCalls {
+    int (WINAPI *QueryInterface)(WinTaskbar *self, const void *id, void **made);
+    unsigned int (WINAPI *AddRef)(WinTaskbar *self);
+    unsigned int (WINAPI *Release)(WinTaskbar *self);
+    int (WINAPI *HrInit)(WinTaskbar *self);
+    void *others[5];
+    int (WINAPI *SetProgressValue)(WinTaskbar *self, void *window, unsigned long long done, unsigned long long all);
+    int (WINAPI *SetProgressState)(WinTaskbar *self, void *window, int state);
+} WinTaskbarCalls;
+
+struct WinTaskbar {
+    const WinTaskbarCalls *calls;
+};
+
+SAME(WinTaskbarCalls, HrInit, ITaskbarList3Vtbl, HrInit);
+SAME(WinTaskbarCalls, SetProgressValue, ITaskbarList3Vtbl, SetProgressValue);
+SAME(WinTaskbarCalls, SetProgressState, ITaskbarList3Vtbl, SetProgressState);
+CONSTANT(TBPF_NOPROGRESS, int, 0);
