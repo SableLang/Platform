@@ -24,7 +24,7 @@ import Sable.Text
 /// here for a pipeline layout that has any: element `n` is their bytes `16n`
 /// to `16n + 15`, so a `mat4` at offset 16 is elements 1 to 4.
 ///
-/// **Five jobs**, each a place the interface's Vulkan shape shows through:
+/// **Six jobs**, each a place the interface's Vulkan shape shows through:
 ///
 /// - *Bindings.* Resources are declared as Vulkan declares them,
 ///   `layout(set = 2, binding = 1)`. GL has no sets. Where the profile has
@@ -57,6 +57,9 @@ import Sable.Text
 ///   `gl_InstanceIndex` its `gl_InstanceID`; on GL 4.5, where a draw may
 ///   start at another instance, with that added
 ///   (`GL_ARB_shader_draw_parameters`), as Vulkan's has it.
+/// - *Specialization constants.* No GL takes a value for one when a pipeline
+///   is made of GLSL, and nothing here asks for one: `constant_id` goes, and
+///   the constant is what the shader says, as it is in Metal's backend.
 ///
 /// `#extension` has to come before anything that is not a directive, so the
 /// directives a source begins with are put right after `#version`, before all
@@ -76,6 +79,8 @@ import Sable.Text
 /// name, a location): the source's own macros say which, with `GL_ES`,
 /// `GL_core_profile` and `__VERSION__`. Any other `GL_` macro only the
 /// driver knows, and a declaration that is there or not by one is refused.
+/// Such a branch may have what is refused elsewhere, a `push_constant` block
+/// above all: that is how one shader is written for Vulkan and for GL.
 ///
 /// ```sable
 /// let material = DescriptorSetLayoutDescription(slot: .PerMaterial, bindings: [DescriptorBinding(binding: 1, kind: .UniformBuffer, stages: .Vertex)])
@@ -112,7 +117,7 @@ public struct GlslTranslator {
     /// driver can tell; and `GraphicsError.Invalid` for a binding the layout
     /// does not declare (the layout and the shader have drifted apart), a set
     /// or a binding that is not a number (a macro, which only a preprocessor
-    /// could read), or a declaration whose name cannot be read where the
+    /// could read), a macro that is the list of a declaration and not all of it, or a declaration whose name cannot be read where the
     /// profile binds by name.
     public static fn translate(_ source: String, stage: ShaderStage, profile: GlProfile, plan: GlBindingPlan, slotOf: DescriptorSetSlot = .PerMaterial) throws(GraphicsError) -> TranslatedShader {
         var named: GlNamedBinding[] = []
@@ -127,8 +132,6 @@ public struct GlslTranslator {
         }
 
         try GlslTranslator.refuseWhatIsMissing(body, profile)
-        let parted = GlslTranslator.directives(of: body)
-        body = parted.rest
 
         // A macro's line is read apart from what is around it: a list at its
         // end is not of the declaration on the next.
@@ -137,6 +140,7 @@ public struct GlslTranslator {
         var copied = body.startIndex
         for macro in GlslPatterns.macroLine.allCaptures(in: body) {
             rewritten += try GlslTranslator.rewrite("\(body[copied..<macro.range.lowerBound])", stage: stage, profile: profile, plan: plan, fallback: slotOf, named: &named, varyings: &varyings)
+            try GlslTranslator.refuseLoneList("\(macro.text)")
             rewritten += try GlslTranslator.rewrite("\(macro.text)", stage: stage, profile: profile, plan: plan, fallback: slotOf, named: &named, varyings: &varyings)
             copied = macro.range.upperBound
         }
@@ -164,6 +168,21 @@ public struct GlslTranslator {
             }
         }
 
+        // GLES counts a point's rows from the end its window's rows end at,
+        // and has no setting for it.
+        let point = GlslPatterns.pointCoord
+        let turnsPoints = stage == .Fragment && profile.isEmbedded && point.isMatch(body)
+        if turnsPoints {
+            body = body.replacing(point, with: GlslTranslator.pointCoord)
+        }
+
+        if !varyings.isEmpty {
+            body = GlslTranslator.renamed(body, varyings)
+        }
+
+        // Last, so that a macro among them is as one further down.
+        let parted = GlslTranslator.directives(of: body)
+        body = parted.rest
         var text = profile.shaderVersion + "\n" + extensions + parted.directives
         if !profile.atLeast(.Core45) {
             text += "precision highp float;\n"
@@ -182,16 +201,8 @@ public struct GlslTranslator {
             text += "#define main \(GlslTranslator.wrappedEntryPoint)\n"
         }
 
-        // GLES counts a point's rows from the end its window's rows end at,
-        // and has no setting for it.
-        let point = GlslPatterns.pointCoord
-        if stage == .Fragment && profile.isEmbedded && point.isMatch(body) {
+        if turnsPoints {
             text += "#define \(GlslTranslator.pointCoord) vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y)\n"
-            body = body.replacing(point, with: GlslTranslator.pointCoord)
-        }
-
-        if !varyings.isEmpty {
-            body = GlslTranslator.renamed(body, varyings)
         }
 
         text += body.trimmedEnd() + "\n"
@@ -410,6 +421,7 @@ public struct GlslTranslator {
         let declaration = "\(captures["before"]!)\(captures["declaration"]!)"
         var declaredSet: U32? = none
         var binding: U32? = none
+        var isConstant = false
         var kept: String[] = []
         let keyValue = GlslPatterns.keyValue
         // What GLSL ES 3.00 has no location on: all but a vertex shader's
@@ -444,6 +456,11 @@ public struct GlslTranslator {
                     continue
                 }
 
+                if key == "constant_id" {
+                    isConstant = true
+                    continue
+                }
+
                 if key == "location" && isUniform {
                     continue
                 }
@@ -469,7 +486,7 @@ public struct GlslTranslator {
         // A list with no binding, `layout(location = 0) in vec3 normal;`, is
         // none of this rewriter's business.
         guard let index = binding else {
-            if !isVarying && !isUniform {
+            if !isVarying && !isUniform && !isConstant {
                 return "\(captures.text)"
             }
 
@@ -621,6 +638,16 @@ public struct GlslTranslator {
         }
 
         throw .Unsupported("'\("\(found.text)".trimmed())' is Vulkan GLSL: a texture and a sampler declared apart. GL has no such type at any profile, and combining the pair is a rewrite of every use site rather than of the declaration, so this translator does not do it. Cross-compile the shader for GLSL (SPIRV-Cross's combined image samplers) and hand this backend the combined source.")
+    }
+
+    // Refuses a macro that is a list with a set or a binding in it, and not its
+    // declaration: which of the plan's numbers it is depends on what follows
+    // each use of it.
+    static fn refuseLoneList(_ macro: String) throws(GraphicsError) {
+        let left = macro.replacing(GlslPatterns.declaration, with: "")
+        if GlslPatterns.binding.isMatch(left) {
+            throw .Invalid("The shader has a layout(...) with a set or a binding in a macro, '\(macro.trimmed())', and what it is a declaration of is not there: a binding has to be known before the shader is compiled. Write the list where the declaration is, or the whole declaration in the macro.")
+        }
     }
 
     // Refuses a block of push constants, which no GLSL but Vulkan's has.

@@ -5,6 +5,7 @@ import OpenGL
 import Platform
 import Platform.Graphics
 import Sable.Concurrency
+import Sable.Math.Geometry
 import Sable.Text
 
 /// The graphics device over an OpenGL or OpenGL ES context.
@@ -54,6 +55,7 @@ public final class GlDevice: GraphicsDevice {
     let gl: any GlApi
     let present: (() -> GlSwapStatus)?
     let setSwapInterval: ((Int) -> Int)?
+    let windowSize: (() -> Int2?)?
     let logger: Logger?
     let diagnostics: GlDiagnostics
     let limits: GlLimits
@@ -88,7 +90,7 @@ public final class GlDevice: GraphicsDevice {
     /// What the profile can do, within the driver's own limits.
     public let features: GraphicsDeviceFeatures
 
-    public fn formatSupport(_ format: PixelFormat) -> FormatSupport => GlFormats.support(format, profile, features, hasFloatTargets: limits.hasFloatTargets)
+    public fn formatSupport(_ format: PixelFormat) -> FormatSupport => GlFormats.support(format, profile, features, hasFloatTargets: limits.hasFloatTargets, blendsFloat32: limits.blendsFloat32)
 
     /// The one queue GL has, for graphics lists. The compute and transfer
     /// queues are other names of it, and `features.hasAsyncCompute` and `hasAsyncTransfer` say so.
@@ -131,13 +133,16 @@ public final class GlDevice: GraphicsDevice {
         gl = options.api
         present = options.present
         setSwapInterval = options.setSwapInterval
+        windowSize = options.windowSize
         logger = options.logger
         diagnostics = GlDiagnostics(gl, options.logger, validation: options.validation)
         framesInFlight = options.framesInFlight.max(other: 1)
         profile = gl.profile
         limits = GlLimits(gl)
-        features = limits.applied(to: profile.features)
         let (name, version) = GlDevice.names(gl)
+        var features = limits.applied(to: profile.features)
+        features.hasUnifiedMemory = GlProfile.sharesMemory(renderer: name)
+        self.features = features
         if let reason = options.denyList.denial(of: name, version) {
             fatalError("An OpenGL device was made on a GPU its options deny. GlDevice.create throws there. \(reason)")
         }
@@ -212,7 +217,7 @@ public final class GlDevice: GraphicsDevice {
             var presented = context
             presented.swapInterval = interval
             return presented.swapInterval
-        }, framesInFlight: framesInFlight, denyList: denyList))
+        }, windowSize: { context.windowSize }, framesInFlight: framesInFlight, denyList: denyList))
     }
 
     /// How many objects are alive, of every kind.
@@ -231,6 +236,26 @@ public final class GlDevice: GraphicsDevice {
         precondition(!disposed, "The OpenGL device was used after it was disposed.")
     }
 
+    // The same, of what makes an object: a lost context has none to give, and
+    // whatever error it answers with would name another cause.
+    fn checkUsable() throws(GraphicsError) {
+        checkOpen()
+        if let reason = lossReason {
+            throw .DeviceLost("Nothing is made on it any more: the OpenGL context was lost: \(reason).")
+        }
+    }
+
+    // Of an error just read: throws where it is that the context is gone.
+    fn checkLoss(_ errors: U32[], _ what: String) throws(GraphicsError) {
+        if errors.contains(GL_CONTEXT_LOST as U32) || errors.contains(GlDevice.contextLostInABrowser) {
+            lose("GL said so as \(what) was made")
+            throw .DeviceLost("\(what) could not be made: the OpenGL context was lost.")
+        }
+    }
+
+    // CONTEXT_LOST_WEBGL.
+    static let contextLostInABrowser: U32 = 0x9242
+
     // Buffers
 
     /// Makes a buffer, with the usage hint its access says: the only thing
@@ -240,7 +265,7 @@ public final class GlDevice: GraphicsDevice {
     /// and `Refused` for one the driver has no memory for. Many say so only
     /// when the memory is first used.
     public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         if description.usage.contains(.Storage) && !profile.hasStorageBuffers {
             throw .Unsupported("Buffer '\(description.name)' is a storage buffer, which \(profile) has none of. Ask features.hasCompute and take the uniform-buffer path.")
@@ -250,7 +275,7 @@ public final class GlDevice: GraphicsDevice {
             throw .Unsupported("Buffer '\(description.name)' is for indirect draws, which \(profile) has none of.")
         }
 
-        drainStrayErrors()
+        try checkLoss(drainStrayErrors(), "Buffer '\(description.name)'")
         let name = gl.genBuffer()
         let buffer = GlBuffer(name: name, description: description)
         // By no target that is a use of it: an index buffer's belongs to the
@@ -269,6 +294,7 @@ public final class GlDevice: GraphicsDevice {
         if error != 0 {
             gl.deleteBuffer(name)
             state.invalidate()
+            try checkLoss([error], "Buffer '\(description.name)'")
             let what = "Buffer '\(description.name)', \(description.size) bytes, could not be made: GL's error is 0x\(error:04X)"
             throw error == GL_OUT_OF_MEMORY as U32 ? .OutOfMemory("\(what), out of memory.") : .Refused("\(what).")
         }
@@ -291,8 +317,11 @@ public final class GlDevice: GraphicsDevice {
         gl.bufferSubData(GL_COPY_WRITE_BUFFER as U32, offset: offset, data)
     }
 
-    /// Reads bytes out of a readback buffer.
+    /// Reads bytes out of a readback buffer. Throws `GraphicsError.Refused`
+    /// where the driver does not give them, or says that they are not to be
+    /// trusted, and `DeviceLost` where the context is gone.
     public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
+        askForReset()
         if let reason = lossReason {
             throw .DeviceLost("A read would be of work the GPU did not do: the OpenGL context was lost: \(reason).")
         }
@@ -304,7 +333,16 @@ public final class GlDevice: GraphicsDevice {
 
         try GlDevice.checkRange(target.description, offset, destination.count, "read")
         state.bindBuffer(GL_COPY_READ_BUFFER as U32, target.name)
-        gl.getBufferSubData(GL_COPY_READ_BUFFER as U32, offset: offset, into: &destination)
+        drainStrayErrors()
+        if !gl.getBufferSubData(GL_COPY_READ_BUFFER as U32, offset: offset, into: &destination) {
+            let error = gl.getError()
+            if error == GL_CONTEXT_LOST as U32 {
+                lose("GL said so as a buffer was read")
+                throw .DeviceLost("Buffer '\(target.description.name)' could not be read: the OpenGL context was lost.")
+            }
+
+            throw .Refused("\(destination.count) bytes at \(offset) of buffer '\(target.description.name)' could not be read: \(error == 0 ? "the driver says that they were lost while they were mapped" : "the driver would not map them, and GL's error is 0x\(error:04X)").")
+        }
     }
 
     // Textures
@@ -320,7 +358,7 @@ public final class GlDevice: GraphicsDevice {
     /// `Unsupported` for one the profile has not, or the driver refuses, and
     /// `Refused` for one it has no memory for.
     public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         // Said here because each is a number GL takes 32 bits of, and a texture
         // it would not make is one that is there and has no storage.
@@ -336,7 +374,7 @@ public final class GlDevice: GraphicsDevice {
         let format = try GlFormats.of(description.format, profile)
         try GlFormats.check(description, profile, hasFloatTargets: limits.hasFloatTargets)
         let target = try GlEnums.textureTarget(description, profile)
-        drainStrayErrors()
+        try checkLoss(drainStrayErrors(), "Texture '\(description.name)'")
         let name = gl.genTexture()
         state.activeTexture(0)
         gl.bindTexture(target, name)
@@ -361,6 +399,7 @@ public final class GlDevice: GraphicsDevice {
         if error != 0 {
             gl.deleteTexture(name)
             state.invalidate()
+            try checkLoss([error], "Texture '\(description.name)'")
             let what = "Texture '\(description.name)', \(description.width)×\(description.height)×\(depth) of \(description.format) at \(description.sampleCount) sample(s) and \(levels) level(s), could not be made: GL's error is 0x\(error:04X)"
             if error == GL_OUT_OF_MEMORY as U32 {
                 throw .OutOfMemory("\(what), out of memory.")
@@ -418,7 +457,7 @@ public final class GlDevice: GraphicsDevice {
         let mipLevelCount = asked.mipLevelCount
         let baseArrayLayer = asked.baseArrayLayer
         let arrayLayerCount = asked.arrayLayerCount
-        checkOpen()
+        try checkUsable()
         let target = try resolve(texture)
         let description = target.description
         let effective = format == .Undefined ? description.format : format
@@ -452,7 +491,7 @@ public final class GlDevice: GraphicsDevice {
     /// profile that has none (`GlProfile.hasSamplerBias`) is
     /// `GraphicsError.Unsupported`.
     public fn createSampler(_ description: SamplerDescription) throws(GraphicsError) -> SamplerHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         if description.lodBias != 0 && !profile.hasSamplerBias {
             throw .Unsupported("Sampler '\(description.name)' has a level-of-detail bias of \(description.lodBias), which GLES's samplers do not have. Give it in the shader, as the texture call's bias.")
@@ -497,7 +536,7 @@ public final class GlDevice: GraphicsDevice {
     /// build makes the dialect each backend consumes. Compiled when a
     /// pipeline links it, against that pipeline's layout.
     public fn createShader(_ stage: ShaderStage, _ bytecode: U8[:], name: String) throws(GraphicsError) -> ShaderHandle {
-        checkOpen()
+        try checkUsable()
         if bytecode.isEmpty {
             throw .Invalid("Shader '\(name)' has no bytecode.")
         }
@@ -521,7 +560,7 @@ public final class GlDevice: GraphicsDevice {
     /// Makes a descriptor-set layout. An unbounded binding is refused: it
     /// needs bindless descriptors, which no GL profile has in core.
     public fn createDescriptorSetLayout(_ description: DescriptorSetLayoutDescription) throws(GraphicsError) -> DescriptorSetLayoutHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         // Two bytes of index are what the state cache keys a texture unit by,
         // and far more than any GL has.
@@ -540,7 +579,7 @@ public final class GlDevice: GraphicsDevice {
     /// units, image units or buffer binding points than the driver has is
     /// `GraphicsError.Unsupported`.
     public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         var sets: DescriptorSetLayoutDescription[] = []
         for handle in description.sets {
@@ -563,7 +602,7 @@ public final class GlDevice: GraphicsDevice {
 
     /// Makes a descriptor set of a layout, with nothing written in it.
     public fn createDescriptorSet(_ layout: DescriptorSetLayoutHandle, name: String) throws(GraphicsError) -> DescriptorSetHandle {
-        checkOpen()
+        try checkUsable()
         let shape = try resolve(layout).description
         let made = GlDescriptorSet(layout: layout, description: shape, name: name)
         return tables.withLock { DescriptorSetHandle($0.sets.insert(made)) }
@@ -670,7 +709,7 @@ public final class GlDevice: GraphicsDevice {
     /// Makes a graphics pipeline: its program (shared with every pipeline of
     /// the same shaders and layout) and a vertex array of its attributes.
     public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         if description.rasterizer.fill == .Wireframe && !profile.hasWireframe {
             throw .Unsupported("Pipeline '\(description.name)' asks for wireframe fill, and GLES has no glPolygonMode. Ask features.hasWireframe.")
@@ -698,6 +737,11 @@ public final class GlDevice: GraphicsDevice {
 
         for buffer in description.vertexBuffers where buffer.stride > Int(I32.max) {
             throw .Invalid("Pipeline '\(description.name)' has a vertex buffer of stride \(buffer.stride), and GL takes 32 bits of it.")
+        }
+
+        try limits.check(description.vertexBuffers, description.name)
+        for target in description.colorTargets where target.blend.enabled && !formatSupport(target.format).contains(.Blended) {
+            throw .Unsupported("Pipeline '\(description.name)' blends into \(target.format), which this device draws to and does not blend. Ask formatSupport for Blended.")
         }
 
         if !features.hasIndependentBlend && GlPipeline.blendsApart(description.colorTargets) {
@@ -732,7 +776,7 @@ public final class GlDevice: GraphicsDevice {
 
     /// Makes a compute pipeline: GLES 3.2 and up.
     public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         if !features.hasCompute {
             throw .Unsupported("Compute pipeline '\(description.name)' was asked for on \(profile), which has no compute shaders. Ask features.hasCompute and take the fullscreen-fragment path.")
@@ -762,7 +806,7 @@ public final class GlDevice: GraphicsDevice {
     /// and the present mode the one its swap interval gives: `Fifo`, or
     /// `Immediate` where that was asked for and the driver takes it.
     public fn createSwapchain(_ description: SwapchainDescription) throws(GraphicsError) -> any Swapchain {
-        checkOpen()
+        try checkUsable()
         try description.validate()
         return try GlSwapchain(device: self, description: description)
     }
@@ -894,6 +938,7 @@ public final class GlDevice: GraphicsDevice {
 
         for (handle, buffer) in unnamed.buffers.objects {
             written.forget(handle)
+            detach(buffer.object)
             state.forget(buffer: buffer.object.name)
             gl.deleteBuffer(buffer.object.name)
         }
@@ -923,6 +968,51 @@ public final class GlDevice: GraphicsDevice {
         }
     }
 
+    // Lets every pipeline's vertex array go of a buffer about to be deleted:
+    // GL detaches it from the array that is bound and from no other, and keeps
+    // its memory for as long as one has it (GL 4.5, section 5.1.3).
+    fn detach(_ buffer: GlBuffer) {
+        if !buffer.description.usage.contains(.Vertex) && !buffer.description.usage.contains(.Index) {
+            return
+        }
+
+        let bound = state.vertexArray
+        unsafe {
+            tables.withLock { (t: inout GlDeviceTables) in
+                for (_, pipeline) in t.pipelines {
+                    detach(buffer.name, from: pipeline)
+                }
+
+                for (_, pipeline) in t.retired.pipelines.objects {
+                    detach(buffer.name, from: pipeline.object)
+                }
+            }
+        }
+
+        if bound != GlStateCache.unset && state.vertexArray != bound {
+            state.bindVertexArray(bound)
+        }
+    }
+
+    fn detach(_ buffer: U32, from pipeline: GlPipeline) {
+        let held = pipeline.attached
+        if held.index == buffer {
+            held.index = 0
+            state.bindVertexArray(pipeline.vertexArray)
+            state.bindIndexBuffer(0)
+        }
+
+        for slot in 0..<pipeline.vertexBuffers.count where held.vertex[slot] == buffer {
+            held.vertex[slot] = 0
+            state.bindVertexArray(pipeline.vertexArray)
+            // Of no buffer, an attribute has none.
+            state.bindBuffer(GL_ARRAY_BUFFER as U32, 0)
+            for attribute in pipeline.vertexBuffers[slot].attributes {
+                gl.vertexAttribPointer(attribute.location, size: 4, type: GL_FLOAT as U32, normalized: false, stride: 0, offset: 0)
+            }
+        }
+    }
+
     // Frames and submission
 
     /// Begins a command list, with the room of one that is gone where there is
@@ -939,8 +1029,26 @@ public final class GlDevice: GraphicsDevice {
     /// Begins a frame. GL has one implicit queue and nothing to wait for
     /// per frame; the count and the open frame are kept because the
     /// interface promises them.
+    // Whether the GPU was reset, which GL is asked where it can be: a device
+    // that presents nothing hears it from no one else.
+    fn askForReset() {
+        if lossReason != none || !GlEntryPoint.GetGraphicsResetStatus.isIn(profile) {
+            return
+        }
+
+        let status = gl.resetStatus()
+        if status != 0 {
+            lose(match status as Int {
+                case GL_GUILTY_CONTEXT_RESET   => "the GPU was reset, for what this context gave it"
+                case GL_INNOCENT_CONTEXT_RESET => "the GPU was reset, for what another program gave it"
+                case _                         => "the GPU was reset"
+            })
+        }
+    }
+
     public fn beginFrame() {
         precondition(!disposed, "A frame was begun on a disposed OpenGL device.")
+        askForReset()
         collect()
         isFrameOpen = true
         frameCount += 1

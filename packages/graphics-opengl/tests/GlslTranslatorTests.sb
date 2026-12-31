@@ -573,3 +573,100 @@ fn aDeclarationOfAnotherKindThanTheLayoutsIsRefused(_ declaration: String, _ bin
         expect(error.description().contains("(set = 2, binding = \(binding)) as a \(kind)") && error.description().contains("has a \(laid)"), error.description())
     }
 }
+
+// Those a shader begins with too, which stand before all that is declared
+// (#1444).
+@test(arguments: [
+    (GlProfile.Core45, ShaderStage.Vertex, "#define ID gl_VertexIndex", "void main() { gl_Position = vec4(float(ID)); }", "#define ID gl_VertexID"),
+    (.Core45, .Vertex, "#define ID gl_InstanceIndex", "void main() { gl_Position = vec4(float(ID)); }", "#define ID (gl_InstanceID + gl_BaseInstanceARB)"),
+    (.Es32, .Fragment, "#define LINEAR noperspective", "layout(location = 0) LINEAR in vec2 uv;\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(uv, 0.0, 1.0); }", "#define LINEAR"),
+    (.Es30, .Fragment, "#define UV in_uv", "layout(location = 0) in vec2 in_uv;\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(UV, 0.0, 1.0); }", "#define UV platform_Varying0"),
+    (.Es32, .Fragment, "#define UV gl_PointCoord", "layout(location = 0) out vec4 color;\nvoid main() { color = vec4(UV, 0.0, 1.0); }", "#define UV platform_PointCoord"),
+])
+fn aMacroIsTranslatedWhereverItStands(_ profile: GlProfile, _ stage: ShaderStage, _ macro: String, _ rest: String, _ wanted: String) async throws {
+    for before in ["", "const int one = 1;\n"] {
+        let result = translate("#version 450\n\(before)\(macro)\n\(rest)\n", stage, profile).source
+        expect(result.split(separator: '\n').map { $0.trimmed().toString() }.contains(wanted), result)
+        let checked = try await EsslFrontEnd.validate(result, stage: stage)
+        expect(checked.accepted, "\(checked.log)\n\n\(result)")
+    }
+}
+
+// One shader for Vulkan and for GL, with what no GL has under a condition that
+// does not hold (#1447).
+@test(arguments: [
+    (GlProfile.Core45, "#ifdef VULKAN\nlayout(push_constant) uniform Push { vec4 tint; } push;\n#else\n#define TINT platform_PushConstants[0]\n#endif", "VULKAN", "'Push'"),
+    (.Es32, "#ifndef GL_ES\nuniform sampler1D ramp;\n#endif", "", "sampler1D"),
+    (.Core45, "#if 0\nuniform texture2D old;\n#endif", "", "declared apart"),
+    (.Es30, "#ifndef GL_ES\nin Surface { vec2 uv; } surface;\n#endif", "", "'Surface'"),
+])
+fn whatADroppedBranchHasIsNotRefused(_ profile: GlProfile, _ conditional: String, _ macro: String, _ said: String) async throws {
+    let rest = "\nlayout(location = 0) out vec4 color;\n#ifndef TINT\n#define TINT vec4(1.0)\n#endif\nvoid main() { color = TINT; }\n"
+    let result = translate("#version 450\n" + conditional + rest, .Fragment, profile, pushConstantBytes: 16).source
+    let checked = try await EsslFrontEnd.validate(result, stage: .Fragment)
+    expect(checked.accepted, "\(checked.log)\n\n\(result)")
+
+    // In a branch that is compiled, and in one only the driver can tell of.
+    let lines = conditional.split(separator: '\n').map { $0.toString() }
+    let define = macro.isEmpty ? "" : "#define \(macro)\n"
+    for condition in [macro.isEmpty ? "#if 1" : lines[0], "#ifdef GL_EXT_some"] {
+        let taken = "#version 450\n\(define)\(condition)\n" + lines.dropFirst(1).joined(separator: "\n") + rest
+        let error = require(expectThrows(GraphicsError.self) { _ = try GlslTranslator.translate(taken, stage: .Fragment, profile: profile, plan: plan(pushConstantBytes: 16)) })
+        expect(error.description().contains(said), error.description())
+    }
+}
+
+// Which binding it is of depends on each use (#1448).
+@test(arguments: ["#define SECOND layout(binding = 2)", "#define AT(n) layout(set = 2, binding = n)", "#define AT(n) \\\n    layout(set = 2, binding = n) uniform"])
+fn aMacroThatIsOnlyAListIsRefused(_ macro: String) {
+    for profile in [GlProfile.Core45, .Es30] {
+        for before in ["", "const int one = 1;\n"] {
+            let source = "#version 450\n\(before)\(macro)\nvoid main() { }\n"
+            let error = require(expectThrows(GraphicsError.self) { _ = try GlslTranslator.translate(source, stage: .Fragment, profile: profile, plan: plan()) })
+            expect(error.description().contains(macro) && error.description().contains("in a macro"), error.description())
+        }
+    }
+
+    // A list that has neither is no business of this, and a whole declaration
+    // is translated.
+    _ = translate("#version 450\n#define OUT layout(location = 0) out\nOUT vec4 color;\nvoid main() { }\n", .Fragment, .Core45)
+    expect(translate("#version 450\n#define ALBEDO layout(set = 2, binding = 1) uniform sampler2D albedo;\nALBEDO\nvoid main() { }\n", .Fragment, .Core45).source.contains("#define ALBEDO layout(binding = 0) uniform sampler2D albedo;"))
+}
+
+// Whoever wrote the shader, it neither ends the process nor keeps it (#1449).
+@test
+fn aConditionThatTakesTooMuchIsNotKnown() {
+    let many = 100_000
+    var nested = "(".repeated(many)
+    nested += "1"
+    nested += ")".repeated(many)
+    var macros = "#define M0 1\n"
+    for level in 1...16 {
+        let below = "M\(level - 1)"
+        macros += "#define M\(level) (\([below, below, below, below, below, below].joined(separator: "+")))\n"
+    }
+
+    let signs = "!".repeated(many) + "1"
+    for (before, condition) in [("", nested), ("", signs), (macros, "M16"), ("#define SELF SELF\n", "SELF")] {
+        // Left for the compiler where nothing hangs on it.
+        let plain = "#version 450\n\(before)#if \(condition)\nint some;\n#endif\nvoid main() { }\n"
+        expect(translate(plain, .Fragment, .Core45).source.contains("int some;"))
+        let declared = "#version 450\n\(before)#if \(condition)\nlayout(set = 2, binding = 1) uniform sampler2D albedo;\n#endif\nvoid main() { }\n"
+        let error = expectThrows(GraphicsError.self) { _ = try GlslTranslator.translate(declared, stage: .Fragment, profile: .Core45, plan: plan()) }
+        expect(error != none)
+    }
+
+    // One of a size that is written is worked out.
+    let deep = "(".repeated(40) + "0" + ")".repeated(40)
+    expect(!translate("#version 450\n#if \(deep)\nlayout(set = 2, binding = 1) uniform sampler2D albedo;\n#endif\nvoid main() { }\n", .Fragment, .Core45).source.contains("albedo"))
+}
+
+// It has the value the shader gives it (#1450).
+@test(arguments: [GlProfile.WebGl2, .Es30, .Es32, .Core45])
+fn aSpecializationConstantIsAConstant(_ profile: GlProfile) async throws {
+    let source = "#version 450\nlayout(constant_id = 0) const int count = 4;\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(float(count)); }\n"
+    let result = translate(source, .Fragment, profile).source
+    expect(result.contains("\nconst int count = 4;\n"), result)
+    let checked = try await EsslFrontEnd.validate(result, stage: .Fragment)
+    expect(checked.accepted, "\(checked.log)\n\n\(result)")
+}

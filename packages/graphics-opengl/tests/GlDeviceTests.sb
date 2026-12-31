@@ -3781,3 +3781,180 @@ fn aWriteIsOfWhatWasMadeForIt() throws {
 
     try made.updateDescriptorSet(set, [.storage(2, large, size: limit)])
 }
+
+// GL refuses what is past the level, where the interface counts whole blocks
+// (#1431).
+@test(arguments: [2, 4])
+fn aCopyOfALevelSmallerThanABlockEndsWhereItDoes(_ asked: Int) throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let from = try made.createTexture(TextureDescription(format: .Bc7RgbaUNorm, width: 8, height: 8, usage: [.CopySource, .CopyDestination], mipLevels: 4, name: "from"))
+    let to = try made.createTexture(TextureDescription(format: .Bc7RgbaUNorm, width: 8, height: 8, usage: .CopyDestination, mipLevels: 4, name: "to"))
+    submit(made) { commands in
+        commands.copyTexture(TextureRegion(texture: from, mipLevel: 2), to: TextureRegion(texture: to, mipLevel: 2), size: Int3(asked as I32, asked as I32, 1))
+    }
+
+    let copy = gl.named("CopyImageSubData")
+    require(copy.count == 1)
+    expect(copy[0].arguments.suffix(3).toArray() == ["2", "2", "1"], "\(copy[0])")
+}
+
+// A deleted buffer is let go of by the array that is bound alone (#1433).
+@test
+fn aDestroyedBufferIsLetGoOfByEveryArray() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let view = color(made)
+    let pipelines = TestPipelines(made)
+    let first = pipelines.handle(blend: .opaque, depth: .disabled, vertices: TestPipelines.vertexLayout)
+    let second = pipelines.handle(blend: .alphaBlend, depth: .disabled, vertices: TestPipelines.vertexLayout)
+    let mesh = try made.createBuffer(BufferDescription(size: 256, usage: .Vertex, name: "mesh"))
+    let indices = try made.createBuffer(BufferDescription(size: 256, usage: .Index, name: "indices"))
+    let other = try made.createBuffer(BufferDescription(size: 256, usage: [.Vertex, .Index], name: "other"))
+    submit(made) { commands in
+        commands.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: view)]))
+        for (pipeline, vertices, order) in [(first, mesh, indices), (second, other, other)] {
+            commands.bindPipeline(pipeline)
+            commands.bindVertexBuffer(0, vertices)
+            commands.bindIndexBuffer(order, format: .UInt16)
+            commands.drawIndexed(3)
+        }
+
+        commands.endRenderPass()
+    }
+
+    let (array, another) = (try made.glPipeline(first).vertexArray, try made.glPipeline(second).vertexArray)
+    gl.clear()
+    made.destroy(indices)
+    expect(gl.names == ["BindVertexArray", "BindBuffer", "BindVertexArray", "DeleteBuffer"], "\(gl.calls)")
+    expect(gl.named("BindVertexArray").map { $0.int(0) } == [array as Int, another as Int])
+    expect(gl.named("BindBuffer")[0].arguments == ["\(GL_ELEMENT_ARRAY_BUFFER)", "0"])
+    gl.clear()
+    made.destroy(mesh)
+    // Both its attributes, of no buffer.
+    expect(gl.names == ["BindVertexArray", "BindBuffer", "VertexAttribPointer", "VertexAttribPointer", "BindVertexArray", "DeleteBuffer"], "\(gl.calls)")
+    expect(gl.named("BindBuffer")[0].arguments == ["\(GL_ARRAY_BUFFER)", "0"])
+    // What no array has is only deleted.
+    let spare = try made.createBuffer(BufferDescription(size: 256, usage: .Vertex, name: "spare"))
+    gl.clear()
+    made.destroy(spare)
+    expect(gl.names == ["DeleteBuffer"])
+}
+
+// A GPU of a phone's processor has no memory of its own (#1438).
+@test(arguments: [("NVIDIA GeForce RTX 4090/PCIe/SSE2", false), ("Mali-G78", true), ("", false)])
+fn sharesMemoryWhereItsGpuIsAPhones(_ renderer: String, _ shares: Bool) {
+    let gl = RecordingGlApi(profile: .Es32)
+    gl.strings[GL_RENDERER as U32] = renderer
+    expect(device(gl).features.hasUnifiedMemory == shares)
+}
+
+// Past either, GL leaves the attribute out without a word (#1441).
+@test
+fn aPipelineReadsItsVerticesWithinTheDriversLimits() throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    gl.integers[GL_MAX_VERTEX_ATTRIBS as U32] = 20
+    gl.integers[GL_MAX_VERTEX_ATTRIB_STRIDE as U32] = 4096
+    let made = device(gl)
+    let pipelines = TestPipelines(made)
+    fn make(_ stride: Int, _ location: U32) throws(GraphicsError) {
+        _ = try made.createGraphicsPipeline(pipelines.description(blend: .opaque, depth: .disabled, vertices: [VertexBufferLayout(stride: stride, attributes: [VertexElement(location: location, format: .Float32X3, offset: 0)])]))
+    }
+
+    try make(4096, 19)
+    let far = expectThrows(GraphicsError.self) { () throws(GraphicsError) in try make(4100, 19) }
+    expect(far == GraphicsError.Unsupported("Pipeline 'test' has a vertex buffer of stride 4100, and this device takes 4096 at most."))
+    let high = expectThrows(GraphicsError.self) { () throws(GraphicsError) in try make(4096, 20) }
+    expect(high == GraphicsError.Unsupported("Pipeline 'test' has a vertex attribute at location 20, and this device has 20, counted from 0."))
+}
+
+// What formatSupport says is what a pipeline is held to (#1442).
+@test(arguments: [(PixelFormat.Rgba32Float, "", false), (.Rgba32Float, "GL_EXT_float_blend", true), (.R32UInt, "GL_EXT_float_blend", false)])
+fn aPipelineBlendsWhatTheDeviceDoes(_ format: PixelFormat, _ name: String, _ blends: Bool) throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    gl.extensions = name.isEmpty ? [] : [name]
+    let made = device(gl)
+    expect(made.formatSupport(format).contains(.Blended) == blends)
+    var description = TestPipelines(made).description(blend: .opaque, depth: .disabled)
+    description.colorTargets = [ColorTargetState(format: format, blend: .alphaBlend)]
+    if blends {
+        _ = try made.createGraphicsPipeline(description)
+    } else {
+        let refused = expectThrows(GraphicsError.self) { _ = try made.createGraphicsPipeline(description) }
+        expect(refused?.description().contains("blends into \(format)") == true, "\(refused?.description() ?? "")")
+    }
+
+    description.colorTargets = [ColorTargetState(format: format, blend: .opaque)]
+    _ = try made.createGraphicsPipeline(description)
+}
+
+// A context that is gone is no reason to try another format (#1443).
+@test(arguments: [true, false])
+fn whatIsMadeOnALostContextSaysThatItIsLost(_ isBuffer: Bool) throws {
+    let gl = RecordingGlApi(profile: .Es32)
+    let made = device(gl)
+    fn buffer() throws(GraphicsError) => _ = try made.createBuffer(BufferDescription(size: 16, usage: .Vertex, name: "vertices"))
+    fn texture() throws(GraphicsError) => _ = try made.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, name: "albedo"))
+    if isBuffer {
+        gl.failNextBuffer(GL_CONTEXT_LOST as U32)
+    } else {
+        gl.failStorage(GL_CONTEXT_LOST as U32)
+    }
+
+    let first = expectThrows(GraphicsError.self) { () throws(GraphicsError) in try isBuffer ? buffer() : texture() }
+    expect(first == GraphicsError.DeviceLost("\(isBuffer ? "Buffer 'vertices'" : "Texture 'albedo'") could not be made: the OpenGL context was lost."))
+    expect(made.lossReason != none)
+    gl.clear()
+    for refused in [
+        expectThrows(GraphicsError.self) { () throws(GraphicsError) in try buffer() },
+        expectThrows(GraphicsError.self) { () throws(GraphicsError) in try texture() },
+        expectThrows(GraphicsError.self) { _ = try made.createSampler(.linearClamp) },
+        expectThrows(GraphicsError.self) { _ = try made.createShader(.Vertex, [1], name: "none") },
+        expectThrows(GraphicsError.self) { _ = try made.createSwapchain(SwapchainDescription(surface: .windowless, size: Int2(8, 8))) },
+    ] {
+        expect(refused?.description().contains("the OpenGL context was lost") == true, "\(refused?.description() ?? "")")
+    }
+
+    expect(gl.calls.isEmpty, "\(gl.calls)")
+}
+
+// A device with no swapchain hears of it from GL (#1430).
+@test
+fn aResetIsHeardOfWithNoSwapchain() throws {
+    let gl = RecordingGlApi()
+    let made = device(gl)
+    let back = try made.createBuffer(BufferDescription(size: 16, usage: .CopyDestination, access: .HostReadback, name: "back"))
+    var read = U8[](repeating: 0, count: 16)
+    made.beginFrame()
+    try made.read(back, offset: 0, into: &read)
+    made.endFrame()
+    expect(made.lossReason == none)
+    gl.resetStatusCode = GL_INNOCENT_CONTEXT_RESET as U32
+    let refused = expectThrows(GraphicsError.self) { try made.read(back, offset: 0, into: &read) }
+    expect(refused?.description().contains("the GPU was reset, for what another program gave it") == true, "\(refused?.description() ?? "")")
+    expect(made.lossReason != none)
+
+    let another = RecordingGlApi(profile: .Es32)
+    let framed = device(another)
+    another.resetStatusCode = GL_GUILTY_CONTEXT_RESET as U32
+    framed.beginFrame()
+    expect(framed.lossReason == "the GPU was reset, for what this context gave it")
+    // GLES 3.0 has no such call, and none is made.
+    device(RecordingGlApi(profile: .Es30)).beginFrame()
+}
+
+// The driver's word on a map is told (#1451).
+@test(arguments: [(0, "were lost while they were mapped"), (GL_OUT_OF_MEMORY, "GL's error is 0x0505")])
+fn aReadTheDriverDoesNotGiveIsThrown(_ error: Int, _ said: String) throws {
+    let gl = RecordingGlApi(profile: .Es30)
+    let made = device(gl)
+    let back = try made.createBuffer(BufferDescription(size: 16, usage: .CopyDestination, access: .HostReadback, name: "back"))
+    var read = U8[](repeating: 0, count: 4)
+    gl.readsBuffers = false
+    if error != 0 {
+        gl.refuseNext("GetBufferSubData", error as U32)
+    }
+
+    let refused = expectThrows(GraphicsError.self) { try made.read(back, offset: 0, into: &read) }
+    expect(refused?.description().contains(said) == true && refused?.description().contains("'back'") == true, "\(refused?.description() ?? "")")
+}

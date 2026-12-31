@@ -42,6 +42,17 @@ struct GlslConditionals {
     let profile: GlProfile
     var macros: [String: String] = [:]
 
+    // What one condition may take to work out: the parentheses, signs and
+    // macros within each other, and the words read, those of its macros each
+    // time it names them. Past either it is not known: a shader may come from
+    // anyone, and must not end the process or keep it.
+    struct Budget {
+        var levels: Int = 64
+        var tokens: Int = 10_000
+
+        var isSpent: Bool => levels < 0 || tokens < 0
+    }
+
     // Macros defined, or not, under a condition that is not known.
     var unsure: [String: Bool] = [:]
 
@@ -89,7 +100,7 @@ struct GlslConditionals {
                         }
 
                         var group = Group(around: here)
-                        enter(&group, here == .No ? 0 : word == "if" ? value(rest, 0) : isDefined(rest.trimmed().toString()).map { ($0 == (word == "ifdef")) ? 1 : 0 })
+                        enter(&group, here == .No ? 0 : word == "if" ? value(rest) : isDefined(rest.trimmed().toString()).map { ($0 == (word == "ifdef")) ? 1 : 0 })
                         group.directives.append(contentsOf: at...end)
                         groups.append(group)
                     }
@@ -100,14 +111,14 @@ struct GlslConditionals {
 
                         group.directives.append(contentsOf: at...end)
                         if word != "endif" {
-                            enter(&group, group.around == .No ? 0 : word == "else" ? 1 : value(rest, 0))
+                            enter(&group, group.around == .No ? 0 : word == "else" ? 1 : value(rest))
                             groups.append(group)
                         } else {
                             if group.isDecided {
                                 blank.append(contentsOf: group.directives)
                             }
 
-                            if groups.isEmpty && declares.isMatch(lines[start...end].joined(separator: "\n")) {
+                            if groups.isEmpty && isToWorkOut(lines[start...end].joined(separator: "\n"), declares) {
                                 for line in blank {
                                     dropped[line] = true
                                 }
@@ -143,6 +154,14 @@ struct GlslConditionals {
 
         try refuseUnsure(kept, declares)
         return kept.joined(separator: "\n")
+    }
+
+    // Whether a conditional has in it a declaration to rewrite, or what the
+    // translator refuses: that may be in the branch for another language.
+    fn isToWorkOut(_ text: String, _ declares: Regex) -> Bool {
+        return declares.isMatch(text) || GlslPatterns.separateOpaque.isMatch(text) || GlslPatterns.pushConstantBlock.isMatch(text)
+            || (!profile.hasLineTextures && GlslPatterns.oneDimensional.isMatch(text))
+            || (!profile.hasExplicitBindings && GlslPatterns.varyingBlock.isMatch(text))
     }
 
     // Refuses a declaration left under a conditional: only one whose condition
@@ -237,16 +256,27 @@ struct GlslConditionals {
     }
 
     // What a condition comes to, or none where only the driver knows or it is
-    // not one. A name that is no macro is 0. `depth` ends a macro that names
+    // not one. A name that is no macro is 0. The budget ends a macro that names
     // itself.
-    fn value(_ text: String, _ depth: Int) -> Int? {
+    fn value(_ text: String) -> Int? {
+        var budget = Budget()
+        let result = value(text, &budget)
+        return budget.isSpent ? none : result
+    }
+
+    fn value(_ text: String, _ budget: inout Budget) -> Int? {
         var tokens: String[] = []
         for token in GlslPatterns.token.allCaptures(in: text) {
+            budget.tokens -= 1
+            if budget.isSpent {
+                return none
+            }
+
             tokens.append("\(token.text)")
         }
 
         var at = 0
-        let result = binary(tokens, &at, 0, depth)
+        let result = binary(tokens, &at, 0, &budget)
         return at == tokens.count ? result : none
     }
 
@@ -266,9 +296,9 @@ struct GlslConditionals {
         }
     }
 
-    fn binary(_ tokens: String[], _ at: inout Int, _ least: Int, _ depth: Int) -> Int? {
-        var left = unary(tokens, &at, depth)
-        while at < tokens.count {
+    fn binary(_ tokens: String[], _ at: inout Int, _ least: Int, _ budget: inout Budget) -> Int? {
+        var left = unary(tokens, &at, &budget)
+        while at < tokens.count && !budget.isSpent {
             let operation = tokens[at]
             let precedence = GlslConditionals.precedence(operation)
             if precedence <= least {
@@ -276,7 +306,7 @@ struct GlslConditionals {
             }
 
             at += 1
-            left = GlslConditionals.apply(operation, left, binary(tokens, &at, precedence, depth))
+            left = GlslConditionals.apply(operation, left, binary(tokens, &at, precedence, &budget))
         }
 
         return left
@@ -319,26 +349,36 @@ struct GlslConditionals {
         }
     }
 
-    fn unary(_ tokens: String[], _ at: inout Int, _ depth: Int) -> Int? {
+    fn unary(_ tokens: String[], _ at: inout Int, _ budget: inout Budget) -> Int? {
         if at >= tokens.count {
             return none
+        }
+
+        budget.levels -= 1
+        if budget.isSpent {
+            return none
+        }
+
+        // Not on the way out of one that is spent, which would give it back.
+        defer {
+            budget.levels += budget.isSpent ? 0 : 1
         }
 
         let token = tokens[at]
         at += 1
         match token {
             case "!" => {
-                return unary(tokens, &at, depth).map { $0 == 0 ? 1 : 0 }
+                return unary(tokens, &at, &budget).map { $0 == 0 ? 1 : 0 }
             }
             case "-" => {
-                return unary(tokens, &at, depth).map { 0 &- $0 }
+                return unary(tokens, &at, &budget).map { 0 &- $0 }
             }
-            case "+" => { return unary(tokens, &at, depth) }
+            case "+" => { return unary(tokens, &at, &budget) }
             case "~" => {
-                return unary(tokens, &at, depth).map { ~$0 }
+                return unary(tokens, &at, &budget).map { ~$0 }
             }
             case "(" => {
-                let inner = binary(tokens, &at, 0, depth)
+                let inner = binary(tokens, &at, 0, &budget)
                 if at < tokens.count && tokens[at] == ")" {
                     at += 1
                     return inner
@@ -357,12 +397,12 @@ struct GlslConditionals {
                 at += wrapped ? 2 : 1
                 return isDefined(name).map { $0 ? 1 : 0 }
             }
-            case _ => { return named(token, depth) }
+            case _ => { return named(token, &budget) }
         }
     }
 
     // A number, or a macro's value.
-    fn named(_ token: String, _ depth: Int) -> Int? {
+    fn named(_ token: String, _ budget: inout Budget) -> Int? {
         if let number = GlslPatterns.number.captures(in: token) {
             let digits = "\(number["digits"]!)"
             return digits.hasPrefix("0x") || digits.hasPrefix("0X") ? try? Int.parse(digits.dropFirst(2).toString(), radix: 16) : try? Int.parse(digits)
@@ -370,11 +410,11 @@ struct GlslConditionals {
 
         if let value = macros[token] {
             // One with parameters begins at its name, and is not worked out.
-            if unsure[token] == true || depth >= 16 || value.hasPrefix("(") {
+            if unsure[token] == true || value.hasPrefix("(") {
                 return none
             }
 
-            return self.value(value, depth + 1)
+            return self.value(value, &budget)
         }
 
         return match token {
