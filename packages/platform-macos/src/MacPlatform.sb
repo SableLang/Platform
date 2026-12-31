@@ -31,8 +31,12 @@ import UserNotifications
 /// ```
 ///
 /// Made on the process's main thread and used from it alone: AppKit works on no
-/// other. There is one at a time, as there is one application to a process.
+/// other. There is one at a time, as there is one application to a process: a
+/// second is refused until the first is disposed.
 public final class MacPlatform: Platform {
+    // The one there is, on the main thread alone.
+    unsafe static weak var open: MacSession? = none
+
     let session: MacSession
     let events: PlatformEventBuffer
     let owner: Int
@@ -87,6 +91,12 @@ public final class MacPlatform: Platform {
             throw MacUnavailable(reason: reason)
         }
 
+        // The application has one delegate, and with none Command-Q ends the
+        // process at once.
+        if unsafe { MacPlatform.open != none } {
+            throw MacUnavailable(reason: "There is a MacPlatform already, and an application has one: dispose it first.")
+        }
+
         owner = Thread.current.id
         let organization = options.organization.trimmed().isEmpty ? "Platform" : options.organization
         let application = options.application.trimmed().isEmpty ? "Desktop" : options.application
@@ -114,7 +124,7 @@ public final class MacPlatform: Platform {
         }
 
         clipboardCount = macClipboard.count
-        pads = GameControllers(inputs)
+        pads = GameControllers(inputs, pointer: { MacDisplays.pointer })
         let isAsked = options.useNativeSupplement
         var services = PlatformServices(clipboard: macClipboard, dialogs: macDialogs, power: MacPowerInfo(), capabilities: MacPlatform.able, notifications: isAsked ? UserNotificationCenter() : none)
         supplement = options.supplement
@@ -142,6 +152,10 @@ public final class MacPlatform: Platform {
 
         appKit.objc.withAutoreleasePool {
             MacPlatform.start(shared, named: application, options)
+        }
+
+        unsafe {
+            MacPlatform.open = shared
         }
     }
 
@@ -292,7 +306,7 @@ public final class MacPlatform: Platform {
         ringing.pumped()
         session.now = .now()
         session.appKit.objc.withAutoreleasePool { collect() }
-        session.appKit.objc.withAutoreleasePool { macDialogs.serve() }
+        session.appKit.objc.withAutoreleasePool { macDialogs.serve(in: session) }
         let now = Instant.now()
         if appearance.pump(at: now) {
             events.post(.application(.SystemColorSchemeChanged, at: now))
@@ -306,11 +320,7 @@ public final class MacPlatform: Platform {
             events.post(.application(.PowerChanged, at: now))
         }
 
-        let isInFront = unsafe { session.windows.isEmpty || session.app.isActive() }
-        for told in pads.read(at: now, isInFront: isInFront) {
-            events.post(told)
-        }
-
+        readGamepads(at: now)
         pumpNotifications()
         if let first = instance, instancePolling.isDue(at: now) {
             for start in first.handed() {
@@ -343,6 +353,13 @@ public final class MacPlatform: Platform {
         }
 
         return told
+    }
+
+    fn readGamepads(at time: Instant) {
+        let isInFront = unsafe { session.windows.isEmpty || session.app.isActive() }
+        for told in pads.read(at: time, isInFront: isInFront) {
+            events.post(told)
+        }
     }
 
     fn pumpNotifications() {
@@ -391,7 +408,11 @@ public final class MacPlatform: Platform {
     /// looked at that often.
     public static let longestWait: Duration = .milliseconds(250)
 
-    /// Waits for an event, `timeout` at most.
+    /// How often a gamepad is read while the platform waits.
+    public static let gamepadInterval: Duration = .milliseconds(8)
+
+    /// Waits for an event, `timeout` at most. A gamepad ends it too, read every
+    /// `gamepadInterval` while there is one, as Game Controller posts no event.
     public fn waitForEvents(timeout: Duration?) {
         checkUsable()
         precondition(!session.isPumping, "waitForEvents was called from inside pumpEvents")
@@ -404,10 +425,25 @@ public final class MacPlatform: Platform {
             return
         }
 
-        session.appKit.objc.withAutoreleasePool {
-            unsafe {
-                _ = session.app.nextEventMatchingMask(.max, untilDate: .dateWithTimeIntervalSinceNow(F64(wait.totalNanoseconds) / 1e9), inMode: AppKitFrameworks.string(MacPlatform.mode), dequeue: false)
+        var left = wait
+        while left > .zero {
+            let hasGamepads = !pads.gamepads.isEmpty
+            let step = hasGamepads && left > MacPlatform.gamepadInterval ? MacPlatform.gamepadInterval : left
+            let isOver = session.appKit.objc.withAutoreleasePool {
+                unsafe {
+                    session.app.nextEventMatchingMask(.max, untilDate: .dateWithTimeIntervalSinceNow(F64(step.totalNanoseconds) / 1e9), inMode: AppKitFrameworks.string(MacPlatform.mode), dequeue: false) != none
+                }
             }
+
+            if hasGamepads {
+                readGamepads(at: .now())
+            }
+
+            if isOver || events.pendingCount > 0 {
+                return
+            }
+
+            left = left - step
         }
     }
 
@@ -559,6 +595,7 @@ public final class MacPlatform: Platform {
         }
 
         checkUsable()
+        precondition(!session.isDrawing, "the platform was disposed inside a held frame (Platform.drawWhileHeld), which draws while a pump goes on")
         keepsDisplayAwake = false
         disposed = true
         session.lifecycle.stopping()
@@ -575,6 +612,10 @@ public final class MacPlatform: Platform {
         instance?.release()
         session.windows = []
         session.close()
+        unsafe {
+            MacPlatform.open = none
+        }
+
         events.clear()
     }
 

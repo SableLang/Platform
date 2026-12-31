@@ -166,6 +166,8 @@ messages="$messages,-[NSSavePanel setDirectoryURL:],-[NSSavePanel setNameFieldSt
 messages="$messages,+[UTType typeWithFilenameExtension:],-[NSSavePanel setCanCreateDirectories:]"
 messages="$messages,-[NSAlert setMessageText:],-[NSAlert setInformativeText:],-[NSAlert setAlertStyle:],-[NSAlert addButtonWithTitle:]"
 messages="$messages,-[NSButton setKeyEquivalent:],-[NSAlert runModal],-[NSSavePanel runModal],-[NSSavePanel setTitle:]"
+messages="$messages,-[NSAlert setAccessoryView:],-[NSAlert buttons],-[NSAlert window],-[NSAlert layout],-[NSWindow endSheet:returnCode:]"
+messages="$messages,-[NSWindow performKeyEquivalent:],-[NSButton setButtonType:],-[NSButton setState:],-[NSButton state],-[NSWindow attachedSheet]"
 
 "$sable" bindgen --objc "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/Foundation.framework/Headers/NSRange.h" \

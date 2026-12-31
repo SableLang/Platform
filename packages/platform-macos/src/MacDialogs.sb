@@ -9,19 +9,27 @@ import Sable.IO
 /// (`NSAlert`).
 ///
 /// Asked from any thread; shown by the platform's own, the next time it pumps.
-/// While one is on screen AppKit keeps that thread inside `pumpEvents`: the
-/// windows are drawn as `Platform.drawWhileHeld` says as they are resized, and
-/// the program's own loop waits. One belongs to the application and not to its
-/// owner's window, since a sheet needs an Objective-C block, which Sable has
-/// not.
+/// One with an owner that is on screen is a sheet of it: `pumpEvents` returns,
+/// the program's loop goes on, and the answer comes with a later pump. A sheet
+/// goes with its window, or with the platform, and is answered with nothing
+/// chosen, and `None` for a message box.
+///
+/// One of no window, or of one that is not on screen, belongs to the
+/// application: while it is there AppKit keeps the thread inside `pumpEvents`.
+/// The windows are drawn as `Platform.drawWhileHeld` says as they are resized,
+/// and the program's own loop waits.
+///
+/// Where the task that asked is canceled, one that waits for the pump is not
+/// shown, and a sheet is taken away at the next pump. One of no window stays
+/// until the user answers.
 @immutable
 public final class MacDialogs: NativeDialogs {
     let waker: MacWaker
 
-    // What waits to be shown: each gives its own answer, or with false none.
-    // A withLock in `unsafe` takes closures out, which are each called once, by
-    // the platform's thread, with the lock let go.
-    let queue: Mutex<((Bool) -> ())[]?> = Mutex([])
+    // A withLock in `unsafe` puts closures in or takes them out, which the
+    // compiler cannot see to be right: each is called once, by the platform's
+    // thread, with the lock let go.
+    let queue: Mutex<MacDialogQueue> = Mutex(MacDialogQueue())
 
     init(_ waker: MacWaker) {
         self.waker = waker
@@ -29,98 +37,190 @@ public final class MacDialogs: NativeDialogs {
 
     /// One file, or none.
     public async fn openFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        let chosen = await ask(none as FilePath[]?) { MacDialogs.open(options, isFolder: false, many: false) }
-        return chosen?.first
+        return await ask(none, owner, { MacDialogs.open(options, isFolder: false, many: false) }, { raw, code in MacDialogs.opened(raw, code).first })
     }
 
     /// Any number of files.
     public async fn openFiles(_ options: FileDialogOptions, owner: U32?) -> FilePath[] {
-        return await ask([]) { MacDialogs.open(options, isFolder: false, many: true) }
+        return await ask([], owner, { MacDialogs.open(options, isFolder: false, many: true) }, { raw, code in MacDialogs.opened(raw, code) })
     }
 
     /// Where to save a file, or none.
     public async fn saveFile(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        return await ask(none) { MacDialogs.save(options) }
+        return await ask(none, owner, { MacDialogs.save(options) }, { raw, code in MacDialogs.saved(raw, code) })
     }
 
     /// A folder, or none.
     public async fn openFolder(_ options: FileDialogOptions, owner: U32?) -> FilePath? {
-        let chosen = await ask(none as FilePath[]?) { MacDialogs.open(options, isFolder: true, many: false) }
-        return chosen?.first
+        return await ask(none, owner, { MacDialogs.open(options, isFolder: true, many: false) }, { raw, code in MacDialogs.opened(raw, code).first })
     }
 
-    /// The button pressed.
+    /// The button pressed. Return presses the options' `defaultButton`, or the
+    /// first, and Escape the last.
     public async fn showMessage(_ options: MessageBoxOptions, owner: U32?) -> MessageBoxResult {
-        return await ask(.None) { MacDialogs.message(options) }
+        return await ask(.None, owner, isAlert: true, { MacDialogs.message(options) }, { _, code in MacDialogs.pressed(code, options) })
     }
 
-    async fn ask<T: Sendable>(_ nothing: T, _ show: @escaping @Sendable () -> T) -> T {
+    // `make` gives the panel or the alert, the caller's to release, and `read`
+    // what was answered in it.
+    async fn ask<T: Sendable>(_ nothing: T, _ owner: U32?, isAlert: Bool = false, _ make: @escaping @Sendable () -> RawPtr<Opaque>?, _ read: @escaping @Sendable (RawPtr<Opaque>, Int) -> T) -> T {
         let answer = Promise<T, Never>()
-        let isTaken = unsafe {
-            queue.withLock { (waiting: inout ((Bool) -> ())[]?) in
-                if waiting == none {
-                    return false
+        let id = unsafe {
+            queue.withLock { (waiting: inout MacDialogQueue) in
+                if waiting.isClosed {
+                    return 0
                 }
 
-                waiting!.append({ isShown in _ = answer.succeed(isShown ? show() : nothing) })
-                return true
+                let id = MacDialogs.next.add(1) + 1
+                waiting.requests.append(MacDialogRequest(id: id, owner: owner, make: {
+                    guard let appKit = AppKitFrameworks.shared, let raw = make() else { return none }
+                    return MacDialog(id, appKit, raw, isAlert: isAlert) { code in
+                        _ = answer.succeed(code.map { read(raw, $0) } ?? nothing)
+                    }
+                }, refuse: { _ = answer.succeed(nothing) }))
+
+                return id
             }
         }
 
-        if !isTaken {
+        if id == 0 {
             return nothing
         }
 
         waker.wake()
-        return await answer.value()
+        return await withTaskCancellationHandler(operation: { await answer.value() }, onCancel: { self.withdraw(id) })
     }
 
-    var isWaiting: Bool => queue.withLock { $0 != none && !$0!.isEmpty }
+    // Of the process, as a sheet's block may be called after its platform is
+    // disposed.
+    static let next: Atomic<Int> = Atomic(0)
+
+    var isWaiting: Bool => queue.withLock { !$0.requests.isEmpty || !$0.withdrawn.isEmpty }
+
+    /// How many dialogs wait for the platform's next pump.
+    package var waiting: Int => queue.withLock { $0.requests.count }
+
+    /// How many sheets are on screen. On the platform's thread.
+    package var onScreen: Int => MacDialog.shown.count
+
+    /// From now on a dialog with an owner is taken as shown without asking
+    /// AppKit for it: for a test.
+    package fn holdSheets() {
+        queue.withLock { (waiting: inout MacDialogQueue) in waiting.holdsSheets = true }
+    }
+
+    /// Answers the first sheet with AppKit's number of a button.
+    package fn answerSheet(_ code: Int) {
+        if let first = MacDialog.shown.first {
+            MacDialog.ended(first.id, code)
+        }
+    }
+
+    // The task that asked is canceled. From any thread.
+    fn withdraw(_ id: Int) {
+        let taken: MacDialogRequest? = unsafe {
+            queue.withLock { (waiting: inout MacDialogQueue) in
+                if let index = waiting.requests.firstIndex(where: { $0.id == id }) {
+                    return waiting.requests.remove(at: index)
+                }
+
+                waiting.withdrawn.append(id)
+                return none
+            }
+        }
+
+        if let request = taken {
+            request.refuse()
+        } else {
+            waker.wake()
+        }
+    }
 
     // Shows what waits, one after the other, on the platform's thread.
-    fn serve() {
+    fn serve(in session: MacSession) {
+        let (gone, isHeld) = queue.withLock { (waiting: inout MacDialogQueue) in
+            let ids = waiting.withdrawn
+            waiting.withdrawn = []
+            return (ids, waiting.holdsSheets)
+        }
+
+        for dialog in MacDialog.shown where gone.contains(dialog.id) {
+            dialog.end()
+        }
+
         while true {
-            let next: ((Bool) -> ())? = unsafe {
-                queue.withLock { (waiting: inout ((Bool) -> ())[]?) in
-                    return waiting == none || waiting!.isEmpty ? none : waiting!.remove(at: 0)
-                }
+            let next = unsafe {
+                queue.withLock { (waiting: inout MacDialogQueue) in waiting.requests.isEmpty ? none : waiting.requests.remove(at: 0) }
             }
 
-            guard let show = next else { return }
-            show(true)
+            guard let request = next else { return }
+            guard let dialog = request.make() else {
+                request.refuse()
+                continue
+            }
+
+            if let window = request.owner.flatMap({ session.window(id: $0) }), window.isShown || isHeld {
+                dialog.attach(to: window, isHeld: isHeld)
+            } else {
+                dialog.run()
+            }
+        }
+    }
+
+    // A window that closes takes its sheets with it.
+    static fn closed(_ window: MacWindow) {
+        for dialog in MacDialog.shown where dialog.owner === window {
+            dialog.end()
         }
     }
 
     // Answers what waits with nothing, and all that is asked after.
     fn close() {
-        let left: ((Bool) -> ())[] = unsafe {
-            queue.withLock { (waiting: inout ((Bool) -> ())[]?) in
-                let all = waiting ?? []
-                waiting = none
+        let left = unsafe {
+            queue.withLock { (waiting: inout MacDialogQueue) in
+                let all = waiting.requests
+                waiting.requests = []
+                waiting.isClosed = true
                 return all
             }
         }
 
-        for show in left {
-            show(false)
+        for request in left {
+            request.refuse()
+        }
+
+        for dialog in MacDialog.shown {
+            dialog.end()
         }
     }
 
     // NSModalResponseOK.
     static let chosen: Int = 1
 
-    static fn open(_ options: FileDialogOptions, isFolder: Bool, many: Bool) -> FilePath[] {
+    // A panel the caller may keep: AppKit's own is autoreleased.
+    unsafe static fn kept(_ panel: RawPtr<Opaque>) -> RawPtr<Opaque>? {
+        _ = AppKitFrameworks.shared?.objc.retain(ObjCObject(raw: panel))
+        return panel
+    }
+
+    static fn open(_ options: FileDialogOptions, isFolder: Bool, many: Bool) -> RawPtr<Opaque>? {
         unsafe {
             let panel = NSOpenPanel.openPanel()
             panel.setCanChooseFiles(!isFolder)
             panel.setCanChooseDirectories(isFolder)
             panel.setAllowsMultipleSelection(many)
             prepare(NSSavePanel(raw: panel.raw), options)
-            if NSSavePanel(raw: panel.raw).runModal() as Int != chosen {
-                return []
-            }
+            return kept(panel.raw)
+        }
+    }
 
-            return AppKitFrameworks.elements(panel.URLs()).map { raw in
+    static fn opened(_ panel: RawPtr<Opaque>, _ code: Int) -> FilePath[] {
+        if code != chosen {
+            return []
+        }
+
+        unsafe {
+            return AppKitFrameworks.elements(NSOpenPanel(raw: panel).URLs()).map { raw in
                 unsafe {
                     FilePath(AppKitFrameworks.text(NSURL(raw: raw).path()))
                 }
@@ -128,7 +228,7 @@ public final class MacDialogs: NativeDialogs {
         }
     }
 
-    static fn save(_ options: FileDialogOptions) -> FilePath? {
+    static fn save(_ options: FileDialogOptions) -> RawPtr<Opaque>? {
         unsafe {
             let panel = NSSavePanel.savePanel()
             prepare(panel, options)
@@ -137,11 +237,17 @@ public final class MacDialogs: NativeDialogs {
                 panel.setNameFieldStringValue(AppKitFrameworks.string(name))
             }
 
-            if panel.runModal() as Int != chosen {
-                return none
-            }
+            return kept(panel.raw)
+        }
+    }
 
-            return panel.URL().map { url in
+    static fn saved(_ panel: RawPtr<Opaque>, _ code: Int) -> FilePath? {
+        if code != chosen {
+            return none
+        }
+
+        unsafe {
+            return NSSavePanel(raw: panel).URL().map { url in
                 unsafe {
                     FilePath(AppKitFrameworks.text(url.path()))
                 }
@@ -161,14 +267,44 @@ public final class MacDialogs: NativeDialogs {
                 panel.setDirectoryURL(.fileURLWithPath(AppKitFrameworks.string("\(folder)")))
             }
 
-            let types = extensions(of: options.filters).flatMap { name in
-                unsafe {
-                    UTType.typeWithFilenameExtension(AppKitFrameworks.string(name)).map { [$0.raw] } ?? []
-                }
+            if let types = types(of: extensions(of: options.filters)) {
+                panel.setAllowedContentTypes(AppKitFrameworks.array(types.map { $0.raw }).raw)
             }
+        }
+    }
 
-            if !types.isEmpty {
-                panel.setAllowedContentTypes(AppKitFrameworks.array(types).raw)
+    // The types of extensions, or none, which lets everything through: of no
+    // extension, and where macOS has no type for one, nor for what follows its
+    // last dot (`gz` of `tar.gz`), as leaving it out would shut its files out.
+    unsafe static fn types(of extensions: String[]) -> UTType[]? {
+        var all: UTType[] = []
+        for name in extensions {
+            unsafe {
+                let last = name.split(".").last.map { "\($0)" } ?? name
+                guard let type = UTType.typeWithFilenameExtension(AppKitFrameworks.string(name)) ?? UTType.typeWithFilenameExtension(AppKitFrameworks.string(last)) else {
+                    return none
+                }
+
+                all.append(type)
+            }
+        }
+
+        return all.isEmpty ? none : all
+    }
+
+    /// The identifiers of the types a picker lets through for extensions; none
+    /// where it lets everything.
+    package static fn identifiers(of extensions: String[]) -> String[]? {
+        guard let appKit = AppKitFrameworks.shared else { return none }
+        return appKit.objc.withAutoreleasePool {
+            unsafe {
+                types(of: extensions).map { all in
+                    all.map { type in
+                        unsafe {
+                            AppKitFrameworks.text(type.identifier())
+                        }
+                    }
+                }
             }
         }
     }
@@ -204,21 +340,33 @@ public final class MacDialogs: NativeDialogs {
         return all
     }
 
-    static fn message(_ options: MessageBoxOptions) -> MessageBoxResult {
-        guard let appKit = AppKitFrameworks.shared else { return .None }
-        // AppKit has Return press the first button.
+    // The answers in the order of the buttons: the first is the one Return
+    // presses.
+    static fn results(_ options: MessageBoxOptions) -> MessageBoxResult[] {
         var results = options.buttons.results
         if let preferred = options.defaultButton, let index = results.firstIndex(where: { $0 == preferred }) {
             results.remove(at: index)
             results.insert(preferred, at: 0)
         }
 
+        return results
+    }
+
+    static fn pressed(_ code: Int, _ options: MessageBoxOptions) -> MessageBoxResult {
+        let results = results(options)
+        // NSAlertFirstButtonReturn.
+        let index = code - 1000
+        return index >= 0 && index < results.count ? results[index] : .None
+    }
+
+    static let enter: String = "\r"
+    static let escape: String = "\u{1B}"
+
+    static fn message(_ options: MessageBoxOptions) -> RawPtr<Opaque>? {
+        guard let appKit = AppKitFrameworks.shared else { return none }
+        let results = results(options)
         unsafe {
             let alert = NSAlert(raw: appKit.made("NSAlert"))
-            defer {
-                appKit.release(alert.raw)
-            }
-
             alert.setMessageText(AppKitFrameworks.string(options.title))
             alert.setInformativeText(AppKitFrameworks.string(options.message))
             // NSAlertStyleWarning, Informational and Critical.
@@ -229,17 +377,74 @@ public final class MacDialogs: NativeDialogs {
             }
 
             alert.setAlertStyle(style)
+            let last = options.buttons.results.last
             for (index, result) in results.enumerated() {
                 let button = alert.addButtonWithTitle(AppKitFrameworks.string(options.label(of: result)))
-                if index > 0 && result == .Cancel {
-                    // Escape: AppKit gives it to a button named Cancel alone.
-                    button.setKeyEquivalent(AppKitFrameworks.string("\u{1B}"))
+                // AppKit gives keys by the titles: Escape to one named Cancel,
+                // whichever it is.
+                button.setKeyEquivalent(AppKitFrameworks.string(index == 0 ? enter : result == last ? escape : ""))
+                if index == 0 && result == last {
+                    // A button has one key: another, of no size, presses it.
+                    let second = NSView(raw: appKit.allocated("NSButton")).initWithFrame(CGRect())
+                    NSButton(raw: second.raw).setKeyEquivalent(AppKitFrameworks.string(escape))
+                    let control = NSControl(raw: second.raw)
+                    control.setTarget(button.raw)
+                    control.setAction(appKit.objc.selector("performClick:").raw)
+                    alert.setAccessoryView(second)
+                    appKit.release(second.raw)
                 }
             }
 
-            // NSAlertFirstButtonReturn.
-            let index = alert.runModal() as Int - 1000
-            return index >= 0 && index < results.count ? results[index] : .None
+            return alert.raw
         }
     }
+
+    /// The answer a key gives in a message box, which is not shown: `"\r"` for
+    /// Return, `"\u{1B}"` for Escape.
+    package static fn answer(of key: String, _ options: MessageBoxOptions) -> MessageBoxResult {
+        guard let appKit = AppKitFrameworks.shared else { return .None }
+        return appKit.objc.withAutoreleasePool {
+            unsafe {
+                let alert = NSAlert(raw: appKit.autoreleased(message(options)!))
+                alert.layout()
+                let buttons = AppKitFrameworks.elements(alert.buttons())
+                for raw in buttons {
+                    // It would end an alert that is not there. A toggle says that
+                    // it was pressed (NSButtonTypeToggle).
+                    let button = NSControl(raw: raw)
+                    button.setTarget(.null)
+                    button.setAction(.null)
+                    NSButton(raw: raw).setButtonType(2)
+                    NSButton(raw: raw).setState(0)
+                }
+
+                guard let event = NSEvent.keyEventWithType(MacMenuBar.keyDown as CUnsignedLong, location: CGPoint(), modifierFlags: 0, timestamp: 0, windowNumber: alert.window().windowNumber(), context: .null, characters: AppKitFrameworks.string(key), charactersIgnoringModifiers: AppKitFrameworks.string(key), isARepeat: false, keyCode: key == escape ? 0x35 : 0x24) else { return .None }
+                _ = alert.window().performKeyEquivalent(event)
+                let index = buttons.firstIndex { raw in
+                    unsafe {
+                        NSButton(raw: raw).state() == 1
+                    }
+                }
+
+                return index.map { pressed($0 + 1000, options) } ?? .None
+            }
+        }
+    }
+}
+
+// A dialog that waits to be shown. `make` is none where AppKit has none.
+struct MacDialogRequest {
+    let id: Int
+    let owner: U32?
+    let make: () -> MacDialog?
+    let refuse: () -> ()
+}
+
+struct MacDialogQueue {
+    var requests: MacDialogRequest[] = []
+
+    // Those whose task was canceled and that did not wait any more.
+    var withdrawn: Int[] = []
+    var isClosed: Bool = false
+    var holdsSheets: Bool = false
 }
