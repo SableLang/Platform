@@ -37,7 +37,7 @@ messages="+[NSString stringWithUTF8String:],-[NSString UTF8String]"
 # The device, the screen, power and the thermal state.
 messages="$messages,+[UIDevice currentDevice],-[UIDevice model],-[UIDevice systemName],-[UIDevice systemVersion]"
 messages="$messages,-[UIDevice setBatteryMonitoringEnabled:],-[UIDevice batteryLevel],-[UIDevice batteryState]"
-messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen maximumFramesPerSecond]"
+messages="$messages,+[UIScreen mainScreen],-[UIScreen bounds],-[UIScreen scale],-[UIScreen maximumFramesPerSecond],-[UIScreen potentialEDRHeadroom],-[UIScreen currentEDRHeadroom]"
 messages="$messages,+[NSProcessInfo processInfo],-[NSProcessInfo thermalState],-[NSProcessInfo isLowPowerModeEnabled]"
 
 # Files.
@@ -55,7 +55,7 @@ messages="$messages,-[UIWindow initWithWindowScene:],-[UIWindow setWindowScene:]
 messages="$messages,-[UIViewController setView:],-[UIViewController setNeedsStatusBarAppearanceUpdate],-[UIViewController setNeedsUpdateOfHomeIndicatorAutoHidden]"
 messages="$messages,-[UIViewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures],-[UIViewController setNeedsUpdateOfSupportedInterfaceOrientations]"
 messages="$messages,-[UIView initWithFrame:],-[UIView setMultipleTouchEnabled:],-[UIView setOpaque:],-[UIView setBackgroundColor:],-[UIView bounds],-[UIView layer]"
-messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection]"
+messages="$messages,-[UIView window],-[UIView setContentScaleFactor:],-[UIView safeAreaLayoutGuide],-[UILayoutGuide layoutFrame],-[UIView traitCollection],-[UIScreen traitCollection],-[UIWindowScene traitCollection],-[UIWindow setOverrideUserInterfaceStyle:]"
 messages="$messages,-[UIView convertRect:fromCoordinateSpace:],-[UIScreen coordinateSpace],-[UITraitCollection userInterfaceStyle]"
 messages="$messages,+[UIColor blackColor],-[UIResponder becomeFirstResponder],-[UIResponder resignFirstResponder]"
 messages="$messages,-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:],-[CALayer setFrame:],-[CALayer setContents:],-[CALayer setContentsRect:]"
@@ -65,7 +65,7 @@ messages="$messages,+[CATransaction begin],+[CATransaction setDisableActions:],+
 messages="$messages,+[CADisplayLink displayLinkWithTarget:selector:],-[CADisplayLink addToRunLoop:forMode:],-[CADisplayLink setPaused:]"
 messages="$messages,+[NSRunLoop mainRunLoop]"
 messages="$messages,-[NSObject performSelector:withObject:afterDelay:],-[NSObject performSelectorOnMainThread:withObject:waitUntilDone:]"
-messages="$messages,+[NSObject cancelPreviousPerformRequestsWithTarget:]"
+messages="$messages,+[NSObject cancelPreviousPerformRequestsWithTarget:selector:object:]"
 
 # Touches, keys and the keyboard.
 messages="$messages,-[NSSet allObjects],-[UITouch locationInView:],-[UITouch force],-[UITouch maximumPossibleForce],-[UITouch timestamp]"
@@ -101,7 +101,7 @@ messages="$messages,-[NSURL isFileURL],-[NSURL absoluteString]"
 
 # A mouse or a trackpad.
 messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:],-[UIGestureRecognizer state]"
-messages="$messages,-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
+messages="$messages,+[NSNumber numberWithInteger:],-[UTType identifier],-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
 messages="$messages,-[UIPanGestureRecognizer translationInView:],-[UIPanGestureRecognizer setTranslation:inView:]"
 messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"
 
