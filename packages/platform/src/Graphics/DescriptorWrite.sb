@@ -18,7 +18,8 @@ public struct DescriptorWrite: Sendable {
     /// The binding written.
     public var binding: U32
 
-    /// What it binds; must match the layout's binding.
+    /// What it binds; must match the layout's binding. OpenGL takes a plain
+    /// buffer's write to a dynamic binding too, the layout having said it.
     public var kind: DescriptorKind
 
     /// The buffer, for a buffer kind.
@@ -71,4 +72,111 @@ public struct DescriptorWrite: Sendable {
 
     /// An acceleration structure.
     public static fn accelerationStructure(_ binding: U32, _ structure: AccelerationStructureHandle, arrayIndex: Int = 0) -> DescriptorWrite => DescriptorWrite(binding: binding, kind: .AccelerationStructure, arrayIndex: arrayIndex, structure: structure)
+}
+
+extension DescriptorWrite {
+    /// The binding of a layout the write is for: declared there, of its kind,
+    /// and holding the element. Throws `GraphicsError.Invalid` where it is
+    /// not, as every backend does: no driver checks it, and a shader reads
+    /// whichever kind it was compiled for. `bindlessCapacity` is how many a
+    /// table holds.
+    ///
+    /// ```sable
+    /// let bindings = [DescriptorBinding(binding: 2, kind: .SampledTexture, stages: .Fragment, count: 4)]
+    /// assert(try! DescriptorWrite.texture(2, .null, arrayIndex: 3).declared(in: bindings).count == 4)
+    /// assert((try? DescriptorWrite.texture(2, .null, arrayIndex: 4).declared(in: bindings)) == none)
+    /// assert((try? DescriptorWrite.sampler(2, .null).declared(in: bindings)) == none)
+    /// ```
+    public fn declared(in bindings: DescriptorBinding[], bindlessCapacity: Int = 0) throws(GraphicsError) -> DescriptorBinding {
+        for declared in bindings where declared.binding == binding {
+            if declared.kind != kind {
+                throw .Invalid("Binding \(binding) was declared as \(declared.kind) and is being written as \(kind). No driver checks this and the shader reads whichever it was compiled for, so the result would be silently wrong.")
+            }
+
+            // A table's zero is its capacity; a storage buffer's zero is one
+            // descriptor holding a runtime-sized array.
+            let length = declared.isUnbounded ? bindlessCapacity : declared.count.max(other: 1)
+            if arrayIndex < 0 || arrayIndex >= length {
+                throw .Invalid("Binding \(binding) holds \(length) descriptor(s), so element \(arrayIndex) is outside it.")
+            }
+
+            return declared
+        }
+
+        throw .Invalid("Binding \(binding) is not declared by this descriptor-set layout, so writing it would do nothing the shader could read.")
+    }
+
+    /// Holds what the write names to its binding, the same way for every
+    /// backend: a buffer's range, usage, alignment and length, a view's
+    /// texture's usage, dimension and what its texels are, and whether a
+    /// sampler compares. Throws `GraphicsError.Invalid`, or `Unsupported` for
+    /// what this device alone does not take, saying which.
+    ///
+    /// Not a storage texture's format, nor whether a texture has more than one
+    /// sample a texel: `DescriptorBinding` says which backends look at those.
+    ///
+    /// ```sable
+    /// let binding = DescriptorBinding(binding: 0, kind: .DynamicUniformBuffer, stages: .Vertex)
+    /// let buffer = DescriptorResource.Buffer(description: BufferDescription(size: 1024, usage: .Uniform, name: "objects"))
+    /// assert((try? DescriptorWrite.dynamicUniform(0, .null, size: 256).check(buffer, by: binding, on: .minimum)) != none)
+    /// // One offset has to select so much, and no more.
+    /// assert((try? DescriptorWrite.dynamicUniform(0, .null).check(buffer, by: binding, on: .minimum)) == none)
+    /// ```
+    public fn check(_ resource: DescriptorResource, by declared: DescriptorBinding, on features: GraphicsDeviceFeatures) throws(GraphicsError) {
+        match resource {
+            case .Buffer(let buffer)                           => try checkRange(of: buffer, features)
+            case .View(let format, let dimension, let texture) => try checkView(format, dimension, of: texture, declared)
+            case .Sampler(let name, let compares) => {
+                if compares != declared.isComparisonSampler {
+                    throw .Invalid("Binding \(binding) declares \(declared.isComparisonSampler ? "a comparison sampler" : "a sampler that does not compare") and is being written with '\(name)', which \(compares ? "compares" : "does not compare"). A shadow map wants DescriptorSampleType.Depth on both the texture's binding and the sampler's.")
+                }
+            }
+            case .Structure => { }
+        }
+    }
+
+    fn checkRange(of buffer: BufferDescription, _ features: GraphicsDeviceFeatures) throws(GraphicsError) {
+        // A size of zero is the rest of the buffer.
+        if offset < 0 || size < 0 || offset >= buffer.size || size > buffer.size - offset {
+            throw .Invalid("Binding \(binding) is \(size) bytes, where 0 is the rest, at offset \(offset) of '\(buffer.name)', which is \(buffer.size) bytes.")
+        }
+
+        let use: BufferUsage = kind == .UniformBuffer || kind == .DynamicUniformBuffer ? .Uniform : .Storage
+        if !buffer.usage.contains(use) {
+            throw .Invalid("Binding \(binding) is a \(kind) and is being written with '\(buffer.name)', which was made for \(buffer.usage) and not \(use).")
+        }
+
+        if size == 0 && (kind == .DynamicUniformBuffer || kind == .DynamicStorageBuffer) {
+            throw .Invalid("Binding \(binding) is a \(kind) and is being written with no size of '\(buffer.name)'. State the size of what one offset selects: the rest of the buffer leaves no room for an offset.")
+        }
+
+        let range = size > 0 ? size : buffer.size - offset
+        if let why = features.whyTooLong(range, for: kind) {
+            throw .Unsupported("Binding \(binding) is a \(kind) of \(range) bytes of '\(buffer.name)', \(why). State the size of what the shader reads.")
+        }
+
+        let alignment = features.offsetAlignment(of: kind)
+        if offset % alignment != 0 {
+            throw .Unsupported("Binding \(binding) is a \(kind) at offset \(offset) of '\(buffer.name)', and this device wants a multiple of \(alignment) (GraphicsDeviceFeatures.offsetAlignment).")
+        }
+    }
+
+    fn checkView(_ format: PixelFormat, _ dimension: TextureViewDimension, of texture: TextureDescription, _ declared: DescriptorBinding) throws(GraphicsError) {
+        let use: TextureUsage = kind == .StorageTexture ? .Storage : .Sampled
+        if !texture.usage.contains(use) {
+            throw .Invalid("Binding \(binding) is a \(kind) and is being written with a view of '\(texture.name)', which was made for \(texture.usage) and not \(use).")
+        }
+
+        if kind == .StorageTexture && format.isSrgb {
+            throw .Invalid("Binding \(binding) is a storage texture and a \(format) view is being written to it. No sRGB format is a storage texture's: give it a view in the linear one.")
+        }
+
+        if kind == .SampledTexture && !declared.sampleType.accepts(format) {
+            throw .Invalid("Binding \(binding) declares \(declared.sampleType) and a \(format) view of '\(texture.name)' is being written to it, which is \(format.sampleType) (DescriptorBinding.sampleType).")
+        }
+
+        if !declared.viewDimension.accepts(dimension) {
+            throw .Invalid("Binding \(binding) declares a \(declared.viewDimension) and is being written with a view of '\(texture.name)' that is a \(dimension). A view is an array or a cube by the layers it covers and TextureDescription.isArray, and a binding by DescriptorBinding.viewDimension.")
+        }
+    }
 }

@@ -436,23 +436,14 @@ public final class NullDevice: GraphicsDevice {
 
             let layout = r.setLayouts[layoutSlot]
             for write in writes {
-                try NullDevice.check(write, against: layout)
-                try NullDevice.checkLive(write, in: r)
-                for declared in layout.bindings where declared.binding == write.binding {
-                    try NullDevice.checkFits(write, declared, in: r)
-                }
+                let declared = try write.declared(in: layout.bindings, bindlessCapacity: layout.bindlessCapacity)
+                let resource = try NullDevice.resource(write, in: r)
+                try write.check(resource, by: declared, on: features)
 
-                let alignment = features.offsetAlignment(of: write.kind)
-                if write.offset % alignment != 0 {
-                    throw .Unsupported("Binding \(write.binding) is a \(write.kind) at offset \(write.offset), and this device wants a multiple of \(alignment) (GraphicsDeviceFeatures.offsetAlignment).")
-                }
-
-                if [DescriptorKind.UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer].contains(write.kind) {
-                    let held = r.buffers[write.buffer.slot(of: BufferDescription.self)]
-                    let range = write.size > 0 ? write.size : held.size - write.offset
-                    if let why = features.whyTooLong(range, for: write.kind) {
-                        throw .Unsupported("Binding \(write.binding) is a \(write.kind) of \(range) bytes of '\(held.name)', \(why). State the size of what the shader reads.")
-                    }
+                // As WebGPU does: a renderer's tests would pass, and the first
+                // device to look refuse the set.
+                if case .View(let format, _, _) = resource, write.kind == .StorageTexture && format != declared.storageFormat {
+                    throw .Invalid("Binding \(write.binding) declares a storage texture of \(declared.storageFormat) and a \(format) view is being written to it (DescriptorBinding.storageFormat).")
                 }
             }
 
@@ -981,10 +972,10 @@ public final class NullDevice: GraphicsDevice {
         return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in try r.buffers.held(buffer.slot(of: BufferDescription.self), "The buffer") }
     }
 
-    // What a write of its kind names has to exist, and a buffer to hold the
-    // range: a destroyed view, buffer or structure written into a set is a
-    // dangling descriptor the GPU reads later, and a null one none at all.
-    static fn checkLive(_ write: DescriptorWrite, in r: NullResources) throws(GraphicsError) {
+    // What a write of its kind names, which has to exist: a destroyed view,
+    // buffer or structure written into a set is a dangling descriptor the GPU
+    // reads later, and a null one none at all.
+    static fn resource(_ write: DescriptorWrite, in r: NullResources) throws(GraphicsError) -> DescriptorResource {
         match write.kind {
             case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
                 let slot = write.buffer.slot(of: BufferDescription.self)
@@ -992,16 +983,7 @@ public final class NullDevice: GraphicsDevice {
                     throw .Invalid("Binding \(write.binding) is being written with a buffer that does not exist, or has been destroyed.")
                 }
 
-                // A size of zero is the rest of the buffer.
-                let held = r.buffers[slot]
-                if write.offset < 0 || write.size < 0 || write.offset >= held.size || write.size > held.size - write.offset {
-                    throw .Invalid("Binding \(write.binding) is \(write.size) bytes at offset \(write.offset) of '\(held.name)', which is \(held.size) bytes.")
-                }
-
-                let use: BufferUsage = write.kind == .UniformBuffer || write.kind == .DynamicUniformBuffer ? .Uniform : .Storage
-                if !held.usage.contains(use) {
-                    throw .Invalid("Binding \(write.binding) is a \(write.kind) and is being written with '\(held.name)', which was made for \(held.usage) and not \(use).")
-                }
+                return .Buffer(description: r.buffers[slot])
             }
             case .SampledTexture, .StorageTexture => {
                 let slot = write.textureView.slot(of: ViewRecord.self)
@@ -1009,85 +991,30 @@ public final class NullDevice: GraphicsDevice {
                     throw .Invalid("Binding \(write.binding) is being written with a texture view that does not exist, or has been destroyed.")
                 }
 
-                if !r.textures.contains(r.views[slot].texture.slot(of: TextureDescription.self)) {
+                let view = r.views[slot]
+                let owner = view.texture.slot(of: TextureDescription.self)
+                if !r.textures.contains(owner) {
                     throw .Invalid("Binding \(write.binding) is being written with a view whose texture has been destroyed.")
                 }
 
-                let held = r.textures[r.views[slot].texture.slot(of: TextureDescription.self)]
-                let use: TextureUsage = write.kind == .StorageTexture ? .Storage : .Sampled
-                if !held.usage.contains(use) {
-                    throw .Invalid("Binding \(write.binding) is a \(write.kind) and is being written with a view of '\(held.name)', which was made for \(held.usage) and not \(use).")
-                }
+                return .View(format: view.format, dimension: view.dimension, texture: r.textures[owner])
             }
             case .Sampler => {
-                if !r.samplers.contains(write.sampler.slot(of: SamplerDescription.self)) {
+                let slot = write.sampler.slot(of: SamplerDescription.self)
+                if !r.samplers.contains(slot) {
                     throw .Invalid("Binding \(write.binding) is being written with a sampler that does not exist, or has been destroyed.")
                 }
+
+                return .Sampler(name: r.samplers[slot].name, compares: r.samplers[slot].compare != none)
             }
             case .AccelerationStructure => {
                 if !r.structures.contains(write.structure.slot(of: StructureRecord.self)) {
                     throw .Invalid("Binding \(write.binding) is being written with an acceleration structure that does not exist, or has been destroyed.")
                 }
+
+                return .Structure
             }
         }
-    }
-
-    // What is written is of the sort its binding declares: held to all that any
-    // backend holds it to, or a renderer's tests pass and the first device
-    // refuses the set. Each is known to be there.
-    static fn checkFits(_ write: DescriptorWrite, _ declared: DescriptorBinding, in r: NullResources) throws(GraphicsError) {
-        match write.kind {
-            case .SampledTexture, .StorageTexture => {
-                let view = r.views[write.textureView.slot(of: ViewRecord.self)]
-                if !declared.viewDimension.accepts(view.dimension) {
-                    throw .Invalid("Binding \(write.binding) declares a \(declared.viewDimension) and is being written with a view that is a \(view.dimension). A view is an array or a cube by the layers it covers and TextureDescription.isArray, and a binding by DescriptorBinding.viewDimension.")
-                }
-
-                if write.kind == .SampledTexture {
-                    if !declared.sampleType.accepts(view.format) {
-                        throw .Invalid("Binding \(write.binding) declares \(declared.sampleType) and a \(view.format) view is being written to it, which is \(view.format.sampleType) (DescriptorBinding.sampleType).")
-                    }
-                } else if view.format.isSrgb {
-                    throw .Invalid("Binding \(write.binding) is a storage texture and a \(view.format) view is being written to it. No sRGB format is a storage texture's: give it a view in the linear one.")
-                } else if view.format != declared.storageFormat {
-                    throw .Invalid("Binding \(write.binding) declares a storage texture of \(declared.storageFormat) and a \(view.format) view is being written to it (DescriptorBinding.storageFormat).")
-                }
-            }
-            case .Sampler => {
-                let compares = r.samplers[write.sampler.slot(of: SamplerDescription.self)].compare != none
-                if compares != declared.isComparisonSampler {
-                    throw .Invalid("Binding \(write.binding) declares \(declared.isComparisonSampler ? "a comparison sampler" : "a sampler that does not compare") and is being written with one that \(compares ? "compares" : "does not").")
-                }
-            }
-            case .DynamicUniformBuffer, .DynamicStorageBuffer => {
-                if write.size == 0 {
-                    throw .Invalid("Binding \(write.binding) is a \(write.kind) and is being written with no size. State the size of what one offset selects: the rest of the buffer leaves no room for an offset.")
-                }
-            }
-            case _ => { }
-        }
-    }
-
-    // A write checked against its layout: the binding is declared, of the
-    // same kind, and the element is inside it. No driver checks the kind,
-    // and the shader reads whichever it was compiled for.
-    static fn check(_ write: DescriptorWrite, against layout: SetLayoutRecord) throws(GraphicsError) {
-        for declared in layout.bindings where declared.binding == write.binding {
-            if declared.kind != write.kind {
-                throw .Invalid("Binding \(write.binding) was declared as \(declared.kind) and is being written as \(write.kind). No driver checks this and the shader reads whichever it was compiled for, so the result would be silently wrong.")
-            }
-
-            // A table's zero is its capacity; a storage buffer's zero is one
-            // descriptor holding a runtime-sized array.
-            let length = declared.isUnbounded ? layout.bindlessCapacity : declared.count.max(other: 1)
-            if write.arrayIndex < 0 || write.arrayIndex >= length {
-                throw .Invalid("Binding \(write.binding) holds \(length) descriptor(s), so element \(write.arrayIndex) is outside it.")
-            }
-
-            return
-        }
-
-        throw .Invalid("Binding \(write.binding) is not declared by this descriptor-set layout, so writing it would do nothing the shader could read.")
     }
 }
 

@@ -267,47 +267,12 @@ extension VulkanDevice {
         let arena = CArena()
         var entries: VkWriteDescriptorSet[] = []
         for write in writes {
-            let declared = try VulkanDevice.declared(descriptorSet.layout, write.binding)
-            if declared.kind != write.kind {
-                throw .Invalid("Binding \(write.binding) was declared as \(declared.kind) and is being written as \(write.kind). Vulkan does not check this and the shader reads whichever it was compiled for, so the result would be silently wrong.")
-            }
-
-            let length = declared.isUnbounded ? descriptorSet.layout.bindlessCapacity : declared.count.max(other: 1)
-            if write.arrayIndex < 0 || write.arrayIndex >= length {
-                throw .Invalid("Binding \(write.binding) holds \(length) descriptor(s), so element \(write.arrayIndex) is outside it.")
-            }
-
+            let declared = try write.declared(in: descriptorSet.layout.bindings, bindlessCapacity: descriptorSet.layout.bindlessCapacity)
             var entry = VkWriteDescriptorSet(dstSet: descriptorSet.handle, dstBinding: write.binding, dstArrayElement: U32(write.arrayIndex), descriptorCount: 1, descriptorType: VulkanEnums.toVulkan(write.kind))
             match write.kind {
                 case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
                     let buffer = try resolve(write.buffer)
-                    let size = buffer.description.size
-                    if write.offset < 0 || write.size < 0 || write.offset >= size || write.size > size - write.offset {
-                        throw .Invalid("Binding \(write.binding) was given \(write.size) bytes (0 for the rest) at offset \(write.offset) of '\(buffer.description.name)', which is \(size) bytes.")
-                    }
-
-                    let isUniform = write.kind == .UniformBuffer || write.kind == .DynamicUniformBuffer
-                    let usage: BufferUsage = isUniform ? .Uniform : .Storage
-                    if !buffer.description.usage.contains(usage) {
-                        throw .Invalid("Binding \(write.binding) is a \(write.kind) and is being written with '\(buffer.description.name)', which was made for \(buffer.description.usage) and not \(usage).")
-                    }
-
-                    let range = write.size > 0 ? write.size : size - write.offset
-                    if let why = features.whyTooLong(range, for: write.kind) {
-                        throw .Unsupported("Binding \(write.binding) is a \(write.kind) of \(range) bytes of '\(buffer.description.name)', \(why). State the size of what the shader reads.")
-                    }
-
-                    let alignment = features.offsetAlignment(of: write.kind)
-                    if write.offset % alignment != 0 {
-                        throw .Unsupported("Binding \(write.binding) is a \(write.kind) at offset \(write.offset) of '\(buffer.description.name)', and this device wants a multiple of \(alignment) (GraphicsDeviceFeatures.offsetAlignment).")
-                    }
-
-                    // To Vulkan the rest of the buffer is a range that no
-                    // offset may move.
-                    if write.size == 0 && (write.kind == .DynamicUniformBuffer || write.kind == .DynamicStorageBuffer) {
-                        throw .Invalid("Binding \(write.binding) is a \(write.kind) and was given '\(buffer.description.name)' with no size. State the size of what one offset selects: the rest of the buffer leaves no room for an offset.")
-                    }
-
+                    try write.check(.Buffer(description: buffer.description), by: declared, on: features)
                     entry.pBufferInfo = arena.put(VkDescriptorBufferInfo(buffer: buffer.handle, offset: U64(write.offset), range: write.size > 0 ? U64(write.size) : .max))
                 }
                 case .SampledTexture, .StorageTexture => {
@@ -317,33 +282,14 @@ extension VulkanDevice {
                         throw .Invalid("Binding \(write.binding) is being written with a view whose texture has been destroyed.")
                     }
 
-                    let usage: TextureUsage = write.kind == .SampledTexture ? .Sampled : .Storage
-                    if !texture.usage.contains(usage) {
-                        throw .Invalid("Binding \(write.binding) is a \(write.kind) and is being written with a view of '\(texture.name)', which was made for \(texture.usage) and not \(usage).")
-                    }
-
-                    if write.kind == .SampledTexture && declared.sampleType != .Float && !declared.sampleType.accepts(view.format) {
-                        throw .Invalid("Binding \(write.binding) declares \(declared.sampleType) and a \(view.format) view is being written to it, which is \(view.format.sampleType). Vulkan would take it and WebGPU would not, so the layout and the view have to agree here too.")
-                    }
-
-                    if write.kind == .StorageTexture && view.format.isSrgb {
-                        throw .Invalid("Binding \(write.binding) is a storage texture and a \(view.format) view is being written to it. No sRGB format is a storage texture's: give it a view in the linear one.")
-                    }
-
-                    if !declared.viewDimension.accepts(view.dimension) {
-                        throw .Invalid("Binding \(write.binding) declares a \(declared.viewDimension) and is being written with a view of '\(texture.name)' that is a \(view.dimension). A view is an array or a cube by the layers it covers and TextureDescription.isArray, and a binding by DescriptorBinding.viewDimension.")
-                    }
-
+                    try write.check(.View(format: view.format, dimension: view.dimension, texture: texture), by: declared, on: features)
                     let own = write.kind == .StorageTexture ? view.handle : view.sampledHandle
                     let layout = write.kind == .StorageTexture ? .VK_IMAGE_LAYOUT_GENERAL : view.sampledLayout
                     entry.pImageInfo = arena.put(VkDescriptorImageInfo(imageView: declared.viewDimension == view.dimension ? own : view.facesHandle, imageLayout: layout))
                 }
                 case .Sampler => {
                     let sampler = try resolve(write.sampler)
-                    if declared.isComparisonSampler && !sampler.compares {
-                        throw .Invalid("Binding \(write.binding) declares a comparison sampler and '\(sampler.name)' does not compare. It would read the shadow map's depth rather than a visibility: a wrong picture on Vulkan and a refusal on WebGPU.")
-                    }
-
+                    try write.check(.Sampler(name: sampler.name, compares: sampler.compares), by: declared, on: features)
                     entry.pImageInfo = arena.put(VkDescriptorImageInfo(sampler: sampler.handle))
                 }
                 case .AccelerationStructure => {
@@ -691,14 +637,6 @@ extension VulkanDevice {
         }
 
         return true
-    }
-
-    static fn declared(_ layout: VulkanDescriptorSetLayout, _ binding: U32) throws(GraphicsError) -> DescriptorBinding {
-        for declared in layout.bindings where declared.binding == binding {
-            return declared
-        }
-
-        throw .Invalid("Binding \(binding) is not declared by this descriptor-set layout, so writing it would do nothing the shader could read.")
     }
 
     static fn stencil(_ face: StencilFaceState, _ state: DepthStencilState) -> VkStencilOpState {
