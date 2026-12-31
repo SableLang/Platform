@@ -234,7 +234,8 @@ here.
 You give a decoder the compressed packets of a film (H.264, H.265, VP9 or AV1,
 where the machine decodes it), and it gives the pictures in the order they are
 shown. A picture is a texture without leaving the GPU: with `graphics-metal` on
-macOS and iOS, and with `graphics-vulkan` on Windows. Reading files, sound and
+macOS, and with `graphics-vulkan` on Windows. On iOS a film is decoded, and there
+is no backend yet that makes a texture of its pictures. Reading files, sound and
 timing are not here. There is no decoder yet for Linux, Android or browsers.
 
 ### XR

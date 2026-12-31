@@ -147,6 +147,7 @@ extension MetalCommandList {
     fn runBuiltIn(_ what: String, _ body: (MTLComputeCommandEncoder) -> ()) {
         endEncoder()
         let made = beginCompute(what)
+        device.builtInEncoders.add(1)
         body(made)
         unsafe {
             made.updateFence(updates)
@@ -178,9 +179,17 @@ extension MetalCommandList {
             let arena = CArena()
             unsafe {
                 target.setComputePipelineState(device.builtIns.compute(.GatherDraws))
+                // Metal's validation takes a buffer set twice for a mistake.
+                var told = ToldBuffers()
                 for draw in draws {
-                    target.setBuffer(draw.source, offset: CUnsignedLong(draw.offset), atIndex: 0)
-                    target.setBuffer(draw.count, offset: CUnsignedLong(draw.countOffset), atIndex: 1)
+                    if told.take(0, draw.source, draw.offset) {
+                        target.setBuffer(draw.source, offset: CUnsignedLong(draw.offset), atIndex: 0)
+                    }
+
+                    if told.take(1, draw.count, draw.countOffset) {
+                        target.setBuffer(draw.count, offset: CUnsignedLong(draw.countOffset), atIndex: 1)
+                    }
+
                     target.setBuffer(draw.target.buffer, offset: CUnsignedLong(draw.target.offset), atIndex: 2)
                     target.setBytes(arena.array([U32(draw.stride / 4), U32(draw.maximum), U32(draw.size / 4)]).cast(to: Opaque.self), length: 12, atIndex: 3)
                     target.dispatchThreadgroups(BuiltInPipelines.groups(draw.maximum), threadsPerThreadgroup: BuiltInPipelines.group)
@@ -207,23 +216,8 @@ extension MetalCommandList {
             // would wait for is not of: a dispatch's vertices and instances.
             endEncoder()
             nextEpoch()
-            var converted: TransientSlice?[] = []
-            var hasTopLevel = false
-            var hasConverted = false
-            for build in builds {
-                let input = build.input
-                let isTopLevel = input.kind == .TopLevel
-                let hasInstances = isTopLevel && input.instances.count > 0
-                converted.append(hasInstances ? convert(input.instances) : none)
-                hasTopLevel = hasTopLevel || isTopLevel
-                hasConverted = hasConverted || hasInstances
-            }
-
-            if hasConverted {
-                endEncoder()
-                nextEpoch()
-            }
-
+            let converted = convert(builds)
+            let hasTopLevel = builds.contains(where: { $0.input.kind == .TopLevel })
             encodeStructures("acceleration structures", readsAll: hasTopLevel) { made in
                 for index in 0..<builds.count {
                     let build = builds[index]
@@ -324,23 +318,44 @@ extension MetalCommandList {
         nextEpoch()
     }
 
-    // The instances as Metal lays them out, from the interface's layout,
-    // which is Vulkan's.
-    fn convert(_ instances: AccelerationStructureInstances) -> TransientSlice {
-        let source = trapping { () throws(GraphicsError) in try device.addressed(instances.buffer, "instance") }
-        let result = takeTransient(instances.count * MetalCommandList.instanceSize)
+    // The instances of each top level as Metal lays them out, from the
+    // interface's layout, which is Vulkan's; none for a build without any. All
+    // in one encoder, as none reads what another writes.
+    fn convert(_ builds: AccelerationStructureBuild[:]) -> TransientSlice?[] {
+        var converted: TransientSlice?[] = []
+        for build in builds {
+            let hasInstances = build.input.kind == .TopLevel && build.input.instances.count > 0
+            converted.append(hasInstances ? takeTransient(build.input.instances.count * MetalCommandList.instanceSize) : none)
+        }
+
+        if !converted.contains(where: { $0 != none }) {
+            return converted
+        }
+
         runBuiltIn("instances") { target in
             let arena = CArena()
             unsafe {
                 target.setComputePipelineState(device.builtIns.compute(.ConvertInstances))
-                target.setBuffer(source.handle, offset: CUnsignedLong(instances.offset), atIndex: 0)
-                target.setBuffer(result.buffer, offset: CUnsignedLong(result.offset), atIndex: 1)
-                target.setBytes(arena.put(U32(instances.count)).cast(to: Opaque.self), length: 4, atIndex: 2)
-                target.dispatchThreadgroups(BuiltInPipelines.groups(instances.count), threadsPerThreadgroup: BuiltInPipelines.group)
+                var told = ToldBuffers()
+                for index in 0..<builds.count {
+                    guard let result = converted[index] else {
+                        continue
+                    }
+
+                    let instances = builds[index].input.instances
+                    let source = trapping { () throws(GraphicsError) in try device.addressed(instances.buffer, "instance") }
+                    if told.take(0, source.handle, instances.offset) {
+                        target.setBuffer(source.handle, offset: CUnsignedLong(instances.offset), atIndex: 0)
+                    }
+
+                    target.setBuffer(result.buffer, offset: CUnsignedLong(result.offset), atIndex: 1)
+                    target.setBytes(arena.put(U32(instances.count)).cast(to: Opaque.self), length: 4, atIndex: 2)
+                    target.dispatchThreadgroups(BuiltInPipelines.groups(instances.count), threadsPerThreadgroup: BuiltInPipelines.group)
+                }
             }
         }
 
-        return result
+        return converted
     }
 
     // The bytes of MTLIndirectAccelerationStructureInstanceDescriptor.
@@ -385,7 +400,7 @@ extension MetalCommandList {
                 let info = MTLBlitPassDescriptor.blitPassDescriptor()
                 let attachment = info.sampleBufferAttachments().objectAtIndexedSubscript(0)
                 attachment.setSampleBuffer(device.samples.buffer(of: sample))
-                attachment.setStartOfEncoderSampleIndex(MetalCommandList.noSample)
+                attachment.setStartOfEncoderSampleIndex(MTLCounterDontSample)
                 attachment.setEndOfEncoderSampleIndex(CUnsignedLong(device.samples.index(of: sample)))
                 guard let made = buffer.blitCommandEncoderWithDescriptor(info) else {
                     fatalError("Metal would not make an encoder for a timestamp of '\(name)'.")
@@ -453,11 +468,11 @@ extension MetalCommandList {
     fn bounds(_ pool: QueryPoolHandle, _ first: Int, _ count: Int, of kind: QueryKind? = none) -> MetalQueryPool {
         let resolved = trapping { () throws(GraphicsError) in try device.resolve(pool) }
         if first < 0 || count < 0 || count > resolved.count - first {
-            fatalError("\(count) queries from \(first) are outside a pool of \(resolved.count).")
+            fatalError("'\(name)' used \(count) queries from \(first) of '\(resolved.name)', and they are outside a pool of \(resolved.count).")
         }
 
         if kind != none && kind != resolved.kind {
-            fatalError("A \(kind!) was written to a query pool whose queries are each a \(resolved.kind).")
+            fatalError("'\(name)' wrote a \(kind!) to '\(resolved.name)', a query pool whose queries are each a \(resolved.kind).")
         }
 
         return resolved
