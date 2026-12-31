@@ -522,6 +522,20 @@ near(buffer[2 * RECORD + 7], 1, "one page up is one notch");
 near(buffer[3 * RECORD + 6], 1, "three lines right is one notch, positive right, as the desktop's backends give it");
 near(buffer[3 * RECORD + 7], 0, "…and no vertical scroll");
 
+// A trackpad's pinch is a wheel with a Control that nobody holds; and with one held, a wheel.
+const pinch = { deltaMode: 0, deltaX: 0, deltaY: -10, ctrlKey: true, offsetX: 10, offsetY: 20, timeStamp: 5 };
+let isPrevented = false;
+fire(canvasElement, "wheel", { ...pinch, preventDefault: () => { isPrevented = true; } });
+check(isPrevented, "a pinch does not zoom the page");
+fire(canvasElement, "keydown", { code: "ControlLeft", key: "Control", ctrlKey: true, timeStamp: 6, getModifierState: () => false });
+fire(canvasElement, "wheel", pinch);
+fire(canvasElement, "keyup", { code: "ControlLeft", key: "Control", ctrlKey: false, timeStamp: 7, getModifierState: () => false });
+equal(platform.drainEvents(buffer), 4, "a pinch, and a wheel between two keys");
+equal(buffer[0], Kind.trackpadPinched, "a pinch is one");
+near(buffer[8], Math.exp(0.1), "…by a factor above 1 as the fingers part");
+equal(buffer[3], 0, "…with no Control held");
+equal(buffer[2 * RECORD], Kind.mouseWheel, "Ctrl and the wheel are not a pinch");
+
 // ── Mouse: role, not side; offset, not a layout read ─────────────────────────────────────────
 
 // What a browser sends for the mouse, by the Pointer Events specification: the pointer event, whose
@@ -648,6 +662,21 @@ fire(canvasElement, "pointerup", {
 equal(platform.drainEvents(buffer), 3, "a pen's eraser presses, moves and lets go");
 equal(`${buffer[0]}:${buffer[9]} ${buffer[RECORD]} ${buffer[2 * RECORD]}:${buffer[2 * RECORD + 9]}`,
     `${Kind.mouseButtonDown}:1 ${Kind.mouseMoved} ${Kind.mouseButtonUp}:1`, "…as the primary button");
+
+// A pen's record says which end it is, how hard it presses and how it leans; a mouse's says nothing.
+fire(canvasElement, "pointermove", {
+    pointerType: "pen", button: -1, buttons: 1, pressure: 0.25, tiltX: 30, tiltY: -45, offsetX: 9, offsetY: 8, timeStamp: 4, pointerId: 3
+});
+fire(canvasElement, "pointermove", {
+    pointerType: "pen", button: -1, buttons: 32, pressure: 0.5, tiltX: 0, tiltY: 0, offsetX: 9, offsetY: 8, timeStamp: 4, pointerId: 3
+});
+fire(canvasElement, "pointermove", { pointerType: "mouse", button: -1, buttons: 0, pressure: 0, offsetX: 9, offsetY: 8, timeStamp: 4, pointerId: 1 });
+equal(platform.drainEvents(buffer), 3, "three moves");
+equal(buffer[11], 2 + 4 * (120 + 181 * 45), "a pen's tip, 30 degrees to the right and 45 away");
+equal(buffer[8], 0.25, "…and its pressure");
+equal(buffer[RECORD + 11], 3 + 4 * (90 + 181 * 90), "its eraser, upright");
+equal(buffer[2 * RECORD + 11], 0, "a mouse");
+equal(buffer[2 * RECORD + 8], 1, "…which presses in full");
 
 // The browser takes the pen over, for a scroll or a palm: a pointercancel and no pointerup.
 fire(canvasElement, "pointerdown", {

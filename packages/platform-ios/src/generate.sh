@@ -100,7 +100,7 @@ messages="$messages,-[UISceneConnectionOptions URLContexts],-[UISceneConnectionO
 messages="$messages,-[NSURL isFileURL],-[NSURL absoluteString]"
 
 # A mouse or a trackpad.
-messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:]"
+messages="$messages,-[UITouch type],-[UIEvent buttonMask],-[UIGestureRecognizer initWithTarget:action:],-[UIGestureRecognizer locationInView:],-[UIGestureRecognizer state]"
 messages="$messages,-[UIGestureRecognizer setAllowedTouchTypes:],-[UIView addGestureRecognizer:],-[UIPanGestureRecognizer setAllowedScrollTypesMask:]"
 messages="$messages,-[UIPanGestureRecognizer translationInView:],-[UIPanGestureRecognizer setTranslation:inView:]"
 messages="$messages,+[UIAlertController alertControllerWithTitle:message:preferredStyle:],-[UIAlertController addAction:],-[UIAlertController setPreferredAction:]"

@@ -53,6 +53,8 @@ wanted = [
     ("unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", {"zxdg_decoration_manager_v1": 1, "zxdg_toplevel_decoration_v1": 1}),
     ("unstable/xdg-output/xdg-output-unstable-v1.xml", {"zxdg_output_manager_v1": 3, "zxdg_output_v1": 3}),
     ("unstable/relative-pointer/relative-pointer-unstable-v1.xml", {"zwp_relative_pointer_manager_v1": 1, "zwp_relative_pointer_v1": 1}),
+    # Its pinch alone, and of version 1: nothing asks for the others.
+    ("unstable/pointer-gestures/pointer-gestures-unstable-v1.xml", {"zwp_pointer_gestures_v1": 1, "zwp_pointer_gesture_pinch_v1": 1}),
     ("unstable/pointer-constraints/pointer-constraints-unstable-v1.xml", {"zwp_pointer_constraints_v1": 1, "zwp_locked_pointer_v1": 1, "zwp_confined_pointer_v1": 1}),
     ("unstable/idle-inhibit/idle-inhibit-unstable-v1.xml", {"zwp_idle_inhibit_manager_v1": 1, "zwp_idle_inhibitor_v1": 1}),
     ("unstable/text-input/text-input-unstable-v3.xml", {"zwp_text_input_manager_v3": 1, "zwp_text_input_v3": 1}),

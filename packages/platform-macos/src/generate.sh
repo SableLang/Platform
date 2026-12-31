@@ -34,6 +34,7 @@ messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSAttribute
 messages="$messages,-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:],-[NSNumber unsignedIntValue]"
 messages="$messages,+[NSURL fileURLWithPath:],+[NSURL URLWithString:],-[NSURL path],-[NSURL isFileURL],-[NSURL absoluteString]"
 messages="$messages,+[NSDate distantPast],+[NSDate dateWithTimeIntervalSinceNow:],+[NSProcessInfo processInfo],-[NSProcessInfo systemUptime]"
+messages="$messages,-[NSProcessInfo processIdentifier]"
 messages="$messages,+[NSData dataWithBytes:length:],-[NSData bytes],-[NSData length]"
 messages="$messages,-[NSProcessInfo beginActivityWithOptions:reason:],-[NSProcessInfo endActivity:]"
 
@@ -49,6 +50,7 @@ messages="$messages,+[NSWorkspace sharedWorkspace],-[NSWorkspace openURL:]"
 messages="$messages,-[NSEvent type],-[NSEvent window],-[NSEvent timestamp],-[NSEvent modifierFlags],-[NSEvent keyCode],-[NSEvent isARepeat]"
 messages="$messages,-[NSEvent characters],-[NSEvent buttonNumber],-[NSEvent clickCount],-[NSEvent locationInWindow]"
 messages="$messages,-[NSEvent deltaX],-[NSEvent deltaY],-[NSEvent scrollingDeltaX],-[NSEvent scrollingDeltaY],-[NSEvent hasPreciseScrollingDeltas]"
+messages="$messages,-[NSEvent phase],-[NSEvent momentumPhase],-[NSEvent magnification],-[NSEvent rotation]"
 messages="$messages,+[NSEvent mouseLocation],+[NSEvent pressedMouseButtons]"
 messages="$messages,+[NSEvent otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:]"
 
@@ -154,7 +156,7 @@ messages="$messages,-[NSPasteboard stringForType:],-[NSPasteboard clearContents]
 messages="$messages,-[NSPasteboardItem setData:forType:],-[NSPasteboardItem setString:forType:],-[NSPasteboardItem stringForType:]"
 messages="$messages,+[NSBitmapImageRep imageRepWithData:]"
 
-messages="$messages,+[NSPasteboard pasteboardWithUniqueName],-[NSPasteboard releaseGlobally],+[UTType typeWithMIMEType:],-[UTType identifier]"
+messages="$messages,+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally],+[UTType typeWithMIMEType:],-[UTType identifier]"
 messages="$messages,-[NSDraggingInfo draggingPasteboard],-[NSDraggingInfo draggingLocation]"
 
 # Pickers and message boxes.

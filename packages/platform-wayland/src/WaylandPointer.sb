@@ -35,7 +35,15 @@ final class WaylandPointer {
     // What came of the wheel since the last `frame`, by axis: x and y.
     var turned: WaylandWheel = WaylandWheel()
 
-    init(_ session: WaylandSession, _ object: WaylandObject, _ cursors: WaylandCursors, relative: WaylandObject?, constraints: WaylandObject?, modifiers: @escaping () -> KeyModifiers) {
+    // The axes, as bits, along which fingers on a touchpad scroll now.
+    var scrolling: Int = 0
+
+    // Two fingers on a touchpad, and how far apart they were last, of what
+    // they were at first: none while there are none, or not over the content.
+    let pinch: WaylandObject?
+    var pinched: F32? = none
+
+    init(_ session: WaylandSession, _ object: WaylandObject, _ cursors: WaylandCursors, relative: WaylandObject?, constraints: WaylandObject?, gestures: WaylandObject?, modifiers: @escaping () -> KeyModifiers) {
         self.session = session
         self.object = object
         self.cursors = cursors
@@ -43,12 +51,15 @@ final class WaylandPointer {
         self.modifiers = modifiers
         tracker = MouseTracker(clickTime: session.clickTime)
         self.relative = relative?.make(ZwpRelativePointerManagerV1.getRelativePointer, "zwp_relative_pointer_v1", [.New, .Object(object.address)])
+        pinch = gestures?.make(ZwpPointerGesturesV1.getPinchGesture, "zwp_pointer_gesture_pinch_v1", [.New, .Object(object.address)])
         object.hear { opcode, values in self.hear(opcode, values) }
         self.relative?.hear { opcode, values in
             if opcode == ZwpRelativePointerV1.Event.relativeMotion {
                 self.moved(by: Vector2(values[2].number, values[3].number))
             }
         }
+
+        pinch?.hear { opcode, values in self.pinched(opcode, values) }
     }
 
     fn hear(_ opcode: U32, _ values: WaylandValue[]) {
@@ -73,6 +84,10 @@ final class WaylandPointer {
                 if object.version < 5 {
                     turn()
                 }
+            }
+            case _ where opcode == WlPointer.Event.axisStop => {
+                turned.time = values[0].integer
+                turned.stopped = turned.stopped | 1 << values[1].integer
             }
             case _ where opcode == WlPointer.Event.axisSource   => { turned.source = values[0].integer }
             case _ where opcode == WlPointer.Event.axisDiscrete => { turned.add(axis: values[0].integer, notches: values[1].integer as F32) }
@@ -107,6 +122,12 @@ final class WaylandPointer {
 
         over = none
         held = 0
+        pinched = none
+        if scrolling != 0 {
+            scrolling = 0
+            session.events.post(.mouseWheel(windowId: last.window.id, at: session.now, position: position, delta: .zero, modifiers: modifiers(), scrollPhase: .Ended))
+        }
+
         barButton = none
         last.window.isOverButtons = false
         last.window.pressed = none
@@ -238,12 +259,49 @@ final class WaylandPointer {
         let wheel = turned
         turned = WaylandWheel()
         let delta = wheel.delta
-        guard let (window, part) = over, part == .Content && delta != .zero else {
+        guard let (window, part) = over, part == .Content else {
+            return
+        }
+
+        // Only fingers are sure to be told of as they leave.
+        var phase = ScrollPhase.None
+        if wheel.source == WlPointer.AxisSource.finger || wheel.stopped != 0 {
+            let before = scrolling
+            scrolling = (scrolling | wheel.axes) & ~wheel.stopped
+            phase = scrolling != 0 ? (before == 0 ? .Began : .Moved) : before != 0 || delta != .zero ? .Ended : .None
+        }
+
+        if delta == .zero && phase != .Ended && phase != .Began {
             return
         }
 
         let isNotched = wheel.isNotched && delta.x == F32(Int(delta.x)) && delta.y == F32(Int(delta.y))
-        session.events.post(.mouseWheel(windowId: window.id, at: session.instant(wheel.time), position: position, delta: delta, modifiers: modifiers(), isNotched: isNotched))
+        session.events.post(.mouseWheel(windowId: window.id, at: session.instant(wheel.time), position: position, delta: delta, modifiers: modifiers(), isNotched: isNotched, scrollPhase: phase))
+    }
+
+    // Two fingers on a touchpad. The protocol says how far apart they are of
+    // what they were at first, and how far they turned since it last said, in
+    // degrees, clockwise.
+    fn pinched(_ opcode: U32, _ values: WaylandValue[]) {
+        if opcode != ZwpPointerGesturePinchV1.Event.update {
+            pinched = opcode == ZwpPointerGesturePinchV1.Event.begin && over?.part == .Content ? 1 : none
+            return
+        }
+
+        guard let last = pinched, let (window, _) = over else {
+            return
+        }
+
+        let time = session.instant(values[0].integer)
+        let scale = values[3].number
+        if scale > 0 && scale != last {
+            pinched = scale
+            session.events.post(.trackpadPinched(windowId: window.id, at: time, position: position, scale: scale / last, modifiers: modifiers()))
+        }
+
+        if values[4].number != 0 {
+            session.events.post(.trackpadRotated(windowId: window.id, at: time, position: position, rotation: values[4].number.toRadians(), modifiers: modifiers()))
+        }
     }
 
     // Draws what the window it is over wants, or the edge it is at.
@@ -310,6 +368,7 @@ final class WaylandPointer {
         }
 
         relative?.end(ZwpRelativePointerV1.destroy)
+        pinch?.end(ZwpPointerGesturePinchV1.destroy)
         cursors.forget()
         object.end(object.version >= 3 ? WlPointer.release : none)
     }
@@ -322,7 +381,12 @@ struct WaylandWheel {
     var moved: Vector2 = .zero
     var notches: Vector2? = none
 
+    // The axes that moved, and those along which the fingers left, as bits.
+    var axes: Int = 0
+    var stopped: Int = 0
+
     mutating fn add(axis: Int, moved value: F32) {
+        axes = axes | 1 << axis
         if axis == WlPointer.Axis.verticalScroll {
             moved.y += value
         } else {

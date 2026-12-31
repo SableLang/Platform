@@ -61,6 +61,7 @@ const Kind = {
     mouseButtonDown: 31,
     mouseButtonUp: 32,
     mouseWheel: 33,
+    trackpadPinched: 34,
     touchDown: 40,
     touchMoved: 41,
     touchUp: 42,
@@ -152,6 +153,8 @@ const state = {
     // with it.
     notifications: new Map(),
     waking: false,
+    // Whether the last key event said that Control is down.
+    controlHeld: false,
     droppedFiles: [],
     // The files being read, by number: the bytes once there, or that there will be none.
     fileReads: new Map(),
@@ -187,11 +190,11 @@ function hasRoom(kind) {
 }
 
 /** Makes the last record, a move of the same pointer, end where this one does. False where it is not one. */
-function foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, device) {
+function foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, device, pen) {
     const at = (state.count - 1) * RECORD;
     const q = state.queue;
 
-    if (!isMove(kind) || q[at] !== kind || q[at + 1] !== windowId || q[at + 10] !== device) {
+    if (!isMove(kind) || q[at] !== kind || q[at + 1] !== windowId || q[at + 10] !== device || (q[at + 11] & 3) !== (pen & 3)) {
         return false;
     }
 
@@ -202,13 +205,14 @@ function foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX,
     q[at + 6] += secondX;
     q[at + 7] += secondY;
     q[at + 8] = value;
+    q[at + 11] = pen;
     return true;
 }
 
 /** Queues a record. False where the ring was full and refused it. */
-function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, code, device) {
+function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, code, device, pen = 0) {
     if (!hasRoom(kind)) {
-        if (foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, device)) {
+        if (foldMove(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, secondY, value, device, pen)) {
             return true;
         }
 
@@ -237,7 +241,7 @@ function push(kind, windowId, timeStamp, modifiers, firstX, firstY, secondX, sec
     q[at++] = value;
     q[at++] = code;
     q[at++] = device;
-    q[at] = 0;
+    q[at] = pen;
 
     state.count++;
     return true;
@@ -387,6 +391,11 @@ export function takeString(handle) {
 
 function modifiersOf(event) {
     let mask = 0;
+
+    // Of a key alone it is sure that Control is down, and not of a wheel (a trackpad's pinch).
+    if (typeof event.code === "string") {
+        state.controlHeld = event.ctrlKey;
+    }
 
     // The DOM says "shift is held" and not which one, except through getModifierState with a
     // location-qualified name, which no browser implements. Left is reported, because a binding
@@ -1030,7 +1039,7 @@ function pointInCanvas(canvas, event) {
 // finger whichever hand that is.
 //
 // The last is a pen's eraser, which is the primary button too, as desktops have it for a program
-// that knows no pen: it presses and draws, and is not told apart from the tip.
+// that knows no pen: it presses and draws, and penOf tells it from the tip.
 const Buttons = [1, 3, 2, 4, 5, 1];
 
 /** The buttons a pointer holds down, as MouseButtons, each with its press's clicks. */
@@ -1051,6 +1060,23 @@ function isHeldNow(event, button) {
     return ((event.buttons ?? 0) & bits) !== 0;
 }
 
+/**
+ * What a pointer event was made with, as a record's last slot has it: 0 for a mouse, and else
+ * PointerTool's 2 for a pen's tip or 3 for its eraser, with its tilt in degrees above that.
+ */
+function penOf(event) {
+    if (event.pointerType !== "pen") {
+        return 0;
+    }
+
+    const degrees = tilt => Math.max(-90, Math.min(90, Math.round(tilt || 0))) + 90;
+    const tool = event.button === 5 || ((event.buttons ?? 0) & 32) !== 0 ? 3 : 2;
+    return tool + 4 * (degrees(event.tiltX) + 181 * degrees(event.tiltY));
+}
+
+/** How hard it presses: a mouse in full, whatever its buttons, as PlatformEvent.pressure has it. */
+const pressureOf = event => event.pointerType === "pen" ? event.pressure ?? 0 : 1;
+
 function press(canvas, event, x, y) {
     const button = Buttons[event.button] ?? 0;
 
@@ -1060,7 +1086,7 @@ function press(canvas, event, x, y) {
 
     heldBy(canvas, event).set(button, 1);
     const queued = state.count;
-    push(Kind.mouseButtonDown, canvas.handle, event.timeStamp, modifiersOf(event), x, y, 0, 0, 0, button, 1);
+    push(Kind.mouseButtonDown, canvas.handle, event.timeStamp, modifiersOf(event), x, y, 0, 0, pressureOf(event), button, 1, penOf(event));
 
     // Until its mousedown, a single click: countClicks puts the count in.
     state.lastPress = state.count > queued
@@ -1078,7 +1104,7 @@ function release(canvas, event, button, x, y, modifiers) {
     }
 
     held.delete(button);
-    push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiers, x, y, 0, 0, 0, button, clicks);
+    push(Kind.mouseButtonUp, canvas.handle, event.timeStamp, modifiers, x, y, 0, 0, pressureOf(event), button, clicks, penOf(event));
 }
 
 /**
@@ -1243,7 +1269,7 @@ function attach(canvas) {
             const atX = locked ? x : x + move.clientX - event.clientX;
             const atY = locked ? y : y + move.clientY - event.clientY;
             push(Kind.mouseMoved, canvas.handle, move.timeStamp, modifiersOf(event), atX, atY,
-                locked ? (move.movementX || 0) : atX - fromX, locked ? (move.movementY || 0) : atY - fromY, 0, 0, 0);
+                locked ? (move.movementX || 0) : atX - fromX, locked ? (move.movementY || 0) : atY - fromY, pressureOf(move), 0, 0, penOf(move));
             fromX = atX;
             fromY = atY;
         }
@@ -1255,7 +1281,7 @@ function attach(canvas) {
 
         canvas.lastPointer = [x, y];
 
-        push(Kind.mouseMoved, canvas.handle, event.timeStamp, modifiersOf(event), x, y, dx, dy, 0, 0, 0);
+        push(Kind.mouseMoved, canvas.handle, event.timeStamp, modifiersOf(event), x, y, dx, dy, pressureOf(event), 0, 0, penOf(event));
 
         // pointerdown and pointerup are the first press and the last release alone. What changes
         // between them, a button pressed or let go while another is held, comes as a move whose
@@ -1328,6 +1354,18 @@ function attach(canvas) {
         // negated. The OS's natural-scrolling setting is already in both, as the contract asks.
         const scale = event.deltaMode === 1 ? 1 / 3 : event.deltaMode === 2 ? 1 : 1 / 100;
         const [x, y] = pointInCanvas(canvas, event);
+
+        // Chromium and Firefox send a trackpad's pinch as a wheel with Control held, which nobody
+        // holds; so do they on a page zoomed by it, which this one is not to be. A distance of 100 is
+        // a factor of e, as they have it, and it is in pixels.
+        if (event.ctrlKey && event.deltaMode === 0 && !state.controlHeld) {
+            modifiersOf(event);
+            state.modifiers &= ~Mod.leftControl;
+            push(Kind.trackpadPinched, canvas.handle, event.timeStamp, state.modifiers,
+                x, y, 0, 0, Math.exp(-Math.max(-300, Math.min(300, event.deltaY)) / 100), 0, 0);
+            event.preventDefault();
+            return;
+        }
 
         // The same field says which kind of device produced it, and it says so in one direction
         // only. Lines and pages are units no continuous surface reports, so a non-pixel deltaMode
@@ -1957,6 +1995,7 @@ function attachDocumentListeners() {
     // The page itself losing the focus: a key released in another window is never heard of here.
     onPage(globalThis, "blur", () => {
         state.modifiers = 0;
+        state.controlHeld = false;
     });
 
     // The one memory signal a page gets, and only in Chromium. `performance.memory` is a
