@@ -39,7 +39,10 @@
     // A key of a keyboard plugged in.
     [application typeKey:@"b" modifierFlags:XCUIKeyModifierShift];
 
-    // A message box, which that key's application asks for.
+    // The key it copies at.
+    [application typeKey:@"c" modifierFlags:XCUIKeyModifierNone];
+
+    // A message box, which the application asks for at that key.
     [application typeKey:@"q" modifierFlags:XCUIKeyModifierNone];
     XCUIElement *yes = application.alerts.buttons[@"Yes"];
     XCTAssertTrue([yes waitForExistenceWithTimeout:60], @"no message box came up");

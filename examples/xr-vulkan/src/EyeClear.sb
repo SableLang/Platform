@@ -3,6 +3,8 @@ module XrVulkanExample
 import Platform.Graphics
 import Platform.Graphics.Vulkan
 import Platform.Xr
+import Sable.Concurrency
+import Sable.Time
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -19,8 +21,10 @@ import Sable.Math.Geometry
 /// submitted with one view per eye. Afterwards the copies are read: what the
 /// runtime got is what was cleared, or `verified` says not.
 ///
-/// The loop counts polls, not seconds: once the session runs, the runtime
-/// paces it in `beginFrame`.
+/// Once the session runs, the runtime paces the loop in `beginFrame`. Until
+/// then nothing does, so the loop sleeps ten milliseconds between two polls,
+/// and gives up after `patience`: a headset may be on a table, or its service
+/// still starting.
 ///
 /// It may be run again: what it says is of the last run.
 ///
@@ -63,8 +67,21 @@ public final class EyeClear {
     /// Whether the validation layer was on.
     public private(set) var validated: Bool = false
 
-    /// Nothing run yet.
-    public init() { }
+    /// How long a run waits for the session to become ready, and at its end
+    /// for it to exit.
+    public let patience: Duration
+
+    // How long the loop sleeps where the session has no frame, and what
+    // sleeps.
+    static let nap: Duration = .milliseconds(10)
+    let sleep: (Duration) -> Void
+
+    /// Nothing run yet. `sleep` is what waits between two polls of a session
+    /// that is not running, for a test to wait for nothing.
+    public init(patience: Duration = .seconds(30), sleep: @escaping (Duration) -> Void = { Thread.sleep($0) }) {
+        self.patience = patience
+        self.sleep = sleep
+    }
 
     /// Whether every eye of the last frame drawn read back as its color, at
     /// its first pixel and its last. False where no frame was drawn.
@@ -98,11 +115,11 @@ public final class EyeClear {
         }
     }
 
-    /// Runs `frames` drawn frames on the backend, at most `polls` polls of
-    /// its events, then asks the session to exit: at once where `frames` is
-    /// 0. Throws what the runtime or the device refused; a backend with no
-    /// runtime is `XrError.Unavailable`.
-    public fn run(on xr: any XrBackend, frames: Int, polls: Int = 100_000, options: VulkanDeviceOptions = VulkanDeviceOptions()) throws {
+    /// Runs `frames` drawn frames on the backend, then asks the session to
+    /// exit: at once where `frames` is 0. Throws what the runtime or the device
+    /// refused; a backend with no runtime, or whose session is not ready within
+    /// `patience`, is `XrError.Unavailable`.
+    public fn run(on xr: any XrBackend, frames: Int, options: VulkanDeviceOptions = VulkanDeviceOptions()) throws {
         if let reason = xr.unavailableReason {
             throw XrError.Unavailable(reason)
         }
@@ -110,19 +127,20 @@ public final class EyeClear {
         let device = try VulkanDevice.create(for: xr, options)
         adapterName = device.adapter.name
         validated = device.validationEnabled
+        // The device first: what was left alive on it is said as it goes.
         defer {
+            device.dispose()
             let diagnostics = device.diagnostics
             validationReport = diagnostics.isClean ? "" : diagnostics.report
-            device.dispose()
         }
 
         let session = try xr.createSession(device.xrBinding, options: XrSessionOptions(referenceSpace: .Local), importer: VulkanXrImageImporter(device))
-        try run(session, on: device, frames: frames, polls: polls)
+        try run(session, on: device, frames: frames)
     }
 
     /// The same on a session of the device's, which is let go of at the end;
     /// the device is the caller's.
-    public fn run(_ session: any XrSession, on device: any GraphicsDevice, frames: Int, polls: Int = 100_000) throws {
+    public fn run(_ session: any XrSession, on device: any GraphicsDevice, frames: Int) throws {
         framesSubmitted = 0
         framesSkipped = 0
         eyesCleared = 0
@@ -158,24 +176,29 @@ public final class EyeClear {
 
         format = chains[0].format
         imageCount = chains[0].imageCount
-        try draw(frames, session, device, chains, readbacks, polls: polls)
+        try draw(frames, session, device, chains, readbacks)
         device.waitIdle()
         try verify(device, chains, readbacks)
         try session.requestExit()
-        try end(session, polls: polls)
+        try end(session)
     }
 
-    // Polls and runs frames until `frames` are drawn, the session stops
-    // being usable, or the polls run out.
-    fn draw(_ frames: Int, _ session: any XrSession, _ device: any GraphicsDevice, _ chains: (any XrSwapchain)[:], _ readbacks: BufferHandle[:], polls: Int) throws {
-        for _ in 0..<polls {
-            if framesSubmitted >= frames || !(try poll(session)) {
-                return
-            }
-
+    // Polls and runs frames until `frames` are drawn or the session stops
+    // being usable.
+    fn draw(_ frames: Int, _ session: any XrSession, _ device: any GraphicsDevice, _ chains: (any XrSwapchain)[:], _ readbacks: BufferHandle[:]) throws {
+        var waited: Duration = .zero
+        while framesSubmitted < frames && (try poll(session)) {
             guard let frame = try begin(session) else {
+                if waited >= patience {
+                    throw XrError.Unavailable("The session was not ready within \(patience), and is \(session.state): the headset may not be worn, or its runtime not be running.")
+                }
+
+                sleep(EyeClear.nap)
+                waited += EyeClear.nap
                 continue
             }
+
+            waited = .zero
 
             let views = try session.locateViews(frame)
             if !frame.shouldRender {
@@ -199,15 +222,21 @@ public final class EyeClear {
 
     // Polls until the session asked to exit has: the frames the runtime still
     // begins are submitted empty.
-    fn end(_ session: any XrSession, polls: Int) throws {
-        for _ in 0..<polls {
-            if !(try poll(session)) {
-                return
-            }
-
+    fn end(_ session: any XrSession) throws {
+        var waited: Duration = .zero
+        while try poll(session) {
             if let frame = try begin(session) {
                 try session.endFrame(frame, [])
+                waited = .zero
+                continue
             }
+
+            if waited >= patience {
+                throw XrError.Unavailable("The session did not exit within \(patience) of being asked to, and is \(session.state).")
+            }
+
+            sleep(EyeClear.nap)
+            waited += EyeClear.nap
         }
     }
 

@@ -13,6 +13,7 @@ module EyeClearTests
 import Sable.IO
 import Sable.Math.Geometry
 import Sable.Testing
+import Sable.Time
 import Platform.Graphics
 import Platform.Graphics.Null
 import Platform.Graphics.Vulkan
@@ -20,6 +21,9 @@ import Platform.Graphics.Vulkan.Testing
 import Platform.Xr
 import Platform.Xr.Null
 import Platform.Xr.OpenXR
+import Platform.Native
+import Sable.Interop
+import Vulkan
 import XrVulkanExample
 
 // Whether a runtime must be here.
@@ -73,8 +77,7 @@ fn noFramesEndAtOnce() throws {
     let device = NullDevice()
     let nothing = try session(on: device) as! NullXrSession
     let clear = EyeClear()
-    // As many polls as an exit takes, and no more are used.
-    try clear.run(nothing, on: device, frames: 0, polls: 3)
+    try clear.run(nothing, on: device, frames: 0)
     expect(nothing.frameCount == 0 && nothing.renderedFrames == 0)
     expect(clear.framesSubmitted == 0 && clear.framesSkipped == 0 && clear.eyesCleared == 0 && !clear.verified)
     expect(clear.states == [.Idle, .Exiting])
@@ -103,6 +106,40 @@ fn aSecondRunIsVerifiedAsTheFirstIs() throws {
             expect(clear.framesSubmitted == frames && clear.verified, "\(clear.eyesVerified) of \(clear.viewCount)")
         }
     }
+}
+
+// A runtime says Ready when it likes (#1570).
+@test
+fn aSessionReadyLateIsWaitedFor() throws {
+    let device = NullDevice()
+    let slept = Ref<Duration>(.zero)
+    let clear = EyeClear(patience: .seconds(2), sleep: { slept.value += $0 })
+    let late = FloatSession(try session(on: device))
+    late.late = 150
+    try clear.run(late, on: device, frames: 2)
+    expect(clear.framesSubmitted == 2 && slept.value >= .milliseconds(1500) && slept.value < .seconds(2))
+}
+
+@test
+fn aSessionThatIsNeverReadyIsGivenUpOnAndSaidSo() throws {
+    let device = NullDevice()
+    let slept = Ref<Duration>(.zero)
+    let clear = EyeClear(patience: .seconds(2), sleep: { slept.value += $0 })
+    let never = FloatSession(try session(on: device))
+    never.late = .max
+    let error = expectThrows(XrError.self) { try clear.run(never, on: device, frames: 2) }
+    expect(error == .Unavailable("The session was not ready within 2s, and is Idle: the headset may not be worn, or its runtime not be running."))
+    expect(slept.value == .seconds(2) && clear.framesSubmitted == 0)
+}
+
+// What is left alive is said as the device goes (#1571).
+@test
+fn whatIsLeftAliveIsInTheReport() throws {
+    try skip(if: !VulkanLoader.isAvailable, "no Vulkan loader")
+    let clear = EyeClear()
+    try clear.run(on: LeakingBackend(), frames: 0)
+    try skip(if: !clear.validated, "no validation layer")
+    expect(clear.validationReport.contains("VkFence"), clear.validationReport)
 }
 
 // Eight bytes a pixel: a buffer of four would be copied past its end, which
@@ -160,6 +197,42 @@ fn nothingRunIsNotVerified() {
     expect(!clear.verified && clear.states.isEmpty && clear.format == .Undefined)
 }
 
+final class Ref<T> {
+    var value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+}
+
+// The null headset, which leaves a fence of the device's behind.
+final class LeakingBackend: XrBackend {
+    let headset: NullXrBackend = NullXrBackend()
+
+    var name: String => headset.name
+    var isAvailable: Bool => true
+    var unavailableReason: String? => none
+    var system: XrSystemInfo? => headset.system
+
+    fn vulkanRequirements() throws(XrError) -> XrVulkanRequirements => try headset.vulkanRequirements()
+    fn vulkanPhysicalDevice(instance: Int) throws(XrError) -> Int => try headset.vulkanPhysicalDevice(instance: instance)
+
+    fn createSession(_ binding: XrVulkanBinding, options: XrSessionOptions, importer: (any XrImageImporter)?) throws(XrError) -> any XrSession {
+        let device = (importer as! VulkanXrImageImporter).device
+        let arena = CArena()
+        unsafe {
+            let made = device.api.vkCreateFence(VkDevice(raw: RawPtr(address: binding.device)), arena.put(VkFenceCreateInfo()), .null, arena.put(VkFence.null))
+            expect(made == .VK_SUCCESS)
+        }
+
+        return try headset.createSession(binding, options: options, importer: importer)
+    }
+
+    fn dispose() {
+        headset.dispose()
+    }
+}
+
 // The null headset's session, granting floats whatever it is asked for, as a
 // runtime with no 8-bit format would.
 final class FloatSession: XrSession {
@@ -168,6 +241,9 @@ final class FloatSession: XrSession {
     init(_ session: any XrSession) {
         self.session = session
     }
+
+    // How many polls it is Idle for before the session is polled.
+    var late: Int = 0
 
     var state: XrSessionState => session.state
     var viewCount: Int => session.viewCount
@@ -184,7 +260,14 @@ final class FloatSession: XrSession {
     }
 
     @discardable
-    fn pollEvents() throws(XrError) -> Bool => try session.pollEvents()
+    fn pollEvents() throws(XrError) -> Bool {
+        if late > 0 {
+            late -= 1
+            return true
+        }
+
+        return try session.pollEvents()
+    }
 
     fn beginFrame() throws(XrError) -> XrFrameState? => try session.beginFrame()
     fn locateViews(_ frame: XrFrameState) throws(XrError) -> XrView[] => try session.locateViews(frame)

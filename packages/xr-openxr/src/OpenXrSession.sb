@@ -55,6 +55,10 @@ public final class OpenXrSession: XrSession {
     // made as it is first needed.
     var otherSpaces: (kind: XrReferenceSpace, space: C.XrSpace)[] = []
     var located: XrView[]
+    let structs: OpenXrFrameStructs
+
+    // Whether a frame was waited for that is still to be begun.
+    var owesBegin: Bool = false
     var handPaths: U64[] = []
 
     /// Where the session is: moved on by `pollEvents`, and to `Lost` by any
@@ -90,6 +94,7 @@ public final class OpenXrSession: XrSession {
         clock = backend.clock
         system = runtime.system
         located = XrView[](repeating: XrView(pose: .identity, fov: .symmetric(horizontal: 0, vertical: 0)), count: runtime.system.viewCount.max(other: 1))
+        structs = OpenXrFrameStructs(viewCount: located.count)
         let arena = CArena()
         let graphics = arena.put(C.XrGraphicsBindingVulkanKHR(instance: Vulkan.VkInstance(raw: RawPtr(address: binding.instance)), physicalDevice: Vulkan.VkPhysicalDevice(raw: RawPtr(address: binding.physicalDevice)), device: Vulkan.VkDevice(raw: RawPtr(address: binding.device)), queueFamilyIndex: binding.queueFamilyIndex, queueIndex: binding.queueIndex))
         let info = arena.put(C.XrSessionCreateInfo(next: runtime.headless ? .null : graphics.cast(to: Opaque.self), systemId: runtime.systemId))
@@ -192,19 +197,25 @@ public final class OpenXrSession: XrSession {
 
     /// A swapchain of images the runtime allocates; a headless session
     /// throws `XrError.Invalid`.
-    public fn createSwapchain(_ description: XrSwapchainDescription) throws(XrError) -> any XrSwapchain {
+    public fn createSwapchain(_ description: XrSwapchainDescription) throws(XrError) -> any XrSwapchain => try createSwapchain(description, next: .null)
+
+    /// The same with an extension's struct chained to the runtime's
+    /// `XrSwapchainCreateInfo`, as foveation has one
+    /// (`XrSwapchainCreateInfoFoveationFB`). It is read in the call alone.
+    public fn createSwapchain(_ description: XrSwapchainDescription, next: RawPtr<Opaque>) throws(XrError) -> OpenXrSwapchain {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         if runtime.headless {
             throw .Invalid("A headless OpenXR session has no graphics, and so no swapchain.")
         }
 
-        let swapchain = try OpenXrSwapchain(session: self, importer: importer, description: description)
+        let swapchain = try OpenXrSwapchain(session: self, importer: importer, description: description, next: next)
         swapchains.append(swapchain)
         return swapchain
     }
 
     /// Drains the runtime's events, moving `state` on, and gives whether the
-    /// session is still usable.
+    /// session is still usable. An event this package does not read is
+    /// `OpenXrOptions.onEvent`'s.
     @discardable
     public fn pollEvents() throws(XrError) -> Bool {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
@@ -218,8 +229,7 @@ public final class OpenXrSession: XrSession {
             return false
         }
 
-        let arena = CArena()
-        let buffer = arena.put(C.XrEventDataBuffer())
+        let buffer = structs.event
         while true {
             unsafe {
                 buffer.store(C.XrEventDataBuffer())
@@ -278,6 +288,8 @@ public final class OpenXrSession: XrSession {
 
                         backend?.warn("The OpenXR runtime moved the \(session.referenceSpace) space: poses are relative to where it is now.")
                     }
+                } else if let hear = backend?.onEvent {
+                    hear(buffer)
                 }
             }
         }
@@ -286,7 +298,9 @@ public final class OpenXrSession: XrSession {
     /// Waits for the runtime to want the next frame (`xrWaitFrame`), and
     /// begins it. None while the session is not running, and always for a
     /// headless session, which has no compositor to pace frames (Monado
-    /// refuses `xrBeginFrame` in one). Traps where a frame is open.
+    /// refuses `xrBeginFrame` in one). Traps where a frame is open. Where the
+    /// runtime gave a frame and would not begin it, the next call begins that
+    /// one: waited for again, it would never come.
     public fn beginFrame() throws(XrError) -> XrFrameState? {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
         if !sessionRunning || runtime.headless {
@@ -294,13 +308,17 @@ public final class OpenXrSession: XrSession {
         }
 
         precondition(!frameOpen, "A frame was begun while one was still open. Every beginFrame must be closed by an endFrame, including the ones that draw nothing.")
-        let arena = CArena()
-        let frame = arena.put(C.XrFrameState())
         unsafe {
-            try check(runtime.api.xrWaitFrame(handle, arena.put(C.XrFrameWaitInfo()), frame), "xrWaitFrame")
-            try check(runtime.api.xrBeginFrame(handle, arena.put(C.XrFrameBeginInfo())), "xrBeginFrame")
+            if !owesBegin {
+                structs.frame.store(C.XrFrameState())
+                try check(runtime.api.xrWaitFrame(handle, structs.waitInfo, structs.frame), "xrWaitFrame")
+                owesBegin = true
+            }
+
+            try check(runtime.api.xrBeginFrame(handle, structs.beginInfo), "xrBeginFrame")
+            owesBegin = false
             frameOpen = true
-            let waited = frame.load()
+            let waited = structs.frame.load()
 
             // Kept, because a pose action is located at a time, and the only
             // one that means anything is this frame's display time.
@@ -316,13 +334,15 @@ public final class OpenXrSession: XrSession {
     /// are the lenses', which the runtime knows with nothing tracked.
     public fn locateViews(_ frame: XrFrameState) throws(XrError) -> XrView[] {
         precondition(!disposed, "The OpenXR session was used after it was disposed.")
-        let arena = CArena()
-        let info = arena.put(C.XrViewLocateInfo(viewConfigurationType: runtime.views, displayTime: I64(frame.predictedDisplayTime), space: space))
-        let viewState = arena.put(C.XrViewState())
-        let count = arena.put(U32(located.count))
-        let found = arena.room(located.count, C.XrView())
+        let (viewState, count, found) = (structs.viewState, structs.viewCount, structs.views)
         unsafe {
-            try check(runtime.api.xrLocateViews(handle, info, viewState, U32(located.count), count, found), "xrLocateViews")
+            structs.locateInfo.store(C.XrViewLocateInfo(viewConfigurationType: runtime.views, displayTime: I64(frame.predictedDisplayTime), space: space))
+            viewState.store(C.XrViewState())
+            for index in 0..<located.count {
+                found.store(C.XrView(), at: index)
+            }
+
+            try check(runtime.api.xrLocateViews(handle, structs.locateInfo, viewState, U32(located.count), count, found), "xrLocateViews")
             // Both flags, not either: a pose whose orientation is valid and
             // whose position is not would render the world turning about the
             // wrong point.
@@ -378,7 +398,9 @@ public final class OpenXrSession: XrSession {
     /// frame was begun. Throws `XrError.Invalid`, with the frame still open,
     /// for a view, a depth or a quad of a layer its swapchain does not have or
     /// of a rectangle past 32 bits, and for a quad of no size or in a space
-    /// the runtime does not have.
+    /// the runtime does not have. An `XrError.Runtime` ends the frame, also
+    /// where it is of a quad's space, which is made as one is first in it: the
+    /// runtime discards the frame as the next is begun.
     ///
     /// Where the compositor blends by alpha, the layer's is its images', whose
     /// colors are taken as premultiplied by it: an image cleared to nothing
@@ -402,37 +424,41 @@ public final class OpenXrSession: XrSession {
         }
 
         try checkLayers(views, quads: quads)
-        let arena = CArena()
-        var projected: C.XrCompositionLayerProjectionView[] = []
-        for view in views {
-            var part = C.XrCompositionLayerProjectionView(pose: OpenXrSession.posef(view.pose), fov: C.XrFovf(angleLeft: view.fov.angleLeft, angleRight: view.fov.angleRight, angleUp: view.fov.angleUp, angleDown: view.fov.angleDown),
-                subImage: OpenXrSession.subImage(view.swapchain, view.imageArrayIndex, view.viewport))
-            if let depth = view.depth {
-                let image = OpenXrSession.subImage(depth.swapchain, depth.imageArrayIndex, depth.viewport)
-                if runtime.hasDepthLayers {
-                    part.chain(arena.put(C.XrCompositionLayerDepthInfoKHR(subImage: image, minDepth: 0, maxDepth: 1, nearZ: depth.near, farZ: depth.far)))
+        structs.makeRoom(quads: quads.count)
+        var layerCount = 0
+        unsafe {
+            for (index, view) in views.enumerated() {
+                var part = C.XrCompositionLayerProjectionView(pose: OpenXrSession.posef(view.pose), fov: C.XrFovf(angleLeft: view.fov.angleLeft, angleRight: view.fov.angleRight, angleUp: view.fov.angleUp, angleDown: view.fov.angleDown),
+                    subImage: OpenXrSession.subImage(view.swapchain, view.imageArrayIndex, view.viewport))
+                if let depth = view.depth, runtime.hasDepthLayers {
+                    let image = OpenXrSession.subImage(depth.swapchain, depth.imageArrayIndex, depth.viewport)
+                    let place = structs.depths.advanced(by: index)
+                    place.store(C.XrCompositionLayerDepthInfoKHR(subImage: image, minDepth: 0, maxDepth: 1, nearZ: depth.near, farZ: depth.far))
+                    part.chain(place)
                 }
+
+                structs.shown.store(part, at: index)
             }
 
-            projected.append(part)
-        }
+            if !views.isEmpty {
+                let blended = blendMode == .XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
+                structs.projection.store(C.XrCompositionLayerProjection(layerFlags: blended ? .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : [], space: space, viewCount: U32(views.count), views: structs.shown))
+                structs.layers.store(structs.projection.cast(to: C.XrCompositionLayerBaseHeader.self))
+                layerCount = 1
+            }
 
-        var layers: RawPtr<C.XrCompositionLayerBaseHeader>[] = []
-        if !views.isEmpty {
-            let blended = blendMode == .XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
-            layers.append(arena.put(C.XrCompositionLayerProjection(layerFlags: blended ? .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : [], space: space, viewCount: U32(projected.count), views: arena.array(projected))).cast(to: C.XrCompositionLayerBaseHeader.self))
-        }
+            for (index, quad) in quads.enumerated() {
+                let image = OpenXrSession.subImage(quad.swapchain, quad.imageArrayIndex, quad.viewport)
+                let place = structs.quads.advanced(by: index)
+                place.store(C.XrCompositionLayerQuad(layerFlags: .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, space: try spaceOf(quad), eyeVisibility: .XR_EYE_VISIBILITY_BOTH, subImage: image, pose: OpenXrSession.posef(quad.pose),
+                    size: C.XrExtent2Df(width: quad.size.x, height: quad.size.y)))
+                structs.layers.store(place.cast(to: C.XrCompositionLayerBaseHeader.self), at: layerCount)
+                layerCount += 1
+            }
 
-        for quad in quads {
-            let image = OpenXrSession.subImage(quad.swapchain, quad.imageArrayIndex, quad.viewport)
-            layers.append(arena.put(C.XrCompositionLayerQuad(layerFlags: .XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, space: try spaceOf(quad), eyeVisibility: .XR_EYE_VISIBILITY_BOTH, subImage: image, pose: OpenXrSession.posef(quad.pose),
-                size: C.XrExtent2Df(width: quad.size.x, height: quad.size.y))).cast(to: C.XrCompositionLayerBaseHeader.self))
-        }
-
-        frameOpen = false
-        let info = arena.put(C.XrFrameEndInfo(displayTime: I64(frame.predictedDisplayTime), environmentBlendMode: blendMode, layerCount: U32(layers.count), layers: layers.isEmpty ? .null : arena.array(layers)))
-        unsafe {
-            try check(runtime.api.xrEndFrame(handle, info), "xrEndFrame")
+            frameOpen = false
+            structs.endInfo.store(C.XrFrameEndInfo(displayTime: I64(frame.predictedDisplayTime), environmentBlendMode: blendMode, layerCount: U32(layerCount), layers: layerCount == 0 ? .null : structs.layers))
+            try check(runtime.api.xrEndFrame(handle, structs.endInfo), "xrEndFrame")
         }
     }
 
@@ -442,7 +468,15 @@ public final class OpenXrSession: XrSession {
             return space
         }
 
-        guard let kept = try keptSpace(wanted) else {
+        var found: C.XrSpace? = none
+        do {
+            found = try keptSpace(wanted)
+        } catch {
+            frameOpen = false
+            throw error
+        }
+
+        guard let kept = found else {
             throw .Invalid("A quad is in the \(wanted) space, which the runtime does not have.")
         }
 
@@ -504,6 +538,7 @@ public final class OpenXrSession: XrSession {
         }
 
         profiles = none
+        structs.active = structs.arena.room(nativeSets.count, C.XrActiveActionSet())
         for group in sets {
             group.markAttached()
             attached.append(group)
@@ -564,15 +599,15 @@ public final class OpenXrSession: XrSession {
             return
         }
 
-        let arena = CArena()
-        var active: C.XrActiveActionSet[] = []
-        for index in 0..<attached.count where attached[index].isActive {
-            active.append(C.XrActiveActionSet(actionSet: nativeSets[index], subactionPath: 0))
-        }
-
-        let info = arena.put(C.XrActionsSyncInfo(countActiveActionSets: U32(active.count), activeActionSets: arena.array(active)))
         unsafe {
-            try check(runtime.api.xrSyncActions(handle, info), "xrSyncActions")
+            var active = 0
+            for index in 0..<attached.count where attached[index].isActive {
+                structs.active.store(C.XrActiveActionSet(actionSet: nativeSets[index], subactionPath: 0), at: active)
+                active += 1
+            }
+
+            structs.syncInfo.store(C.XrActionsSyncInfo(countActiveActionSets: U32(active), activeActionSets: active == 0 ? .null : structs.active))
+            try check(runtime.api.xrSyncActions(handle, structs.syncInfo), "xrSyncActions")
         }
 
         for group in attached {
@@ -742,8 +777,9 @@ public final class OpenXrSession: XrSession {
 
                 try check(runtime.api.xrBeginSession(handle, arena.put(C.XrSessionBeginInfo(primaryViewConfigurationType: runtime.views))), "xrBeginSession")
                 sessionRunning = true
-                // One left open went with the run it was of.
+                // One left open, or waited for, went with the run it was of.
                 frameOpen = false
+                owesBegin = false
                 state = .Ready
             } else if next == .XR_SESSION_STATE_SYNCHRONIZED {
                 state = .Synchronized
@@ -921,24 +957,27 @@ public final class OpenXrSession: XrSession {
             return .inactive
         }
 
-        let arena = CArena()
-        let info = arena.put(C.XrActionStateGetInfo(action: C.XrAction(raw: handlePointer(action.backendHandle)), subactionPath: handPaths[hand.index]))
+        let info = structs.getInfo
         unsafe {
+            info.store(C.XrActionStateGetInfo(action: C.XrAction(raw: handlePointer(action.backendHandle)), subactionPath: handPaths[hand.index]))
             match action.type {
                 case .Boolean => {
-                    let state = arena.put(C.XrActionStateBoolean())
+                    let state = structs.boolean
+                    state.store(C.XrActionStateBoolean())
                     try check(runtime.api.xrGetActionStateBoolean(handle, info, state), "xrGetActionStateBoolean")
                     let value = state.load()
                     return XrActionState(isActive: value.isActive != 0, changed: value.changedSinceLastSync != 0, boolean: value.currentState != 0)
                 }
                 case .Float => {
-                    let state = arena.put(C.XrActionStateFloat())
+                    let state = structs.float
+                    state.store(C.XrActionStateFloat())
                     try check(runtime.api.xrGetActionStateFloat(handle, info, state), "xrGetActionStateFloat")
                     let value = state.load()
                     return XrActionState(isActive: value.isActive != 0, changed: value.changedSinceLastSync != 0, float: value.currentState)
                 }
                 case .Vector2 => {
-                    let state = arena.put(C.XrActionStateVector2f())
+                    let state = structs.vector
+                    state.store(C.XrActionStateVector2f())
                     try check(runtime.api.xrGetActionStateVector2f(handle, info, state), "xrGetActionStateVector2f")
                     let value = state.load()
                     return XrActionState(isActive: value.isActive != 0, changed: value.changedSinceLastSync != 0, vector: Vector2(value.currentState.x, value.currentState.y))
@@ -947,7 +986,8 @@ public final class OpenXrSession: XrSession {
                     // A pose action's value is not in its state, which says
                     // only whether it is active: where it is is located in
                     // its action space, at a time (`poseTime`).
-                    let state = arena.put(C.XrActionStatePose())
+                    let state = structs.pose
+                    state.store(C.XrActionStatePose())
                     try check(runtime.api.xrGetActionStatePose(handle, info, state), "xrGetActionStatePose")
                     if state.load().isActive == 0 {
                         return .inactive
@@ -977,12 +1017,12 @@ public final class OpenXrSession: XrSession {
     // where it was; none where its position or its orientation is not valid.
     // With it how fast it moves and turns, where the runtime says.
     fn locate(_ located: C.XrSpace, at time: I64) throws(XrError) -> (pose: XrPose, tracked: Bool, linear: Vector3?, angular: Vector3?)? {
-        let arena = CArena()
-        let moving = arena.put(C.XrSpaceVelocity())
-        var asked = C.XrSpaceLocation()
-        asked.chain(moving)
-        let location = arena.put(asked)
+        let (moving, location) = (structs.velocity, structs.location)
         unsafe {
+            moving.store(C.XrSpaceVelocity())
+            var asked = C.XrSpaceLocation()
+            asked.chain(moving)
+            location.store(asked)
             try check(runtime.api.xrLocateSpace(located, space, time, location), "xrLocateSpace")
             let found = location.load()
             // Both flags, as for a view.

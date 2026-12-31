@@ -243,7 +243,7 @@ timing are not here. There is no decoder yet for Linux, Android or browsers.
 
 | Package | Runs on | You need |
 |---|---|---|
-| `xr-openxr` | Linux, Windows | a headset's runtime, such as SteamVR or Monado |
+| `xr-openxr` | Linux, Windows | a headset's runtime, such as SteamVR or Monado, and the OpenXR loader: your distribution's package on Linux; on Windows, ship [`openxr_loader.dll`](https://github.com/KhronosGroup/OpenXR-SDK/releases) with your program |
 | `xr-null` | anywhere: a simulated headset, for tests | nothing |
 
 ### User interfaces and terminals

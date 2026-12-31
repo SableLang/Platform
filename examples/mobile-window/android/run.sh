@@ -134,7 +134,6 @@ expect() {
 
 # The first launch after an emulator boots can take minutes.
 expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Android$' 300
-expect '^clipboard copied 🎈$'
 expect '^first frame$'
 expect '^WindowFocusGained$'
 "$adb" exec-out screencap -p > "$out/before.png"
@@ -155,6 +154,8 @@ expect '^KeyDown A$'
 expect '^which types a$'
 expect '^TextInput "a"$'
 expect '^KeyUp A$'
+"$adb" shell input keyevent KEYCODE_C
+expect '^clipboard copied 🎈$'
 "$adb" shell input keyevent KEYCODE_Q
 expect '^answered .*None$'
 "$adb" exec-out screencap -p > "$out/after.png"

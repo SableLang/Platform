@@ -91,10 +91,6 @@ expect() {
 
 # The first launch after a simulator boots can take minutes.
 expect '^window [1-9][0-9]*x[1-9][0-9]*, .* surface Metal$' 300
-expect '^clipboard copied 🎈$'
-
-# Turned upright, and out of Display P3: its red is 200, 60, 60 there.
-expect '^photo 20x40, Rgba8\(r: 21[0-9], g: 4[0-9], b: 5[0-9], a: 255\) over Rgba8\(r: [56][0-9], g: [56][0-9], b: 20[0-9], a: 255\)$'
 expect '^spelling misspeled, which may be misspelled$'
 expect '^first frame$'
 expect '^WindowFocusGained$'
@@ -133,6 +129,10 @@ expect '^KeyDown B$'
 # With Shift, which XCUITest now and then loses on its first such key.
 expect '^which types [Bb]$'
 expect '^KeyUp B$'
+expect '^clipboard copied 🎈$'
+
+# Turned upright, and out of Display P3: its red is 200, 60, 60 there.
+expect '^photo 20x40, Rgba8\(r: 21[0-9], g: 4[0-9], b: 5[0-9], a: 255\) over Rgba8\(r: [56][0-9], g: [56][0-9], b: 20[0-9], a: 255\)$'
 expect '^answered .*Yes$'
 expect '^WindowFocusLost$'
 expect '^Suspending$'

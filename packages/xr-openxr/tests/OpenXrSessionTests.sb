@@ -1066,3 +1066,163 @@ fn aSetOfALivingSessionIsRefusedAndLeftAlone() throws {
     backend.dispose()
     expect(sets.allSatisfy { $0.backendHandle == 0 })
 }
+
+// (#1275)
+@test
+fn aFrameTheRuntimeFailsToEndIsOver() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake)
+    let playing = try session(backend)
+    try focused(fake, playing)
+    let screen = try playing.createSwapchain(XrSwapchainDescription(size: Int2(64, 64)))
+    try show(screen)
+    let ended = fake.framesEnded
+    for call in ["xrCreateReferenceSpace", "xrEndFrame"] {
+        let frame = require(try playing.beginFrame())
+        fake.fail(call, with: .XR_ERROR_RUNTIME_FAILURE)
+        let error = expectThrows(XrError.self) {
+            try playing.endFrame(frame, [], quads: [XrQuadLayer(swapchain: screen, pose: .identity, size: Vector2(1, 1), space: .View)])
+        }
+
+        expect(error == .Runtime(call: call, result: "XR_ERROR_RUNTIME_FAILURE") && fake.framesEnded == ended)
+    }
+
+    try playing.endFrame(require(try playing.beginFrame()), [])
+    expect(fake.framesEnded == ended + 1)
+    backend.dispose()
+}
+
+// (#1564)
+@test
+fn aFrameWaitedForIsBegunAndNotWaitedForAgain() throws {
+    let fake = FakeOpenXr()
+    let backend = faked(fake)
+    let playing = try session(backend)
+    try focused(fake, playing)
+    let before = fake.calls.count
+    fake.fail("xrBeginFrame", with: .XR_ERROR_RUNTIME_FAILURE)
+    expectThrows(XrError.self) { _ = try playing.beginFrame() }
+    let frame = require(try playing.beginFrame())
+    expect(fake.calls[before...] == ["xrWaitFrame", "xrBeginFrame", "xrBeginFrame"] && frame.predictedDisplayTime > 0)
+    try playing.endFrame(frame, [])
+
+    // Begun anew, the session has none.
+    fake.fail("xrBeginFrame", with: .XR_ERROR_RUNTIME_FAILURE)
+    expectThrows(XrError.self) { _ = try playing.beginFrame() }
+    fake.queue(.XR_SESSION_STATE_STOPPING)
+    fake.queue(.XR_SESSION_STATE_IDLE)
+    fake.queue(.XR_SESSION_STATE_READY)
+    try playing.pollEvents()
+    let again = fake.calls.count
+    expect(try playing.beginFrame() != none)
+    expect(fake.calls[again...] == ["xrWaitFrame", "xrBeginFrame"])
+    backend.dispose()
+}
+
+// (#1567)
+@test
+fn anExtensionsEventIsTold() throws {
+    let fake = FakeOpenXr()
+    fake.extensions.append("XR_FB_display_refresh_rate")
+    let rates = Ref<F32[]>([])
+    var options = OpenXrOptions(extensions: ["XR_FB_display_refresh_rate"])
+    options.onEvent = { event in
+        unsafe {
+            if event.load().type == .XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB {
+                rates.value.append(event.cast(to: C.XrEventDataDisplayRefreshRateChangedFB.self).load().toDisplayRefreshRate)
+            }
+        }
+    }
+
+    var event = C.XrEventDataBuffer()
+    Memory.withPointer(to: &event) { place in
+        unsafe {
+            place.cast(to: C.XrEventDataDisplayRefreshRateChangedFB.self).store(C.XrEventDataDisplayRefreshRateChangedFB(fromDisplayRefreshRate: 90, toDisplayRefreshRate: 72))
+        }
+    }
+
+    for hears in [true, false] {
+        if !hears {
+            options.onEvent = none
+        }
+
+        let backend = OpenXrBackend(options: options, functions: { fake.table($0) })
+        let playing = try session(backend)
+        fake.queue(event)
+        fake.queue(.XR_SESSION_STATE_READY)
+        try playing.pollEvents()
+        expect(playing.state == .Ready && rates.value == [72])
+        backend.dispose()
+    }
+}
+
+// The runtime's functions here allocate nothing, as FakeOpenXr's do, whose
+// lists grow (#1569).
+@test
+fn aFrameMakesNoStructs() throws {
+    let fake = FakeOpenXr()
+    let isQuiet = Ref(false)
+    let backend = OpenXrBackend(functions: { instance in
+        var api = fake.table(instance)
+        let (poll, wait, begin, end) = (api.PFN_xrPollEvent!, api.PFN_xrWaitFrame!, api.PFN_xrBeginFrame!, api.PFN_xrEndFrame!)
+        let (views, sync) = (api.PFN_xrLocateViews!, api.PFN_xrSyncActions!)
+        let (boolean, pose, space) = (api.PFN_xrGetActionStateBoolean!, api.PFN_xrGetActionStatePose!, api.PFN_xrLocateSpace!)
+        let (acquire, waitImage, release) = (api.PFN_xrAcquireSwapchainImage!, api.PFN_xrWaitSwapchainImage!, api.PFN_xrReleaseSwapchainImage!)
+        api.PFN_xrPollEvent = { isQuiet.value ? .XR_EVENT_UNAVAILABLE : poll($0, $1) }
+        api.PFN_xrWaitFrame = { isQuiet.value ? .XR_SUCCESS : wait($0, $1, $2) }
+        api.PFN_xrBeginFrame = { isQuiet.value ? .XR_SUCCESS : begin($0, $1) }
+        api.PFN_xrEndFrame = { isQuiet.value ? .XR_SUCCESS : end($0, $1) }
+        api.PFN_xrLocateViews = { isQuiet.value ? .XR_SUCCESS : views($0, $1, $2, $3, $4, $5) }
+        api.PFN_xrSyncActions = { isQuiet.value ? .XR_SUCCESS : sync($0, $1) }
+        api.PFN_xrGetActionStateBoolean = { isQuiet.value ? .XR_SUCCESS : boolean($0, $1, $2) }
+        api.PFN_xrGetActionStatePose = { _, info, state in
+            unsafe {
+                state.store(C.XrActionStatePose(isActive: 1))
+            }
+
+            return isQuiet.value ? .XR_SUCCESS : pose(.null, info, state)
+        }
+
+        api.PFN_xrLocateSpace = { isQuiet.value ? .XR_SUCCESS : space($0, $1, $2, $3) }
+        api.PFN_xrAcquireSwapchainImage = { isQuiet.value ? .XR_SUCCESS : acquire($0, $1, $2) }
+        api.PFN_xrWaitSwapchainImage = { isQuiet.value ? .XR_SUCCESS : waitImage($0, $1) }
+        api.PFN_xrReleaseSwapchainImage = { isQuiet.value ? .XR_SUCCESS : release($0, $1) }
+        return api
+    })
+
+    let playing = try session(backend)
+    let actions = XrActionSet("play")
+    for index in 0..<10 {
+        _ = try actions.createAction("button\(index)", .Boolean)
+        _ = try actions.createAction("hand\(index)", .Pose)
+    }
+
+    try playing.attachActionSets([actions])
+    try focused(fake, playing)
+    let screen = try playing.createSwapchain(XrSwapchainDescription(size: Int2(64, 64)))
+    try show(screen)
+    isQuiet.value = true
+    let part = PixelRect(x: 0, y: 0, width: 64, height: 64)
+    let shown = XrCompositionView[](repeating: XrCompositionView(swapchain: screen, imageArrayIndex: 0, viewport: part, pose: .identity, fov: .symmetric(horizontal: 1, vertical: 1)), count: 2)
+    let quads = [XrQuadLayer(swapchain: screen, viewport: part, pose: .identity, size: Vector2(1, 1)), XrQuadLayer(swapchain: screen, viewport: part, pose: .identity, size: Vector2(1, 1))]
+    fn frame() throws {
+        try playing.pollEvents()
+        try playing.syncActions()
+        let frame = try playing.beginFrame()!
+        _ = try playing.locateViews(frame)
+        _ = try screen.acquireImage()
+        try screen.releaseImage()
+        try playing.endFrame(frame, shown, quads: quads)
+    }
+
+    try frame()
+    let made = allocations {
+        for _ in 0..<100 {
+            try! frame()
+        }
+    }
+
+    expect(made == 0)
+    isQuiet.value = false
+    backend.dispose()
+}
