@@ -54,6 +54,9 @@ public final class WebGpuCommandList: CommandList {
     var groups: DebugGroupNesting = DebugGroupNesting()
     var disposed: Bool => bindings.isDisposed
 
+    // What the pass that is beginning has looked up (`attachment`).
+    var attached: (handle: TextureViewHandle, view: WebGpuTextureView, samples: Int)[] = []
+
     // What the open pass may touch: its render area, or its whole target.
     var passArea: PixelRect = PixelRect(x: 0, y: 0, width: 0, height: 0)
     var submitted: Bool = false
@@ -163,8 +166,9 @@ public final class WebGpuCommandList: CommandList {
             fatalError(what)
         }
 
+        attached.removeAll(keepingCapacity: true)
         let wide = description.widePart { handle in
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(handle, "an attachment", for: self) }
+            let view = attachment(handle).view
             return (levels: view.levels, layers: view.layers)
         }
 
@@ -172,16 +176,14 @@ public final class WebGpuCommandList: CommandList {
             fatalError(what)
         }
 
-        let slice = description.oddSlice { handle in
-            (trapping { () throws(GraphicsError) in try device.resolveView(handle, "an attachment", for: self) }).slices
-        }
+        let slice = description.oddSlice { handle in attachment(handle).view.slices }
 
         if let what = slice {
             fatalError(what)
         }
 
         let odd = description.oddSize { handle in
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(handle, "an attachment", for: self) }
+            let view = attachment(handle).view
             return Int2(I32(view.width), I32(view.height))
         }
 
@@ -190,9 +192,8 @@ public final class WebGpuCommandList: CommandList {
         }
 
         let made: (TextureViewHandle) -> (format: PixelFormat, samples: Int) = { handle in
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(handle, "an attachment", for: self) }
-            let texture = trapping { () throws(GraphicsError) in try device.resolveTexture(view.texture, "an attachment", for: self) }
-            return (format: view.format, samples: texture.description.sampleCount)
+            let (view, samples) = attachment(handle)
+            return (format: view.format, samples: samples)
         }
 
         if let what = description.oddSamples(made) {
@@ -208,7 +209,7 @@ public final class WebGpuCommandList: CommandList {
         let isPart = passArea != whole
         let first = colorAttachments.count
         for attachment in description.colorAttachments {
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(attachment.view, "a color attachment", for: self) }
+            let view = self.attachment(attachment.view).view
             if isPart {
                 checkPart(description.name, attachment.load, attachment.store, "a color attachment")
             }
@@ -218,7 +219,7 @@ public final class WebGpuCommandList: CommandList {
             // is "discard them, and resolve here".
             var resolve = WebGpuObject.null
             if attachment.store.resolves && attachment.resolveView.isValid {
-                resolve = (trapping { () throws(GraphicsError) in try device.resolveView(attachment.resolveView, "a resolve target", for: self) }).attachment
+                resolve = self.attachment(attachment.resolveView).view.attachment
             }
 
             let color = attachment.clearColor
@@ -233,7 +234,7 @@ public final class WebGpuCommandList: CommandList {
             // target holding last frame's, which reads as a picture that is
             // almost right rather than as an error.
             precondition(!(depth.depthStore.resolves && depth.resolveView.isValid), "Render pass '\(description.name)' resolves its depth attachment, which WebGPU cannot do: the API has no resolve target for depth. Render depth single-sampled, or resolve it in a compute pass.")
-            let view = trapping { () throws(GraphicsError) in try device.resolveView(depth.view, "a depth-stencil attachment", for: self) }
+            let view = attachment(depth.view).view
             precondition(view.attachment.isValid, "Render pass '\(description.name)' attaches a view of a \(view.format) texture whose usage has no DepthStencilTarget, and such a view reads the depth alone.")
             if isPart && !depth.isReadOnly {
                 checkPart(description.name, depth.depthLoad, depth.depthStore, "its depth")
@@ -475,10 +476,7 @@ public final class WebGpuCommandList: CommandList {
         bindings.requireDispatching("dispatch")
         bindings.requireOutsidePass("dispatch")
         checkComputePipeline("dispatch")
-        for groups in [groupsX, groupsY, groupsZ] {
-            precondition(groups >= 0 && groups <= WebGpuCapabilities.maxGroups, "dispatch on '\(name)' of \(groups) groups along an axis, and WebGPU takes \(WebGpuCapabilities.maxGroups) at most: dispatch several times.")
-        }
-
+        bindings.requireGroups("dispatch", groupsX, groupsY, groupsZ, most: device.features.maxComputeWorkgroupCount)
         add(WebGpuCommand(kind: .Dispatch, a: groupsX, b: groupsY, c: groupsZ))
     }
 
@@ -529,11 +527,6 @@ public final class WebGpuCommandList: CommandList {
         }
     }
 
-    /// Copies bytes between buffers, whole words at multiples of four, which
-    /// is all WebGPU copies. A size that is not a multiple of four works
-    /// where it reaches the destination's end, widened into the padding both
-    /// buffers were allocated with (`WebGpuDevice.write`); any other traps,
-    /// since the bytes beside it would be overwritten.
     public fn clearBuffer(_ buffer: BufferHandle, offset: Int, size: Int) {
         bindings.requireOpen()
         bindings.requireOutsidePass("clearBuffer")
@@ -543,6 +536,11 @@ public final class WebGpuCommandList: CommandList {
         add(WebGpuCommand(kind: .ClearBuffer, e: offset, f: size, object0: resolved.handle))
     }
 
+    /// Copies bytes between buffers, whole words at multiples of four, which
+    /// is all WebGPU copies. A size that is not a multiple of four works
+    /// where it reaches the destination's end, widened into the padding both
+    /// buffers were allocated with (`WebGpuDevice.write`); any other traps,
+    /// since the bytes beside it would be overwritten.
     public fn copyBuffer(_ source: BufferHandle, sourceOffset: Int, to destination: BufferHandle, destinationOffset: Int, size: Int) {
         bindings.requireOpen()
         bindings.requireOutsidePass("copyBuffer")
@@ -748,11 +746,23 @@ public final class WebGpuCommandList: CommandList {
         return (width: (Int(size.x) + across - 1) / across * across, height: (Int(size.y) + down - 1) / down * down)
     }
 
+    // An attachment of the pass that is beginning, and how many samples its
+    // texture has, looked up under the device's lock once.
+    fn attachment(_ handle: TextureViewHandle) -> (view: WebGpuTextureView, samples: Int) {
+        for seen in attached where seen.handle == handle {
+            return (view: seen.view, samples: seen.samples)
+        }
+
+        let (view, texture) = trapping { () throws(GraphicsError) in try device.resolveAttachment(handle, for: self) }
+        attached.append((handle: handle, view: view, samples: texture.description.sampleCount))
+        return (view: view, samples: texture.description.sampleCount)
+    }
+
     // The size a pass renders at, which is its first attachment's: WebGPU
     // wants all of them to be one size.
     fn targetArea(_ description: RenderPassDescription) -> PixelRect {
         let first = description.colorAttachments.isEmpty ? description.depthStencil!.view : description.colorAttachments[0].view
-        let view = trapping { () throws(GraphicsError) in try device.resolveView(first, "an attachment", for: self) }
+        let view = attachment(first).view
         return PixelRect(x: 0, y: 0, width: view.width, height: view.height)
     }
 

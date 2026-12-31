@@ -37,7 +37,7 @@ extension WebGpuDevice {
                 for list in lists {
                     // A state of its own: a list starts with nothing bound,
                     // whatever the one before it left.
-                    var replay = ReplayState(encoder: encoder)
+                    var replay = ReplayState(encoder: encoder, offsets: list.dynamicOffsets)
                     play(list, &replay, &s)
                     // A compute pass left open at the end of a list is this
                     // replay's, not the caller's, so it is closed rather than
@@ -114,7 +114,7 @@ extension WebGpuDevice {
                     }
                 }
                 case .BindDescriptorSet => {
-                    replay.keep(BoundGroup(index: U32(command.a), group: command.object0, offsets: list.dynamicOffsets[command.b..<(command.b + command.c)].toArray()))
+                    replay.keep(BoundGroup(index: U32(command.a), group: command.object0, start: command.b, count: command.c))
                 }
                 case .PushConstants => {
                     precondition(replay.groups.pushConstant >= 0, "Push constants were recorded in '\(list.name)' with no pipeline bound, or with one whose layout declares no push-constant range. WebGPU emulates them through a bind group whose index comes from the pipeline layout, so there is nowhere to put the block until a pipeline says where.")
@@ -125,7 +125,7 @@ extension WebGpuDevice {
                     let start = command.a * size
                     do {
                         let slot = try ring.allocate(list.pushConstantBlocks[start..<(start + size)])
-                        replay.block = BoundGroup(index: 0, group: slot.bindGroup, offsets: [slot.offset])
+                        replay.block = BoundGroup(index: 0, group: slot.bindGroup, pushed: slot.offset)
                     } catch {
                         fail("There is no buffer for the push constants of '\(list.name)': \(error.description())", &replay)
                         replay.block = none
@@ -184,11 +184,6 @@ extension WebGpuDevice {
                     closeComputePass(&replay)
                     binding.copyTextureToTexture(replay.encoder, source: list.textureCopies[command.a], destination: list.textureCopies[command.b], width: command.e, height: command.f, depthOrLayers: command.g)
                 }
-                // A group outside a render pass is the encoder's, with any
-                // compute pass closed first: compute passes open and close
-                // on demand, so a group pushed in one could be popped in the
-                // next, which WebGPU refuses. A render pass's groups are
-                // balanced inside it (WebGpuCommandList checks).
                 case .GenerateMipLevels => {
                     closeComputePass(&replay)
                     let texture = list.mipTextures[command.a]
@@ -200,6 +195,11 @@ extension WebGpuDevice {
                         fail("The mip levels of '\(texture.description.name)' could not be made: \(error.description())", &replay)
                     }
                 }
+                // A group outside a render pass is the encoder's, with any
+                // compute pass closed first: compute passes open and close
+                // on demand, so a group pushed in one could be popped in the
+                // next, which WebGPU refuses. A render pass's groups are
+                // balanced inside it (WebGpuCommandList checks).
                 case .PushDebugGroup => {
                     let name = list.labels[command.a]
                     if replay.renderPass.isValid {
@@ -272,7 +272,7 @@ extension WebGpuDevice {
 
         if let pushed = replay.block {
             if groups.pushConstant >= 0 {
-                placeGroup(BoundGroup(index: U32(groups.pushConstant), group: pushed.group, offsets: pushed.offsets), &replay)
+                placeGroup(BoundGroup(index: U32(groups.pushConstant), group: pushed.group, pushed: pushed.pushed), &replay)
             }
         }
     }
@@ -283,10 +283,19 @@ extension WebGpuDevice {
             return
         }
 
-        if replay.renderPass.isValid {
-            binding.renderPassSetBindGroup(replay.renderPass, group: wanted.index, wanted.group, dynamicOffsets: wanted.offsets)
+        if let offset = wanted.pushed {
+            replay.pushed[0] = offset
+            give(wanted, replay.pushed[0..<1], replay.renderPass, replay.computePass)
         } else {
-            binding.computePassSetBindGroup(replay.computePass, group: wanted.index, wanted.group, dynamicOffsets: wanted.offsets)
+            give(wanted, replay.offsets[wanted.start..<(wanted.start + wanted.count)], replay.renderPass, replay.computePass)
+        }
+    }
+
+    fn give(_ wanted: BoundGroup, _ offsets: U32[:], _ renderPass: WebGpuObject, _ computePass: WebGpuObject) {
+        if renderPass.isValid {
+            binding.renderPassSetBindGroup(renderPass, group: wanted.index, wanted.group, dynamicOffsets: offsets)
+        } else {
+            binding.computePassSetBindGroup(computePass, group: wanted.index, wanted.group, dynamicOffsets: offsets)
         }
     }
 
@@ -316,6 +325,15 @@ extension WebGpuDevice {
     }
 }
 
+// A strip's two pipelines, one for indices of each format.
+struct StripPipelines {
+    let narrow: WebGpuObject
+    let wide: WebGpuObject
+
+    // Which of them is set.
+    var isWide: Bool = false
+}
+
 // What the replay of one list is in the middle of: a value passed along
 // rather than fields of the device, so that nothing left over from one list
 // can be used by the next.
@@ -326,16 +344,14 @@ extension WebGpuDevice {
 // when something in it uses them. A graphics pipeline needs no keeping: it
 // is bound only inside a render pass, and a pass ends with the draws it was
 // for.
-struct StripPipelines {
-    let narrow: WebGpuObject
-    let wide: WebGpuObject
-
-    // Which of them is set.
-    var isWide: Bool = false
-}
-
 struct ReplayState {
     let encoder: WebGpuObject
+
+    // The list's dynamic offsets, which the groups bound name by their place;
+    // and room for the one of a block pushed, so that a group is given with
+    // no array of its own.
+    let offsets: U32[]
+    var pushed: U32[] = [0]
     var renderPass: WebGpuObject = .null
     var computePass: WebGpuObject = .null
     var computePipeline: WebGpuObject = .null
@@ -382,10 +398,23 @@ struct ReplayState {
     // Of the pipeline a draw or a dispatch made now would use.
     var groups: PipelineGroups => renderPass.isValid ? graphicsGroups : computeGroups
 
+    // Whether two are one group at one index, with the same offsets.
+    fn isSame(_ one: BoundGroup, _ other: BoundGroup) -> Bool {
+        if one.index != other.index || one.group != other.group || one.pushed != other.pushed || one.count != other.count {
+            return false
+        }
+
+        for at in 0..<one.count where offsets[one.start + at] != offsets[other.start + at] {
+            return false
+        }
+
+        return true
+    }
+
     // Notes that the open pass is given a group; false where it has it.
     mutating fn place(_ bound: BoundGroup) -> Bool {
         for at in 0..<placed.count where placed[at].index == bound.index {
-            if placed[at] == bound {
+            if isSame(placed[at], bound) {
                 return false
             }
 
@@ -405,10 +434,12 @@ struct PipelineGroups {
     var pushConstant: Int = -1
 }
 
-// A group bound at an index, with its dynamic offsets.
-@derive(Equatable)
+// A group bound at an index, with its dynamic offsets: a run of the list's
+// own, or the one a block was pushed at.
 struct BoundGroup {
     let index: U32
     let group: WebGpuObject
-    let offsets: U32[]
+    var start: Int = 0
+    var count: Int = 0
+    var pushed: U32? = none
 }

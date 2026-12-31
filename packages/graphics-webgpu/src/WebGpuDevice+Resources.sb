@@ -10,9 +10,16 @@ extension WebGpuDevice {
     /// is asked for the size rounded up to four, which it requires. Host
     /// writes and reads are held to the size asked for; copies, bindings and
     /// descriptor writes, which are of whole words, to the rounded one.
+    ///
+    /// One for `ShaderDeviceAddress` is refused with `Unsupported`, as WebGPU
+    /// has no addresses (`features.hasRayTracing`).
     public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
         checkOpen()
         try description.validate()
+        if description.usage.contains(.ShaderDeviceAddress) {
+            throw .Unsupported("Buffer '\(description.name)' asked for ShaderDeviceAddress, and WebGPU has no buffer addresses. Ask features.hasRayTracing first.")
+        }
+
         if description.size > limits.maxBufferSize {
             throw .Unsupported("Buffer '\(description.name)' asked for \(description.size) bytes, more than this device's \(limits.maxBufferSize)-byte limit.")
         }
@@ -27,8 +34,10 @@ extension WebGpuDevice {
     /// four samples, and of a format the device has for each of its usages
     /// (`formatSupport`), or it throws `Unsupported`. A block-compressed one is whole
     /// blocks across and down at its top level, a `Texture1D` has one level and
-    /// is not drawn into, and one of several samples has one layer:
-    /// `Unsupported` where not, since other backends make them.
+    /// is not drawn into, one of several samples has one layer, and a
+    /// compressed `Texture3D` is of a BC or an ASTC format, on a device with
+    /// WebGPU's `sliced-3d` feature for it: `Unsupported` where not, since
+    /// other backends make them.
     public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
         checkOpen()
         try description.validate()
@@ -57,6 +66,10 @@ extension WebGpuDevice {
             throw .Unsupported("Texture '\(description.name)' is \(description.width)×\(description.height) of \(description.format), whose blocks are \(block.width)×\(block.height). WebGPU wants whole blocks at the top level: pad the image to a multiple of them.")
         }
 
+        if isVolume, let lacks = whyNoVolume(of: description.format) {
+            throw .Unsupported("Texture '\(description.name)' is three-dimensional and \(description.format). \(lacks) Use an array of 2D textures, or a format that is not compressed.")
+        }
+
         if description.dimension == .Texture1D && description.effectiveMipLevels > 1 {
             throw .Unsupported("Texture '\(description.name)' is one-dimensional with \(description.effectiveMipLevels) mip levels. WebGPU gives such a texture one: make it a 2D texture a texel high.")
         }
@@ -72,6 +85,26 @@ extension WebGpuDevice {
         let handle = try binding.createTexture(try WebGpuConversions.toWebGpu(description))
         let record = WebGpuTexture(handle: handle, description: description, owned: true)
         return state.withLock { TextureHandle($0.textures.insert(record)) }
+    }
+
+    // Why the device has no 3D texture of a compressed format; none where it
+    // has, and of any other format.
+    fn whyNoVolume(of format: PixelFormat) -> String? {
+        if !format.isCompressed {
+            return none
+        }
+
+        let (feature, name) = match WebGpuFormats.compression(of: format) {
+            case .TextureCompressionBc   => (WgpuFeatureName.TextureCompressionBcSliced3D, "texture-compression-bc-sliced-3d")
+            case .TextureCompressionAstc => (.TextureCompressionAstcSliced3D, "texture-compression-astc-sliced-3d")
+            case _                       => (.TextureCompressionEtc2, "")
+        }
+
+        if name.isEmpty {
+            return "WebGPU has no three-dimensional texture of an ETC2 format."
+        }
+
+        return binding.hasFeature(feature) ? none : "WebGPU has such a texture with its feature \(name) alone, which this device is without."
     }
 
     /// Makes a view of part of a texture: a format of `Undefined` is the
@@ -124,7 +157,10 @@ extension WebGpuDevice {
                 do {
                     handle = try binding.createTextureView(target.handle, descriptor)
                 } catch {
-                    binding.release(.TextureView, attachment)
+                    if attached {
+                        binding.release(.TextureView, attachment)
+                    }
+
                     throw error
                 }
             }
@@ -140,7 +176,7 @@ extension WebGpuDevice {
                 faces = try binding.createTextureView(target.handle, descriptor)
             } catch {
                 binding.release(.TextureView, handle)
-                if attachment != handle {
+                if attachment.isValid && attachment != handle {
                     binding.release(.TextureView, attachment)
                 }
 
@@ -174,7 +210,10 @@ extension WebGpuDevice {
     /// byte order, and WGSL source cannot. wgpu-native takes both; a browser
     /// takes only WGSL, and its binding refuses SPIR-V by name. Bytes that
     /// are neither SPIR-V nor UTF-8 are thrown back as
-    /// `GraphicsError.Invalid`.
+    /// `GraphicsError.Invalid`, and so is SPIR-V that ends within a word.
+    ///
+    /// A stage that is not the vertex, fragment or compute one is refused with
+    /// `GraphicsError.Unsupported`: WebGPU has no other.
     ///
     /// A SPIR-V module with a `push_constant` block is refused with
     /// `GraphicsError.Unsupported`, as nothing here moves the block: WebGPU has
@@ -189,10 +228,18 @@ extension WebGpuDevice {
             throw .Invalid("Shader '\(name)' has no bytecode.")
         }
 
+        if stage != .Vertex && stage != .Fragment && stage != .Compute {
+            throw .Unsupported("Shader '\(name)' is for \(stage), and WebGPU has the vertex, fragment and compute stages and no other.")
+        }
+
         // wgpu-native ends the process on text that is not UTF-8.
         let source: WgpuShaderSource = ShaderBytecode.isSpirV(bytecode) ? .SpirV : .Wgsl
         if source == .Wgsl && (try? String.fromUtf8(bytecode)) == none {
             throw .Invalid("Shader '\(name)' is neither SPIR-V nor WGSL: its \(bytecode.count) bytes are not UTF-8 text.")
+        }
+
+        if source == .SpirV && bytecode.count % 4 != 0 {
+            throw .Invalid("Shader '\(name)' is SPIR-V of \(bytecode.count) bytes, which is no whole number of four-byte words. The module is damaged, or was cut short.")
         }
 
         if source == .SpirV && SpirVModule.declaresPushConstants(bytecode) {
@@ -200,7 +247,7 @@ extension WebGpuDevice {
         }
 
         let handle = try binding.createShaderModule(WgpuShaderModuleDescriptor(source: source, code: bytecode.toArray() as U8[], label: name))
-        let record = WebGpuShader(handle: handle)
+        let record = WebGpuShader(handle: handle, stage: stage)
         return state.withLock { ShaderHandle($0.shaders.insert(record)) }
     }
 
@@ -268,12 +315,12 @@ extension WebGpuDevice {
             }
         }
 
-        if wantsPushConstants && places.count > limits.maxBindGroups && pushed == places.count - 1 {
-            throw .Unsupported("Pipeline layout '\(description.name)' uses all \(places.count - 1) of this device's bind groups and also declares push constants. WebGPU has no push constants, so they are one more bind group, and there is none left. Fold the per-draw constants into the per-draw set, through a dynamic uniform offset.")
+        if wantsPushConstants && places.count == limits.maxBindGroups + 1 && pushed == places.count - 1 {
+            throw .Unsupported("Pipeline layout '\(description.name)' uses all \(limits.maxBindGroups) of this device's bind groups and also declares push constants. WebGPU has no push constants, so they are one more bind group, and there is none left. Fold the per-draw constants into the per-draw set, through a dynamic uniform offset.")
         }
 
         if places.count > limits.maxBindGroups {
-            throw .Unsupported("Pipeline layout '\(description.name)' has \(places.count) sets, past this device's \(limits.maxBindGroups) bind groups.")
+            throw .Unsupported("Pipeline layout '\(description.name)' has \(wantsPushConstants && pushed == places.count - 1 ? places.count - 1 : places.count) sets, past this device's \(limits.maxBindGroups) bind groups.")
         }
 
         var groups: WebGpuObject[] = []
@@ -740,19 +787,19 @@ extension WebGpuDevice {
         }
     }
 
-    fn resolveView(_ handle: TextureViewHandle, _ what: String, for list: WebGpuCommandList? = none) throws(GraphicsError) -> WebGpuTextureView {
+    // A pass's attachment and its texture, looked up at once.
+    fn resolveAttachment(_ handle: TextureViewHandle, for recording: WebGpuCommandList) throws(GraphicsError) -> (WebGpuTextureView, WebGpuTexture) {
         return unsafe {
             try state.withLock { (s: inout WebGpuDeviceState) throws(GraphicsError) in
-                let found = try s.views.held(handle.slot(of: WebGpuTextureView.self), "The view used as \(what)")
-                if let recording = list {
-                    for object in found.objects {
-                        s.hold(object, &recording.held)
-                    }
-
-                    WebGpuDevice.note(found.texture, recording, s)
+                let view = try s.views.held(handle.slot(of: WebGpuTextureView.self), "The view used as an attachment")
+                let texture = try s.textures.held(view.texture.slot(of: WebGpuTexture.self), "The texture of the view used as an attachment")
+                for object in view.objects {
+                    s.hold(object, &recording.held)
                 }
 
-                return found
+                s.hold(texture.handle, &recording.held)
+                WebGpuDevice.note(view.texture, recording, s)
+                return (view, texture)
             }
         }
     }
@@ -778,14 +825,12 @@ extension WebGpuDevice {
 
     // A texture the surface owns, wrapped so the swapchain can hand it out:
     // the texture not owned, since the surface takes it back at the next
-    // present, and a view of it that is. None where the view was refused.
-    fn adoptSurfaceTexture(_ texture: WebGpuObject, format: PixelFormat, surfaceFormat: WgpuTextureFormat, size: Int2) -> (texture: TextureHandle, view: TextureViewHandle)? {
+    // present, and a view of it that is.
+    fn adoptSurfaceTexture(_ texture: WebGpuObject, format: PixelFormat, surfaceFormat: WgpuTextureFormat, size: Int2) throws(GraphicsError) -> (texture: TextureHandle, view: TextureViewHandle) {
         let description = TextureDescription(format: format, width: Int(size.x).max(other: 1), height: Int(size.y).max(other: 1), usage: .ColorTarget, name: "Swapchain")
-        guard let view = try? binding.createTextureView(texture, WgpuTextureViewDescriptor(format: surfaceFormat, dimension: .Dimension2D, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1, aspect: .All, label: "Swapchain")) else {
-            return none
-        }
+        let view = try binding.createTextureView(texture, WgpuTextureViewDescriptor(format: surfaceFormat, dimension: .Dimension2D, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1, aspect: .All, label: "Swapchain"))
 
-        return state.withLock { (s: inout WebGpuDeviceState) -> (texture: TextureHandle, view: TextureViewHandle) in
+        return state.withLock { (s: inout WebGpuDeviceState) in
             let textureHandle = TextureHandle(s.textures.insert(WebGpuTexture(handle: texture, description: description, owned: false, viewsTwin: binding.viewsSurfaceTwins)))
             let viewHandle = TextureViewHandle(s.views.insert(WebGpuTextureView(texture: textureHandle, handle: view, attachment: view, format: format, dimension: .Dimension2D, faces: .null, width: description.width, height: description.height, levels: 1, layers: 1, slices: none)))
             return (texture: textureHandle, view: viewHandle)

@@ -45,14 +45,7 @@ fn isInvalid(_ error: GraphicsError?) -> Bool {
 }
 
 // WGSL source, as the bytes createShader takes.
-fn wgsl(_ source: String) -> U8[] {
-    var bytes: U8[] = []
-    for byte in source.utf8 {
-        bytes.append(byte)
-    }
-
-    return bytes
-}
+fn wgsl(_ source: String) -> U8[] => source.utf8.toArray()
 
 fn shadowMap(_ device: WebGpuDevice) -> TextureHandle {
     return try! device.createTexture(TextureDescription(format: .Depth32Float, width: 512, height: 512, usage: [.DepthStencilTarget, .Sampled], name: "Map"))
@@ -1766,4 +1759,138 @@ fn whatCannotBeReadLaterIsRefusedAtOnce() throws {
     refused(saying: "not a readback buffer") { try gpu.readLater(mesh, offset: 0, count: 4) { _ in } }
     refused(saying: "runs off the end") { try gpu.readLater(picked, offset: 8, count: 9) { _ in } }
     refused(saying: "cannot be read") { try gpu.readLater(picked, offset: 8, count: -1) { _ in } }
+}
+
+// WebGPU has a compressed texture of three dimensions with a feature of its own
+// (#1630), and never one of ETC2.
+@test
+fn aCompressedVolumeNeedsItsFeature() throws {
+    var compressions: WgpuFeatureName[] = [.TextureCompressionBc, .TextureCompressionEtc2, .TextureCompressionAstc]
+    fn volume(_ format: PixelFormat) -> TextureDescription => TextureDescription(format: format, width: 16, height: 16, usage: .Sampled, depth: 4, dimension: .Texture3D, name: "Fog")
+    let without = device(FakeWebGpuBinding(features: compressions))
+    refused(saying: "Texture 'Fog' is three-dimensional and Bc4RUNorm. WebGPU has such a texture with its feature texture-compression-bc-sliced-3d alone") { _ = try without.createTexture(volume(.Bc4RUNorm)) }
+    refused(saying: "texture-compression-astc-sliced-3d") { _ = try without.createTexture(volume(.Astc4X4UNorm)) }
+    refused(saying: "no three-dimensional texture of an ETC2 format") { _ = try without.createTexture(volume(.Etc2Rgba8UNorm)) }
+    compressions.append(.TextureCompressionBcSliced3D)
+    compressions.append(.TextureCompressionAstcSliced3D)
+    let with = device(FakeWebGpuBinding(features: compressions))
+    for format in [PixelFormat.Bc4RUNorm, .Bc7RgbaUNormSrgb, .Astc8X8UNorm] {
+        expect(try with.createTexture(volume(format)).isValid)
+    }
+
+    refused(saying: "ETC2") { _ = try with.createTexture(volume(.Etc2Rgba8UNorm)) }
+}
+
+@test
+fn spirVEndsWithAWord() {
+    let gpu = device(FakeWebGpuBinding())
+    var code = U8[](repeating: 0, count: 41)
+    for (at, byte) in ([0x03, 0x02, 0x23, 0x07] as U8[]).enumerated() {
+        code[at] = byte
+    }
+
+    let cut = expectThrows(GraphicsError.self) { _ = try gpu.createShader(.Vertex, code, name: "Lit") }
+    expect(isInvalid(cut) && (cut?.description() ?? "").contains("Shader 'Lit' is SPIR-V of 41 bytes"), "\(cut:?)")
+}
+
+@test(arguments: [ShaderStage.TessellationControl, .TessellationEvaluation, .Geometry])
+fn aStageWebGpuHasNotIsRefused(_ stage: ShaderStage) {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let error = expectThrows(GraphicsError.self) { _ = try gpu.createShader(stage, TestShaders.vertex, name: "Lit") }
+    expect(isUnsupported(error) && (error?.description() ?? "").contains("'Lit' is for \(stage)"), "\(error:?)")
+    expect(binding.ofName("CreateShaderModule").isEmpty)
+}
+
+@test
+fn aPipelineTakesNoShaderOfAnotherStage() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let vertex = try gpu.createShader(.Vertex, TestShaders.vertex, name: "V")
+    let fragment = try gpu.createShader(.Fragment, TestShaders.fragment, name: "F")
+    let layout = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    refused(saying: "Pipeline 'Swapped' takes a shader made as Fragment as its Vertex shader.") {
+        _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: fragment, fragment: vertex, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], depthStencil: .disabled, name: "Swapped"))
+    }
+
+    refused(saying: "Pipeline 'Cull' takes a shader made as Vertex as its Compute shader.") { _ = try gpu.createComputePipeline(ComputePipelineDescription(compute: vertex, layout: layout, name: "Cull")) }
+}
+
+@test
+fn aBufferWithAnAddressIsRefused() {
+    let error = expectThrows(GraphicsError.self) { _ = try device(FakeWebGpuBinding()).createBuffer(BufferDescription(size: 64, usage: [.Storage, .ShaderDeviceAddress], name: "Scene")) }
+    expect(isUnsupported(error) && (error?.description() ?? "").contains("Buffer 'Scene'") && (error?.description() ?? "").contains("features.hasRayTracing"), "\(error:?)")
+}
+
+// A view that is only sampled has no attachment, and none is released
+// (#1987): the fake traps on that of nothing.
+@test
+fn aSampledDepthViewRefusedReleasesNothing() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let texture = try gpu.createTexture(TextureDescription(format: .Depth32Float, width: 64, height: 64, usage: .Sampled, name: "Map"))
+    let live = binding.liveObjects
+    binding.refusal = "no"
+    binding.clear()
+    refused(saying: "no") { _ = try gpu.createTextureView(texture) }
+    expect(binding.liveObjects == live && binding.ofName("Release").isEmpty, binding.dump())
+}
+
+@test
+fn aLinePipelineHasNoDepthBias() throws {
+    let binding = FakeWebGpuBinding()
+    let gpu = device(binding)
+    let vertex = try gpu.createShader(.Vertex, TestShaders.vertex, name: "V")
+    let layout = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: [], name: "Empty"))
+    var rasterizer = RasterizerState()
+    rasterizer.depthBias = 2
+    rasterizer.depthBiasSlope = 1.5
+    for topology in [PrimitiveTopology.TriangleList, .TriangleStrip, .LineList, .LineStrip, .PointList] {
+        binding.clear()
+        _ = try gpu.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: .null, layout: layout, colorTargets: [], topology: topology, rasterizer: rasterizer, depthFormat: .Depth32Float, name: "Shadow"))
+        let isBiased = topology == .TriangleList || topology == .TriangleStrip
+        for call in binding.ofName("CreateRenderPipeline") {
+            guard case .RenderPipeline(let made) = call.given else {
+                fail("no pipeline")
+                return
+            }
+
+            expect(made.depthStencil!.depthBias == (isBiased ? 2 : 0) && made.depthStencil!.depthBiasSlopeScale == (isBiased ? 1.5 : 0), "\(topology)")
+        }
+    }
+}
+
+@test
+fn aStorageTextureAVertexShaderMayWriteIsRefused() throws {
+    let gpu = device(FakeWebGpuBinding())
+    fn layout(_ access: StorageTextureAccess, _ stages: ShaderStage) -> DescriptorSetLayoutDescription {
+        var binding = DescriptorBinding(binding: 2, kind: .StorageTexture, stages: stages)
+        binding.storageAccess = access
+        return DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [binding], name: "Images")
+    }
+
+    refused(saying: "Binding 2 is a storage texture a vertex shader sees and may write") { _ = try gpu.createDescriptorSetLayout(layout(.WriteOnly, [.Vertex, .Compute])) }
+    refused(saying: "DescriptorBinding.storageAccess") { _ = try gpu.createDescriptorSetLayout(layout(.ReadWrite, .Vertex)) }
+    expect(try gpu.createDescriptorSetLayout(layout(.ReadOnly, .Vertex)).isValid)
+    expect(try gpu.createDescriptorSetLayout(layout(.WriteOnly, [.Fragment, .Compute])).isValid)
+}
+
+// The sets alone are past the limit, so leaving push constants out would not
+// help (#1979).
+@test
+fn fiveSetsAndPushConstantsSayTheDevicesLimit() throws {
+    let gpu = device(FakeWebGpuBinding())
+    let slots: DescriptorSetSlot[] = [.PerFrame, .PerView, .PerMaterial, .PerDraw]
+    let sets = try slots.map { slot in try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: slot, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)])) }.toArray()
+    var five = sets
+    five.append(try gpu.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .Bindless, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Vertex)])))
+    let pushes = [PushConstantRange(stages: .Vertex, offset: 0, size: 16)]
+    refused(saying: "uses all 4 of") { _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: sets, pushConstants: pushes, name: "Four")) }
+    refused(saying: "has 5 sets, past this") { _ = try gpu.createPipelineLayout(PipelineLayoutDescription(sets: five, pushConstants: pushes, name: "Five")) }
+}
+
+@test
+fn theMostWorkgroupsAreWhatTheBindingReports() {
+    var limits = WebGpuLimits.guaranteed
+    limits.maxComputeWorkgroupsPerDimension = 70000
+    expect(device(FakeWebGpuBinding(limits: limits)).features.maxComputeWorkgroupCount == Int3(repeating: 70000))
 }

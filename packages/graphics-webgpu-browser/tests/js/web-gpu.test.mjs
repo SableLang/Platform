@@ -84,7 +84,7 @@ let onError;
 const canvas = { width: 300, height: 150 };
 
 function browser({ adapter = true, features = ["indirect-first-instance", "something-new"], context = true } = {}) {
-    const limits = { maxTextureDimension2D: 8192, maxBindGroups: 4, minUniformBufferOffsetAlignment: 256, maxBufferSize: 4294967296, maxStorageBufferBindingSize: 2147483644 };
+    const limits = { maxTextureDimension2D: 8192, maxBindGroups: 4, minUniformBufferOffsetAlignment: 256, maxBufferSize: 4294967296, maxStorageBufferBindingSize: 2147483644, maxComputeWorkgroupsPerDimension: 65535 };
     const device = thing("device", {
         limits,
         features: new Set(features),
@@ -366,9 +366,9 @@ test("a device is asked for with all the adapter's limits, and the features want
     assert.equal(web.hasFeature(device, 10), true);
     assert.equal(web.hasFeature(device, 4), false);
     assert.equal(web.hasFeature(device, 9999), false);
-    const values = new Float64Array(16);
+    const values = new Float64Array(17);
     web.limits(device, values);
-    assert.deepEqual([...values], [8192, 0, 0, 4, 0, 256, 0, 0, 4294967296, 0, 0, 0, 0, 0, 0, 2147483644]);
+    assert.deepEqual([...values], [8192, 0, 0, 4, 0, 256, 0, 0, 4294967296, 0, 0, 0, 0, 0, 0, 2147483644, 65535]);
 });
 
 test("the limits are WebGpuLimits', in the order BrowserWebGpuBinding reads them", () => {

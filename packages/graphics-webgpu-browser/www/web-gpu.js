@@ -39,8 +39,8 @@ export const enums = {
         89: "astc-8x8-unorm-srgb"
     },
     FeatureName: {
-        2: "depth-clip-control", 3: "depth32float-stencil8", 4: "texture-compression-bc",
-        6: "texture-compression-etc2", 7: "texture-compression-astc", 9: "timestamp-query",
+        2: "depth-clip-control", 3: "depth32float-stencil8", 4: "texture-compression-bc", 5: "texture-compression-bc-sliced-3d",
+        6: "texture-compression-etc2", 7: "texture-compression-astc", 8: "texture-compression-astc-sliced-3d", 9: "timestamp-query",
         10: "indirect-first-instance", 11: "shader-f16", 12: "rg11b10ufloat-renderable", 13: "bgra8unorm-storage",
         14: "float32-filterable", 18: "subgroups"
     },
@@ -94,7 +94,7 @@ export const limitNames = [
     "maxUniformBufferBindingSize", "minUniformBufferOffsetAlignment", "minStorageBufferOffsetAlignment",
     "maxVertexBuffers", "maxBufferSize", "maxVertexAttributes", "maxColorAttachments",
     "maxDynamicUniformBuffersPerPipelineLayout", "maxComputeWorkgroupSizeX", "maxComputeWorkgroupSizeY",
-    "maxComputeWorkgroupSizeZ", "maxStorageBufferBindingSize"
+    "maxComputeWorkgroupSizeZ", "maxStorageBufferBindingSize", "maxComputeWorkgroupsPerDimension"
 ];
 
 /** How many errors are kept for the program to take; the console has them all. */
