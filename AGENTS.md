@@ -15,8 +15,9 @@ commands; this file is what to hold to while changing things.
   desktop's services apart from its windows, for those that make those windows;
   and `platform-gamepads`, SDL's table of gamepad layouts and what applies it,
   for those that read gamepads by number. A
-  consumer builds only the backends it names. `platform-ui-desktop` is such a
-  consumer, and not a backend: it names those a desktop application runs on.
+  consumer builds only the backends it names. `platform-desktop` is such a
+  consumer, and not a backend: it names those a desktop program runs on, and
+  `platform-ui-desktop` puts a user interface and its graphics on it.
 - **Each API is called through C** (`sable bindgen`, Rikarin/Sable#314), not
   through a managed wrapper. A binding is generated, not written by hand;
   what bindgen cannot do yet is a gap in Sable, not a reason to write C.

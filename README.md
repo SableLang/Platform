@@ -24,8 +24,7 @@ You need [Sable](https://github.com/Rikarin/Sable#install), at the version in
 neither does Windows 10 or 11. Linux needs a desktop with Wayland, whose
 libraries come with it; X11 is not supported.
 
-Add the packages to your `package.sb`. The second is the one for Windows; on a
-Mac it is `platform-macos`, and on Linux `platform-wayland`:
+Add the packages to your `package.sb`:
 
 ```sable
 import Sable.Build
@@ -39,26 +38,24 @@ let manifest = Package {
     ],
     dependencies: [
         .git("platform", "https://github.com/SableLang/Platform", branch: "master"),
-        .git("platform-windows", "https://github.com/SableLang/Platform", branch: "master"),
+        .git("platform-desktop", "https://github.com/SableLang/Platform", branch: "master"),
     ],
 }
 ```
 
 `sable.lock` keeps you on the commit you started with until you run
-`sable update`. Then, in `src/main.sb`, where on a Mac `Platform.Windows` is
-`Platform.macOS` and `WindowsPlatform` is `MacPlatform`, and on Linux they are
-`Platform.Wayland` and `WaylandPlatform`:
+`sable update`. Then, in `src/main.sb`:
 
 ```sable
 module MyWindow
 
 import Platform
-import Platform.Windows
+import Platform.Desktop
 import Sable.Concurrency
 import Sable.Math.Geometry
 
 fn main() throws {
-    let platform = try WindowsPlatform()
+    let platform = try DesktopPlatform.open()
     defer {
         platform.dispose()
     }
@@ -185,6 +182,7 @@ install.
 | `platform-windows` | Windows 10 (1703) and later | nothing |
 | `platform-wayland` | Linux desktops with Wayland | nothing: the libraries it opens come with the desktop, Pango for its message boxes among them; for spelling, Enchant and a dictionary: `apt install libenchant-2-2 hunspell-en-us` |
 | `platform-macos` | macOS | nothing |
+| `platform-desktop` | the three above, whichever your program is on | what they need |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |
 | `platform-android` | Android 9 and later | the Android SDK and NDK, to build |
 | `platform-ios` | iPhone and iPad | Xcode, to build |
