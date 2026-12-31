@@ -1,0 +1,168 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+// Buffers, textures and their views, samplers and shaders.
+extension NullDevice {
+    public fn createBuffer(_ description: BufferDescription) throws(GraphicsError) -> BufferHandle {
+        requireAlive()
+        try description.validate()
+        if description.usage.contains(.ShaderDeviceAddress) && !features.hasRayTracing {
+            throw .Unsupported("Buffer '\(description.name)' asked for ShaderDeviceAddress, which needs GraphicsDeviceFeatures.hasRayTracing. This device reports it absent.")
+        }
+
+        try admit("a buffer")
+        return resources.withLock { BufferHandle($0.buffers.insert(description)) }
+    }
+
+    public fn createTexture(_ description: TextureDescription) throws(GraphicsError) -> TextureHandle {
+        requireAlive()
+        try description.validate()
+        let largest = description.dimension == .Texture3D ? features.maxTextureSize3D : features.maxTextureSize
+        if description.width > largest || description.height > largest || description.depth > largest {
+            throw .Unsupported("Texture '\(description.name)' is \(description.width)×\(description.height)×\(description.depth), larger than this device's \(largest) limit.")
+        }
+
+        if description.arrayLayers > features.maxTextureArrayLayers {
+            throw .Unsupported("Texture '\(description.name)' has \(description.arrayLayers) layers, more than this device's \(features.maxTextureArrayLayers).")
+        }
+
+        if !features.supportsSampleCount(description.sampleCount) {
+            throw .Unsupported("Texture '\(description.name)' asked for \(description.sampleCount) samples, which this device does not have. Ask features.supportsSampleCount first.")
+        }
+
+        let support = formatSupport(description.format)
+        let asked = FormatSupport.asked(by: description.usage) | (description.sampleCount > 1 ? .Multisampled : .None)
+        if support == .None || !support.contains(asked) {
+            throw .Unsupported("Texture '\(description.name)' is \(description.format), for \(asked.without(support)), which this device does not do. Ask formatSupport first.")
+        }
+
+        try admit("a texture")
+        return resources.withLock { TextureHandle($0.textures.insert(description)) }
+    }
+
+    public fn createTextureView(_ asked: TextureViewDescription) throws(GraphicsError) -> TextureViewHandle {
+        requireAlive()
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
+            let description = try r.textures.held(asked.texture.slot(of: TextureDescription.self), "The texture")
+            let view = try asked.filled(from: description)
+            let level = view.baseMipLevel
+            try r.admit("a texture view")
+            return TextureViewHandle(r.views.insert(ViewRecord(texture: view.texture, width: (description.width >> level).max(other: 1), height: (description.height >> level).max(other: 1), level: level, layer: view.baseArrayLayer, levels: view.mipLevelCount, layers: view.arrayLayerCount, dimension: description.viewDimension(layers: view.arrayLayerCount), format: view.format, slices: description.slices(atLevel: level))))
+        }
+    }
+
+    public fn createSampler(_ description: SamplerDescription) throws(GraphicsError) -> SamplerHandle {
+        requireAlive()
+        try description.validate()
+        try admit("a sampler")
+        return resources.withLock { SamplerHandle($0.samplers.insert(description)) }
+    }
+
+    public fn createShader(_ stage: ShaderStage, _ bytecode: U8[:], name: String) throws(GraphicsError) -> ShaderHandle {
+        requireAlive()
+        if bytecode.isEmpty {
+            throw .Invalid("Shader '\(name)' has no bytecode.")
+        }
+
+        // The bytecode is not kept: nothing here will compile it.
+        try admit("a shader")
+        return resources.withLock { ShaderHandle($0.shaders.insert(ShaderRecord(stage: stage))) }
+    }
+
+    public fn destroy(_ handle: BufferHandle) {
+        states?.forget(handle)
+        resources.withLock { _ = $0.buffers.remove(handle.slot(of: BufferDescription.self)) }
+    }
+
+    public fn destroy(_ handle: TextureHandle) {
+        states?.forget(handle)
+        resources.withLock { _ = $0.textures.remove(handle.slot(of: TextureDescription.self)) }
+    }
+
+    public fn destroy(_ handle: TextureViewHandle) {
+        resources.withLock { _ = $0.views.remove(handle.slot(of: ViewRecord.self)) }
+    }
+
+    public fn destroy(_ handle: SamplerHandle) {
+        resources.withLock { _ = $0.samplers.remove(handle.slot(of: SamplerDescription.self)) }
+    }
+
+    public fn destroy(_ handle: ShaderHandle) {
+        resources.withLock { _ = $0.shaders.remove(handle.slot(of: ShaderRecord.self)) }
+    }
+
+    public fn write(_ buffer: BufferHandle, offset: Int, _ data: U8[:]) throws(GraphicsError) {
+        requireAlive()
+        let description = try bufferDescription(buffer)
+        if description.access == .DeviceLocal {
+            throw .Invalid("Buffer '\(description.name)' is device-local and cannot be written by the host. Stage it through an upload buffer and copy.")
+        }
+
+        if offset < 0 || data.count > description.size - offset {
+            throw .Invalid("Writing \(data.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
+        }
+
+        // As WebGPU does, which writes whole words.
+        if offset % 4 != 0 || data.count % 4 != 0 && offset + data.count < description.size {
+            throw .Invalid("Writing \(data.count) bytes at \(offset) of '\(description.name)', and not every backend does: start at a multiple of 4 bytes, and write a multiple of 4 or to the end.")
+        }
+
+        // There is no memory behind it: a device that records keeps what was
+        // written, and another drops it.
+        if recorder != none {
+            _ = resources.withLock { $0.recordedBufferWrites?.append(RecordedBufferWrite(buffer: buffer, offset: offset, data: data.toArray())) }
+        }
+    }
+
+    public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
+        requireAlive()
+        try requireNotLost("A read")
+        let description = try bufferDescription(buffer)
+        if description.access != .HostReadback {
+            throw .Invalid("Buffer '\(description.name)' is not a readback buffer.")
+        }
+
+        if offset < 0 || destination.count > description.size - offset {
+            throw .Invalid("Reading \(destination.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
+        }
+
+        if readbacks.isPending(buffer) {
+            throw .Refused("Buffer '\(description.name)' was read while the copy into it may still be at work, which gives old bytes on Metal and Vulkan. Read it after waitIdle, after waiting for the submission's point, or \(framesInFlight) frames later.")
+        }
+
+        // Zeroed rather than left alone, so that a test reads a defined
+        // value rather than whatever the caller's array held.
+        for index in 0..<destination.count {
+            destination[index] = 0
+        }
+    }
+
+    // A swapchain image and its view. Not through `createTexture`: a
+    // swapchain's images are not held to the device's texture limit.
+    fn makeBackBuffer(format: PixelFormat, size: Int2, usage: TextureUsage) -> (texture: TextureHandle, view: TextureViewHandle) {
+        let description = TextureDescription(format: format, width: Int(size.x).max(other: 1), height: Int(size.y).max(other: 1), usage: usage, name: "Swapchain")
+        return resources.withLock { (r: inout NullResources) in
+            let texture = TextureHandle(r.textures.insert(description))
+            return (texture: texture, view: TextureViewHandle(r.views.insert(ViewRecord(texture: texture, width: description.width, height: description.height, level: 0, layer: 0, levels: 1, layers: 1, dimension: .Texture2D, format: format, slices: none))))
+        }
+    }
+
+    fn textureDescription(_ texture: TextureHandle) throws(GraphicsError) -> TextureDescription {
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in try r.textures.held(texture.slot(of: TextureDescription.self), "The texture") }
+    }
+
+    // What a view is of; none where it does not exist. And the same of a
+    // pipeline and a query pool.
+    fn record(of view: TextureViewHandle) -> ViewRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = view.slot(of: ViewRecord.self)
+            return r.views.contains(slot) ? r.views[slot] : none
+        }
+    }
+
+    fn bufferDescription(_ buffer: BufferHandle) throws(GraphicsError) -> BufferDescription {
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in try r.buffers.held(buffer.slot(of: BufferDescription.self), "The buffer") }
+    }
+}

@@ -1,0 +1,145 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+
+// Acceleration structures: their sizes, and what each was built of.
+extension NullDevice {
+    public fn accelerationStructureSizes(_ input: AccelerationStructureBuildInput) throws(GraphicsError) -> AccelerationStructureSizes {
+        requireAlive()
+        if !features.hasRayTracing {
+            throw .Unsupported("Acceleration-structure sizes were asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        let isTopLevel = input.kind == .TopLevel
+        if !isTopLevel && input.triangles.isEmpty {
+            throw .Invalid("A bottom level is built of one geometry at least, and this input has none.")
+        }
+
+        var counts: Int[] = []
+        var offsets: Int[] = []
+        if isTopLevel {
+            counts.append(input.instances.count)
+            offsets.append(input.instances.offset)
+        } else {
+            for triangles in input.triangles {
+                counts.append(contentsOf: [triangles.vertexCount, triangles.vertexStride, triangles.indexCount])
+                offsets.append(contentsOf: [triangles.vertexOffset, triangles.indexOffset])
+            }
+        }
+
+        if counts.contains(where: { $0 < 0 || $0 > U32.max as Int }) || offsets.contains(where: { $0 < 0 }) {
+            throw .Invalid("A build of numbers no device takes, counts and a stride of 0 to \(U32.max) and offsets from 0: \(counts), at \(offsets).")
+        }
+
+        if let why = input.whyMisplaced {
+            throw .Invalid(why)
+        }
+
+        let primitives = input.primitiveCount
+        return AccelerationStructureSizes(structure: NullDevice.size(of: input), scratch: 128 + 16 * primitives, updateScratch: input.isUpdatable ? 64 + 8 * primitives : 0)
+    }
+
+    public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
+        requireAlive()
+        if !features.hasRayTracing {
+            throw .Unsupported("Acceleration structure '\(description.name)' was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        // The size a device answers is never zero, so a zero is a number the
+        // caller invented: corruption on a real backend.
+        if description.size <= 0 {
+            throw .Invalid("Acceleration structure '\(description.name)' asked for \(description.size) bytes; ask the device with accelerationStructureSizes.")
+        }
+
+        try admit("an acceleration structure")
+        return resources.withLock { AccelerationStructureHandle($0.structures.insert(StructureRecord(description: description))) }
+    }
+
+    public fn accelerationStructureAddress(_ structure: AccelerationStructureHandle) throws(GraphicsError) -> U64 {
+        requireAlive()
+        if !features.hasRayTracing {
+            throw .Unsupported("An acceleration-structure address was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        let alive = resources.withLock { $0.structures.contains(structure.slot(of: StructureRecord.self)) }
+        if !alive {
+            throw .Invalid("The acceleration structure does not exist, or has been destroyed.")
+        }
+
+        return NullDevice.syntheticAddressBase | U64(structure.packed)
+    }
+
+    public fn destroy(_ handle: AccelerationStructureHandle) {
+        resources.withLock { _ = $0.structures.remove(handle.slot(of: StructureRecord.self)) }
+    }
+
+    static var syntheticAddressBase: U64 => 0xACCE_0000_0000_0000
+
+    fn description(of structure: AccelerationStructureHandle) -> AccelerationStructureDescription? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = structure.slot(of: StructureRecord.self)
+            return r.structures.contains(slot) ? r.structures[slot].description : none
+        }
+    }
+
+    // What a structure is of from now on; an update is held against what it
+    // was. One destroyed since the list recorded it is nobody's to ask about.
+    fn noteBuild(_ build: AccelerationStructureBuild) {
+        if build.source.isValid, let source = record(of: build.source) {
+            guard let before = source.built else {
+                fatalError("Acceleration structure '\(source.description.name)' was updated and was never built. The first build is one from nothing, with no source.")
+            }
+
+            precondition(before.isUpdatable, "Acceleration structure '\(source.description.name)' was updated, and was built without isUpdatable.")
+            let target = record(of: build.target)
+            let least = source.isCompacted ? NullDevice.compactedSize(of: build.input) : NullDevice.size(of: build.input)
+            precondition(target == none || target!.description.size >= least, "Acceleration structure '\(source.description.name)' was updated into '\(target?.description.name ?? "")' of \(target?.description.size ?? 0) bytes, and that takes \(least): only what was compacted takes less than accelerationStructureSizes says.")
+            precondition(before.updates(to: build.input), "Acceleration structure '\(source.description.name)' was updated with another input than it was built of: the kind, the flags, the geometries and the counts stay, and only where things are changes.")
+        }
+
+        let isCompacted = build.source.isValid && (record(of: build.source)?.isCompacted ?? false)
+        note(build.target, builtOf: build.input, isCompacted: isCompacted)
+    }
+
+    fn noteCompaction(_ source: AccelerationStructureHandle, _ target: AccelerationStructureHandle) {
+        let size = compactedSize(source, "compactAccelerationStructure")
+        if let from = record(of: source), let to = record(of: target) {
+            precondition(to.description.size >= size, "Acceleration structure '\(from.description.name)' was compacted into '\(to.description.name)' of \(to.description.size) bytes, and takes \(size): ask with writeCompactedSize.")
+            note(target, builtOf: from.built, isCompacted: true)
+        }
+    }
+
+    // Half of what the input took.
+    fn compactedSize(_ structure: AccelerationStructureHandle, _ operation: String) -> Int {
+        guard let found = record(of: structure) else {
+            return 0
+        }
+
+        guard let built = found.built, built.isCompactable else {
+            fatalError("\(operation) of acceleration structure '\(found.description.name)', which was not built, or was built without isCompactable.")
+        }
+
+        return NullDevice.compactedSize(of: built)
+    }
+
+    static fn compactedSize(of input: AccelerationStructureBuildInput) -> Int => 128 + 32 * input.primitiveCount
+
+    static fn size(of input: AccelerationStructureBuildInput) -> Int => 256 + 64 * input.primitiveCount
+
+    fn record(of structure: AccelerationStructureHandle) -> StructureRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = structure.slot(of: StructureRecord.self)
+            return r.structures.contains(slot) ? r.structures[slot] : none
+        }
+    }
+
+    fn note(_ structure: AccelerationStructureHandle, builtOf input: AccelerationStructureBuildInput?, isCompacted: Bool) {
+        resources.withLock { (r: inout NullResources) in
+            let slot = structure.slot(of: StructureRecord.self)
+            if r.structures.contains(slot) {
+                r.structures[slot].built = input
+                r.structures[slot].isCompacted = isCompacted
+            }
+        }
+    }
+}

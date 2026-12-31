@@ -1,0 +1,259 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+
+// Descriptor sets, their layouts and those of pipelines, and what a write is
+// checked against.
+extension NullDevice {
+    public fn createDescriptorSetLayout(_ description: DescriptorSetLayoutDescription) throws(GraphicsError) -> DescriptorSetLayoutHandle {
+        requireAlive()
+        try description.validate()
+        for binding in description.bindings {
+            if binding.count > Int(U32.max) {
+                throw .Invalid("Binding \(binding.binding) of '\(description.name)' holds \(binding.count) descriptors, and every API counts them in 32 bits.")
+            }
+
+            if binding.kind == .AccelerationStructure && !features.hasRayTracing {
+                throw .Unsupported("Binding \(binding.binding) of '\(description.name)' is an acceleration structure, which needs GraphicsDeviceFeatures.hasRayTracing. This device reports it absent.")
+            }
+
+            // The refusal every real backend makes: a host that hands an
+            // unbounded binding to a device without bindless skipped its
+            // capability check.
+            if binding.isUnbounded && !features.hasBindless {
+                throw .Unsupported("Binding \(binding.binding) of '\(description.name)' is unbounded, which needs GraphicsDeviceFeatures.hasBindless. This device reports it absent.")
+            }
+        }
+
+        if description.bindlessCapacity > features.maxBindlessDescriptors && description.bindings.contains(where: { $0.isUnbounded }) {
+            throw .Unsupported("'\(description.name)' is a table of \(description.bindlessCapacity), past this device's limit of \(features.maxBindlessDescriptors).")
+        }
+
+        var kept = description
+        kept.bindings = description.bindings.sorted { $0.binding < $1.binding }
+        kept.bindlessCapacity = description.capacity(for: features)
+        try admit("a descriptor-set layout")
+        return resources.withLock { DescriptorSetLayoutHandle($0.setLayouts.insert(SetLayoutRecord(description: kept, dynamicKinds: kept.dynamicKinds))) }
+    }
+
+    public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
+        requireAlive()
+        try description.validate()
+        if description.pushConstantBytes > features.maxPushConstantSize {
+            throw .Unsupported("Pipeline layout '\(description.name)' declares \(description.pushConstantBytes) bytes of push constants, past this device's \(features.maxPushConstantSize)-byte limit.")
+        }
+
+        let layouts = try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
+            var layouts: DescriptorSetLayoutDescription[] = []
+            for index in 0..<description.sets.count {
+                let slot = description.sets[index].slot(of: SetLayoutRecord.self)
+                if !r.setLayouts.contains(slot) {
+                    throw .Invalid("Set layout \(index) of pipeline layout '\(description.name)' does not exist, or has been destroyed.")
+                }
+
+                layouts.append(r.setLayouts[slot].description)
+            }
+
+            return layouts
+        }
+
+        let count = try description.places(layouts.map { $0.slot }.toArray()).count
+        if count > features.maxDescriptorSets {
+            throw .Unsupported("Pipeline layout '\(description.name)' has \(count) sets, past this device's \(features.maxDescriptorSets).")
+        }
+
+        try admit("a pipeline layout")
+        return resources.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(PipelineLayoutRecord(layouts: layouts, ranges: description.pushConstants))) }
+    }
+
+    public fn createDescriptorSet(_ layout: DescriptorSetLayoutHandle, name: String) throws(GraphicsError) -> DescriptorSetHandle {
+        requireAlive()
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
+            let slot = layout.slot(of: SetLayoutRecord.self)
+            if !r.setLayouts.contains(slot) {
+                throw .Invalid("The layout does not exist, or has been destroyed.")
+            }
+
+            try r.admit("a descriptor set")
+            return DescriptorSetHandle(r.sets.insert(DescriptorSetRecord(name: name, made: layout, layout: r.setLayouts[slot])))
+        }
+    }
+
+    public fn updateDescriptorSet(_ descriptors: DescriptorSetHandle, _ writes: DescriptorWrite[:]) throws(GraphicsError) {
+        requireAlive()
+        try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
+            let slot = descriptors.slot(of: DescriptorSetRecord.self)
+            if !r.sets.contains(slot) {
+                throw .Invalid("The set does not exist, or has been destroyed.")
+            }
+
+            let layoutSlot = r.sets[slot].made.slot(of: SetLayoutRecord.self)
+            if !r.setLayouts.contains(layoutSlot) {
+                throw .Invalid("The set's layout has been destroyed.")
+            }
+
+            let layout = r.setLayouts[layoutSlot]
+            for write in writes {
+                do {
+                    try check(write, to: descriptors, r.sets[slot].name, layout, in: r)
+                } catch {
+                    throw write.refusal(error, of: r.sets[slot].name)
+                }
+            }
+
+            // Nothing is written where one of them throws.
+            for write in writes {
+                r.descriptorWrites += 1
+                r.recordedWrites?.append(RecordedDescriptorWrite(set: descriptors, write: write))
+                // A table's are not kept: it holds stale entries on purpose,
+                // and which of them a shader reads is not known.
+                if !layout.bindings.contains(where: { $0.binding == write.binding && $0.isUnbounded }) {
+                    r.sets[slot].writes[U64(write.binding) << 32 | U64(write.arrayIndex)] = write
+                }
+            }
+        }
+    }
+
+    // That a write is one the set takes, now.
+    fn check(_ write: DescriptorWrite, to descriptors: DescriptorSetHandle, _ set: String, _ layout: SetLayoutRecord, in r: NullResources) throws(GraphicsError) {
+        let isOfATable = layout.bindings.contains(where: { $0.binding == write.binding && $0.isUnbounded })
+        if !isOfATable && readbacks.isPending(descriptors) {
+            throw .Refused("Set '\(set)' was written while a list that was submitted with it may still be at work, which would change what the GPU reads. Write another (DescriptorAllocator), or write it after waitIdle, after waiting for the submission's point, or \(framesInFlight) frames later.")
+        }
+
+        let declared = try write.declared(in: layout.bindings, bindlessCapacity: layout.bindlessCapacity)
+        let resource = try NullDevice.resource(write, in: r)
+        try write.check(resource, by: declared, on: features)
+
+        // As WebGPU does: a renderer's tests would pass, and the first
+        // device to look refuse the set.
+        if case .View(_, _, let texture) = resource, write.kind == .SampledTexture && declared.isMultisampled != (texture.sampleCount > 1) {
+            throw .Invalid("Binding \(write.binding) is declared as \(declared.isMultisampled ? "multisampled" : "not multisampled") and a view of '\(texture.name)', which has \(texture.sampleCount) sample(s) a texel, is being written to it (DescriptorBinding.isMultisampled).")
+        }
+
+        if write.kind == .Sampler && !declared.filters && !declared.isComparisonSampler && r.samplers[write.sampler.slot(of: SamplerDescription.self)].filters {
+            throw .Invalid("Binding \(write.binding) declares \(declared.sampleType), which no sampler may filter, and is being written with '\(r.samplers[write.sampler.slot(of: SamplerDescription.self)].name)', which does. Write SamplerDescription.pointClamp, or one of its own whose three filters are nearest.")
+        }
+
+        if case .View(let format, _, _) = resource, write.kind == .StorageTexture && format != declared.storageFormat {
+            throw .Invalid("Binding \(write.binding) declares a storage texture of \(declared.storageFormat) and a \(format) view is being written to it (DescriptorBinding.storageFormat).")
+        }
+    }
+
+    public fn destroy(_ handle: PipelineLayoutHandle) {
+        resources.withLock { _ = $0.pipelineLayouts.remove(handle.slot(of: PipelineLayoutRecord.self)) }
+    }
+
+    public fn destroy(_ handle: DescriptorSetLayoutHandle) {
+        resources.withLock { _ = $0.setLayouts.remove(handle.slot(of: SetLayoutRecord.self)) }
+    }
+
+    public fn destroy(_ handle: DescriptorSetHandle) {
+        resources.withLock { _ = $0.sets.remove(handle.slot(of: DescriptorSetRecord.self)) }
+    }
+
+    fn record(of descriptors: DescriptorSetHandle) -> DescriptorSetRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = descriptors.slot(of: DescriptorSetRecord.self)
+            return r.sets.contains(slot) ? r.sets[slot] : none
+        }
+    }
+
+    // Why the dynamic offsets, one for each element in the order of the
+    // bindings, take a range that was written past its buffer's end.
+    fn whyOffsetsRunOut(of descriptors: DescriptorSetHandle, _ offsets: U32[:]) -> String? {
+        guard let set = record(of: descriptors) else {
+            return none
+        }
+
+        var next = 0
+        for binding in set.layout.bindings where binding.kind == .DynamicUniformBuffer || binding.kind == .DynamicStorageBuffer {
+            for element in 0..<binding.count.max(other: 1) {
+                let offset = next < offsets.count ? offsets[next] as Int : 0
+                next += 1
+                guard let write = set.writes[U64(binding.binding) << 32 | U64(element)], let buffer = try? bufferDescription(write.buffer) else {
+                    continue
+                }
+
+                if write.offset + write.size + offset > buffer.size {
+                    return "'\(set.name)' and a dynamic offset of \(offset) for binding \(binding.binding), which takes the \(write.size) bytes at \(write.offset) past the end of '\(buffer.name)', which is \(buffer.size) bytes"
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The set's name, and the first of its last writes that names what was
+    // destroyed since; none where all of it is there.
+    fn staleWrite(of descriptors: DescriptorSetHandle) -> (set: String, write: DescriptorWrite)? {
+        return resources.withLock { r in
+            let record = r.sets[descriptors.slot(of: DescriptorSetRecord.self)]
+            var first: U64 = .max
+            for (place, write) in record.writes where place < first && !NullDevice.isThere(write, in: r) {
+                first = place
+            }
+
+            return record.writes[first].map { (set: record.name, write: $0) }
+        }
+    }
+
+    static fn isThere(_ write: DescriptorWrite, in r: NullResources) -> Bool {
+        match write.kind {
+            case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
+                return r.buffers.contains(write.buffer.slot(of: BufferDescription.self))
+            }
+            case .SampledTexture, .StorageTexture => {
+                let slot = write.textureView.slot(of: ViewRecord.self)
+                return r.views.contains(slot) && r.textures.contains(r.views[slot].texture.slot(of: TextureDescription.self))
+            }
+            case .Sampler               => return r.samplers.contains(write.sampler.slot(of: SamplerDescription.self))
+            case .AccelerationStructure => return r.structures.contains(write.structure.slot(of: StructureRecord.self))
+        }
+    }
+
+    // What a write of its kind names, which has to exist: a destroyed view,
+    // buffer or structure written into a set is a dangling descriptor the GPU
+    // reads later, and a null one none at all.
+    static fn resource(_ write: DescriptorWrite, in r: NullResources) throws(GraphicsError) -> DescriptorResource {
+        match write.kind {
+            case .UniformBuffer, .DynamicUniformBuffer, .StorageBuffer, .DynamicStorageBuffer => {
+                let slot = write.buffer.slot(of: BufferDescription.self)
+                if !r.buffers.contains(slot) {
+                    throw .Invalid("Binding \(write.binding) is being written with a buffer that does not exist, or has been destroyed.")
+                }
+
+                return .Buffer(description: r.buffers[slot])
+            }
+            case .SampledTexture, .StorageTexture => {
+                let slot = write.textureView.slot(of: ViewRecord.self)
+                if !r.views.contains(slot) {
+                    throw .Invalid("Binding \(write.binding) is being written with a texture view that does not exist, or has been destroyed.")
+                }
+
+                let view = r.views[slot]
+                let owner = view.texture.slot(of: TextureDescription.self)
+                if !r.textures.contains(owner) {
+                    throw .Invalid("Binding \(write.binding) is being written with a view whose texture has been destroyed.")
+                }
+
+                return .View(format: view.format, dimension: view.dimension, texture: r.textures[owner])
+            }
+            case .Sampler => {
+                let slot = write.sampler.slot(of: SamplerDescription.self)
+                if !r.samplers.contains(slot) {
+                    throw .Invalid("Binding \(write.binding) is being written with a sampler that does not exist, or has been destroyed.")
+                }
+
+                return .Sampler(name: r.samplers[slot].name, compares: r.samplers[slot].compare != none)
+            }
+            case .AccelerationStructure => {
+                if !r.structures.contains(write.structure.slot(of: StructureRecord.self)) {
+                    throw .Invalid("Binding \(write.binding) is being written with an acceleration structure that does not exist, or has been destroyed.")
+                }
+
+                return .Structure
+            }
+        }
+    }
+}

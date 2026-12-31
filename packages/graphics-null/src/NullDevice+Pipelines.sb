@@ -1,0 +1,182 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+
+// Pipelines, and the queries a list writes.
+extension NullDevice {
+    public fn createGraphicsPipeline(_ description: GraphicsPipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        requireAlive()
+        try description.validate()
+        if description.rasterizer.fill == .Wireframe && !features.hasWireframe {
+            throw .Unsupported("Pipeline '\(description.name)' draws in wireframe on a device that reports none. Ask features.hasWireframe.")
+        }
+
+        if description.rasterizer.depthClamp && !features.hasDepthClamp {
+            throw .Unsupported("Pipeline '\(description.name)' clamps depth on a device that reports no depth clamping: it clips. Ask features.hasDepthClamp.")
+        }
+
+        if description.rasterizer.depthBiasClamp != 0 && !features.hasDepthBiasClamp {
+            throw .Unsupported("Pipeline '\(description.name)' limits its depth bias on a device that reports no such limit. Ask features.hasDepthBiasClamp.")
+        }
+
+        if !features.supportsSampleCount(description.sampleCount) {
+            throw .Unsupported("Pipeline '\(description.name)' asked for \(description.sampleCount) samples, which this device does not have. Ask features.supportsSampleCount first.")
+        }
+
+        if description.colorTargets.count > features.maxColorAttachments {
+            throw .Unsupported("Pipeline '\(description.name)' has \(description.colorTargets.count) color targets, past this device's limit of \(features.maxColorAttachments).")
+        }
+
+        if !features.hasIndependentBlend {
+            for target in description.colorTargets where target.blend != description.colorTargets[0].blend {
+                throw .Unsupported("Pipeline '\(description.name)' blends its color targets differently, which needs GraphicsDeviceFeatures.hasIndependentBlend. This device reports it absent.")
+            }
+        }
+
+        if let why = description.whyNotDrawn({ self.formatSupport($0) }) {
+            throw .Unsupported(why)
+        }
+
+        if description.vertexBuffers.count > features.maxVertexBuffers {
+            throw .Unsupported("Pipeline '\(description.name)' has \(description.vertexBuffers.count) vertex buffers, past this device's limit of \(features.maxVertexBuffers).")
+        }
+
+        try checkShader(description.vertex, .Vertex, of: description.name)
+        if description.fragment.isValid {
+            try checkShader(description.fragment, .Fragment, of: description.name)
+        }
+
+        let layout = try layout(description.layout, of: description.name)
+        try admit("a pipeline")
+        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(name: description.name, isCompute: false, dispatchBase: false, layouts: layout.layouts, ranges: layout.ranges, formats: description.passFormats, vertexSlots: description.vertexSlots, vertexBuffers: description.vertexBuffers))) }
+    }
+
+    public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
+        requireAlive()
+        try description.validate()
+        if !features.hasCompute {
+            throw .Unsupported("Compute pipeline '\(description.name)' was asked for on a device that reports no compute support. Ask features.hasCompute and take the fallback path.")
+        }
+
+        if description.dispatchBase && !features.hasDispatchBase {
+            throw .Unsupported("Compute pipeline '\(description.name)' was made for dispatchBase on a device that reports no hasDispatchBase. Pass the base in a push constant instead.")
+        }
+
+        let most = features.maxComputeWorkgroupSize
+        if let size = description.workgroupSize, size.x > most.x || size.y > most.y || size.z > most.z {
+            throw .Unsupported("Compute pipeline '\(description.name)' has a workgroup of \(size.x)×\(size.y)×\(size.z), past this device's limit of \(most.x)×\(most.y)×\(most.z).")
+        }
+
+        try checkShader(description.compute, .Compute, of: description.name)
+        let layout = try layout(description.layout, of: description.name)
+        try admit("a pipeline")
+        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(name: description.name, isCompute: true, dispatchBase: description.dispatchBase, layouts: layout.layouts, ranges: layout.ranges, formats: PassFormats(colors: [])))) }
+    }
+
+    public fn createQueryPool(_ description: QueryPoolDescription) throws(GraphicsError) -> QueryPoolHandle {
+        requireAlive()
+        if description.kind == .CompactedSize && !features.hasRayTracing {
+            throw .Unsupported("Query pool '\(description.name)' of compacted sizes was asked for on a device that reports no ray tracing. Ask features.hasRayTracing and take another tracer.")
+        }
+
+        if description.kind == .Timestamp && !features.hasTimestampQueries {
+            throw .Unsupported("Query pool '\(description.name)' was asked for on a device reporting no timestamp queries. Ask features.hasTimestampQueries and leave the timeline empty.")
+        }
+
+        if description.count <= 0 {
+            throw .Invalid("Query pool '\(description.name)' asked for \(description.count) queries.")
+        }
+
+        try admit("a query pool")
+        return resources.withLock { QueryPoolHandle($0.queryPools.insert(QueryPoolRecord(name: description.name, kind: description.kind, count: description.count))) }
+    }
+
+    public fn resolveQueries(_ pool: QueryPoolHandle, first: Int, into results: inout U64[:]) throws(GraphicsError) -> Bool {
+        requireAlive()
+        try requireNotLost("A query read")
+        if first < 0 {
+            throw .Invalid("Queries cannot be read from \(first).")
+        }
+
+        let wanted = results.count
+        let held = try resources.withLock { (r: inout NullResources) throws(GraphicsError) in try r.queryPools.held(pool.slot(of: QueryPoolRecord.self), "The query pool") }
+
+        if wanted > held.count - first {
+            throw .Invalid("Reading \(wanted) queries from \(first) runs off the end of '\(held.name)', which holds \(held.count).")
+        }
+
+        if !finishesAtOnce && readbacks.isPending(pool, first..<first + wanted) {
+            return false
+        }
+
+        for index in first..<first + wanted where held.written[index] == none {
+            return false
+        }
+
+        for index in 0..<wanted {
+            results[index] = held.kind == .CompactedSize ? U64(held.sizes[first + index] ?? 0) : U64(first + index + 1) * NullDevice.syntheticTick
+        }
+
+        return true
+    }
+
+    public fn destroy(_ handle: PipelineHandle) {
+        resources.withLock { _ = $0.pipelines.remove(handle.slot(of: PipelineRecord.self)) }
+    }
+
+    public fn destroy(_ handle: QueryPoolHandle) {
+        resources.withLock { _ = $0.queryPools.remove(handle.slot(of: QueryPoolRecord.self)) }
+    }
+
+    static var syntheticTick: U64 => 1000
+
+    fn record(of pipeline: PipelineHandle) -> PipelineRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = pipeline.slot(of: PipelineRecord.self)
+            return r.pipelines.contains(slot) ? r.pipelines[slot] : none
+        }
+    }
+
+    fn record(of pool: QueryPoolHandle) -> QueryPoolRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = pool.slot(of: QueryPoolRecord.self)
+            return r.queryPools.contains(slot) ? r.queryPools[slot] : none
+        }
+    }
+
+    fn note(_ pool: QueryPoolHandle, _ queries: Range<Int>, written: Bool?) {
+        resources.withLock { (r: inout NullResources) in
+            let slot = pool.slot(of: QueryPoolRecord.self)
+            if !r.queryPools.contains(slot) {
+                return
+            }
+
+            let before = r.queryPools[slot]
+            for index in queries {
+                precondition(written == none || before.written[index] == none, "Query \(index) of '\(before.name)' was written twice with no resetQueries between.")
+                r.queryPools[slot].written[index] = written
+            }
+        }
+    }
+
+    // The shader is there, and was made for the stage it is used as.
+    fn checkShader(_ shader: ShaderHandle, _ stage: ShaderStage, of pipeline: String) throws(GraphicsError) {
+        let made = resources.withLock { (r: inout NullResources) in
+            let slot = shader.slot(of: ShaderRecord.self)
+            return r.shaders.contains(slot) ? r.shaders[slot].stage : none
+        }
+
+        guard let found = made else {
+            throw .Invalid("The \("\(stage)".lowercased()) shader of pipeline '\(pipeline)' does not exist, or has been destroyed.")
+        }
+
+        if found != stage {
+            throw .Invalid("Pipeline '\(pipeline)' takes a shader made as \(found) as its \(stage) shader.")
+        }
+    }
+
+    // A pipeline's layout, which has to exist.
+    fn layout(_ layout: PipelineLayoutHandle, of pipeline: String) throws(GraphicsError) -> PipelineLayoutRecord {
+        return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in try r.pipelineLayouts.held(layout.slot(of: PipelineLayoutRecord.self), "The layout of pipeline '\(pipeline)'") }
+    }
+}
