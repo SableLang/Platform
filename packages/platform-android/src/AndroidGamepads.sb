@@ -1,35 +1,51 @@
 module Platform.Android
 
 import Platform
+import Platform.Gamepads
 import Sable.Time
 
-// The gamepads whose events the input queue brings, each there from its first
-// event until the system knows its device no more: a NativeActivity is told
-// of neither its coming nor its going.
+// The gamepads: those among the system's devices, which are looked through
+// every second, as a NativeActivity is told of neither their coming nor their
+// going, and any whose event comes before that.
 final class AndroidGamepads {
     let host: any AndroidHost
     let input: MobileInputSource
     let events: PlatformEventBuffer
+    let clock: () -> Instant
     var pads: Held[] = []
+
+    // How long until the devices are looked through again.
+    static let lookInterval: Duration = .seconds(1)
+    var lookedAt: Instant? = none
+
+    // How the buttons are that Android has only numbers for, of a pad that is
+    // not in the table: as on most of those in it.
+    static let numbered: GamepadLayout = GamepadLayout("a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b10,rightstick:b11,guide:b12")
 
     // One of them, and the device its events are of.
     struct Held {
         let device: Int
         let pad: MobileGamepad
+        let gamepad: AndroidGamepad
 
-        // Whether its triggers were ever part of the way down: such a pad
-        // says each as an axis and as a button, and the axis is the one heard.
-        var hasAnalogTriggers: Bool = false
+        // What reads the buttons Android has no names for.
+        let reader: GamepadReader
+
+        // Whether its triggers are axes: such a pad says each as an axis and as
+        // a button, and the axis is the one heard. The device says so, and one
+        // that does not is known by a trigger part of the way down.
+        var hasAnalogTriggers: Bool
 
         // Whether its hat was ever off its middle. The arrows of a pad with
         // none are keys, and every event has a hat at 0.
         var hasHat: Bool = false
     }
 
-    init(host: any AndroidHost, input: MobileInputSource, events: PlatformEventBuffer) {
+    init(host: any AndroidHost, input: MobileInputSource, events: PlatformEventBuffer, clock: @escaping () -> Instant) {
         self.host = host
         self.input = input
         self.events = events
+        self.clock = clock
     }
 
     // AINPUT_SOURCE_GAMEPAD and AINPUT_SOURCE_JOYSTICK.
@@ -38,6 +54,15 @@ final class AndroidGamepads {
     /// Whether the event is a gamepad's button, which is heard. One that is
     /// not would come again as a key: B as Back.
     fn key(_ event: AndroidKeyEvent, at time: Instant) -> Bool {
+        // KEYCODE_BUTTON_1 to _16, which Android's layout for a pad it does not
+        // know gives the buttons in the kernel's order: that of the table's
+        // numbers for Linux, from 0. Of a pad with none of those it has names
+        // for they are a keyboard's by their source, so the device is asked.
+        if event.keyCode >= 188 && event.keyCode <= 203 && isGamepad(event) {
+            press(event.keyCode - 188, event.isDown, on: held(event.deviceId, at: time), at: time)
+            return true
+        }
+
         let button = AndroidGamepads.button(event.keyCode, isPad: AndroidGamepads.isGamepad(event.source))
         let isTrigger = event.keyCode == 104 || event.keyCode == 105
         if button == .None && !isTrigger {
@@ -54,6 +79,21 @@ final class AndroidGamepads {
         return true
     }
 
+    fn isGamepad(_ event: AndroidKeyEvent) -> Bool {
+        return AndroidGamepads.isGamepad(event.source) || pads.contains { $0.device == event.deviceId } || host.inputDevice(event.deviceId)?.isGamepad == true
+    }
+
+    fn press(_ number: Int, _ isDown: Bool, on index: Int, at time: Instant) {
+        let reader = pads[index].reader
+        if pads[index].hasAnalogTriggers, let binding = reader.layout.bindings.first(where: { $0.source == .Button(number) }), case .Axis(_, _, _) = binding.target {
+            return
+        }
+
+        for event in reader.press(number, isDown, at: time) {
+            events.post(event)
+        }
+    }
+
     /// Whether the event is a gamepad's sticks, triggers and hat, which is
     /// heard.
     fn motion(_ event: AndroidMotionEvent, at time: Instant) -> Bool {
@@ -62,11 +102,22 @@ final class AndroidGamepads {
         }
 
         let index = held(event.deviceId, at: time)
+        // What it passed first: a cross pressed and let go in one frame is one
+        // event.
+        for sample in event.history {
+            moved(index, sample.axes, at: sample.time ?? time)
+        }
+
+        moved(index, event.axes, at: time)
+        return true
+    }
+
+    fn moved(_ index: Int, _ axes: [Int: F32], at time: Instant) {
         let pad = pads[index].pad
 
         // By the numbers of AMOTION_EVENT_AXIS: a trigger is its own or a
         // pedal's, as the pad has it.
-        fn at(_ axis: Int) -> F32 => event.axes[axis] ?? 0
+        fn at(_ axis: Int) -> F32 => axes[axis] ?? 0
         let left = at(17).maximum(at(23))
         let right = at(18).maximum(at(22))
         if left > 0 || right > 0 {
@@ -93,32 +144,40 @@ final class AndroidGamepads {
             post(pad.press(.DPadUp, at(16) < -0.5, at: time))
             post(pad.press(.DPadDown, at(16) > 0.5, at: time))
         }
-
-        return true
     }
 
-    /// Lets go of those that were unplugged.
-    fn forgetGone(at time: Instant) {
-        for held in pads where host.inputDevice(held.device) == none {
+    /// Lists those that were plugged in, and lets go of those that were
+    /// unplugged, once a second.
+    fn look(at time: Instant) {
+        if let last = lookedAt, time - last < AndroidGamepads.lookInterval {
+            return
+        }
+
+        lookedAt = time
+        let devices = host.inputDeviceIds
+        for held in pads where !devices.contains(held.device) {
             for event in input.disconnect(held.pad, at: time) {
                 events.post(event)
             }
         }
 
         pads = pads.filter { $0.pad.isConnected }
+        for device in devices where !pads.contains(where: { $0.device == device }) && host.inputDevice(device)?.isGamepad == true {
+            _ = held(device, at: time)
+        }
     }
 
     /// Lets go of what is held on each: from now on another hears of it.
     fn release(at time: Instant) {
         for held in pads {
-            for event in held.pad.release(at: time) {
+            for event in held.reader.release(at: time) {
                 events.post(event)
             }
         }
     }
 
-    // The place of a device's pad in the list, which it is put on at its
-    // first event.
+    // The place of a device's pad in the list, which it is put on where it is
+    // not.
     fn held(_ device: Int, at time: Instant) -> Int {
         if let index = pads.firstIndex(where: { $0.device == device }) {
             return index
@@ -126,7 +185,11 @@ final class AndroidGamepads {
 
         let known = host.inputDevice(device)
         let pad = input.connect(known?.name ?? "Gamepad", known?.kind ?? .Unknown)
-        pads.append(Held(device: device, pad: pad))
+        // The bus and the version are not said: USB's number is the bus the
+        // table has most pads of, and it looks past the version.
+        let identity = GamepadIdentity(bus: 3, vendor: known?.vendorId ?? 0, product: known?.productId ?? 0, version: 0, name: known?.name ?? "")
+        let layout = GamepadLayouts.linux.layout(of: identity) ?? AndroidGamepads.numbered
+        pads.append(Held(device: device, pad: pad, gamepad: AndroidGamepad(known, device: device, pad: pad, host: host, clock: clock), reader: GamepadReader(layout, pad), hasAnalogTriggers: known?.hasAnalogTriggers ?? false))
         events.post(.gamepadConnection(.GamepadConnected, at: time, deviceId: pad.deviceId))
         return pads.count - 1
     }

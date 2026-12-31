@@ -31,7 +31,13 @@ import Platform
 /// ```
 public final class AndroidPlatform: Platform {
     let host: AndroidHostLink
-    let events: PlatformEventBuffer = PlatformEventBuffer()
+    let rest: MobileRest
+    let events: PlatformEventBuffer
+
+    // Which of a mouse's buttons are held, as MotionEvent numbers them: those
+    // its motion said, and those that came as keys.
+    var motionButtons: Int = 0
+    var keyedButtons: Int = 0
     let clock: () -> Instant
     let native: AndroidSurface = AndroidSurface()
     let touches: TouchTracker = TouchTracker()
@@ -49,6 +55,10 @@ public final class AndroidPlatform: Platform {
     var density: F32
     var toldScreen: DisplayInfo
     var toldInsets: AndroidInsets
+
+    // When the display was last asked how it is.
+    var askedScreen: Instant? = none
+    static let screenInterval: Duration = .seconds(1)
 
     // What the keyboard covered when an event last said.
     var toldKeyboard: RectF = .zero
@@ -103,8 +113,10 @@ public final class AndroidPlatform: Platform {
         let host = AndroidHostLink(given)
         self.host = host
         self.clock = clock
+        rest = MobileRest(given.waker, clock: clock)
+        events = PlatformEventBuffer(waker: rest.eventWaker)
         mobileLifecycle = MobileLifecycle(events: events, lapsing: MobileLifecycle.lapse, clock: clock)
-        gamepads = AndroidGamepads(host: host, input: heldInput, events: events)
+        gamepads = AndroidGamepads(host: host, input: heldInput, events: events, clock: clock)
         typedText = AndroidTextInput(host: host, native: native)
         let screens = AndroidDisplays(host: host)
         displays = screens
@@ -125,9 +137,9 @@ public final class AndroidPlatform: Platform {
     /// "Android 16 on Google Pixel 9".
     public var name: String => "Android \(host.release) on \(host.manufacturer) \(host.model)"
 
-    /// Windowing, the display, the clipboard, text input, gamepads, power
-    /// and suspension.
-    public var capabilities: PlatformCapabilities => [.Windowing, .DisplayEnumeration, .Clipboard, .TextInput, .GameControllers, .PowerInfo, .Suspension]
+    /// Windowing, the display, the cursor of a mouse, the clipboard, text input, gamepads and their
+    /// motors, power and suspension.
+    public var capabilities: PlatformCapabilities => [.Windowing, .DisplayEnumeration, .Cursor, .Clipboard, .TextInput, .GameControllers, .Haptics, .PowerInfo, .Suspension]
 
     /// The window, if one was made and is open (or closed since the last
     /// pump).
@@ -150,15 +162,21 @@ public final class AndroidPlatform: Platform {
     /// A finger.
     public var pointers: SystemPointers => .finger
 
-    /// The user's text size, and whether they turned animations off: read as
-    /// the activity starts, as its configuration changes and as its focus
-    /// comes back, which is after a visit to the settings. A change queues
-    /// `SystemAccessibilityChanged`. High contrast is not known: Android
-    /// says it to no one.
+    /// The user's text size, whether they turned animations off and whether
+    /// colors are inverted; from Android 12 whether text is bold; and from
+    /// Android 14 whether contrast is high, which it is at the highest step of
+    /// the settings, not at the one between, and from Android 16 also where
+    /// text alone has it. Read as the activity starts, as its configuration
+    /// changes and as its focus comes back, which is after a visit to the
+    /// settings. A change queues `SystemAccessibilityChanged`.
     public var accessibility: SystemAccessibility => storedAccessibility
 
     static fn accessibility(of host: any AndroidHost) -> SystemAccessibility {
-        return SystemAccessibility(reduceMotion: host.animatorScale == 0, textScale: host.fontScale > 0 ? host.fontScale : none)
+        let isContrastHigh = host.contrast.map { $0 >= 1 }
+        let highContrast = host.hasHighContrastText == true ? true : isContrastHigh ?? host.hasHighContrastText
+        // Integer.MAX_VALUE is undefined.
+        let weight = host.fontWeightAdjustment.flatMap { $0 == 0x7FFF_FFFF ? none : $0 }
+        return SystemAccessibility(reduceMotion: host.animatorScale == 0, highContrast: highContrast, invertColors: host.invertsColors, boldText: weight.map { $0 > 0 }, textScale: host.fontScale > 0 ? host.fontScale : none)
     }
 
     /// Unknown: not asked.
@@ -167,8 +185,11 @@ public final class AndroidPlatform: Platform {
     /// The lifecycle the activity's callbacks drive.
     public var lifecycle: any Lifecycle => mobileLifecycle
 
-    /// The keys held.
-    public var input: any InputSource => heldInput
+    /// The keys and the mouse's buttons held, and the gamepads. Those are
+    /// looked for once a second, and one an event comes of is there at once. A
+    /// gamepad's battery and light are known from Android 12, and what it is
+    /// moved like is not: Android tells that to a Java class.
+    public var input: any InputSource => AndroidInput(heldInput, gamepads)
 
     /// Typed text and the on-screen keyboard.
     public var textInput: any TextInput => typedText
@@ -223,6 +244,53 @@ public final class AndroidPlatform: Platform {
             }
         }
 
+        poll()
+        if let window = openWindow {
+            post(mouse.left(window: window.id, time: clock()))
+        }
+
+        let delivered = events.drain()
+        for event in delivered {
+            heldInput.observe(event)
+        }
+
+        return delivered
+    }
+
+    /// Asks for no frame until something happens, or `timeout` has passed:
+    /// the system has the loop, so this comes back at once, and once the
+    /// application's frame returns the Choreographer is asked for no other. An
+    /// event, the `waker` rung and the time each bring the frames back.
+    ///
+    /// The frames go on where an event waits already. Once a second, what
+    /// Android does not tell is read as `pumpEvents` reads it, and the
+    /// application given a frame where some of it changed.
+    public fn waitForEvents(timeout: Duration?) {
+        checkUsable()
+        rest.ask(until: timeout.map { clock() + $0 })
+    }
+
+    /// Brings back the frames `waitForEvents` left out, from any thread.
+    public var waker: PlatformWaker => rest.waker
+
+    // Whether the frame that just ran asked for a rest, and nothing has
+    // happened since.
+    fn beginRest() -> Bool => rest.begin(where: true, hasNews: { hasNews })
+
+    // Whether the rest goes on, having looked for what Android does not tell.
+    fn staysAtRest() -> Bool {
+        if !rest.isResting {
+            return false
+        }
+
+        poll()
+        return !rest.isOver(hasNews: hasNews)
+    }
+
+    var hasNews: Bool => events.pendingCount > 0 || mouse.isLeaving
+
+    // Queues what the system does not tell and is another than it was.
+    fn poll() {
         // Bars that come and go, and a cutout on the other side, are told by
         // no callback.
         if host.insets != toldInsets {
@@ -254,17 +322,12 @@ public final class AndroidPlatform: Platform {
             }
         }
 
-        gamepads.forgetGone(at: clock())
-        if let window = openWindow {
-            post(mouse.left(window: window.id, time: clock()))
+        gamepads.look(at: clock())
+        if askedScreen.map({ clock() - $0 >= AndroidPlatform.screenInterval }) ?? true {
+            // Another rate is told by no callback the activity has.
+            askedScreen = clock()
+            screenMayHaveChanged()
         }
-
-        let delivered = events.drain()
-        for event in delivered {
-            heldInput.observe(event)
-        }
-
-        return delivered
     }
 
     /// Whether the screen stays on while the window is in front.
@@ -393,6 +456,14 @@ public final class AndroidPlatform: Platform {
             }
 
             window.mobile.focused(gained)
+            if gained {
+                window.gainedFocus()
+            } else {
+                // Their release goes to who has the focus, and the mouse was
+                // let go of already.
+                keyedButtons = 0
+                motionButtons = 0
+            }
         }
     }
 
@@ -416,6 +487,10 @@ public final class AndroidPlatform: Platform {
             }
         }
 
+        screenMayHaveChanged()
+    }
+
+    fn screenMayHaveChanged() {
         let screen = AndroidDisplays(host: host).screen
         if screen != toldScreen {
             toldScreen = screen
@@ -427,11 +502,22 @@ public final class AndroidPlatform: Platform {
     // system's still: the volume. So is the release of one that went down
     // before the window was there.
     fn key(_ event: AndroidKeyEvent) -> Bool {
+        if event.isMouse && (event.keyCode == 4 || event.keyCode == 125) {
+            // A mouse's button for back or forward: taken, so that the system
+            // does not go back. Its motion says it too, but not on every
+            // version: on 16 it does not.
+            guard let window = openWindow else { return false }
+            let bit = event.keyCode == 4 ? 8 : 16
+            keyedButtons = event.isDown ? keyedButtons | bit : keyedButtons & ~bit
+            showButtons(window: window.id, at: event.time ?? clock(), AndroidKeys.modifiers(event.metaState))
+            return true
+        }
+
         if gamepads.key(event, at: event.time ?? clock()) {
             return true
         }
 
-        let key = AndroidKeys.key(event.keyCode)
+        let key = AndroidKeys.key(of: event)
         let text = typedText.typed(event)
         guard let window = openWindow else { return false }
         let isOurs = key != .Unknown && (event.isDown || pressed.contains(key))
@@ -450,6 +536,13 @@ public final class AndroidPlatform: Platform {
 
         return isOurs || text != none
     }
+
+    // Tells of the mouse's buttons where it was last seen, or in the middle.
+    fn showButtons(window: U32, at time: Instant, _ modifiers: KeyModifiers = .None) {
+        post(mouse.told(at: mousePlace, held: motionButtons | keyedButtons, window: window, time: time, modifiers: modifiers))
+    }
+
+    var mousePlace: Vector2 => mouse.position ?? Vector2(F32(native.size.x), F32(native.size.y)) / host.density / 2
 
     // What a press types, whether or not text input is on: nothing for a
     // chord and for a control, and for an accent, which the top bit marks,
@@ -482,6 +575,10 @@ public final class AndroidPlatform: Platform {
             return true
         }
 
+        if event.isRelative, let window = openWindow {
+            return turned(event, on: window.id)
+        }
+
         guard event.isPointer, let window = openWindow else { return false }
         if event.isMouse {
             return clicked(event, on: window.id)
@@ -492,12 +589,12 @@ public final class AndroidPlatform: Platform {
                 if event.action == .Down {
                     // The first finger of a gesture: any still down is one
                     // whose end never came.
-                    releaseTouches()
+                    openWindow?.mobile.liftFingers()
                 }
 
                 let pointer = event.pointers[event.index]
                 let at = pointer.position / host.density
-                if let finger = touches.begin(pointer.id, at: at) {
+                if let finger = touches.begin(pointer.id, at: at, pressure: pointer.pressure) {
                     events.post(.touch(.TouchDown, windowId: window.id, at: event.time ?? clock(), finger: finger, position: at, pressure: pointer.pressure))
                 }
             }
@@ -514,7 +611,7 @@ public final class AndroidPlatform: Platform {
                     events.post(.touch(.TouchUp, windowId: window.id, at: event.time ?? clock(), finger: finger, position: pointer.position / host.density, pressure: pointer.pressure, isCanceled: event.isCanceled))
                 }
             }
-            case .Canceled => { releaseTouches() }
+            case .Canceled => { openWindow?.mobile.liftFingers() }
             case _         => { return false }
         }
 
@@ -528,20 +625,28 @@ public final class AndroidPlatform: Platform {
 
     // A mouse is the desktop's, whatever the system says of it as a finger: a
     // press comes as a down, and the button of it after that.
+    // A hover is heard, and given back as not: Android has the pointer be the
+    // window's (`cursorShape`) as its view is told of one.
     fn clicked(_ event: AndroidMotionEvent, on window: U32) -> Bool {
         guard event.action != .Other, let pointer = event.pointers.first else { return false }
         let time = event.time ?? clock()
-        let modifiers = heldInput.modifiers
+        let modifiers = AndroidKeys.modifiers(event.metaState)
+        if event.isGesture {
+            swiped(event, on: window, at: time, modifiers)
+            return true
+        }
+
         if event.action == .HoverEnded {
             // Left, unless a press comes next.
             mouse.leaves()
-            return true
+            return false
         }
 
         // Not every device that points names its buttons: one that is down
         // with none held has its first held.
         let isDown = event.action == .Down || event.action == .Moved
-        let held = event.action == .Up || event.action == .Canceled ? 0 : (isDown && event.buttons == 0 ? 1 : event.buttons)
+        motionButtons = event.action == .Up || event.action == .Canceled ? 0 : (isDown && event.buttons == 0 ? 1 : event.buttons)
+        let held = motionButtons | keyedButtons
         for sample in event.history {
             if let passed = sample.pointers.first {
                 post(mouse.told(at: passed.position / host.density, held: held, window: window, time: sample.time ?? time, modifiers: modifiers))
@@ -559,7 +664,60 @@ public final class AndroidPlatform: Platform {
             events.post(.mouseWheel(windowId: window, at: time, position: at, delta: event.scroll, modifiers: modifiers))
         }
 
+        return event.action != .Hovered
+    }
+
+    // A mouse that moves no pointer (`CursorMode.Relative`): where it moved by
+    // each of its reports, its buttons and its wheel.
+    fn turned(_ event: AndroidMotionEvent, on window: U32) -> Bool {
+        guard event.action != .Other, let pointer = event.pointers.first else { return false }
+        let time = event.time ?? clock()
+        let modifiers = AndroidKeys.modifiers(event.metaState)
+        // Where the pointer was as it was taken, or the middle.
+        let at = mousePlace
+        if event.action == .Moved {
+            var moves: (by: Vector2, when: Instant)[] = []
+            for sample in event.history {
+                if let passed = sample.pointers.first {
+                    moves.append((by: passed.position, when: sample.time ?? time))
+                }
+            }
+
+            moves.append((by: pointer.position, when: time))
+            for (by, when) in moves where by != .zero {
+                events.post(.mouseMoved(windowId: window, at: when, position: at, delta: by, modifiers: modifiers))
+            }
+        }
+
+        motionButtons = event.buttons
+        showButtons(window: window, at: time, modifiers)
+        if event.action == .Scrolled && event.scroll != .zero {
+            events.post(.mouseWheel(windowId: window, at: time, position: at, delta: event.scroll, modifiers: modifiers))
+        }
+
         return true
+    }
+
+    // How many density-independent units of a swipe are a notch: what Android
+    // scrolls for one (ViewConfiguration.getScaledVerticalScrollFactor).
+    static let unitsPerNotch: F32 = 64
+
+    // A gesture on a touchpad, which Android tells as a mouse that is pressed
+    // and moved: one of two fingers turns the wheel where the mouse is, and the
+    // others press nothing.
+    fn swiped(_ event: AndroidMotionEvent, on window: U32, at time: Instant, _ modifiers: KeyModifiers) {
+        guard event.isSwipe, let pointer = event.pointers.first else { return }
+        let phase: ScrollPhase = match event.action {
+            case .Down          => .Began
+            case .Up, .Canceled => .Ended
+            case _              => .Moved
+        }
+
+        if phase != .Moved || event.swipe != .zero {
+            // Down is a wheel turned down, which is negative.
+            let delta = Vector2(event.swipe.x, -event.swipe.y) / host.density / AndroidPlatform.unitsPerNotch
+            events.post(.mouseWheel(windowId: window, at: time, position: mouse.position ?? pointer.position / host.density, delta: delta, modifiers: modifiers, scrollPhase: phase))
+        }
     }
 
     fn post(_ told: PlatformEvent[]) {
@@ -571,12 +729,7 @@ public final class AndroidPlatform: Platform {
     fn moved(_ pointers: AndroidPointer[], at time: Instant?, on window: U32) {
         for pointer in pointers {
             let at = pointer.position / host.density
-            if touches.position(of: pointer.id) == at {
-                // One that stayed while another moved.
-                continue
-            }
-
-            if let moved = touches.move(pointer.id, to: at) {
+            if let moved = touches.move(pointer.id, to: at, pressure: pointer.pressure) {
                 events.post(.touch(.TouchMoved, windowId: window, at: time ?? clock(), finger: moved.finger, position: at, delta: moved.delta, pressure: pointer.pressure))
             }
         }

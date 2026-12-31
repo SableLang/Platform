@@ -3,6 +3,8 @@ module Platform.Android
 import Sable.Drawing
 import Sable.Interop
 import Sable.Math.Geometry
+import Sable.Time
+import Platform
 
 /// The `AndroidHost` over an `android.app.NativeActivity`: JNI for what the
 /// system's Java answers, the NDK for the rest.
@@ -23,12 +25,32 @@ public final class NativeActivityHost: AndroidHost {
     var frame: (() -> Void)? = none
     var isPosted: Bool = false
 
+    // Until when no frame is asked for, and what another thread ends that with.
+    var restsUntil: Instant? = none
+    let ringing: AndroidWaker
+
+    // The lights' session of each gamepad whose light was given a color: closed,
+    // or let go of, it gives the light back.
+    var lightSessions: [Int: RawPtr<Opaque>] = [:]
+
     // The configuration's and the insets', read again when the system says
     // that they may be others.
     var storedDensity: F32 = 1
     var storedUiMode: Int = 0
     var storedFontScale: F32 = 0
     var storedAnimatorScale: F32 = 1
+
+    /// `UiModeManager.getContrast`, from Android 14.
+    public private(set) var contrast: F32? = none
+
+    /// `AccessibilityManager.isHighContrastTextEnabled`, from Android 16.
+    public private(set) var hasHighContrastText: Bool? = none
+
+    /// The configuration's, from Android 12.
+    public private(set) var fontWeightAdjustment: Int? = none
+
+    /// The setting's.
+    public private(set) var invertsColors: Bool? = none
 
     /// Android's version.
     public let release: String
@@ -55,6 +77,7 @@ public final class NativeActivityHost: AndroidHost {
             let owner = given.clazz
             self.activity = activity
             self.libraries = libraries
+            ringing = AndroidWaker(libraries)
             java = objects
             context = owner
             apiLevel = Int(given.sdkVersion)
@@ -85,6 +108,10 @@ public final class NativeActivityHost: AndroidHost {
             storedFontScale = java.floatField(configuration, "fontScale") ?? 0
             let resolver = java.object(context, "getContentResolver", "()Landroid/content/ContentResolver;")
             storedAnimatorScale = java.staticFloat("android/provider/Settings$Global", "getFloat", "(Landroid/content/ContentResolver;Ljava/lang/String;F)F", jvalue(l: resolver), jvalue(l: java.string("animator_duration_scale")), jvalue(f: 1)) ?? 1
+            contrast = apiLevel >= 34 ? java.float(service("uimode"), "getContrast", "()F") : none
+            hasHighContrastText = apiLevel >= 36 ? java.boolean(service("accessibility"), "isHighContrastTextEnabled", "()Z") : none
+            fontWeightAdjustment = apiLevel >= 31 ? java.integerField(configuration, "fontWeightAdjustment") : none
+            invertsColors = java.staticInteger("android/provider/Settings$Secure", "getInt", "(Landroid/content/ContentResolver;Ljava/lang/String;I)I", jvalue(l: resolver), jvalue(l: java.string("accessibility_display_inversion_enabled")), jvalue(i: 0)).map { $0 != 0 }
             let metrics = java.object(resources, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;")
             let density = java.floatField(metrics, "density") ?? 1
             storedDensity = density > 0 ? density : 1
@@ -165,13 +192,7 @@ public final class NativeActivityHost: AndroidHost {
             let bits = RawPtr<Rgba8>(address: buffer.bits.address)
             // What the system could not fill in, in the first picture and after
             // a resize: black round the image, and not what the buffer held.
-            for y in Int(part.top)..<Int(part.bottom) {
-                for x in Int(part.left)..<Int(part.right) where x >= width || y >= height {
-                    unsafe {
-                        (bits + y * Int(buffer.stride) + x).store(Rgba8(r: 0, g: 0, b: 0))
-                    }
-                }
-            }
+            NativeActivityHost.blacken(bits, stride: Int(buffer.stride), outside: Int2(width as I32, height as I32), from: Int2(part.left, part.top), to: Int2(part.right, part.bottom))
 
             image.pixels.withPointer { pixels in
                 for y in 0..<height {
@@ -186,6 +207,19 @@ public final class NativeActivityHost: AndroidHost {
         }
     }
 
+    // Makes the part of a buffer that is right of an image at its top left, or
+    // below it, black: from one corner to the other, that one not in it.
+    package static unsafe fn blacken(_ bits: RawPtr<Rgba8>, stride: Int, outside image: Int2, from: Int2, to: Int2) {
+        for y in Int(from.y)..<Int(to.y).max(other: Int(from.y)) {
+            let start = y < Int(image.y) ? Int(from.x).max(other: Int(image.x)) : Int(from.x)
+            for x in start..<Int(to.x).max(other: start) {
+                unsafe {
+                    (bits + y * stride + x).store(Rgba8(r: 0, g: 0, b: 0))
+                }
+            }
+        }
+    }
+
     /// Whether there is a clip that holds text.
     public var hasClipboardText: Bool {
         get {
@@ -197,14 +231,22 @@ public final class NativeActivityHost: AndroidHost {
         }
     }
 
-    /// The first item of the clip, as text.
+    /// The first item of the clip: its own text, or the address it is where that
+    /// is a link. What another application serves at an address
+    /// (`coerceToText`) is not read: it comes on this thread, and without end
+    /// if that application likes.
     public var clipboardText: String? {
         get {
             return java.scoped {
                 let clip = java.object(service("clipboard"), "getPrimaryClip", "()Landroid/content/ClipData;")
                 let item = java.object(clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", jvalue(i: 0))
-                let text = java.object(item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", jvalue(l: context))
-                return java.text(java.object(text, "toString", "()Ljava/lang/String;"))
+                let text = java.object(item, "getText", "()Ljava/lang/CharSequence;")
+                if !text.isNull {
+                    return java.text(java.object(text, "toString", "()Ljava/lang/String;"))
+                }
+
+                let address = java.text(java.object(java.object(item, "getUri", "()Landroid/net/Uri;"), "toString", "()Ljava/lang/String;"))
+                return AndroidClipboard.link(address)
             }
         }
     }
@@ -228,6 +270,20 @@ public final class NativeActivityHost: AndroidHost {
     /// The battery manager's.
     public var isCharging: Bool => java.scoped { java.boolean(service("batterymanager"), "isCharging", "()Z") }
 
+    /// `BatteryManager.EXTRA_PRESENT`.
+    public var hasBattery: Bool? => java.scoped { batteryChange().map { java.boolean($0, "getBooleanExtra", "(Ljava/lang/String;Z)Z", jvalue(l: java.string("present")), jvalue(z: 1)) } }
+
+    /// `BatteryManager.EXTRA_PLUGGED`.
+    public var isPluggedIn: Bool? => java.scoped { batteryChange().map { (java.integer($0, "getIntExtra", "(Ljava/lang/String;I)I", jvalue(l: java.string("plugged")), jvalue(i: 0)) ?? 0) != 0 } }
+
+    // The last ACTION_BATTERY_CHANGED, which the system keeps: asked for with no
+    // receiver, it is given at once.
+    fn batteryChange() -> RawPtr<Opaque>? {
+        let filter = java.made("android/content/IntentFilter", "(Ljava/lang/String;)V", jvalue(l: java.string("android.intent.action.BATTERY_CHANGED")))
+        let found = java.object(context, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;", jvalue(l: .null), jvalue(l: filter))
+        return found.isNull ? none : found
+    }
+
     /// The power manager's.
     public var isPowerSaving: Bool => java.scoped { java.boolean(service("power"), "isPowerSaveMode", "()Z") }
 
@@ -240,6 +296,17 @@ public final class NativeActivityHost: AndroidHost {
             return java.scoped {
                 let info = java.made("android/app/ActivityManager$MemoryInfo", "()V")
                 return java.call(service("activity"), "getMemoryInfo", "(Landroid/app/ActivityManager$MemoryInfo;)V", jvalue(l: info)) && java.booleanField(info, "lowMemory")
+            }
+        }
+    }
+
+    /// The data of the activity's intent, where it is an `ACTION_VIEW`.
+    public var openedUrl: String? {
+        get {
+            return java.scoped {
+                let intent = java.object(context, "getIntent", "()Landroid/content/Intent;")
+                let action = java.text(java.object(intent, "getAction", "()Ljava/lang/String;"))
+                return action == "android.intent.action.VIEW" ? java.text(java.object(intent, "getDataString", "()Ljava/lang/String;")) : none
             }
         }
     }
@@ -278,11 +345,33 @@ public final class NativeActivityHost: AndroidHost {
         }
     }
 
+    // How the window lies about a cutout with the bars in sight, while they are
+    // hidden.
+    var cutoutMode: Int? = none
+
+    // Lets the window lie under a cutout, which Android otherwise allows only
+    // where a bar is there: SHORT_EDGES, and from Android 11 ALWAYS. Or puts it
+    // back as it was.
+    fn setLiesUnderCutout(_ lies: Bool) {
+        if lies == (cutoutMode != none) {
+            return
+        }
+
+        let window = java.object(context, "getWindow", "()Landroid/view/Window;")
+        let attributes = java.object(window, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;")
+        guard let before = java.integerField(attributes, "layoutInDisplayCutoutMode") else { return }
+        java.setIntegerField(attributes, "layoutInDisplayCutoutMode", lies ? (apiLevel >= 30 ? 3 : 1) : cutoutMode ?? before)
+        _ = java.call(window, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", jvalue(l: attributes))
+        cutoutMode = lies ? before : none
+    }
+
     /// The window's insets controller's to do, from Android 11; before, the
     /// flags of its decoration, with the ones that keep the content the size
-    /// it is with the bars away.
+    /// it is with the bars away. With them hidden the window lies under a
+    /// cutout too.
     public fn setBarsHidden(_ hidden: Bool) {
         java.scoped {
+            setLiesUnderCutout(hidden)
             if apiLevel < 30 {
                 // LAYOUT_STABLE, LAYOUT_HIDE_NAVIGATION, LAYOUT_FULLSCREEN,
                 // HIDE_NAVIGATION, FULLSCREEN and IMMERSIVE_STICKY.
@@ -316,15 +405,168 @@ public final class NativeActivityHost: AndroidHost {
         return java.scoped { java.staticInteger("android/view/KeyCharacterMap", "getDeadChar", "(II)I", jvalue(i: accent as jint), jvalue(i: character as jint)) ?? 0 }
     }
 
+    /// `Activity.setRequestedOrientation`.
+    public fn setRequestedOrientation(_ orientation: Int) {
+        java.scoped {
+            _ = java.call(context, "setRequestedOrientation", "(I)V", jvalue(i: orientation as jint))
+        }
+    }
+
+    fn setPointer(_ icon: RawPtr<Opaque>) {
+        if !icon.isNull {
+            _ = java.call(decoration(), "setPointerIcon", "(Landroid/view/PointerIcon;)V", jvalue(l: icon))
+        }
+    }
+
+    /// `PointerIcon.getSystemIcon`, of the window's decoration.
+    public fn setPointerIcon(_ type: Int) {
+        java.scoped {
+            setPointer(java.staticObject("android/view/PointerIcon", "getSystemIcon", "(Landroid/content/Context;I)Landroid/view/PointerIcon;", jvalue(l: context), jvalue(i: type as jint)))
+        }
+    }
+
+    /// `PointerIcon.create`, of a bitmap.
+    public fn setPointerImage(_ image: Image<Rgba8>, hotspot: Int2) {
+        java.scoped {
+            // Android packs a color as 0xAARRGGBB, its alpha apart.
+            let colors = java.array(image.pixels.map { jint.truncating($0.a as U32 << 24 | $0.r as U32 << 16 | $0.g as U32 << 8 | $0.b as U32) }.toArray())
+            let kind = java.staticObject("android/graphics/Bitmap$Config", "valueOf", "(Ljava/lang/String;)Landroid/graphics/Bitmap$Config;", jvalue(l: java.string("ARGB_8888")))
+            let bitmap = java.staticObject("android/graphics/Bitmap", "createBitmap", "([IIILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;", jvalue(l: colors), jvalue(i: image.width as jint), jvalue(i: image.height as jint), jvalue(l: kind))
+            if !bitmap.isNull {
+                setPointer(java.staticObject("android/view/PointerIcon", "create", "(Landroid/graphics/Bitmap;FF)Landroid/view/PointerIcon;", jvalue(l: bitmap), jvalue(f: F32(hotspot.x)), jvalue(f: F32(hotspot.y))))
+            }
+        }
+    }
+
+    /// Of the window's decoration.
+    public fn setPointerCapture(_ captures: Bool) {
+        java.scoped {
+            _ = java.call(decoration(), captures ? "requestPointerCapture" : "releasePointerCapture", "()V")
+        }
+    }
+
+    /// Of the window's decoration.
+    public var hasPointerCapture: Bool => java.scoped { java.boolean(decoration(), "hasPointerCapture", "()Z") }
+
+    // The device of an id, null once it is unplugged.
+    fn device(_ id: Int) -> RawPtr<Opaque> => java.staticObject("android/view/InputDevice", "getDevice", "(I)Landroid/view/InputDevice;", jvalue(i: id as jint))
+
+    // The numbers of its motors, from Android 12: the first is the heavy one.
+    fn motors(_ device: RawPtr<Opaque>) -> Int[] {
+        return java.integers(java.object(java.object(device, "getVibratorManager", "()Landroid/os/VibratorManager;"), "getVibratorIds", "()[I"))
+    }
+
+    // One shot of an amplitude, from 1 to 255.
+    fn shot(_ strength: F32, _ milliseconds: Int) -> RawPtr<Opaque> {
+        let amplitude = Int((strength * 255).rounded()).max(other: 1).min(other: 255)
+        return java.staticObject("android/os/VibrationEffect", "createOneShot", "(JI)Landroid/os/VibrationEffect;", jvalue(j: milliseconds as jlong), jvalue(i: amplitude as jint))
+    }
+
+    /// Its vibrators, each its own from Android 12. Before, and where it has
+    /// one, that is run at the stronger of the two.
+    public fn vibrate(_ device: Int, low: F32, high: F32, milliseconds: Int) {
+        java.scoped {
+            let found = self.device(device)
+            if apiLevel < 31 {
+                let vibrator = java.object(found, "getVibrator", "()Landroid/os/Vibrator;")
+                _ = milliseconds > 0 ? java.call(vibrator, "vibrate", "(Landroid/os/VibrationEffect;)V", jvalue(l: shot(low.max(other: high), milliseconds))) : java.call(vibrator, "cancel", "()V")
+                return
+            }
+
+            let manager = java.object(found, "getVibratorManager", "()Landroid/os/VibratorManager;")
+            if milliseconds <= 0 {
+                _ = java.call(manager, "cancel", "()V")
+                return
+            }
+
+            let ids = motors(found)
+            let strengths = ids.count > 1 ? [low, high] : [low.max(other: high)]
+            let all = java.staticObject("android/os/CombinedVibration", "startParallel", "()Landroid/os/CombinedVibration$ParallelCombination;")
+            for (id, strength) in zip(ids, strengths) where strength > 0 {
+                _ = java.object(all, "addVibrator", "(ILandroid/os/VibrationEffect;)Landroid/os/CombinedVibration$ParallelCombination;", jvalue(i: id as jint), jvalue(l: shot(strength, milliseconds)))
+            }
+
+            let shots = java.object(all, "combine", "()Landroid/os/CombinedVibration;")
+            if !shots.isNull {
+                _ = java.call(manager, "vibrate", "(Landroid/os/CombinedVibration;)V", jvalue(l: shots))
+            }
+        }
+    }
+
+    /// `InputDevice.getBatteryState`.
+    public fn battery(of device: Int) -> AndroidDeviceBattery? {
+        if apiLevel < 31 {
+            return none
+        }
+
+        return java.scoped {
+            let state = java.object(self.device(device), "getBatteryState", "()Landroid/hardware/BatteryState;")
+            if !java.boolean(state, "isPresent", "()Z") {
+                return none
+            }
+
+            let capacity = java.float(state, "getCapacity", "()F").flatMap { $0 >= 0 && $0 <= 1 ? $0 : none }
+            return AndroidDeviceBattery(status: java.integer(state, "getStatus", "()I") ?? 1, capacity: capacity)
+        }
+    }
+
+    // The device's first light of any color.
+    fn light(_ manager: RawPtr<Opaque>) -> RawPtr<Opaque>? {
+        let lights = java.object(manager, "getLights", "()Ljava/util/List;")
+        for index in 0..<(java.integer(lights, "size", "()I") ?? 0) {
+            let light = java.object(lights, "get", "(I)Ljava/lang/Object;", jvalue(i: index as jint))
+            if java.boolean(light, "hasRgbControl", "()Z") {
+                return light
+            }
+        }
+
+        return none
+    }
+
+    /// By a session of its lights, which is kept.
+    public fn setLight(_ device: Int, _ color: Int) -> Bool {
+        if apiLevel < 31 {
+            return false
+        }
+
+        return java.scoped {
+            let manager = java.object(self.device(device), "getLightsManager", "()Landroid/hardware/lights/LightsManager;")
+            guard let light = light(manager) else { return false }
+            if lightSessions[device] == none {
+                let made = java.object(manager, "openSession", "()Landroid/hardware/lights/LightsManager$LightsSession;")
+                if made.isNull {
+                    return false
+                }
+
+                lightSessions[device] = java.kept(made)
+            }
+
+            let shade = java.made("android/hardware/lights/LightState$Builder", "()V")
+            _ = java.object(shade, "setColor", "(I)Landroid/hardware/lights/LightState$Builder;", jvalue(i: .truncating(color)))
+            let state = java.object(shade, "build", "()Landroid/hardware/lights/LightState;")
+            let builder = java.made("android/hardware/lights/LightsRequest$Builder", "()V")
+            _ = java.object(builder, "addLight", "(Landroid/hardware/lights/Light;Landroid/hardware/lights/LightState;)Landroid/hardware/lights/LightsRequest$Builder;", jvalue(l: light), jvalue(l: state))
+            let request = java.object(builder, "build", "()Landroid/hardware/lights/LightsRequest;")
+            return !request.isNull && java.call(lightSessions[device] ?? .null, "requestLights", "(Landroid/hardware/lights/LightsRequest;)V", jvalue(l: request))
+        }
+    }
+
+    /// `InputDevice.getDeviceIds`.
+    public var inputDeviceIds: Int[] => java.scoped { java.integers(java.staticObject("android/view/InputDevice", "getDeviceIds", "()[I")) }
+
     /// `InputDevice.getDevice`, whose devices the process has by it.
     public fn inputDevice(_ id: Int) -> AndroidInputDevice? {
         return java.scoped {
-            let device = java.staticObject("android/view/InputDevice", "getDevice", "(I)Landroid/view/InputDevice;", jvalue(i: id as jint))
+            let device = device(id)
             if device.isNull {
                 return none
             }
 
-            return AndroidInputDevice(name: java.text(java.object(device, "getName", "()Ljava/lang/String;")) ?? "", vendorId: java.integer(device, "getVendorId", "()I") ?? 0)
+            let motorCount = apiLevel >= 31 ? motors(device).count : java.boolean(java.object(device, "getVibrator", "()Landroid/os/Vibrator;"), "hasVibrator", "()Z") ? 1 : 0
+            let hasLight = apiLevel >= 31 && light(java.object(device, "getLightsManager", "()Landroid/hardware/lights/LightsManager;")) != none
+            // AXIS_LTRIGGER, AXIS_RTRIGGER, AXIS_GAS and AXIS_BRAKE.
+            let hasAnalogTriggers = ([17, 18, 22, 23] as jint[]).contains { !java.object(device, "getMotionRange", "(I)Landroid/view/InputDevice$MotionRange;", jvalue(i: $0)).isNull }
+            return AndroidInputDevice(name: java.text(java.object(device, "getName", "()Ljava/lang/String;")) ?? "", vendorId: java.integer(device, "getVendorId", "()I") ?? 0, productId: java.integer(device, "getProductId", "()I") ?? 0, sources: java.integer(device, "getSources", "()I") ?? 0, hasAnalogTriggers: hasAnalogTriggers, controllerNumber: java.integer(device, "getControllerNumber", "()I") ?? 0, motorCount: motorCount, hasLight: hasLight)
         }
     }
 
@@ -337,6 +579,64 @@ public final class NativeActivityHost: AndroidHost {
     /// Asks for no more.
     public fn stopFrames() {
         frame = none
+        restsUntil = none
+    }
+
+    /// Asks for one after the time, and for none before.
+    public fn restFrames(for time: Duration) {
+        if frame == none {
+            return
+        }
+
+        restsUntil = Instant.now() + time
+        unsafe {
+            let choreographer = libraries.android.AChoreographer_getInstance()
+            libraries.android.AChoreographer_postFrameCallbackDelayed(choreographer, cFunction(choreographerRested), RawPtr(address: activity.address), CLong(time.totalMilliseconds) + 1)
+        }
+    }
+
+    /// Has the activity's looper go on with them.
+    public var waker: PlatformWaker {
+        get {
+            let ringing = ringing
+            return PlatformWaker { ringing.ring() }
+        }
+    }
+
+    fn rung() {
+        ringing.answer()
+        goOn()
+    }
+
+    // One for each rest, and none can be taken back: that of an earlier one,
+    // which ended before its time, comes before this one's.
+    fn rested() {
+        if let until = restsUntil, Instant.now() >= until {
+            goOn()
+        }
+    }
+
+    fn goOn() {
+        if restsUntil != none {
+            restsUntil = none
+            postFrame()
+        }
+    }
+
+    // The activity is gone.
+    fn stopRinging() {
+        unsafe {
+            if ringing.number >= 0 {
+                _ = libraries.android.ALooper_removeFd(libraries.android.ALooper_forThread(), ringing.number)
+            }
+        }
+
+        ringing.close()
+        for session in lightSessions.values {
+            java.letGo(session)
+        }
+
+        lightSessions = [:]
     }
 
     /// Ends the activity.
@@ -362,7 +662,7 @@ public final class NativeActivityHost: AndroidHost {
 
     fn tick() {
         isPosted = false
-        guard let current = frame else { return }
+        guard restsUntil == none, let current = frame else { return }
 
         // Asked for first, so that what the frame does decides whether there
         // is another.
@@ -404,9 +704,14 @@ public final class NativeActivityHost: AndroidHost {
                 return insets(of: bars | cutout)
             }
 
-            // Before, one answer for the bars, with the cutout in it.
             let found = windowInsets()
-            return AndroidInsets(left: java.integer(found, "getSystemWindowInsetLeft", "()I") ?? 0, top: java.integer(found, "getSystemWindowInsetTop", "()I") ?? 0, right: java.integer(found, "getSystemWindowInsetRight", "()I") ?? 0, bottom: java.integer(found, "getSystemWindowInsetBottom", "()I") ?? 0)
+            let cutout = java.object(found, "getDisplayCutout", "()Landroid/view/DisplayCutout;")
+            return .older(system: insets(found, "getSystemWindowInset"), stable: insets(found, "getStableInset"), cutout: insets(cutout, "getSafeInset"))
         }
+    }
+
+    // Four answers, by the name they begin with.
+    fn insets(_ found: RawPtr<Opaque>, _ name: String) -> AndroidInsets {
+        return AndroidInsets(left: java.integer(found, name + "Left", "()I") ?? 0, top: java.integer(found, name + "Top", "()I") ?? 0, right: java.integer(found, name + "Right", "()I") ?? 0, bottom: java.integer(found, name + "Bottom", "()I") ?? 0)
     }
 }

@@ -33,7 +33,7 @@ import Platform
 public final class IosPlatform: Platform {
     let host: any IosHost
     let events: PlatformEventBuffer
-    let rest: IosRest
+    let rest: MobileRest
     let clock: () -> Instant
     let native: IosSurface = IosSurface()
     let touches: TouchTracker = TouchTracker()
@@ -90,7 +90,7 @@ public final class IosPlatform: Platform {
     init(_ host: any IosHost, clock: @escaping () -> Instant) {
         self.host = host
         self.clock = clock
-        let rest = IosRest(host.waker)
+        let rest = MobileRest(host.waker, clock: clock)
         self.rest = rest
         events = PlatformEventBuffer(waker: rest.eventWaker)
         pads = host.makeGamepads(heldInput)
@@ -276,64 +276,37 @@ public final class IosPlatform: Platform {
     /// it changed.
     public fn waitForEvents(timeout: Duration?) {
         checkUsable()
-        rest.asked = (until: timeout.map { clock() + $0 }, isAsked: true)
+        rest.ask(until: timeout.map { clock() + $0 })
     }
 
     /// Brings back the frames `waitForEvents` paused, from any thread.
     public var waker: PlatformWaker => rest.waker
 
     // Whether the frame that just ran asked for a rest, and nothing has
-    // happened since. Whoever rings after this ends it.
-    fn beginRest() -> Bool {
-        let isAsked = rest.asked.isAsked
-        rest.asked.isAsked = false
-        if !isAsked || !pads.gamepads.isEmpty || repeating != none {
-            endRest()
-            return false
-        }
-
-        rest.isResting.store(true)
-        return !isRestOver()
-    }
+    // happened since.
+    fn beginRest() -> Bool => rest.begin(where: pads.gamepads.isEmpty && repeating == none, hasNews: { hasNews })
 
     // Whether the rest goes on, having looked for what iOS does not tell.
     fn staysAtRest() -> Bool {
-        if !rest.isResting.load() {
+        if !rest.isResting {
             return false
         }
 
         poll()
-        return !isRestOver() && pads.gamepads.isEmpty
+        return !rest.isOver(hasNews: hasNews) && pads.gamepads.isEmpty
     }
 
-    fn isRestOver() -> Bool {
-        let isTime = rest.asked.until.map { clock() >= $0 } ?? false
-        if isTime || events.pendingCount > 0 || rest.isRung.load() || mouse.isLeaving || (isBehindDialog && !host.isPresenting) {
-            endRest()
-            return true
-        }
-
-        return false
-    }
+    var hasNews: Bool => events.pendingCount > 0 || mouse.isLeaving || (isBehindDialog && !host.isPresenting)
 
     // Whether something waits for a dialog to go, which nobody tells of.
     var isBehindDialog: Bool => boxes.isBehind || typedText.isBehind
 
-    fn endRest() {
-        // One asked for in a frame that was not a display's, as the last before
-        // the application is put away is not, is not the next one's.
-        rest.asked.isAsked = false
-        rest.isResting.store(false)
-        rest.isRung.store(false)
-    }
+    // How long the frames rest while something waits for a dialog to go: most are gone in less
+    // than half a second.
+    static let dialogInterval: Duration = .milliseconds(100)
 
     // How long the display link is to be paused now.
-    fn restTime() -> Duration {
-        let look = isBehindDialog ? IosRest.dialogInterval : IosRest.pollInterval
-        guard let until = rest.asked.until else { return look }
-        let left = until - clock()
-        return left < .zero ? .zero : left < look ? left : look
-    }
+    fn restTime() -> Duration => rest.time(look: isBehindDialog ? IosPlatform.dialogInterval : MobileRest.pollInterval)
 
     // Queues what the system does not tell and is another than it was.
     fn poll() {
@@ -537,6 +510,7 @@ public final class IosPlatform: Platform {
         } else {
             releaseTouches()
             pressed = []
+            modifierFlags = 0
             repeating = none
         }
 
@@ -646,17 +620,12 @@ public final class IosPlatform: Platform {
             let at = touch.position
             match phase {
                 case .Began => {
-                    if let finger = touches.begin(touch.id, at: at) {
+                    if let finger = touches.begin(touch.id, at: at, pressure: touch.pressure) {
                         events.post(.touch(.TouchDown, windowId: window.id, at: touch.time ?? clock(), finger: finger, position: at, pressure: touch.pressure))
                     }
                 }
                 case .Moved => {
-                    if touches.position(of: touch.id) == at {
-                        // Pressed harder, where it was.
-                        continue
-                    }
-
-                    if let moved = touches.move(touch.id, to: at) {
+                    if let moved = touches.move(touch.id, to: at, pressure: touch.pressure) {
                         events.post(.touch(.TouchMoved, windowId: window.id, at: touch.time ?? clock(), finger: moved.finger, position: at, delta: moved.delta, pressure: touch.pressure))
                     }
                 }
@@ -679,6 +648,10 @@ public final class IosPlatform: Platform {
     // (platform-web).
     static let pointsPerNotch: F32 = 100
 
+    // What is held as the mouse does something, which is not what the last pump
+    // delivered.
+    var heldModifiers: KeyModifiers => IosKeys.modifiers(modifierFlags, holding: pressed)
+
     fn pointed(_ pointer: IosPointer) {
         guard let window = openWindow else { return }
         if pointer.isGone {
@@ -689,7 +662,7 @@ public final class IosPlatform: Platform {
             return
         }
 
-        for event in mouse.told(at: pointer.position, held: pointer.buttons, window: window.id, time: pointer.time ?? clock(), modifiers: heldInput.modifiers) {
+        for event in mouse.told(at: pointer.position, held: pointer.buttons, window: window.id, time: pointer.time ?? clock(), modifiers: heldModifiers) {
             events.post(event)
         }
 
@@ -704,7 +677,7 @@ public final class IosPlatform: Platform {
     // applied: down is a wheel turned up, and right one turned left.
     fn scrolled(_ points: Vector2, at position: Vector2, _ phase: ScrollPhase) {
         guard points != .zero || phase == .Began || phase == .Ended, let window = openWindow else { return }
-        events.post(.mouseWheel(windowId: window.id, at: clock(), position: position, delta: Vector2(-points.x, points.y) / IosPlatform.pointsPerNotch, modifiers: heldInput.modifiers, scrollPhase: phase))
+        events.post(.mouseWheel(windowId: window.id, at: clock(), position: position, delta: Vector2(-points.x, points.y) / IosPlatform.pointsPerNotch, modifiers: heldModifiers, scrollPhase: phase))
     }
 
     fn releaseTouches() {
