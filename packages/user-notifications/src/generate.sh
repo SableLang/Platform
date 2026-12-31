@@ -34,7 +34,7 @@ messages="$messages,-[UNNotificationResponse notification],-[UNNotificationRespo
 messages="$messages,-[UNNotification request],-[UNUserNotificationCenter removePendingNotificationRequestsWithIdentifiers:]"
 messages="$messages,-[UNUserNotificationCenter removeDeliveredNotificationsWithIdentifiers:]"
 messages="$messages,+[UNNotificationSound defaultSound]"
-messages="$messages,-[UNMutableNotificationContent setSound:]"
+messages="$messages,-[UNMutableNotificationContent setSound:],-[UNNotificationSettings authorizationStatus]"
 
 "$sable" bindgen --objc "$frameworks/UserNotifications.framework/Headers/UserNotifications.h" \
     --bind "$messages" --internal --module UserNotifications -o "$here/UserNotificationsBinding.sb"

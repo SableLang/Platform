@@ -27,6 +27,9 @@ public final class FreedesktopTrash: Trash {
     let home: FilePath?
     let user: Int?
 
+    // Where something is mounted: the kernel's word, or a test's.
+    let mounts: () -> FilePath[]
+
     // Writes a record's text: the file's own way, or a test's that fails as a
     // full disk does.
     let write: (FileHandle, U8[]) throws(IoError) -> ()
@@ -41,7 +44,8 @@ public final class FreedesktopTrash: Trash {
     }
 
     /// The trash whose home is in the folder of data, which a test names.
-    package init(data: FilePath?, write: @escaping (FileHandle, U8[]) throws(IoError) -> () = { (file: FileHandle, bytes: U8[]) throws(IoError) in try file.write(bytes) }, rename: @escaping (FilePath, FilePath) throws(IoError) -> () = { (from: FilePath, to: FilePath) throws(IoError) in try File.rename(from: from, to: to, overwrite: false) }) {
+    package init(data: FilePath?, write: @escaping (FileHandle, U8[]) throws(IoError) -> () = { (file: FileHandle, bytes: U8[]) throws(IoError) in try file.write(bytes) }, rename: @escaping (FilePath, FilePath) throws(IoError) -> () = { (from: FilePath, to: FilePath) throws(IoError) in try File.rename(from: from, to: to, overwrite: false) }, mounts: @escaping () -> FilePath[] = { FreedesktopTrash.mounted() }) {
+        self.mounts = mounts
         self.write = write
         self.rename = rename
         home = data.map { $0.appending("Trash") }
@@ -67,25 +71,34 @@ public final class FreedesktopTrash: Trash {
             throw .NotFound(path: given)
         }
 
-        let (trash, top) = try place(for: original, device, given)
-        return try put(original, into: trash, named: top.flatMap { original.relative(to: $0) } ?? original, asked: given)
-    }
+        let mounts = mounts()
+        let top = FreedesktopTrash.top(of: original, on: device, mounts)
+        if top == original {
+            throw .Failed(path: given, reason: "a disk is mounted there")
+        }
 
-    // The trash of the item's file system, made if it is not there, and the
-    // top folder its paths are written from: none for the home trash.
-    fn place(for original: FilePath, _ device: Int, _ given: FilePath) throws(TrashError) -> (FilePath, FilePath?) {
-        if let own = home {
-            if FreedesktopTrash.isReady(own, on: device, of: none) {
-                return (own, none)
+        if let own = home, FreedesktopTrash.isReady(own, on: device, of: none) {
+            do {
+                return try put(original, into: own, named: original, asked: given)
+            } catch .NoTrash(let path) {
+                // A folder of the same file system may be mounted twice, and
+                // nothing is renamed from one to the other.
+                let real = (try? own.canonical()) ?? own
+                if FreedesktopTrash.top(of: real, on: device, mounts) == top {
+                    throw .NoTrash(path: path)
+                }
             }
         }
 
-        guard let uid = user else {
-            throw .NoTrash(path: given)
-        }
+        let trash = try place(under: top, device, given)
+        return try put(original, into: trash, named: original.relative(to: top) ?? original, asked: given)
+    }
 
-        var top = original
-        while let above = top.parent {
+    // Where the item's mount begins: the last folder above it that is on the
+    // same file system and that nothing is mounted on, or the item itself.
+    static fn top(of item: FilePath, on device: Int, _ mounts: FilePath[]) -> FilePath {
+        var top = item
+        while !mounts.contains(top), let above = top.parent {
             if above == top || (try? File.metadata(above))?.device != device {
                 break
             }
@@ -93,18 +106,65 @@ public final class FreedesktopTrash: Trash {
             top = above
         }
 
+        return top
+    }
+
+    // Where something is mounted, as the kernel says: the fifth field of each
+    // line, in which a space, a tab, a line's end and a backslash are written
+    // in octal. None on another system.
+    static fn mounted() -> FilePath[] {
+        guard let lines = try? File.readBytes(FilePath("/proc/self/mountinfo")) else {
+            return []
+        }
+
+        return mounted(lines)
+    }
+
+    package static fn mounted(_ lines: U8[]) -> FilePath[] {
+        var found: FilePath[] = []
+        for line in lines.split(where: { $0 == 0x0A }) {
+            let fields = line.split(where: { $0 == 0x20 })
+            if fields.count < 5 {
+                continue
+            }
+
+            let field = fields[4].toArray()
+            var bytes: U8[] = []
+            var at = 0
+            while at < field.count {
+                if field[at] == 0x5C && at + 3 < field.count {
+                    bytes.append(.truncating((field[at + 1] as Int & 7) * 64 + (field[at + 2] as Int & 7) * 8 + (field[at + 3] as Int & 7)))
+                    at += 4
+                } else {
+                    bytes.append(field[at])
+                    at += 1
+                }
+            }
+
+            found.append(FilePath(bytes: bytes))
+        }
+
+        return found
+    }
+
+    // The trash at the top of a mount, made if it is not there.
+    fn place(under top: FilePath, _ device: Int, _ given: FilePath) throws(TrashError) -> FilePath {
+        guard let uid = user else {
+            throw .NoTrash(path: given)
+        }
+
         // One an administrator made, for everybody: to be used only where it
         // is a folder and nobody can take another's away.
         let shared = top.appending(".Trash")
         if let found = try? File.metadata(shared, followLinks: false) {
             if found.isDirectory && (found.permissions.mode & 0o1000) != 0 && FreedesktopTrash.isReady(shared.appending("\(uid)"), on: device, of: uid) {
-                return (shared.appending("\(uid)"), top)
+                return shared.appending("\(uid)")
             }
         }
 
         let own = top.appending(".Trash-\(uid)")
         if FreedesktopTrash.isReady(own, on: device, of: uid) {
-            return (own, top)
+            return own
         }
 
         throw .NoTrash(path: given)
@@ -220,16 +280,17 @@ public final class FreedesktopTrash: Trash {
     // The item's name, and from the second turn with a number in it, before
     // its extension. A name whose record's would be too long is cut, at a whole
     // character: the real one is in the record.
-    static fn name(_ original: FilePath, _ turn: Int) -> FilePath {
+    package static fn name(_ original: FilePath, _ turn: Int) -> FilePath {
         let whole = original.lastComponent.map { $0.bytes.toArray() } ?? "item".utf8Bytes()
         let number = turn == 1 ? [] : ".\(turn)".utf8Bytes()
         if whole.count + number.count <= longestName && number.isEmpty {
             return FilePath(bytes: whole)
         }
 
-        // An extension is short, or it is part of the name.
-        let name = FilePath(bytes: whole)
-        let ending = name.stem == none ? [] : name.pathExtension.map { ".\($0)".utf8Bytes() } ?? []
+        // An extension is short, or it is part of the name: its own bytes,
+        // which may be no text. A point that begins the name is of none.
+        let point = whole.lastIndex(where: { $0 == 0x2E }) ?? 0
+        let ending = point == 0 || point == whole.count - 1 ? [] : whole[point...].toArray()
         let kept = ending.count <= 32 ? ending : []
         var end = (whole.count - kept.count).min(other: longestName - number.count - kept.count)
         if end < whole.count - kept.count {
