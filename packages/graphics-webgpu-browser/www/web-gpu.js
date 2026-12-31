@@ -374,7 +374,7 @@ export const calls = {
             depthBiasSlopeScale: read.float(),
             depthBiasClamp: read.float()
         } : undefined;
-        const multisample = { count: read.uint() };
+        const multisample = { count: read.uint(), alphaToCoverageEnabled: read.bool() };
         const label = read.text();
         return device.createRenderPipeline({ layout, vertex, fragment: fragment.module ? fragment : undefined, primitive, depthStencil, multisample, label });
     }),

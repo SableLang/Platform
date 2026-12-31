@@ -485,7 +485,7 @@ fn aWriteOfTheWrongKindIsRefused() throws {
     expect((thrown?.description() ?? "").contains("DynamicUniformBuffer"))
     try device.updateDescriptorSet(descriptors, [DescriptorWrite.dynamicUniform(0, buffer, offset: 0, size: 64)])
     expect(device.descriptorWrites == 1)
-    expect(device.recordedWrites! == [DescriptorWrite.dynamicUniform(0, buffer, offset: 0, size: 64)])
+    expect(device.recordedWrites! == [RecordedDescriptorWrite(set: descriptors, write: DescriptorWrite.dynamicUniform(0, buffer, offset: 0, size: 64))])
 }
 
 // 256, which every backend takes, so what passes here passes there.
@@ -1202,9 +1202,9 @@ final class Foreign: CommandList {
 fn whatIsWrittenIntoABufferIsKeptWhereTheDeviceRecords() throws {
     let device = recording()
     let buffer = try device.createBuffer(BufferDescription(size: 8, usage: .Uniform, access: .HostUpload, name: "Uniforms"))
-    try device.write(buffer, offset: 2, [1, 2, 3])
-    expectThrows(GraphicsError.self) { try device.write(buffer, offset: 7, [1, 2]) }
-    expect(device.recordedBufferWrites! == [RecordedBufferWrite(buffer: buffer, offset: 2, data: [1, 2, 3])])
+    try device.write(buffer, offset: 4, [1, 2, 3, 4])
+    expectThrows(GraphicsError.self) { try device.write(buffer, offset: 4, [1, 2, 3, 4, 5]) }
+    expect(device.recordedBufferWrites! == [RecordedBufferWrite(buffer: buffer, offset: 4, data: [1, 2, 3, 4])])
 }
 
 // What the first real GPU said until now (#1259).
@@ -1225,4 +1225,124 @@ fn aUniformRangeAndAVolumePastTheLimitsAreRefused() throws {
             expect(isUnsupported { _ = try device.createTexture(TextureDescription(format: .Rgba8UNorm, width: width, height: 1, usage: .Sampled, depth: depth, dimension: .Texture3D)) } == !taken, "\(width) and \(depth)")
         }
     }
+}
+
+// (#1291)
+@test
+fn aPipelineOfAFormatTheDeviceLacksIsRefused() throws {
+    fn made(_ device: NullDevice, _ target: ColorTargetState, depth: PixelFormat = .Undefined) throws(GraphicsError) -> PipelineHandle {
+        let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: []))
+        return try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: try device.createShader(.Vertex, [1]), fragment: try device.createShader(.Fragment, [1]), layout: layout, colorTargets: [target], depthStencil: .disabled, depthFormat: depth, name: "lit"))
+    }
+
+    let few = NullDevice(NullDeviceOptions(formats: [.Rgba16Float: .Sampled, .Rgba8UNorm: .ColorTarget, .Depth32Float: .Sampled]))
+    _ = try made(few, ColorTargetState(format: .Rgba8UNorm))
+    let target = expectThrows(GraphicsError.self) { _ = try made(few, ColorTargetState(format: .Rgba16Float)) }
+    expect((target?.description() ?? "").contains("Pipeline 'lit' draws into Rgba16Float, for ColorTarget"))
+    let blended = expectThrows(GraphicsError.self) { _ = try made(few, ColorTargetState(format: .Rgba8UNorm, blend: .alphaBlend)) }
+    expect((blended?.description() ?? "").contains("for Blended"))
+    let depth = expectThrows(GraphicsError.self) { _ = try made(few, ColorTargetState(format: .Rgba8UNorm), depth: .Depth32Float) }
+    expect((depth?.description() ?? "").contains("for DepthStencilTarget"))
+    expectThrows(GraphicsError.self) { _ = try made(NullDevice(), ColorTargetState(format: .R32UInt, blend: .alphaBlend)) }
+}
+
+// (#1260)
+@test
+fn aSetIsHeldToSamplesAndFiltersAsWebGpuDoes() throws {
+    let device = NullDevice()
+    let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [
+        DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Fragment), DescriptorBinding(binding: 1, kind: .SampledTexture, stages: .Fragment, sampleType: .UnfilterableFloat, isMultisampled: true), DescriptorBinding(binding: 2, kind: .Sampler, stages: .Fragment, sampleType: .UnfilterableFloat),
+    ]))
+    let set = try device.createDescriptorSet(layout)
+    let one = try device.createTextureView(device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: .Sampled, name: "one")))
+    let four = try device.createTextureView(device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 4, height: 4, usage: [.Sampled, .ColorTarget], sampleCount: 4, name: "four")))
+    let point = try device.createSampler(.pointClamp)
+    try device.updateDescriptorSet(set, [.texture(0, one), .texture(1, four), .sampler(2, point)])
+    let several = expectThrows(GraphicsError.self) { try device.updateDescriptorSet(set, [.texture(0, four)]) }
+    expect((several?.description() ?? "").contains("is declared as not multisampled and a view of 'four', which has 4"))
+    expectThrows(GraphicsError.self) { try device.updateDescriptorSet(set, [.texture(1, one)]) }
+    let linear = try device.createSampler(.linearClamp)
+    let filtering = expectThrows(GraphicsError.self) { try device.updateDescriptorSet(set, [.sampler(2, linear)]) }
+    expect((filtering?.description() ?? "").contains("no sampler may filter"))
+}
+
+// (#1293)
+@test
+fn aSetInUseIsNotWritten() throws {
+    let device = NullDevice()
+    let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .UniformBuffer, stages: .Compute)]))
+    let set = try device.createDescriptorSet(layout, name: "frame")
+    let uniform = try device.createBuffer(BufferDescription(size: 256, usage: .Uniform, name: "uniform"))
+    try device.updateDescriptorSet(set, [.uniform(0, uniform)])
+    let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, [1]), layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout]))))
+    fn submit() {
+        let list = device.beginCommandList(.Compute)
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, set)
+        list.dispatch(1)
+        list.finish()
+        device.computeQueue.submit([list])
+    }
+
+    device.beginFrame()
+    submit()
+    let refused = expectThrows(GraphicsError.self) { try device.updateDescriptorSet(set, [.uniform(0, uniform)]) }
+    expect((refused?.description() ?? "").contains("Set 'frame' was written while"))
+    device.endFrame()
+    device.beginFrame()
+    expectThrows(GraphicsError.self) { try device.updateDescriptorSet(set, [.uniform(0, uniform)]) }
+    device.endFrame()
+    device.beginFrame()
+    try device.updateDescriptorSet(set, [.uniform(0, uniform)])
+    submit()
+    device.waitIdle()
+    try device.updateDescriptorSet(set, [.uniform(0, uniform)])
+}
+
+// (#1295)
+@test
+fn aPointIsNotReachedUntilTheTestSaysSo() {
+    let device = NullDevice(NullDeviceOptions(finishesAtOnce: false))
+    let first = device.graphicsQueue.submit([], waitingFor: [])
+    let second = device.graphicsQueue.submit([], waitingFor: [])
+    let third = device.computeQueue.submit([], waitingFor: [first])
+    expect(!device.graphicsQueue.hasReached(first) && !device.computeQueue.hasReached(third))
+    device.finish(through: third)
+    expect(device.graphicsQueue.hasReached(first) && !device.graphicsQueue.hasReached(second) && device.computeQueue.hasReached(third))
+    device.graphicsQueue.wait(for: second)
+    expect(device.graphicsQueue.hasReached(second))
+    let last = device.graphicsQueue.submit([], waitingFor: [])
+    for _ in 0..<2 {
+        expect(!device.graphicsQueue.hasReached(last))
+        device.beginFrame()
+        device.endFrame()
+    }
+
+    expect(device.graphicsQueue.hasReached(last))
+}
+
+@test
+fn queriesAreNotReadyAtOnce() throws {
+    let device = NullDevice(NullDeviceOptions(finishesAtOnce: false))
+    let pool = try device.createQueryPool(QueryPoolDescription(kind: .Timestamp, count: 2))
+    let list = device.beginCommandList()
+    list.writeTimestamp(pool, 1)
+    list.finish()
+    let point = device.graphicsQueue.submit([list], waitingFor: [])
+    var ticks: U64[] = [0]
+    expect(!(try device.resolveQueries(pool, first: 1, into: &ticks)))
+    device.finish(through: point)
+    expect(try device.resolveQueries(pool, first: 1, into: &ticks))
+}
+
+// (#1297)
+@test
+fn aWriteIsKeptWithItsSet() throws {
+    let device = NullDevice(NullDeviceOptions(record: true))
+    let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .Sampler, stages: .Fragment)]))
+    let sets = [try device.createDescriptorSet(layout, name: "a"), try device.createDescriptorSet(layout, name: "b")]
+    let write = DescriptorWrite.sampler(0, try device.createSampler(.linearClamp))
+    try device.updateDescriptorSet(sets[1], [write])
+    try device.updateDescriptorSet(sets[0], [write])
+    expect(device.recordedWrites! == [RecordedDescriptorWrite(set: sets[1], write: write), RecordedDescriptorWrite(set: sets[0], write: write)])
 }

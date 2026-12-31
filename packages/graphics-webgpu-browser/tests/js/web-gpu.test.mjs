@@ -225,7 +225,7 @@ const expected = {
             depthBiasSlopeScale: 1.5,
             depthBiasClamp: 0.25
         },
-        multisample: { count: 4 },
+        multisample: { count: 4, alphaToCoverageEnabled: true },
         label: "scene"
     }],
     CreateComputePipeline: ["device", "createComputePipeline", { layout: "#26", compute: { module: "#27", entryPoint: "main" }, label: "blur" }],

@@ -1,0 +1,142 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+import Sable.Math.Geometry
+
+extension NullDevice {
+    // Goes through a submitted list and holds what it uses to the state that
+    // came before (`NullDeviceOptions.checksStates`). What was destroyed since
+    // it was recorded is nobody's to ask about.
+    fn follow(_ calls: RecordedCommand[], of list: String, on queue: QueueKind) {
+        guard let states = states else {
+            return
+        }
+
+        var sets: [DescriptorSetSlot: DescriptorSetHandle] = [:]
+        var read: DescriptorSetSlot[] = []
+        for command in calls {
+            let what = "\(command.kind) on '\(list)'"
+            match command.call {
+                case .Barrier(let barriers) => {
+                    for barrier in barriers.buffers {
+                        if let held = try? bufferDescription(barrier.buffer), held.access == .DeviceLocal {
+                            states.change(barrier, held, on: list, releases: barrier.transfersOwnership && barrier.sourceQueue == queue)
+                        }
+                    }
+
+                    for barrier in barriers.textures {
+                        if let image = try? textureDescription(barrier.texture) {
+                            states.change(barrier, image, on: list, releases: barrier.transfersOwnership && barrier.sourceQueue == queue)
+                        }
+                    }
+                }
+                case .BeginRenderPass(let pass) => {
+                    sets = [:]
+                    needAttachments(pass, what)
+                }
+                case .EndRenderPass => {
+                    sets = [:]
+                }
+                case .BindPipeline(let pipeline) => {
+                    read = record(of: pipeline)?.slots ?? []
+                }
+                case .BindDescriptorSet(let slot, let set, _) => {
+                    sets[slot] = set
+                }
+                case .Draw(_, _, _, _), .DrawIndexed(_, _, _, _, _), .Dispatch(_, _, _, _, _) => needSets(sets, read, what)
+                case .DrawIndirect(let arguments, _, _, _), .DrawIndexedIndirect(let arguments, _, _, _), .DispatchIndirect(let arguments, _) => {
+                    needSets(sets, read, what)
+                    need(arguments, .IndirectArgument, what)
+                }
+                case .DrawIndexedIndirectCount(let arguments, let count, _, _, _, _) => {
+                    needSets(sets, read, what)
+                    need(arguments, .IndirectArgument, what)
+                    need(count, .IndirectArgument, what)
+                }
+                case .BindVertexBuffer(_, let buffer, _) => need(buffer, .VertexInput, what)
+                case .BindIndexBuffer(let buffer, _, _)  => need(buffer, .VertexInput, what)
+                case .ClearBuffer(let buffer, _, _)      => need(buffer, .CopyDestination, what)
+                case .CopyBuffer(let source, _, let destination, _, _) => {
+                    need(source, .CopySource, what)
+                    need(destination, .CopyDestination, what)
+                }
+                case .CopyBufferToTexture(let source, _, let destination, let size) => {
+                    need(source, .CopySource, what)
+                    need(destination, size, .CopyDestination, what)
+                }
+                case .CopyTextureToBuffer(let source, let size, let destination, _) => {
+                    need(source, size, .CopySource, what)
+                    need(destination, .CopyDestination, what)
+                }
+                case .CopyTexture(let source, let destination, let size) => {
+                    need(source, size, .CopySource, what)
+                    need(destination, size, .CopyDestination, what)
+                }
+                case .GenerateMipLevels(let texture, let levels) => {
+                    if let image = try? textureDescription(texture) {
+                        states.require(texture, image, levels: 0..<levels, layers: 0..<image.arrayLayers, .CopyDestination, what)
+                    }
+                }
+                case _ => { }
+            }
+        }
+    }
+
+    // What the host writes and reads is in any state.
+    fn need(_ buffer: BufferHandle, _ needed: ResourceState, _ what: String) {
+        if let held = try? bufferDescription(buffer), held.access == .DeviceLocal {
+            states?.require(buffer, held, needed, what)
+        }
+    }
+
+    fn need(_ place: TextureRegion, _ size: Int3, _ needed: ResourceState, _ what: String) {
+        if let image = try? textureDescription(place.texture) {
+            let layers = image.dimension == .Texture3D ? 1 : Int(size.z).min(other: image.arrayLayers - place.arrayLayer)
+            states?.require(place.texture, image, levels: place.mipLevel..<place.mipLevel + 1, layers: place.arrayLayer..<place.arrayLayer + layers, needed, what)
+        }
+    }
+
+    fn need(_ view: TextureViewHandle, _ needed: ResourceState, _ what: String) {
+        if let seen = record(of: view), let image = try? textureDescription(seen.texture) {
+            states?.require(seen.texture, image, levels: seen.level..<seen.level + seen.levels, layers: seen.layer..<seen.layer + seen.layers, needed, what)
+        }
+    }
+
+    fn needAttachments(_ pass: RenderPassDescription, _ what: String) {
+        for attachment in pass.colorAttachments {
+            need(attachment.view, .ColorTarget, what)
+            if attachment.store.resolves && attachment.resolveView.isValid {
+                need(attachment.resolveView, .ColorTarget, what)
+            }
+        }
+
+        if let depth = pass.depthStencil {
+            need(depth.view, depth.isReadOnly ? .DepthStencilWrite | .DepthStencilRead : .DepthStencilWrite, what)
+            if (depth.depthStore.resolves || depth.stencilStore.resolves) && depth.resolveView.isValid {
+                need(depth.resolveView, .DepthStencilWrite, what)
+            }
+        }
+    }
+
+    // The sets bound at the slots the pipeline reads, as a draw or a dispatch
+    // finds them: a barrier may come between it and the binding.
+    fn needSets(_ sets: [DescriptorSetSlot: DescriptorSetHandle], _ read: DescriptorSetSlot[], _ what: String) {
+        for slot in read {
+            guard let set = sets[slot], let made = record(of: set) else {
+                continue
+            }
+
+            for (_, write) in made.writes {
+                let either: ResourceState = [.ShaderRead, .ShaderWrite]
+                let isReadOnly = made.layout.bindings.contains { $0.binding == write.binding && $0.isReadOnly }
+                match write.kind {
+                    case .UniformBuffer, .DynamicUniformBuffer => need(write.buffer, .UniformRead, what)
+                    case .StorageBuffer, .DynamicStorageBuffer => need(write.buffer, isReadOnly ? .ShaderRead : either, what)
+                    case .SampledTexture                       => need(write.textureView, .ShaderRead, what)
+                    case .StorageTexture                       => need(write.textureView, either, what)
+                    case .Sampler, .AccelerationStructure      => { }
+                }
+            }
+        }
+    }
+}

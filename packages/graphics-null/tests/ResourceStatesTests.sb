@@ -1,0 +1,201 @@
+module ResourceStatesTests
+
+// The states a Null device follows (Platform.Graphics.Null's ResourceStates),
+// where NullDeviceOptions.checksStates asks for it (#1290). A list that is
+// wrong traps as it is submitted.
+
+import Sable.Testing
+import Sable.Math.Geometry
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.RenderGraph
+
+struct Checked {
+    let device = NullDevice(NullDeviceOptions(checksStates: true))
+
+    fn texture(_ name: String, _ usage: TextureUsage = [.CopySource, .CopyDestination, .ColorTarget, .Sampled], levels: Int = 1) -> TextureHandle => try! device.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: usage, mipLevels: levels, name: name))
+
+    fn submit(_ kind: QueueKind = .Graphics, _ record: (any CommandList) -> Void) {
+        let list = device.beginCommandList(kind, name: "list")
+        record(list)
+        list.finish()
+        match kind {
+            case .Graphics => device.graphicsQueue.submit([list])
+            case .Compute  => device.computeQueue.submit([list])
+            case .Transfer => device.transferQueue.submit([list])
+        }
+    }
+}
+
+fn moved(_ texture: TextureHandle, _ before: ResourceState, _ after: ResourceState) -> BarrierGroup => BarrierGroup(textures: [TextureBarrier(texture: texture, before: before, after: after)])
+
+@test
+fn aBarrierFromAnotherStateIsRefused() {
+    let checked = Checked()
+    let color = checked.texture("color")
+    checked.submit { $0.barrier(moved(color, .Undefined, .CopySource)) }
+    checked.submit { $0.barrier(moved(color, .CopySource, .ShaderRead)) }
+    expectPanic("says that level 0 of layer 0 of 'color' is in ColorTarget, and what was submitted before it left it in ShaderRead") {
+        checked.submit { $0.barrier(moved(color, .ColorTarget, .ShaderRead)) }
+    }
+
+    // From nothing is always right.
+    checked.submit { $0.barrier(moved(color, .Undefined, .ColorTarget)) }
+
+    // Without the switch, none of it is looked at.
+    let loose = NullDevice()
+    let list = loose.beginCommandList()
+    list.barrier(moved(try! loose.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.ColorTarget, .Sampled])), .ColorTarget, .ShaderRead))
+    list.finish()
+    loose.graphicsQueue.submit([list])
+}
+
+@test
+fn aCopyWithoutItsBarrierIsRefused() {
+    let checked = Checked()
+    let from = checked.texture("from")
+    let to = checked.texture("to", levels: 2)
+    let size = Int3(8, 8, 1)
+    checked.submit { list in
+        list.barrier(moved(from, .Undefined, .CopySource))
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: to, before: .Undefined, after: .CopyDestination, mipLevelCount: 1)]))
+        list.copyTexture(TextureRegion(texture: from), to: TextureRegion(texture: to), size: size)
+    }
+
+    expectPanic("CopyTexture on 'list' needs level 1 of layer 0 of 'to' in CopyDestination, and it was left in Undefined") {
+        checked.submit { $0.copyTexture(TextureRegion(texture: from), to: TextureRegion(texture: to, mipLevel: 1), size: Int3(4, 4, 1)) }
+    }
+    expectPanic("needs level 0 of layer 0 of 'to' in CopySource, and it was left in CopyDestination") {
+        checked.submit { $0.copyTexture(TextureRegion(texture: to), to: TextureRegion(texture: from), size: size) }
+    }
+}
+
+@test
+fn anAttachmentAndASetAreHeldToTheirStates() throws {
+    let checked = Checked()
+    let device = checked.device
+    let color = checked.texture("color")
+    let view = try device.createTextureView(color)
+    let pass = RenderPassDescription(colorAttachments: [ColorAttachment(view: view)], name: "draw")
+    expectPanic("BeginRenderPass on 'list' needs level 0 of layer 0 of 'color' in ColorTarget") {
+        checked.submit { list in
+            list.beginRenderPass(pass)
+            list.endRenderPass()
+        }
+    }
+
+    let layout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: [DescriptorBinding(binding: 0, kind: .SampledTexture, stages: .Compute)]))
+    let set = try device.createDescriptorSet(layout)
+    try device.updateDescriptorSet(set, [.texture(0, view)])
+    let pipeline = try device.createComputePipeline(ComputePipelineDescription(compute: try device.createShader(.Compute, [1]), layout: try device.createPipelineLayout(PipelineLayoutDescription(sets: [layout]))))
+    let read: (any CommandList) -> Void = { list in
+        list.bindPipeline(pipeline)
+        list.bindDescriptorSet(.PerFrame, set)
+    }
+
+    checked.submit { list in
+        list.barrier(moved(color, .Undefined, .ColorTarget))
+        list.beginRenderPass(pass)
+        list.endRenderPass()
+        // The barrier may come after the binding: it is the dispatch that reads.
+        read(list)
+        list.barrier(moved(color, .ColorTarget, .ShaderRead))
+        list.dispatch(1)
+    }
+
+    checked.submit { $0.barrier(moved(color, .ShaderRead, .ColorTarget)) }
+    expectPanic("Dispatch on 'list' needs level 0 of layer 0 of 'color' in ShaderRead, and it was left in ColorTarget") {
+        checked.submit { list in
+            read(list)
+            list.dispatch(1)
+        }
+    }
+}
+
+@test
+fn aBufferNeedsNoBarrierBeforeItsFirstUseAndOneAfterAWrite() throws {
+    let checked = Checked()
+    let device = checked.device
+    let make: (String, MemoryAccess) -> BufferHandle = { try! device.createBuffer(BufferDescription(size: 64, usage: [.CopySource, .CopyDestination, .Indirect], access: $1, name: $0)) }
+    let upload = make("upload", .HostUpload)
+    let first = make("first", .DeviceLocal)
+    let second = make("second", .DeviceLocal)
+    checked.submit { $0.copyBuffer(upload, sourceOffset: 0, to: first, destinationOffset: 0, size: 64) }
+    expectPanic("CopyBuffer on 'list' needs 'first' in CopySource, and it was left in CopyDestination") {
+        checked.submit { $0.copyBuffer(first, sourceOffset: 0, to: second, destinationOffset: 0, size: 64) }
+    }
+    checked.submit { list in
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: first, before: .CopyDestination, after: .CopySource)]))
+        list.copyBuffer(first, sourceOffset: 0, to: second, destinationOffset: 0, size: 64)
+    }
+
+    expectPanic("says that 'first' is in IndirectArgument, and what was submitted before it left it in CopySource") {
+        checked.submit { $0.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: first, before: .IndirectArgument, after: .CopySource)])) }
+    }
+}
+
+// The half on the queue that gives a texture away changes nothing yet.
+@test
+fn aTextureChangesQueuesInTwoHalves() {
+    let checked = Checked()
+    let color = checked.texture("color")
+    let half = BarrierGroup(textures: [TextureBarrier(texture: color, before: .CopyDestination, after: .ShaderRead, sourceQueue: .Transfer, destinationQueue: .Graphics)])
+    checked.submit(.Transfer) { list in
+        list.barrier(moved(color, .Undefined, .CopyDestination))
+        list.barrier(half)
+    }
+
+    checked.submit { $0.barrier(half) }
+    checked.submit { $0.barrier(moved(color, .ShaderRead, .ColorTarget)) }
+}
+
+@test
+fn aPresentIsOfAnImageThatWasMadeReady() throws {
+    let device = NullDevice(NullDeviceOptions(checksStates: true))
+    let chain = try device.createSwapchain(SwapchainDescription(surface: .windowless, size: Int2(8, 8)))
+    _ = chain.acquireNextImage()
+    expectPanic("A present needs level 0 of layer 0 of 'Swapchain' in Present") { _ = chain.present() }
+    let list = device.beginCommandList()
+    list.barrier(moved(chain.currentTexture, .Undefined, .Present))
+    list.finish()
+    device.graphicsQueue.submit([list])
+    expect(chain.present() == .Ready)
+}
+
+// What a render graph records is right by itself, a frame after another.
+@test
+fn aRenderGraphsBarriersAreTrue() throws {
+    let checked = Checked()
+    let device = checked.device
+    let description = TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.ColorTarget, .Sampled, .CopySource], name: "shown")
+    let texture = try device.createTexture(description)
+    let view = try device.createTextureView(texture)
+    let pool = TransientResourcePool(device)
+    let graph = RenderGraph(device, pool)
+    var entry = ResourceState.Undefined
+    for _ in 0..<3 {
+        device.beginFrame()
+        graph.reset()
+        let shown = try graph.importTexture(texture, view: view, description, entry: entry, exit: .CopySource)
+        let drawn = try graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.ColorTarget, .Sampled], name: "drawn"))
+        try graph.addPass("draw") { pass in
+            try pass.colorAttachment(drawn)
+            pass.execute { _ in }
+        }
+
+        try graph.addPass("show") { pass in
+            try pass.reads(drawn)
+            try pass.colorAttachment(shown)
+            pass.execute { _ in }
+        }
+
+        let list = device.beginCommandList()
+        try graph.execute(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        entry = .CopySource
+        device.endFrame()
+    }
+
+    expect(graph.survivingPassCount == 2)
+}

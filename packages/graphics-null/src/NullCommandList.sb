@@ -38,6 +38,14 @@ final class NullCommandList: CommandList {
     // The readback buffers it writes.
     var written: BufferHandle[] = []
 
+    // The sets it binds, and the queries it writes.
+    var sets: DescriptorSetHandle[] = []
+    var queries: (pool: QueryPoolHandle, index: Int)[] = []
+
+    // The vertex buffers bound in the pass, by the slot, with how many bytes
+    // each has from where it was bound.
+    var vertices: [Int: (buffer: String, bytes: Int)] = [:]
+
     init(_ queue: QueueKind, name: String, device: NullDevice) {
         self.queue = queue
         self.name = name
@@ -113,6 +121,7 @@ final class NullCommandList: CommandList {
         bindings.beginPass()
         pipeline = none
         indices = none
+        vertices = [:]
         groups.beginPass()
         let whole = PixelRect(x: 0, y: 0, width: first!.width, height: first!.height)
         passArea = whole
@@ -120,6 +129,12 @@ final class NullCommandList: CommandList {
         // atlas and forgets to say so wipes every other tile, with no error.
         if let rectangle = description.renderArea {
             passArea = rectangle.cut(to: whole)
+        }
+
+        if passArea != whole {
+            let resolvesColor = description.colorAttachments.contains { $0.store.resolves && $0.resolveView.isValid }
+            let resolvesDepth = description.depthStencil.map { ($0.depthStore.resolves || $0.stencilStore.resolves) && $0.resolveView.isValid } ?? false
+            precondition(!resolvesColor && !resolvesDepth, "Render pass '\(description.name)' has a render area that is part of its target, and resolves an attachment. Metal and WebGPU resolve the whole of a target or none of it: resolve in a pass over all of it.")
         }
 
         if passArea != whole && !device.features.hasPartialClear {
@@ -146,6 +161,10 @@ final class NullCommandList: CommandList {
         checkGraphics("setViewport")
         bindings.requirePass("setViewport")
         precondition(viewport.x.isFinite && viewport.y.isFinite && viewport.width.isFinite && viewport.height.isFinite, "setViewport on '\(name)' was given \(viewport.width)×\(viewport.height) at \(viewport.x),\(viewport.y), which is no rectangle.")
+        let most = F32(device.features.maxTextureSize)
+        precondition(viewport.width >= 0 && viewport.height >= 0 && viewport.width <= most && viewport.height <= most && viewport.x >= -2 * most && viewport.y >= -2 * most && viewport.x + viewport.width <= 2 * most - 1 && viewport.y + viewport.height <= 2 * most - 1,
+            "setViewport on '\(name)' was given \(viewport.width)×\(viewport.height) at \(viewport.x),\(viewport.y). Every backend takes one from 0 to the largest texture, \(most), that is within twice that.")
+        precondition(viewport.minDepth >= 0 && viewport.maxDepth <= 1 && viewport.minDepth <= viewport.maxDepth, "setViewport on '\(name)' was given depths from \(viewport.minDepth) to \(viewport.maxDepth). Every backend takes those from 0 to 1, the least first: to reverse depth, reverse it in the projection.")
         add(.SetViewport(viewport))
     }
 
@@ -199,6 +218,18 @@ final class NullCommandList: CommandList {
             fatalError("bindDescriptorSet on '\(name)' of set '\(stale.set)', whose binding \(stale.write.binding), element \(stale.write.arrayIndex), was written with a \(stale.write.kind) that has been destroyed since. Write it again first.")
         }
 
+        if let why = device.whyNotTheSet(descriptors, at: slot, of: bound) {
+            fatalError("bindDescriptorSet on '\(name)' of set \(slot) with \(why).")
+        }
+
+        if let why = device.whyOffsetsRunOut(of: descriptors, dynamicOffsets) {
+            fatalError("bindDescriptorSet on '\(name)' of set \(slot) with \(why).")
+        }
+
+        if !sets.contains(descriptors) {
+            sets.append(descriptors)
+        }
+
         // That each of its bindings was written is not checked.
         add(.BindDescriptorSet(slot: slot, set: descriptors, dynamicOffsets: dynamicOffsets.toArray()))
     }
@@ -207,7 +238,43 @@ final class NullCommandList: CommandList {
         checkNotTransfer("pushConstants")
         let bound = requirePipeline("pushConstants")
         precondition(offset >= 0 && data.count <= bound.pushConstantBytes - offset, "pushConstants on '\(name)' of \(data.count) bytes at \(offset), and the layout of pipeline '\(bound.name)' has \(bound.pushConstantBytes).")
+        checkMultiple("pushConstants", "an offset", offset, of: 4)
+        checkMultiple("pushConstants", "a size", data.count, of: 4)
+        if let why = NullCommandList.whyNotPushed(stages, offset, data.count, to: bound.ranges) {
+            fatalError("pushConstants on '\(name)' of \(data.count) bytes at \(offset) for \(stages), and \(why): the layout of pipeline '\(bound.name)' has \(NullCommandList.list(bound.ranges)).")
+        }
+
         add(.PushConstants(stages: stages, offset: offset, data: data.toArray()))
+    }
+
+    // Vulkan's two rules: each byte is in a range of every stage named, and
+    // every stage of a range that is touched is named. A stage is in one range
+    // of a layout at most.
+    static fn whyNotPushed(_ stages: ShaderStage, _ offset: Int, _ size: Int, to ranges: PushConstantRange[]) -> String? {
+        if size == 0 {
+            return none
+        }
+
+        var seen: ShaderStage = .None
+        for range in ranges where offset < range.offset + range.size && range.offset < offset + size {
+            if !stages.contains(range.stages) {
+                return "part of that is for \(range.stages) too"
+            }
+
+            if offset < range.offset || offset + size > range.offset + range.size {
+                return "it runs out of the range of \(range.stages)"
+            }
+
+            seen = seen | range.stages
+        }
+
+        return seen == stages ? none : "not all of those have a range there"
+    }
+
+    static fn list(_ ranges: PushConstantRange[]) -> String => ranges.isEmpty ? "none" : ranges.map { "\($0.size) at \($0.offset) for \($0.stages)" }.joined(separator: ", ")
+
+    fn checkMultiple(_ operation: String, _ what: String, _ value: Int, of wanted: Int) {
+        precondition(value % wanted == 0, "\(operation) on '\(name)' with \(what) of \(value), and not every backend takes one that is no multiple of \(wanted).")
     }
 
     fn bindVertexBuffer(_ slot: Int, _ buffer: BufferHandle, offset: Int) {
@@ -215,12 +282,15 @@ final class NullCommandList: CommandList {
         precondition(slot >= 0 && slot < device.features.maxVertexBuffers, "bindVertexBuffer on '\(name)' of slot \(slot), and this device has \(device.features.maxVertexBuffers).")
         checkRange("bindVertexBuffer", buffer, offset, 0, for: .Vertex)
         bindings.bindVertexBuffer(slot)
+        let description = held(buffer, "bindVertexBuffer")
+        vertices[slot] = (buffer: description.name, bytes: description.size - offset)
         add(.BindVertexBuffer(slot: slot, buffer: buffer, offset: offset))
     }
 
     fn bindIndexBuffer(_ buffer: BufferHandle, format: IndexFormat, offset: Int) {
         checkGraphics("bindIndexBuffer")
         checkRange("bindIndexBuffer", buffer, offset, 0, for: .Index)
+        checkMultiple("bindIndexBuffer", "an offset", offset, of: format == .UInt16 ? 2 : 4)
         bindings.bindIndexBuffer()
         let description = held(buffer, "bindIndexBuffer")
         indices = (buffer: description.name, count: (description.size - offset) / (format == .UInt16 ? 2 : 4))
@@ -230,7 +300,32 @@ final class NullCommandList: CommandList {
     fn draw(vertexCount: Int, instanceCount: Int, firstVertex: Int, firstInstance: Int) {
         checkDrawing("draw")
         checkCounts("draw", vertexCount, instanceCount, firstVertex, firstInstance)
+        if vertexCount > 0 && instanceCount > 0 {
+            checkVertices("draw", firstVertex + vertexCount, .Vertex)
+            checkVertices("draw", firstInstance + instanceCount, .Instance)
+        }
+
         add(.Draw(vertexCount: vertexCount, instanceCount: instanceCount, firstVertex: firstVertex, firstInstance: firstInstance))
+    }
+
+    // The buffers the pipeline steps so hold as many: the last to the end of
+    // its last attribute, as WebGPU counts.
+    fn checkVertices(_ operation: String, _ count: Int, _ step: VertexStepMode) {
+        let layouts = pipeline!.vertexBuffers
+        for slot in 0..<layouts.count where layouts[slot].stepMode == step && !layouts[slot].attributes.isEmpty {
+            guard let bound = vertices[slot] else {
+                continue
+            }
+
+            var end = 0
+            for attribute in layouts[slot].attributes {
+                end = end.max(other: attribute.offset + attribute.format.byteCount)
+            }
+
+            let stride = layouts[slot].stride
+            let holds = bound.bytes < end ? 0 : stride == 0 ? count : (bound.bytes - end) / stride + 1
+            precondition(count <= holds, "\(operation) on '\(name)' as far as \(step == .Vertex ? "vertex" : "instance") \(count - 1), and '\(bound.buffer)' at slot \(slot) holds \(holds) of \(stride) bytes from where it is bound.")
+        }
     }
 
     fn drawIndexed(indexCount: Int, instanceCount: Int, firstIndex: Int, vertexOffset: Int, firstInstance: Int) {
@@ -238,6 +333,10 @@ final class NullCommandList: CommandList {
         checkCounts("drawIndexed", indexCount, instanceCount, firstIndex, firstInstance)
         let bound = checkIndices("drawIndexed")
         precondition(firstIndex <= bound.count && indexCount <= bound.count - firstIndex, "drawIndexed on '\(name)' of \(indexCount) indices from \(firstIndex), and '\(bound.buffer)' has \(bound.count) from where it is bound.")
+        if indexCount > 0 && instanceCount > 0 {
+            checkVertices("drawIndexed", firstInstance + instanceCount, .Instance)
+        }
+
         add(.DrawIndexed(indexCount: indexCount, instanceCount: instanceCount, firstIndex: firstIndex, vertexOffset: vertexOffset, firstInstance: firstInstance))
     }
 
@@ -262,6 +361,7 @@ final class NullCommandList: CommandList {
         checkIndices("drawIndexedIndirectCount")
         checkDraws("drawIndexedIndirectCount", arguments, offset, maxDrawCount, stride, of: 20)
         checkRange("drawIndexedIndirectCount", count, countOffset, 4, for: .Indirect)
+        checkMultiple("drawIndexedIndirectCount", "a count's offset", countOffset, of: 4)
         add(.DrawIndexedIndirectCount(arguments: arguments, count: count, offset: offset, countOffset: countOffset, maxDrawCount: maxDrawCount, stride: stride))
     }
 
@@ -282,6 +382,7 @@ final class NullCommandList: CommandList {
         checkDispatching("dispatchIndirect")
         _ = requireCompute("dispatchIndirect")
         checkRange("dispatchIndirect", arguments, offset, 12, for: .Indirect)
+        checkMultiple("dispatchIndirect", "an offset", offset, of: 4)
         add(.DispatchIndirect(arguments: arguments, offset: offset))
     }
 
@@ -316,14 +417,17 @@ final class NullCommandList: CommandList {
             fatalError("buildAccelerationStructures on '\(name)': \(error.description())")
         }
 
-        precondition(made.size >= sizes.structure, "buildAccelerationStructures on '\(name)' into '\(made.name)' of \(made.size) bytes, and this input takes \(sizes.structure): ask the device with accelerationStructureSizes.")
+        // An update of a compacted structure takes no more than that did, and
+        // which are compacted is known as the list is submitted.
         let isUpdate = build.source.isValid
+        let least = isUpdate && input.isCompactable ? NullDevice.compactedSize(of: input) : sizes.structure
+        precondition(made.size >= least, "buildAccelerationStructures on '\(name)' into '\(made.name)' of \(made.size) bytes, and this input takes \(least): ask the device with accelerationStructureSizes.")
         if isUpdate {
             _ = structure(build.source, "buildAccelerationStructures")
         }
 
         let scratch = isUpdate ? sizes.updateScratch : sizes.scratch
-        checkRange("buildAccelerationStructures' scratch", build.scratch, build.scratchOffset, scratch)
+        checkRange("buildAccelerationStructures' scratch", build.scratch, build.scratchOffset, scratch, for: [.Storage, .ShaderDeviceAddress])
         if input.kind == .TopLevel {
             checkElements("instances", input.instances.buffer, input.instances.offset, input.instances.count, 64, of: 64)
             return scratch
@@ -341,6 +445,7 @@ final class NullCommandList: CommandList {
         checkTracing("writeCompactedSize")
         _ = self.structure(structure, "writeCompactedSize")
         checkQueries("writeCompactedSize", pool, index, 1, of: .CompactedSize)
+        queries.append((pool: pool, index: index))
         add(.WriteCompactedSize(structure: structure, pool: pool, index: index), isKept: true)
     }
 
@@ -375,12 +480,23 @@ final class NullCommandList: CommandList {
 
         for barrier in barriers.buffers {
             checkOwnership(barrier.sourceQueue, barrier.destinationQueue)
-            _ = held(barrier.buffer, "barrier")
+            let bytes = held(barrier.buffer, "barrier")
+            for state in [barrier.before, barrier.after] {
+                if let lacks = NullCommandList.usage(lacking: state, bytes.usage) {
+                    fatalError("A barrier on '\(name)' has '\(bytes.name)' in \(state), which was made for \(bytes.usage) and not \(lacks).")
+                }
+            }
         }
 
         for barrier in barriers.textures {
             checkOwnership(barrier.sourceQueue, barrier.destinationQueue)
             let image = held(barrier.texture, "barrier")
+            for state in [barrier.before, barrier.after] {
+                if let lacks = NullCommandList.usage(lacking: state, image.usage) {
+                    fatalError("A barrier on '\(name)' has '\(image.name)' in \(state), which was made for \(image.usage) and not \(lacks).")
+                }
+            }
+
             let levels = image.effectiveMipLevels
             precondition(barrier.baseMipLevel >= 0 && barrier.baseMipLevel < levels && barrier.mipLevelCount >= 0 && barrier.mipLevelCount <= levels - barrier.baseMipLevel,
                 "A barrier over \(barrier.mipLevelCount) level(s) from level \(barrier.baseMipLevel) of '\(image.name)', which has \(levels).")
@@ -389,6 +505,29 @@ final class NullCommandList: CommandList {
         }
 
         add(.Barrier(barriers))
+    }
+
+    // What a buffer has to be made for to be in a state, where it was not, any
+    // one of them; none where it may be.
+    static fn usage(lacking state: ResourceState, _ usage: BufferUsage) -> BufferUsage? {
+        let wanted: (state: ResourceState, any: BufferUsage)[] = [(state: .VertexInput, any: [.Vertex, .Index]), (state: .IndirectArgument, any: .Indirect), (state: .UniformRead, any: .Uniform),
+            (state: .ShaderRead, any: [.Storage, .ShaderDeviceAddress]), (state: .ShaderWrite, any: [.Storage, .ShaderDeviceAddress]), (state: .CopySource, any: .CopySource), (state: .CopyDestination, any: .CopyDestination)]
+        for one in wanted where state.contains(one.state) && (usage & one.any) == .None {
+            return one.any
+        }
+
+        return none
+    }
+
+    // The same of a texture.
+    static fn usage(lacking state: ResourceState, _ usage: TextureUsage) -> TextureUsage? {
+        let wanted: (state: ResourceState, any: TextureUsage)[] = [(state: .ShaderRead, any: [.Sampled, .Storage]), (state: .ShaderWrite, any: .Storage), (state: .ColorTarget, any: .ColorTarget), (state: .DepthStencilWrite, any: .DepthStencilTarget),
+            (state: .DepthStencilRead, any: .DepthStencilTarget), (state: .CopySource, any: .CopySource), (state: .CopyDestination, any: .CopyDestination)]
+        for one in wanted where state.contains(one.state) && (usage & one.any) == .None {
+            return one.any
+        }
+
+        return none
     }
 
     fn clearBuffer(_ buffer: BufferHandle, offset: Int, size: Int) {
@@ -408,6 +547,12 @@ final class NullCommandList: CommandList {
 
         checkRange("copyBuffer", source, sourceOffset, size)
         checkRange("copyBuffer", destination, destinationOffset, size)
+        checkMultiple("copyBuffer", "a source offset", sourceOffset, of: 4)
+        checkMultiple("copyBuffer", "a destination offset", destinationOffset, of: 4)
+        if destinationOffset + size < held(destination, "copyBuffer").size {
+            checkMultiple("copyBuffer", "a size that ends before the destination does", size, of: 4)
+        }
+
         noteWritten(destination)
         add(.CopyBuffer(source: source, sourceOffset: sourceOffset, destination: destination, destinationOffset: destinationOffset, size: size))
     }
@@ -444,6 +589,10 @@ final class NullCommandList: CommandList {
         let from = held(source.texture, "copyTexture")
         let to = held(destination.texture, "copyTexture")
         precondition(from.format.copies(to: to.format), "'\(name)' copied '\(from.name)' (\(from.format)) to '\(to.name)' (\(to.format)): a copy converts nothing, and is between two textures of one format, or of two color formats whose texels are as many bytes.")
+        if let why = TextureRegion.whyNoCopy(from: source, from, to: destination, to, size) {
+            fatalError("copyTexture on '\(name)': \(why).")
+        }
+
         for (place, texture, texels) in [(source, from, size), (destination, to, from.format.copied(size, to: to.format))] {
             checkLayers(place, texture, texels)
             precondition(device.features.hasPartialDepthCopy || !texture.format.hasDepth || place.coversLevel(of: texture, texels), "copyTexture on '\(name)' copies part of '\(texture.name)', a depth texture, which needs GraphicsDeviceFeatures.hasPartialDepthCopy. This device reports it absent: draw the part, writing the depth a shader reads.")
@@ -482,6 +631,7 @@ final class NullCommandList: CommandList {
         // GraphicsDeviceFeatures.hasTimestampQueries promises.
         checkGraphics("writeTimestamp")
         checkQueries("writeTimestamp", pool, index, 1, of: .Timestamp)
+        queries.append((pool: pool, index: index))
         add(.WriteTimestamp(pool: pool, index: index), isKept: true)
     }
 
@@ -509,6 +659,7 @@ final class NullCommandList: CommandList {
     // Writes the calls to a recorder, in order, as the list is submitted.
     // They are kept no longer.
     fn flush(to recorder: CommandRecorder?) {
+        device.follow(calls, of: name, on: queue)
         device.note(calls)
         recorder?.record(list: calls)
         calls = []
@@ -517,7 +668,7 @@ final class NullCommandList: CommandList {
     // Keeps a call: every one for a recorder, and without one only those the
     // device reads itself, as the list is submitted (`NullDevice.note`).
     fn add(_ call: @autoclosure () -> RecordedCall, isKept: Bool = false) {
-        if device.recorder != none || isKept {
+        if device.recorder != none || isKept || device.states != none {
             calls.append(RecordedCommand(call: call(), sequence: calls.count))
         }
     }
@@ -630,11 +781,15 @@ final class NullCommandList: CommandList {
         let room = offset >= 0 && offset <= description.size ? description.size - offset : -1
         let fits = count == 0 ? room >= 0 : count == 1 ? room >= size : count > 1 && stride >= size && room >= size && count - 1 <= (room - size) / stride
         precondition(fits, "\(operation) on '\(name)' of \(count) draw(s) of \(size) bytes, \(stride) apart from \(offset), of '\(description.name)', which is \(description.size) bytes.")
+        checkMultiple(operation, "an offset", offset, of: 4)
+        if count > 1 {
+            checkMultiple(operation, "a stride", stride, of: 4)
+        }
     }
 
     // What a build reads: `count` of `size` bytes each, `stride` apart.
     fn checkElements(_ what: String, _ buffer: BufferHandle, _ offset: Int, _ count: Int, _ stride: Int, of size: Int) {
-        let description = held(buffer, "buildAccelerationStructures")
+        let description = held(buffer, "buildAccelerationStructures' \(what)", for: [.AccelerationStructureInput, .ShaderDeviceAddress])
         let room = description.size - offset
         let fits = count == 0 ? room >= 0 : room >= size && (stride == 0 || count - 1 <= (room - size) / stride)
         precondition(fits, "buildAccelerationStructures on '\(name)' of \(count) \(what), \(stride) bytes apart from \(offset), of '\(description.name)', which is \(description.size) bytes.")
@@ -690,6 +845,10 @@ final class NullCommandList: CommandList {
         let image = held(place.texture, "A buffer↔texture copy")
         checkLayers(place, image, size)
         let layout = image.format.copyLayout(width: size.x as Int, height: size.y as Int, depth: size.z as Int)
+        if let why = layout.whyNotAt(offset) {
+            fatalError("A copy of '\(image.name)' on '\(name)' was at '\(staging.name)' \(why).")
+        }
+
         precondition(offset >= 0 && layout.byteCount <= staging.size - offset, "Buffer '\(staging.name)' is \(staging.size) bytes, and a \(size.x)×\(size.y)×\(size.z) copy of \(image.format) \(verb) at \(offset) needs \(layout.byteCount) past it: rows are padded to \(layout.rowPitch) bytes (TextureCopyLayout), on every backend. Size the buffer from format.copyLayout(width:height:depth:).byteCount.")
     }
 

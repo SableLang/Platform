@@ -1,0 +1,105 @@
+module Platform.Graphics.Null
+
+import Platform.Graphics
+import Sable.Concurrency
+
+// The state that barriers left each resource in, over the lists submitted so
+// far: what `NullDeviceOptions.checksStates` holds the next to.
+//
+// A texture is followed by the level and the layer, and starts in none. A
+// buffer has no layout, so its first use needs no barrier: it is then in the
+// state that use has it in, and more reads may join it.
+final class ResourceStates {
+    struct Kept: Sendable {
+        var textures: [TextureHandle: ResourceState[]] = [:]
+        var buffers: [BufferHandle: ResourceState] = [:]
+
+        // The buffers whose state is of their first uses, and of no barrier.
+        var unnamed: [BufferHandle: Bool] = [:]
+    }
+
+    static let reads: ResourceState = [.VertexInput, .IndirectArgument, .UniformRead, .ShaderRead, .CopySource]
+
+    let kept: Mutex<Kept> = Mutex(Kept())
+
+    // A use of part of a texture, which has to be in one of the states.
+    fn require(_ texture: TextureHandle, _ image: TextureDescription, levels: Range<Int>, layers: Range<Int>, _ needed: ResourceState, _ what: String) {
+        kept.withLock { (k: inout Kept) in
+            let states = k.textures[texture] ?? ResourceStates.fresh(image)
+            for level in levels {
+                for layer in layers {
+                    let state = states[level * image.arrayLayers + layer]
+                    precondition((state & needed) != .Undefined, "\(what) needs level \(level) of layer \(layer) of '\(image.name)' in \(needed), and it was left in \(state). Record a barrier between the two.")
+                }
+            }
+        }
+    }
+
+    // A barrier of a texture. `releases` where it is the half on the list that
+    // gives a texture away: the other half changes the state.
+    fn change(_ barrier: TextureBarrier, _ image: TextureDescription, on list: String, releases: Bool) {
+        let levels = barrier.mipLevelCount == 0 ? image.effectiveMipLevels - barrier.baseMipLevel : barrier.mipLevelCount
+        let layers = barrier.arrayLayerCount == 0 ? image.arrayLayers - barrier.baseArrayLayer : barrier.arrayLayerCount
+        kept.withLock { (k: inout Kept) in
+            var states = k.textures[barrier.texture] ?? ResourceStates.fresh(image)
+            for level in barrier.baseMipLevel..<barrier.baseMipLevel + levels {
+                for layer in barrier.baseArrayLayer..<barrier.baseArrayLayer + layers {
+                    let at = level * image.arrayLayers + layer
+                    precondition(barrier.before == .Undefined || barrier.before == states[at], "A barrier on '\(list)' says that level \(level) of layer \(layer) of '\(image.name)' is in \(barrier.before), and what was submitted before it left it in \(states[at]).")
+                    if !releases {
+                        states[at] = barrier.after
+                    }
+                }
+            }
+
+            k.textures[barrier.texture] = states
+        }
+    }
+
+    // The same of a buffer.
+    fn change(_ barrier: BufferBarrier, _ held: BufferDescription, on list: String, releases: Bool) {
+        kept.withLock { (k: inout Kept) in
+            if let state = k.buffers[barrier.buffer], barrier.before != .Undefined {
+                let isTrue = k.unnamed[barrier.buffer] == true ? (state & barrier.before) != .Undefined : state == barrier.before
+                precondition(isTrue, "A barrier on '\(list)' says that '\(held.name)' is in \(barrier.before), and what was submitted before it left it in \(state).")
+            }
+
+            if !releases {
+                k.buffers[barrier.buffer] = barrier.after
+                k.unnamed[barrier.buffer] = false
+            }
+        }
+    }
+
+    // A use of a buffer, which has to be in one of the states.
+    fn require(_ buffer: BufferHandle, _ held: BufferDescription, _ needed: ResourceState, _ what: String) {
+        kept.withLock { (k: inout Kept) in
+            guard let state = k.buffers[buffer] else {
+                k.buffers[buffer] = needed
+                k.unnamed[buffer] = true
+                return
+            }
+
+            if (state & needed) != .Undefined {
+                return
+            }
+
+            let joins = k.unnamed[buffer] == true && ((state | needed) & ~ResourceStates.reads) == .Undefined
+            precondition(joins, "\(what) needs '\(held.name)' in \(needed), and it was left in \(state). Record a barrier between the two.")
+            k.buffers[buffer] = state | needed
+        }
+    }
+
+    fn forget(_ texture: TextureHandle) {
+        kept.withLock { (k: inout Kept) in k.textures[texture] = none }
+    }
+
+    fn forget(_ buffer: BufferHandle) {
+        kept.withLock { (k: inout Kept) in
+            k.buffers[buffer] = none
+            k.unnamed[buffer] = none
+        }
+    }
+
+    static fn fresh(_ image: TextureDescription) -> ResourceState[] => ResourceState[](repeating: .Undefined, count: image.effectiveMipLevels * image.arrayLayers)
+}

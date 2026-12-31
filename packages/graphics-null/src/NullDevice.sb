@@ -100,7 +100,16 @@ public final class NullDevice: GraphicsDevice {
 
     /// The same of a present, over the chain's own
     /// `NullSwapchain.nextPresentStatus`, unless `Ready`.
-    public var nextPresentStatus: SwapchainStatus = .Ready
+    public var nextPresentStatus: SwapchainStatus = .Ready {
+        didSet { presentStatusSet += 1 }
+    }
+
+    var presentStatusSet: Int = 0
+
+    let finishesAtOnce: Bool
+
+    // What state each resource is in, where the options have it followed.
+    let states: ResourceStates?
 
     /// Why the device is lost, or none while it is not: what `loseDevice` was
     /// given.
@@ -134,6 +143,8 @@ public final class NullDevice: GraphicsDevice {
         features = options.features ?? NullDevice.everything
         formats = options.formats
         framesInFlight = options.framesInFlight.max(other: 1)
+        finishesAtOnce = options.finishesAtOnce
+        states = options.checksStates ? ResourceStates() : none
         recorder = options.record ? CommandRecorder() : none
         resources = Mutex(NullResources(recordsWrites: options.record))
         adapter = NullAdapter(reported: features)
@@ -173,6 +184,7 @@ public final class NullDevice: GraphicsDevice {
             all.hasSubgroupOperations = true
             all.hasDynamicRendering = true
             all.hasDepthClamp = true
+            all.hasDepthBiasClamp = true
             all.hasWireframe = true
             all.hasAnisotropicFiltering = true
             all.hasBorderColors = true
@@ -248,9 +260,9 @@ public final class NullDevice: GraphicsDevice {
     /// How many descriptors have been written, over the device's life.
     public var descriptorWrites: Int => resources.withLock { $0.descriptorWrites }
 
-    /// Every descriptor written, in order, when the device records; none
-    /// otherwise.
-    public var recordedWrites: DescriptorWrite[]? => resources.withLock { $0.recordedWrites }
+    /// Every descriptor written, and to which set, in order, when the device
+    /// records; none otherwise.
+    public var recordedWrites: RecordedDescriptorWrite[]? => resources.withLock { $0.recordedWrites }
 
     /// Everything the host wrote into buffers, in order, when the device
     /// records; none otherwise.
@@ -328,7 +340,7 @@ public final class NullDevice: GraphicsDevice {
 
             let covered = arrayLayerCount == 0 ? layers - baseArrayLayer : arrayLayerCount
             try r.admit("a texture view")
-            return TextureViewHandle(r.views.insert(ViewRecord(texture: texture, width: (description.width >> baseMipLevel).max(other: 1), height: (description.height >> baseMipLevel).max(other: 1), levels: mipLevelCount == 0 ? levels - baseMipLevel : mipLevelCount, layers: covered, dimension: description.viewDimension(layers: covered), format: viewed, slices: description.slices(atLevel: baseMipLevel))))
+            return TextureViewHandle(r.views.insert(ViewRecord(texture: texture, width: (description.width >> baseMipLevel).max(other: 1), height: (description.height >> baseMipLevel).max(other: 1), level: baseMipLevel, layer: baseArrayLayer, levels: mipLevelCount == 0 ? levels - baseMipLevel : mipLevelCount, layers: covered, dimension: description.viewDimension(layers: covered), format: viewed, slices: description.slices(atLevel: baseMipLevel))))
         }
     }
 
@@ -376,7 +388,7 @@ public final class NullDevice: GraphicsDevice {
 
         let capacity = description.capacity(for: features)
         try admit("a descriptor-set layout")
-        return resources.withLock { DescriptorSetLayoutHandle($0.setLayouts.insert(SetLayoutRecord(slot: description.slot, bindings: description.bindings, bindlessCapacity: capacity, dynamicKinds: description.dynamicKinds))) }
+        return resources.withLock { DescriptorSetLayoutHandle($0.setLayouts.insert(SetLayoutRecord(name: description.name, slot: description.slot, bindings: description.bindings.sorted { $0.binding < $1.binding }, bindlessCapacity: capacity, dynamicKinds: description.dynamicKinds))) }
     }
 
     public fn createPipelineLayout(_ description: PipelineLayoutDescription) throws(GraphicsError) -> PipelineLayoutHandle {
@@ -386,38 +398,39 @@ public final class NullDevice: GraphicsDevice {
             throw .Unsupported("Pipeline layout '\(description.name)' declares \(description.pushConstantBytes) bytes of push constants, past this device's \(features.maxPushConstantSize)-byte limit.")
         }
 
-        let slots = try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
-            var slots: DescriptorSetSlot[] = []
+        let layouts = try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
+            var layouts: SetLayoutRecord[] = []
             for index in 0..<description.sets.count {
                 let slot = description.sets[index].slot(of: SetLayoutRecord.self)
                 if !r.setLayouts.contains(slot) {
                     throw .Invalid("Set layout \(index) of pipeline layout '\(description.name)' does not exist, or has been destroyed.")
                 }
 
-                slots.append(r.setLayouts[slot].slot)
+                layouts.append(r.setLayouts[slot])
             }
 
-            return slots
+            return layouts
         }
 
-        let count = try description.places(slots).count
+        let count = try description.places(layouts.map { $0.slot }.toArray()).count
         if count > features.maxDescriptorSets {
             throw .Unsupported("Pipeline layout '\(description.name)' has \(count) sets, past this device's \(features.maxDescriptorSets).")
         }
 
         try admit("a pipeline layout")
-        return resources.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(PipelineLayoutRecord(slots: slots, pushConstantBytes: description.pushConstantBytes))) }
+        return resources.withLock { PipelineLayoutHandle($0.pipelineLayouts.insert(PipelineLayoutRecord(layouts: layouts, ranges: description.pushConstants, pushConstantBytes: description.pushConstantBytes))) }
     }
 
     public fn createDescriptorSet(_ layout: DescriptorSetLayoutHandle, name: String) throws(GraphicsError) -> DescriptorSetHandle {
         requireAlive()
         return try resources.withLock { (r: inout NullResources) throws(GraphicsError) in
-            if !r.setLayouts.contains(layout.slot(of: SetLayoutRecord.self)) {
+            let slot = layout.slot(of: SetLayoutRecord.self)
+            if !r.setLayouts.contains(slot) {
                 throw .Invalid("The layout does not exist, or has been destroyed.")
             }
 
             try r.admit("a descriptor set")
-            return DescriptorSetHandle(r.sets.insert(DescriptorSetRecord(name: name, layout: layout)))
+            return DescriptorSetHandle(r.sets.insert(DescriptorSetRecord(name: name, made: layout, layout: r.setLayouts[slot])))
         }
     }
 
@@ -429,19 +442,32 @@ public final class NullDevice: GraphicsDevice {
                 throw .Invalid("The set does not exist, or has been destroyed.")
             }
 
-            let layoutSlot = r.sets[slot].layout.slot(of: SetLayoutRecord.self)
+            let layoutSlot = r.sets[slot].made.slot(of: SetLayoutRecord.self)
             if !r.setLayouts.contains(layoutSlot) {
                 throw .Invalid("The set's layout has been destroyed.")
             }
 
             let layout = r.setLayouts[layoutSlot]
             for write in writes {
+                let isOfATable = layout.bindings.contains(where: { $0.binding == write.binding && $0.isUnbounded })
+                if !isOfATable && readbacks.isPending(descriptors) {
+                    throw .Refused("Set '\(r.sets[slot].name)' was written while a list that was submitted with it may still be at work, which would change what the GPU reads. Write another (DescriptorAllocator), or write it after waitIdle, after waiting for the submission's point, or \(framesInFlight) frames later.")
+                }
+
                 let declared = try write.declared(in: layout.bindings, bindlessCapacity: layout.bindlessCapacity)
                 let resource = try NullDevice.resource(write, in: r)
                 try write.check(resource, by: declared, on: features)
 
                 // As WebGPU does: a renderer's tests would pass, and the first
                 // device to look refuse the set.
+                if case .View(_, _, let texture) = resource, write.kind == .SampledTexture && declared.isMultisampled != (texture.sampleCount > 1) {
+                    throw .Invalid("Binding \(write.binding) is declared as \(declared.isMultisampled ? "multisampled" : "not multisampled") and a view of '\(texture.name)', which has \(texture.sampleCount) sample(s) a texel, is being written to it (DescriptorBinding.isMultisampled).")
+                }
+
+                if write.kind == .Sampler && !declared.filters && !declared.isComparisonSampler && r.samplers[write.sampler.slot(of: SamplerDescription.self)].filters {
+                    throw .Invalid("Binding \(write.binding) declares \(declared.sampleType), which no sampler may filter, and is being written with '\(r.samplers[write.sampler.slot(of: SamplerDescription.self)].name)', which does. Write SamplerDescription.pointClamp, or one of its own whose three filters are nearest.")
+                }
+
                 if case .View(let format, _, _) = resource, write.kind == .StorageTexture && format != declared.storageFormat {
                     throw .Invalid("Binding \(write.binding) declares a storage texture of \(declared.storageFormat) and a \(format) view is being written to it (DescriptorBinding.storageFormat).")
                 }
@@ -450,7 +476,7 @@ public final class NullDevice: GraphicsDevice {
             // Nothing is written where one of them throws.
             for write in writes {
                 r.descriptorWrites += 1
-                r.recordedWrites?.append(write)
+                r.recordedWrites?.append(RecordedDescriptorWrite(set: descriptors, write: write))
                 // A table's are not kept: it holds stale entries on purpose,
                 // and which of them a shader reads is not known.
                 if !layout.bindings.contains(where: { $0.binding == write.binding && $0.isUnbounded }) {
@@ -471,6 +497,10 @@ public final class NullDevice: GraphicsDevice {
             throw .Unsupported("Pipeline '\(description.name)' clamps depth on a device that reports no depth clamping: it clips. Ask features.hasDepthClamp.")
         }
 
+        if description.rasterizer.depthBiasClamp != 0 && !features.hasDepthBiasClamp {
+            throw .Unsupported("Pipeline '\(description.name)' limits its depth bias on a device that reports no such limit. Ask features.hasDepthBiasClamp.")
+        }
+
         if !features.supportsSampleCount(description.sampleCount) {
             throw .Unsupported("Pipeline '\(description.name)' asked for \(description.sampleCount) samples, which this device does not have. Ask features.supportsSampleCount first.")
         }
@@ -485,6 +515,19 @@ public final class NullDevice: GraphicsDevice {
             }
         }
 
+        for target in description.colorTargets {
+            var asked: FormatSupport = .ColorTarget
+            if target.blend.enabled {
+                asked = asked | .Blended
+            }
+
+            try requireFormat(target.format, asked, samples: description.sampleCount, of: description.name)
+        }
+
+        if description.depthFormat != .Undefined {
+            try requireFormat(description.depthFormat, .DepthStencilTarget, samples: description.sampleCount, of: description.name)
+        }
+
         if description.vertexBuffers.count > features.maxVertexBuffers {
             throw .Unsupported("Pipeline '\(description.name)' has \(description.vertexBuffers.count) vertex buffers, past this device's limit of \(features.maxVertexBuffers).")
         }
@@ -496,7 +539,7 @@ public final class NullDevice: GraphicsDevice {
 
         let layout = try layout(description.layout, of: description.name)
         try admit("a pipeline")
-        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(name: description.name, isCompute: false, dispatchBase: false, pushConstantBytes: layout.pushConstantBytes, slots: layout.slots, formats: description.passFormats, vertexSlots: description.vertexSlots))) }
+        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(name: description.name, isCompute: false, dispatchBase: false, pushConstantBytes: layout.pushConstantBytes, layouts: layout.layouts, ranges: layout.ranges, formats: description.passFormats, vertexSlots: description.vertexSlots, vertexBuffers: description.vertexBuffers))) }
     }
 
     public fn createComputePipeline(_ description: ComputePipelineDescription) throws(GraphicsError) -> PipelineHandle {
@@ -518,7 +561,7 @@ public final class NullDevice: GraphicsDevice {
         try checkShader(description.compute, .Compute, of: description.name)
         let layout = try layout(description.layout, of: description.name)
         try admit("a pipeline")
-        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(name: description.name, isCompute: true, dispatchBase: description.dispatchBase, pushConstantBytes: layout.pushConstantBytes, slots: layout.slots, formats: PassFormats(colors: [])))) }
+        return resources.withLock { PipelineHandle($0.pipelines.insert(PipelineRecord(name: description.name, isCompute: true, dispatchBase: description.dispatchBase, pushConstantBytes: layout.pushConstantBytes, layouts: layout.layouts, ranges: layout.ranges, formats: PassFormats(colors: [])))) }
     }
 
     /// Makes a `NullSwapchain`, which presents to nothing. Any surface will
@@ -562,6 +605,10 @@ public final class NullDevice: GraphicsDevice {
             throw .Invalid("Reading \(wanted) queries from \(first) runs off the end of '\(held.name)', which holds \(held.count).")
         }
 
+        if !finishesAtOnce && readbacks.isPending(pool, first..<first + wanted) {
+            return false
+        }
+
         for index in first..<first + wanted where held.written[index] == none {
             return false
         }
@@ -601,7 +648,7 @@ public final class NullDevice: GraphicsDevice {
         }
 
         let primitives = input.primitiveCount
-        return AccelerationStructureSizes(structure: 256 + 64 * primitives, scratch: 128 + 16 * primitives, updateScratch: input.isUpdatable ? 64 + 8 * primitives : 0)
+        return AccelerationStructureSizes(structure: NullDevice.size(of: input), scratch: 128 + 16 * primitives, updateScratch: input.isUpdatable ? 64 + 8 * primitives : 0)
     }
 
     public fn createAccelerationStructure(_ description: AccelerationStructureDescription) throws(GraphicsError) -> AccelerationStructureHandle {
@@ -635,10 +682,12 @@ public final class NullDevice: GraphicsDevice {
     }
 
     public fn destroy(_ handle: BufferHandle) {
+        states?.forget(handle)
         resources.withLock { _ = $0.buffers.remove(handle.slot(of: BufferDescription.self)) }
     }
 
     public fn destroy(_ handle: TextureHandle) {
+        states?.forget(handle)
         resources.withLock { _ = $0.textures.remove(handle.slot(of: TextureDescription.self)) }
     }
 
@@ -687,6 +736,11 @@ public final class NullDevice: GraphicsDevice {
 
         if offset < 0 || data.count > description.size - offset {
             throw .Invalid("Writing \(data.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
+        }
+
+        // As WebGPU does, which writes whole words.
+        if offset % 4 != 0 || data.count % 4 != 0 && offset + data.count < description.size {
+            throw .Invalid("Writing \(data.count) bytes at \(offset) of '\(description.name)', and not every backend does: start at a multiple of 4 bytes, and write a multiple of 4 or to the end.")
         }
 
         // There is no memory behind it: a device that records keeps what was
@@ -752,6 +806,27 @@ public final class NullDevice: GraphicsDevice {
         readbacks.settle()
     }
 
+    /// Says that the GPU has done what was submitted as far as a point, and
+    /// what that waited for, on a device whose work takes its time
+    /// (`NullDeviceOptions.finishesAtOnce`).
+    ///
+    /// ```sable
+    /// let device = NullDevice(NullDeviceOptions(finishesAtOnce: false))
+    /// let point = device.graphicsQueue.submit([], waitingFor: [])
+    /// assert(!device.graphicsQueue.hasReached(point))
+    /// device.finish(through: point)
+    /// assert(device.graphicsQueue.hasReached(point))
+    /// ```
+    public fn finish(through point: TimelinePoint) {
+        readbacks.settle(through: point)
+    }
+
+    fn checkPresented(_ image: TextureHandle) {
+        if let held = states, let description = try? textureDescription(image) {
+            held.require(image, description, levels: 0..<1, layers: 0..<1, .Present, "A present")
+        }
+    }
+
     /// Destroys everything made on the device. Called once; a second call
     /// does nothing.
     public fn dispose() {
@@ -775,7 +850,7 @@ public final class NullDevice: GraphicsDevice {
         let description = TextureDescription(format: format, width: Int(size.x).max(other: 1), height: Int(size.y).max(other: 1), usage: usage, name: "Swapchain")
         return resources.withLock { (r: inout NullResources) in
             let texture = TextureHandle(r.textures.insert(description))
-            return (texture: texture, view: TextureViewHandle(r.views.insert(ViewRecord(texture: texture, width: description.width, height: description.height, levels: 1, layers: 1, dimension: .Texture2D, format: format, slices: none))))
+            return (texture: texture, view: TextureViewHandle(r.views.insert(ViewRecord(texture: texture, width: description.width, height: description.height, level: 0, layer: 0, levels: 1, layers: 1, dimension: .Texture2D, format: format, slices: none))))
         }
     }
 
@@ -810,13 +885,55 @@ public final class NullDevice: GraphicsDevice {
 
     fn isAlive(_ descriptors: DescriptorSetHandle) -> Bool => resources.withLock { $0.sets.contains(descriptors.slot(of: DescriptorSetRecord.self)) }
 
-    // What each dynamic offset the set is bound with is of; none where its
-    // layout is gone, which a set outlives.
-    fn dynamicKinds(of descriptors: DescriptorSetHandle) -> DescriptorKind[]? {
-        return resources.withLock { r in
-            let layout = r.sets[descriptors.slot(of: DescriptorSetRecord.self)].layout.slot(of: SetLayoutRecord.self)
-            return r.setLayouts.contains(layout) ? r.setLayouts[layout].dynamicKinds : none
+    fn record(of descriptors: DescriptorSetHandle) -> DescriptorSetRecord? {
+        return resources.withLock { (r: inout NullResources) in
+            let slot = descriptors.slot(of: DescriptorSetRecord.self)
+            return r.sets.contains(slot) ? r.sets[slot] : none
         }
+    }
+
+    // What each dynamic offset the set is bound with is of.
+    fn dynamicKinds(of descriptors: DescriptorSetHandle) -> DescriptorKind[]? => record(of: descriptors)?.layout.dynamicKinds
+
+    // Why a set does not go where a pipeline has one: they are of two layouts,
+    // or of two that declare the same.
+    fn whyNotTheSet(_ descriptors: DescriptorSetHandle, at slot: DescriptorSetSlot, of pipeline: PipelineRecord) -> String? {
+        guard let set = record(of: descriptors) else {
+            return none
+        }
+
+        for wanted in pipeline.layouts where wanted.slot == slot {
+            if wanted.bindings != set.layout.bindings || wanted.bindlessCapacity != set.layout.bindlessCapacity {
+                return "'\(set.name)', of layout '\(set.layout.name)', and pipeline '\(pipeline.name)' has '\(wanted.name)' there, which declares other bindings"
+            }
+        }
+
+        return none
+    }
+
+    // Why the dynamic offsets, one for each element in the order of the
+    // bindings, take a range that was written past its buffer's end.
+    fn whyOffsetsRunOut(of descriptors: DescriptorSetHandle, _ offsets: U32[:]) -> String? {
+        guard let set = record(of: descriptors) else {
+            return none
+        }
+
+        var next = 0
+        for binding in set.layout.bindings where binding.kind == .DynamicUniformBuffer || binding.kind == .DynamicStorageBuffer {
+            for element in 0..<binding.count.max(other: 1) {
+                let offset = next < offsets.count ? offsets[next] as Int : 0
+                next += 1
+                guard let write = set.writes[U64(binding.binding) << 32 | U64(element)], let buffer = try? bufferDescription(write.buffer) else {
+                    continue
+                }
+
+                if write.offset + write.size + offset > buffer.size {
+                    return "'\(set.name)' and a dynamic offset of \(offset) for binding \(binding.binding), which takes the \(write.size) bytes at \(write.offset) past the end of '\(buffer.name)', which is \(buffer.size) bytes"
+                }
+            }
+        }
+
+        return none
     }
 
     // The set's name, and the first of its last writes that names what was
@@ -891,17 +1008,21 @@ public final class NullDevice: GraphicsDevice {
             }
 
             precondition(before.isUpdatable, "Acceleration structure '\(source.description.name)' was updated, and was built without isUpdatable.")
+            let target = record(of: build.target)
+            let least = source.isCompacted ? NullDevice.compactedSize(of: build.input) : NullDevice.size(of: build.input)
+            precondition(target == none || target!.description.size >= least, "Acceleration structure '\(source.description.name)' was updated into '\(target?.description.name ?? "")' of \(target?.description.size ?? 0) bytes, and that takes \(least): only what was compacted takes less than accelerationStructureSizes says.")
             precondition(before.updates(to: build.input), "Acceleration structure '\(source.description.name)' was updated with another input than it was built of: the kind, the flags, the geometries and the counts stay, and only where things are changes.")
         }
 
-        note(build.target, builtOf: build.input)
+        let isCompacted = build.source.isValid && (record(of: build.source)?.isCompacted ?? false)
+        note(build.target, builtOf: build.input, isCompacted: isCompacted)
     }
 
     fn noteCompaction(_ source: AccelerationStructureHandle, _ target: AccelerationStructureHandle) {
         let size = compactedSize(source, "compactAccelerationStructure")
         if let from = record(of: source), let to = record(of: target) {
             precondition(to.description.size >= size, "Acceleration structure '\(from.description.name)' was compacted into '\(to.description.name)' of \(to.description.size) bytes, and takes \(size): ask with writeCompactedSize.")
-            note(target, builtOf: from.built)
+            note(target, builtOf: from.built, isCompacted: true)
         }
     }
 
@@ -915,8 +1036,12 @@ public final class NullDevice: GraphicsDevice {
             fatalError("\(operation) of acceleration structure '\(found.description.name)', which was not built, or was built without isCompactable.")
         }
 
-        return 128 + 32 * built.primitiveCount
+        return NullDevice.compactedSize(of: built)
     }
+
+    static fn compactedSize(of input: AccelerationStructureBuildInput) -> Int => 128 + 32 * input.primitiveCount
+
+    static fn size(of input: AccelerationStructureBuildInput) -> Int => 256 + 64 * input.primitiveCount
 
     fn record(of structure: AccelerationStructureHandle) -> StructureRecord? {
         return resources.withLock { (r: inout NullResources) in
@@ -925,11 +1050,12 @@ public final class NullDevice: GraphicsDevice {
         }
     }
 
-    fn note(_ structure: AccelerationStructureHandle, builtOf input: AccelerationStructureBuildInput?) {
+    fn note(_ structure: AccelerationStructureHandle, builtOf input: AccelerationStructureBuildInput?, isCompacted: Bool) {
         resources.withLock { (r: inout NullResources) in
             let slot = structure.slot(of: StructureRecord.self)
             if r.structures.contains(slot) {
                 r.structures[slot].built = input
+                r.structures[slot].isCompacted = isCompacted
             }
         }
     }
@@ -941,9 +1067,19 @@ public final class NullDevice: GraphicsDevice {
                 return
             }
 
+            let before = r.queryPools[slot]
             for index in queries {
+                precondition(written == none || before.written[index] == none, "Query \(index) of '\(before.name)' was written twice with no resetQueries between.")
                 r.queryPools[slot].written[index] = written
             }
+        }
+    }
+
+    fn requireFormat(_ format: PixelFormat, _ asked: FormatSupport, samples: Int, of pipeline: String) throws(GraphicsError) {
+        let wanted = samples > 1 ? asked | .Multisampled : asked
+        let support = formatSupport(format)
+        if !support.contains(wanted) {
+            throw .Unsupported("Pipeline '\(pipeline)' draws into \(format), for \(wanted.without(support)), which this device does not do. Ask formatSupport first.")
         }
     }
 
@@ -1024,6 +1160,8 @@ struct ViewRecord: Sendable {
     let texture: TextureHandle
     let width: Int
     let height: Int
+    let level: Int
+    let layer: Int
     let levels: Int
     let layers: Int
     let dimension: TextureViewDimension
@@ -1044,11 +1182,15 @@ struct PipelineRecord: Sendable {
     let isCompute: Bool
     let dispatchBase: Bool
     let pushConstantBytes: Int
-    let slots: DescriptorSetSlot[]
+    let layouts: SetLayoutRecord[]
+    let ranges: PushConstantRange[]
     let formats: PassFormats
 
-    // The slots it reads a vertex buffer at.
+    // The slots it reads a vertex buffer at, and how.
     var vertexSlots: U32 = 0
+    var vertexBuffers: VertexBufferLayout[] = []
+
+    var slots: DescriptorSetSlot[] => layouts.map { $0.slot }.toArray()
 }
 
 // A query pool, and which of its queries a submitted list has written since
@@ -1067,16 +1209,19 @@ struct QueryPoolRecord: Sendable {
 struct StructureRecord: Sendable {
     let description: AccelerationStructureDescription
     var built: AccelerationStructureBuildInput? = none
+    var isCompacted: Bool = false
 }
 
-// A pipeline layout: the slots it has sets at, and its push constants.
+// A pipeline layout: those of its sets, and its push constants.
 struct PipelineLayoutRecord: Sendable {
-    let slots: DescriptorSetSlot[]
+    let layouts: SetLayoutRecord[]
+    let ranges: PushConstantRange[]
     let pushConstantBytes: Int
 }
 
 // A descriptor-set layout: its bindings, and how long an unbounded one is.
 struct SetLayoutRecord: Sendable {
+    let name: String
     let slot: DescriptorSetSlot
     let bindings: DescriptorBinding[]
     let bindlessCapacity: Int
@@ -1087,7 +1232,10 @@ struct SetLayoutRecord: Sendable {
 // bindings but a table's, by the binding and, in the lower half, the element.
 struct DescriptorSetRecord: Sendable {
     let name: String
-    let layout: DescriptorSetLayoutHandle
+    let made: DescriptorSetLayoutHandle
+
+    // What that was: a set outlives it.
+    let layout: SetLayoutRecord
     var writes: [U64: DescriptorWrite] = [:]
 }
 
@@ -1105,7 +1253,7 @@ struct NullResources: Sendable {
     var queryPools = SlabPool<QueryPoolRecord>()
     var structures = SlabPool<StructureRecord>()
     var descriptorWrites: Int = 0
-    var recordedWrites: DescriptorWrite[]?
+    var recordedWrites: RecordedDescriptorWrite[]?
     var recordedBufferWrites: RecordedBufferWrite[]?
     var refuseAfter: Int? = none
 
