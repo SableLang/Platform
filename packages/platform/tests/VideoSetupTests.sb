@@ -87,3 +87,174 @@ fn theParameterSetsAreTakenOutOfTheRecord() throws {
     let short = try VideoSetup.read(video)
     expectThrows(VideoError.self) { _ = try short.parameterSets() }
 }
+
+// Writes a parameter set's bits, with the bytes that keep a start code out.
+struct Bits {
+    var bits: U8[] = []
+
+    // The largest number that is read: 32 zeros and 33 ones.
+    static let huge: Int = 8_589_934_590
+
+    mutating fn put(_ value: Int, _ count: Int) {
+        for index in 0..<count {
+            bits.append(U8((value >> (count - 1 - index)) & 1))
+        }
+    }
+
+    mutating fn number(_ value: Int) {
+        var length = 0
+        while (value + 1) >> (length + 1) > 0 {
+            length += 1
+        }
+
+        put(0, length)
+        put(value + 1, length + 1)
+    }
+
+    fn unit() -> U8[] {
+        var unit: U8[] = []
+        var zeros = 0
+        for start in stride(from: 0, to: bits.count, by: 8) {
+            var byte = 0
+            for index in start..<(start + 8) {
+                byte = byte << 1 | (index < bits.count ? Int(bits[index]) : 0)
+            }
+
+            if zeros >= 2 && byte <= 3 {
+                unit.append(3)
+                zeros = 0
+            }
+
+            zeros = byte == 0 ? zeros + 1 : 0
+            unit.append(U8(byte))
+        }
+
+        return unit
+    }
+}
+
+fn h264(_ unit: U8[]) -> VideoConfiguration {
+    var video = VideoConfiguration(.H264, size: Int2(320, 240))
+    video.setup = [1, 77, 0, 13, 0xFF, 0xE1, U8(unit.count >> 8), U8(unit.count & 255)]
+    video.setup.append(contentsOf: unit)
+    return video
+}
+
+fn h265(_ unit: U8[]) -> VideoConfiguration {
+    var video = VideoConfiguration(.H265, size: Int2(320, 240))
+    video.setup = [1]
+    for _ in 1..<21 {
+        video.setup.append(0)
+    }
+
+    video.setup.append(contentsOf: [3, 1, 33, 0, 1, U8(unit.count >> 8), U8(unit.count & 255)])
+    video.setup.append(contentsOf: unit)
+    return video
+}
+
+// The main profile's, with these sizes, and usability information that says
+// how many are reordered where it is asked for.
+fn h264Unit(across: Int, down: Int, reorder: Int? = none) -> U8[] {
+    var bits = Bits()
+    bits.put(0x67, 8)
+    bits.put(77, 8)
+    bits.put(0, 8)
+    bits.put(13, 8)
+    for value in [0, 0, 0, 0, 1] {
+        bits.number(value)
+    }
+
+    bits.put(0, 1)
+    bits.number(across)
+    bits.number(down)
+    // Of frames; 8 by 8; no crop.
+    bits.put(0b110, 3)
+    bits.put(reorder == none ? 0 : 1, 1)
+    if let reorder = reorder {
+        // No shape, overscan, signal, place, timing or rates; no structure;
+        // and what is reordered.
+        bits.put(0, 8)
+        bits.put(1, 1)
+        bits.put(1, 1)
+        for value in [0, 0, 0, 0, reorder, 16] {
+            bits.number(value)
+        }
+    }
+
+    bits.put(1, 1)
+    return bits.unit()
+}
+
+fn h265Unit(depth: Int = 0, counted: Int = 4, reorder: Int = 2, longTerm: Int = 0) -> U8[] {
+    var bits = Bits()
+    bits.put(0x4201, 16)
+    bits.put(0, 8)
+    bits.put(0, 32)
+    bits.put(0, 32)
+    bits.put(0, 32)
+    for value in [0, 1, 320, 240] {
+        bits.number(value)
+    }
+
+    bits.put(0, 1)
+    for value in [depth, depth, counted] {
+        bits.number(value)
+    }
+
+    bits.put(1, 1)
+    for value in [4, reorder, 0, 0, 3, 0, 3, 0, 0] {
+        bits.number(value)
+    }
+
+    // No scaling, two tools, no raw blocks.
+    bits.put(0, 4)
+    bits.number(0)
+    bits.put(1, 1)
+    bits.number(longTerm)
+    // Two tools; and the colors: only that every value is used.
+    bits.put(0, 2)
+    bits.put(1, 1)
+    bits.put(0b001, 3)
+    bits.put(0b1011, 4)
+    bits.put(0b10, 2)
+    bits.put(0, 32)
+    return bits.unit()
+}
+
+@test
+fn aNumberPastTheStandardsIsRefused() throws {
+    expect(try VideoSetup.read(h264(h264Unit(across: 19, down: 14))).reorder == 7)
+    expect(try VideoSetup.read(h264(h264Unit(across: 19, down: 14, reorder: 3))).reorder == 3)
+    expectThrows(VideoError.self) { _ = try VideoSetup.read(h264(h264Unit(across: Bits.huge, down: Bits.huge))) }
+    expectThrows(VideoError.self) { _ = try VideoSetup.read(h264(h264Unit(across: 19, down: 14, reorder: Bits.huge))) }
+    let plain = try VideoSetup.read(h265(h265Unit()))
+    expect(plain.reorder == 2 && plain.bitDepth == 8 && plain.color.isFullRange)
+    expectThrows(VideoError.self) { _ = try VideoSetup.read(h265(h265Unit(reorder: Bits.huge))) }
+    expectThrows(VideoError.self) { _ = try VideoSetup.read(h265(h265Unit(depth: Bits.huge))) }
+    expectThrows(VideoError.self) { _ = try VideoSetup.read(h265(h265Unit(counted: Bits.huge, longTerm: Bits.huge))) }
+    // Among the colors, which no video is refused over.
+    expect(!(try VideoSetup.read(h265(h265Unit(longTerm: Bits.huge))).color.isFullRange))
+}
+
+// Whatever follows a set's start, it is read or refused.
+@test
+fn randomBytesInAParameterSetEndNothing() {
+    var state: U64 = 0x9E37_79B9_7F4A_7C15
+    for turn in 0..<4000 {
+        var unit = turn % 2 == 0 ? h264Unit(across: 19, down: 14, reorder: 3) : h265Unit()
+        // More zeros than ones make larger numbers.
+        for index in (4 + turn % 12)..<unit.count {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            unit[index] = U8((state >> 24) & 255) & (turn % 3 == 0 ? 0x11 : 255)
+        }
+
+        do {
+            let setup = try VideoSetup.read(turn % 2 == 0 ? h264(unit) : h265(unit))
+            expect(setup.reorder <= 16 && setup.bitDepth <= 16)
+        } catch {
+            expect(!error.description().isEmpty)
+        }
+    }
+}
