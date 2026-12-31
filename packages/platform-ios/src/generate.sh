@@ -77,7 +77,7 @@ messages="$messages,-[UIResponder reloadInputViews],-[UIResponder isFirstRespond
 # A message box.
 messages="$messages,-[CADisplayLink setPreferredFramesPerSecond:]"
 messages="$messages,-[UIPasteboard hasImages]"
-messages="$messages,-[UIPasteboard image]"
+messages="$messages,-[UIPasteboard image],-[UIImage size],-[UIImage scale],-[UIImage drawAtPoint:]"
 messages="$messages,-[UIPasteboard dataForPasteboardType:]"
 messages="$messages,-[UIPasteboard setData:forPasteboardType:]"
 messages="$messages,-[NSData bytes]"
