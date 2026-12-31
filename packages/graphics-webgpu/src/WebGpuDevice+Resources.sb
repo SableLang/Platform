@@ -1,6 +1,7 @@
 module Platform.Graphics.WebGPU
 
 import Platform.Graphics
+import Sable.Collections
 import Sable.Math.Geometry
 import Sable.Text
 
@@ -509,35 +510,116 @@ extension WebGpuDevice {
     /// Throws what the binding says went wrong, with `destination` untouched:
     /// `GraphicsError.Refused` where the map failed, `DeviceLost` on a lost device,
     /// and `GraphicsError.Unsupported` where the binding cannot wait for one, as
-    /// a browser cannot.
+    /// a browser cannot: `readLater` is for those.
     public fn read(_ buffer: BufferHandle, offset: Int, into destination: inout U8[:]) throws(GraphicsError) {
+        let target = try readable(buffer, offset, destination.count)
+        let description = target.description
+        do {
+            try binding.readBuffer(target.handle, offset: offset, into: &destination)
+        } catch {
+            throw WebGpuDevice.unread(description.name, error)
+        }
+    }
+
+    /// Reads bytes out of a `HostReadback` buffer without waiting: `done` is
+    /// told once the GPU has done what was submitted before, by a `beginFrame`
+    /// or an `acquireNextImage` of a later frame, or as the device is disposed.
+    /// It is how a page reads, which nothing there can wait for, and works on
+    /// every other binding.
+    ///
+    /// Throws what is wrong with the asking, as `read` does, and
+    /// `GraphicsError.Refused` where the buffer is being read already. Until
+    /// `done` was told, no list that uses the buffer may be submitted: one that
+    /// is, is logged and left out. The buffer may be destroyed meanwhile.
+    ///
+    /// ```sable
+    /// import Platform.Graphics
+    /// import Platform.Graphics.WebGPU.Testing
+    ///
+    /// let device = WebGpuDevice(FakeWebGpuBinding())
+    /// let picked = try! device.createBuffer(BufferDescription(size: 4, usage: .CopyDestination, access: .HostReadback, name: "Picked"))
+    /// var seen: U8[] = []
+    /// try! device.readLater(picked, offset: 0, count: 4) { reading in
+    ///     if case .Read(let bytes) = reading {
+    ///         seen = bytes
+    ///     }
+    /// }
+    /// assert(seen.isEmpty)
+    /// device.beginFrame()
+    /// assert(seen.count == 4)
+    /// device.endFrame()
+    /// ```
+    public fn readLater(_ buffer: BufferHandle, offset: Int, count: Int, _ done: @escaping (WebGpuReading) -> Void) throws(GraphicsError) {
+        if count < 0 {
+            throw .Invalid("\(count) bytes cannot be read.")
+        }
+
+        let target = try readable(buffer, offset, count)
+        let name = target.description.name
+        var held = Set<WebGpuObject>()
+        unsafe {
+            state.withLock { (s: inout WebGpuDeviceState) in
+                s.reading.insert(target.handle)
+                s.hold(target.handle, &held)
+            }
+        }
+
+        // What WebGPU maps, which has what was asked for: a buffer's size is a
+        // multiple of four.
+        let start = offset & ~7
+        let end = (offset + count + 3) & ~3
+        binding.readBufferLater(target.handle, offset: start, count: end - start) { reading in
+            var mine = held
+            unsafe {
+                state.withLock { (s: inout WebGpuDeviceState) in
+                    s.reading.remove(target.handle)
+                    s.letGo(&mine, framesInFlight)
+                }
+            }
+
+            match reading {
+                case .Read(let bytes)    => done(.Read(bytes[(offset - start)..<(offset - start + count)].toArray()))
+                case .Refused(let error) => done(.Refused(WebGpuDevice.unread(name, error)))
+            }
+        }
+    }
+
+    // The buffer, to be read from now: a range of it, and nothing kept that is
+    // still to be written.
+    fn readable(_ buffer: BufferHandle, _ offset: Int, _ count: Int) throws(GraphicsError) -> WebGpuBuffer {
         let target = try resolveBuffer(buffer, "a host read")
         let description = target.description
         if description.access != .HostReadback {
             throw .Invalid("Buffer '\(description.name)' is not a readback buffer.")
         }
 
-        if offset < 0 || destination.count > description.size - offset {
-            throw .Invalid("Reading \(destination.count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
+        if offset < 0 || count > description.size - offset {
+            throw .Invalid("Reading \(count) bytes at \(offset) runs off the end of '\(description.name)', which is \(description.size) bytes.")
         }
 
-        unsafe {
-            state.withLock { $0.writes?.flush() }
-        }
-
-        do {
-            try binding.readBuffer(target.handle, offset: offset, into: &destination)
-        } catch {
-            // The binding knows a buffer by its object, and the caller by its
-            // name.
-            let said = "'\(description.name)' could not be read back: \(error.description())"
-            match error {
-                case .Unsupported(_) => throw .Unsupported(said)
-                case .Invalid(_)     => throw .Invalid(said)
-                case .OutOfMemory(_) => throw .OutOfMemory(said)
-                case .DeviceLost(_)  => throw .DeviceLost(said)
-                case _               => throw .Refused(said)
+        let isRead = unsafe {
+            state.withLock { (s: inout WebGpuDeviceState) in
+                s.writes?.flush()
+                return s.reading.contains(target.handle)
             }
+        }
+
+        if isRead {
+            throw .Refused("Buffer '\(description.name)' is being read already, and its bytes have not come yet.")
+        }
+
+        return target
+    }
+
+    // The binding knows a buffer by its object, and the caller by its name.
+    static fn unread(_ name: String, _ error: GraphicsError) -> GraphicsError {
+        let said = "'\(name)' could not be read back: \(error.description())"
+        match error {
+            case .Unsupported(_) => return .Unsupported(said)
+            case .Invalid(_)     => return .Invalid(said)
+            case .OutOfMemory(_) => return .OutOfMemory(said)
+            case .DeviceLost(_)  => return .DeviceLost(said)
+            case _               => return .Refused(said)
         }
     }
 

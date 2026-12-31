@@ -99,6 +99,18 @@ export const limitNames = [
 /** How many errors are kept for the program to take; the console has them all. */
 const keptErrors = 64;
 
+/** Tells the console what went wrong, and keeps it for the program. */
+function report(gpu, message) {
+    console.error("[web-gpu]", message);
+
+    if (gpu.errors.length < keptErrors) {
+        gpu.errors.push(message);
+    }
+}
+
+/** The device that configured a canvas's context last: it has one context, whoever draws to it. */
+const configured = new WeakMap();
+
 const devices = new Map();
 let nextDevice = 1;
 
@@ -388,7 +400,14 @@ export const calls = {
     CreateCommandEncoder: makes((read, { device }) => device.createCommandEncoder({ label: read.text() })),
 
     Release: (read, { objects }) => {
-        objects[read.uint()] = undefined;
+        const number = read.uint();
+        const object = objects[number];
+        objects[number] = undefined;
+
+        // Its memory given back now, and not whenever the collector runs.
+        if (read.bool()) {
+            object?.destroy();
+        }
     },
 
     Submit: (read, { device }) => device.queue.submit(read.list(() => read.object())),
@@ -466,7 +485,8 @@ export const calls = {
 
     DispatchIndirect: read => read.object().dispatchWorkgroupsIndirect(read.object(), read.double()),
 
-    ConfigureSurface: (read, { context, device }) => {
+    ConfigureSurface: (read, gpu) => {
+        const { context, device } = gpu;
         const format = read.of("TextureFormat");
         const usage = read.uint();
         const width = read.uint();
@@ -484,6 +504,7 @@ export const calls = {
         }
 
         context.configure({ device, format, usage, alphaMode, viewFormats });
+        configured.set(context, gpu);
     },
 
     AcquireSurfaceTexture: makes((read, { context }) => context.getCurrentTexture())
@@ -502,13 +523,14 @@ export function isAvailable() {
 
 /**
  * Asks for an adapter and a device, and the canvas's context where `canvas` names one: the handle
- * platform-web.js gave it. `opened` is told the device's number, or 0 and why there is none.
+ * platform-web.js gave it. `features` are the WgpuFeatureNames the device is made with where the
+ * adapter has them. `opened` is told the device's number, or 0 and why there is none.
  */
-export function open(canvas, powerPreference, opened) {
-    openDevice(canvas, enums.PowerPreference[powerPreference]).then(device => opened(device, ""), error => opened(0, error?.message ?? String(error)));
+export function open(canvas, powerPreference, features, opened) {
+    openDevice(canvas, enums.PowerPreference[powerPreference], features).then(device => opened(device, ""), error => opened(0, error?.message ?? String(error)));
 }
 
-async function openDevice(canvas, powerPreference) {
+async function openDevice(canvas, powerPreference, features) {
     const adapter = await pages().requestAdapter({ powerPreference });
 
     if (!adapter) {
@@ -525,8 +547,7 @@ async function openDevice(canvas, powerPreference) {
         }
     }
 
-    const known = new Set(Object.values(enums.FeatureName));
-    const requiredFeatures = [...adapter.features].filter(feature => known.has(feature));
+    const requiredFeatures = features.map(feature => enums.FeatureName[feature]).filter(feature => adapter.features.has(feature));
     let context = null;
 
     if (canvas) {
@@ -547,13 +568,7 @@ async function openDevice(canvas, powerPreference) {
     const gpu = { adapter, device, context, objects: [], errors: [], loss: null };
 
     // WebGPU has no return codes: what went wrong arrives here, some time after the call.
-    device.addEventListener("uncapturederror", ({ error }) => {
-        console.error("[web-gpu]", error.message);
-
-        if (gpu.errors.length < keptErrors) {
-            gpu.errors.push(error.message);
-        }
-    });
+    device.addEventListener("uncapturederror", ({ error }) => report(gpu, error.message));
 
     device.lost.then(({ reason, message }) => {
         gpu.loss = message || reason || "the browser did not say why";
@@ -599,7 +614,8 @@ export function canvasFormat() {
 
 /**
  * Makes the calls of a stream, all of them. Null, or what the first that threw said: its
- * operation, and the browser's words.
+ * operation, and the browser's words. The console has each, but for a create... call's, which is
+ * the caller's to tell.
  */
 export function run(device, stream) {
     const gpu = devices.get(device);
@@ -618,7 +634,13 @@ export function run(device, stream) {
                 throw new Error(`its arguments are ${length} bytes, and ${read.at - end + length} were read`);
             }
         } catch (error) {
-            failure ??= `${name}: ${error?.message ?? error}`;
+            const said = `${name}: ${error?.message ?? error}`;
+            failure ??= said;
+
+            if (!name.startsWith("Create")) {
+                console.error("[web-gpu]", said);
+            }
+
             read.at = end;
         }
     }
@@ -647,8 +669,23 @@ export function writeBuffer(device, buffer, offset, data) {
     try {
         gpu.device.queue.writeBuffer(gpu.objects[buffer], offset, data);
     } catch (error) {
-        gpu.errors.push(`writeBuffer: ${error?.message ?? error}`);
+        report(gpu, `writeBuffer: ${error?.message ?? error}`);
     }
+}
+
+/**
+ * Maps a buffer, copies `count` bytes out of it from `offset`, and unmaps it. `mapped` is told
+ * later: the bytes, or null and why.
+ */
+export function mapBuffer(device, buffer, offset, count, mapped) {
+    const source = devices.get(device).objects[buffer];
+    const read = async () => {
+        await source.mapAsync(1, offset, count);
+        const bytes = new Uint8Array(source.getMappedRange(offset, count)).slice();
+        source.unmap();
+        return bytes;
+    };
+    read().then(bytes => mapped(bytes, ""), error => mapped(null, error?.message ?? String(error)));
 }
 
 /** The oldest error not taken yet, or null. */
@@ -667,7 +704,11 @@ export function close(device) {
 
     if (gpu) {
         devices.delete(device);
-        gpu.context?.unconfigure();
+
+        if (gpu.context && configured.get(gpu.context) === gpu) {
+            gpu.context.unconfigure();
+        }
+
         gpu.device.destroy();
     }
 }

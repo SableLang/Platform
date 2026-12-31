@@ -27,12 +27,13 @@ const read = path => readFileSync(path, "utf8");
 
 // The little of WebGPU the exports called here touch.
 const written = [];
+let buffer = null;
 const device = {
     limits: { maxTextureDimension2D: 4096 },
     features: new Set(),
     lost: new Promise(() => { }),
     queue: { writeBuffer: (buffer, offset, data) => written.push([buffer, offset, ...data]) },
-    createBuffer: ({ size }) => size === 1 ? { size } : (() => { throw new Error("é"); })(),
+    createBuffer: ({ size }) => size === 1 ? buffer ?? { size } : (() => { throw new Error("é"); })(),
     addEventListener() { },
     destroy() { }
 };
@@ -82,12 +83,14 @@ test("BrowserWebGpuHost answers every WebGpuHost member, and each is an export",
     }
 
     assert.ok(source.includes('@export("js", "webGpuOpened")'), "the module exports what `open` answers by");
+    assert.ok(source.includes('@export("js", "webGpuMapped")'), "and what `mapBuffer` does");
 });
 
 test("what crosses is read and written in the memory as it is then", async () => {
     const opened = await new Promise(done => {
         answered = done;
-        host.open(5, 0, 0);
+        new Uint32Array(memory.buffer, 2048, 1)[0] = 10;
+        host.open(5, 0, 0, 2048, 1);
     });
     const [request, number, reason] = opened;
     assert.equal(request, 5);
@@ -118,6 +121,19 @@ test("what crosses is read and written in the memory as it is then", async () =>
     host.writeBuffer(number, 9, 4, 80000, 3);
     // CreateBuffer that threw left nothing at its number.
     assert.deepEqual(written, [[undefined, 4, 7, 8, 9]]);
+
+    const map = async stub => {
+        buffer = { size: 1, ...stub };
+        assert.equal(create(1), -1);
+        return new Promise(done => {
+            program.exports.webGpuMapped = (...given) => done(given);
+            host.mapBuffer(3, number, 9, 8, 2);
+        });
+    };
+    const [asked, isMapped, count] = await map({ mapAsync: async () => { }, getMappedRange: () => Uint8Array.of(0xc3, 0xa9).buffer, unmap() { } });
+    assert.deepEqual([asked, isMapped, text(count)], [3, 1, "é"]);
+    const [, refused, reason2] = await map({ mapAsync: async () => { throw new Error("é, no"); } });
+    assert.deepEqual([refused, text(reason2)], [0, "é, no"]);
     host.close(number);
 });
 

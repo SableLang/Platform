@@ -30,7 +30,8 @@ import WebGPU
 /// are asked for in `AllowProcessEvents` mode and run on the calling thread,
 /// by `wgpuInstanceProcessEvents` and wgpu-native's `wgpuDevicePoll`, which
 /// with `wait` blocks until the queue is empty: that is `waitIdle`, and what
-/// `readBuffer` turns until its map has answered.
+/// `readBuffer` turns until its map has answered. `readBufferLater` asks and
+/// returns, and `tick` finds the answer.
 ///
 /// What a `create...` call raises is caught as it is said, on the thread that
 /// made the call, so what the implementation refuses is thrown as
@@ -64,6 +65,7 @@ public final class NativeWebGpuBinding: WebGpuBinding {
     let logger: Logger?
     let errorsSlot: RawPtr<Opaque>
     var acquired: WGPUTexture = .null
+    var readings: NativeWebGpuReading[] = []
     var logged: Int = 0
     var disposed: Bool = false
 
@@ -390,6 +392,74 @@ public final class NativeWebGpuBinding: WebGpuBinding {
         }
     }
 
+    /// Asks for a map of the buffer, which a later `tick` finds answered and
+    /// copies out of.
+    public fn readBufferLater(_ buffer: WebGpuObject, offset: Int, count: Int, _ done: @escaping (WebGpuReading) -> Void) {
+        let target = WGPUBuffer(raw: NativeWebGpuBinding.raw(buffer))
+        let status = CallbackSlot(WGPUMapAsyncStatus(rawValue: 0))
+        readings.append(NativeWebGpuReading(buffer: target, offset: offset, count: count, status: status, done: done))
+        // On a lost device the next tick says so.
+        if disposed || isLost() {
+            return
+        }
+
+        let callback = WGPUBufferMapCallbackInfo(mode: .WGPUCallbackMode_AllowProcessEvents, callback: cFunction(reportMapped), userdata1: errorsSlot, userdata2: status.userdata)
+        unsafe {
+            _ = api.wgpuBufferMapAsync(target, .WGPUMapMode_Read, CSize(offset), CSize(count), callback)
+        }
+    }
+
+    // Tells those who read what has come, or all of them where the device is
+    // gone. What they are told may ask for another reading.
+    fn answerReadings(_ gone: String?) {
+        if readings.isEmpty {
+            return
+        }
+
+        let asked = readings
+        readings = []
+        var answered: (done: (WebGpuReading) -> Void, reading: WebGpuReading)[] = []
+        for one in asked {
+            let status = one.status.load()
+            if status.rawValue == 0 && gone == none {
+                readings.append(one)
+                continue
+            }
+
+            let reason = errors.takeReason(one.status.pointer.address)
+            one.status.release(answered: status.rawValue != 0)
+            if let why = gone {
+                answered.append((done: one.done, reading: .Refused(.DeviceLost(why))))
+            } else if status != .WGPUMapAsyncStatus_Success {
+                answered.append((done: one.done, reading: .Refused(.Refused(NativeWebGpuBinding.mapFailure(status, reason)))))
+            } else {
+                answered.append((done: one.done, reading: taken(one)))
+            }
+        }
+
+        for one in answered {
+            one.done(one.reading)
+        }
+    }
+
+    // What a buffer that is mapped holds, unmapped again.
+    fn taken(_ one: NativeWebGpuReading) -> WebGpuReading {
+        unsafe {
+            defer {
+                unmap(one.buffer)
+            }
+
+            let mapped = api.wgpuBufferGetConstMappedRange(one.buffer, CSize(one.offset), CSize(one.count))
+            if mapped.isNull {
+                return .Refused(.OutOfMemory("WebGPU mapped the buffer, and gave no memory for it."))
+            }
+
+            var bytes = U8[](repeating: 0, count: one.count)
+            NativeMemory.copy(from: mapped.cast(to: U8.self), to: &bytes, at: 0, byteCount: one.count)
+            return .Read(bytes)
+        }
+    }
+
     fn unmap(_ buffer: WGPUBuffer) {
         unsafe {
             api.wgpuBufferUnmap(buffer)
@@ -465,6 +535,7 @@ public final class NativeWebGpuBinding: WebGpuBinding {
         }
 
         logUnlogged()
+        answerReadings(lossReason)
     }
 
     // The surface
@@ -569,6 +640,7 @@ public final class NativeWebGpuBinding: WebGpuBinding {
         }
 
         disposed = true
+        answerReadings("The WebGPU device was disposed.")
         let gone = isLost()
         errors.expectRelease()
         releaseAcquired()

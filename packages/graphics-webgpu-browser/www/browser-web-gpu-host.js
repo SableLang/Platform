@@ -19,7 +19,7 @@
 // as their address and count, read in the program's memory for the call
 // alone; a string for the program is held here, and its count given, until
 // the program copies it (`received`); the answer to `open` is the module's
-// export `webGpuOpened`.
+// export `webGpuOpened`, and that to `mapBuffer` `webGpuMapped`.
 //
 // Nothing else is here: what an export does is web-gpu.js's, and tested
 // there. tests/js/browser-web-gpu-host.test.mjs holds the names here, the
@@ -54,8 +54,8 @@ export function imports(program) {
     return {
         webGpu: {
             isAvailable: () => gpu.isAvailable(),
-            open: (request, canvas, powerPreference) =>
-                gpu.open(canvas, powerPreference, (device, reason) => program.exports.webGpuOpened(request, device, hold(reason))),
+            open: (request, canvas, powerPreference, address, count) =>
+                gpu.open(canvas, powerPreference, Array.from(new Uint32Array(program.memory.buffer, address >>> 0, count)), (device, reason) => program.exports.webGpuOpened(request, device, hold(reason))),
             adapterName: device => hold(gpu.adapterName(device)),
             isFallbackAdapter: device => gpu.isFallbackAdapter(device),
             limits: (device, address, count) => gpu.limits(device, new Float64Array(program.memory.buffer, address >>> 0, count)),
@@ -64,6 +64,11 @@ export function imports(program) {
             run: (device, address, count) => hold(gpu.run(device, bytes(address, count))),
             isCurrentTexture: (device, texture) => gpu.isCurrentTexture(device, texture),
             writeBuffer: (device, buffer, offset, address, count) => gpu.writeBuffer(device, buffer, offset, bytes(address, count)),
+            mapBuffer: (request, device, buffer, offset, count) =>
+                gpu.mapBuffer(device, buffer, offset, count, (found, reason) => {
+                    held = found ?? encoder.encode(reason);
+                    program.exports.webGpuMapped(request, found ? 1 : 0, held.length);
+                }),
             takeError: device => hold(gpu.takeError(device)),
             lossReason: device => hold(gpu.lossReason(device)),
             close: device => gpu.close(device),

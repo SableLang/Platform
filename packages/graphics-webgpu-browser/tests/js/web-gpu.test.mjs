@@ -62,6 +62,13 @@ function thing(name, members = {}) {
                 }
 
                 asked.push([name, key, ...given.map(plain)]);
+
+                if (made && key === "createBuffer") {
+                    const given = made;
+                    made = null;
+                    return given;
+                }
+
                 return thing(given[0]?.label || `${name}.${key}`);
             };
         }
@@ -71,6 +78,7 @@ function thing(name, members = {}) {
 }
 
 let lose;
+let made = null;
 let shown;
 let onError;
 const canvas = { width: 300, height: 150 };
@@ -97,9 +105,10 @@ function browser({ adapter = true, features = ["indirect-first-instance", "somet
 }
 
 const web = await import(pathToFileURL(join(pkg, "www/web-gpu.js")).href);
-console.error = () => { };
+let logged = [];
+console.error = (...said) => logged.push(said.join(" "));
 
-const open = (surface = 3, preference = 2) => new Promise(done => web.open(surface, preference, (device, reason) => done({ device, reason })));
+const open = (surface = 3, preference = 2, features = [4, 10]) => new Promise(done => web.open(surface, preference, features, (device, reason) => done({ device, reason })));
 
 const words = (...values) => new Uint8Array(new Uint32Array(values).buffer);
 const joined = (...parts) => Uint8Array.from(parts.flatMap(part => [...part]));
@@ -231,7 +240,7 @@ const expected = {
     }],
     CreateComputePipeline: ["device", "createComputePipeline", { layout: "#26", compute: { module: "#27", entryPoint: "main" }, label: "blur" }],
     CreateCommandEncoder: ["device", "createCommandEncoder", { label: "frame" }],
-    Release: null,
+    Release: ["#20", "destroy"],
     Submit: ["queue", "submit", ["#30", "#31"]],
     FinishCommandEncoder: ["#29", "finish", { label: "frame" }],
     ClearBuffer: ["#29", "clearBuffer", "#20", 16, 32],
@@ -319,7 +328,7 @@ test("an object made is there for the calls after it, and gone once released", a
         joined(words(operation("EndPass"), 4), words(2)),
         joined(words(operation("FinishCommandEncoder"), 12), words(1, 2, 0)),
         joined(words(operation("Submit"), 8), words(1, 2)),
-        joined(words(operation("Release"), 4), words(2))
+        joined(words(operation("Release"), 8), words(2, 0))
     ];
     assert.equal(web.run(device, joined(...draw)), null);
     assert.deepEqual(asked.map(([, call]) => call), ["createCommandEncoder", "beginComputePass", "end", "finish", "submit"]);
@@ -343,8 +352,8 @@ test("a layout the two halves differ in is said, and the next call read where it
 
 // ── The device ───────────────────────────────────────────────────────────────────────────────
 
-test("a device is asked for with all the adapter's limits, and the features known", async () => {
-    browser();
+test("a device is asked for with all the adapter's limits, and the features wanted that it has", async () => {
+    browser({ features: ["indirect-first-instance", "shader-f16", "something-new"] });
     asked = [];
     const { device, reason } = await open();
     assert.equal(reason, "");
@@ -417,7 +426,73 @@ test("bytes are written, and a write refused is an error to take", async () => {
 
 test("closing lets go of the canvas and the device, once", async () => {
     const device = await filled();
+    web.run(device, written.get("ConfigureSurface"));
+    asked = [];
     web.close(device);
     web.close(device);
     assert.deepEqual(asked, [["context", "unconfigure"], ["device", "destroy"]]);
+});
+
+test("closing an older device leaves the canvas to the one that configured it last", async () => {
+    browser();
+    const context = thing("context", { canvas });
+    canvas.getContext = () => context;
+    const { device: older } = await open();
+    const { device: newer } = await open();
+    web.run(older, written.get("ConfigureSurface"));
+    web.run(newer, written.get("ConfigureSurface"));
+    asked = [];
+    web.close(older);
+    assert.deepEqual(asked, [["device", "destroy"]]);
+    web.close(newer);
+    assert.deepEqual(asked.slice(1), [["context", "unconfigure"], ["device", "destroy"]]);
+});
+
+test("only what has memory is destroyed as it is let go of", async () => {
+    const device = await filled();
+    const release = (number, destroys) => joined(words(operation("Release"), 8), words(number, destroys));
+    assert.equal(web.run(device, joined(release(20, 1), release(21, 0), release(99, 1))), null);
+    assert.deepEqual(asked, [["#20", "destroy"]]);
+});
+
+test("the console has what the browser throws, and the program 64 of it", async () => {
+    const device = await filled();
+    logged = [];
+    throwing = "beginComputePass";
+    web.run(device, joined(words(operation("BeginComputePass"), 12), words(29, 40, 0)));
+    assert.deepEqual(logged, ["[web-gpu] BeginComputePass: the browser's words"]);
+    throwing = "createSampler";
+    web.run(device, written.get("CreateSampler"));
+    assert.equal(logged.length, 1, "a create... call's caller has it");
+
+    for (let index = 0; index < 1000; index++) {
+        throwing = "writeBuffer";
+        web.writeBuffer(device, 20, 3, Uint8Array.of(1));
+    }
+
+    assert.equal(logged.length, 1001);
+    let kept = 0;
+
+    while (web.takeError(device) !== null) {
+        kept++;
+    }
+
+    assert.equal(kept, 64);
+});
+
+test("a buffer is mapped, copied and unmapped, or it says why not", async () => {
+    const device = await filled();
+    const memory = Uint8Array.of(1, 2, 3, 4);
+    const source = thing("source", { mapAsync: async (...given) => { asked.push(given); }, getMappedRange: (offset, count) => { asked.push([offset, count]); return memory.buffer; } });
+    made = source;
+    web.run(device, filler(40));
+    asked = [];
+    const mapped = () => new Promise(done => web.mapBuffer(device, 40, 8, 4, (bytes, reason) => done({ bytes, reason })));
+    const { bytes, reason } = await mapped();
+    memory.fill(0);
+    assert.deepEqual([...bytes], [1, 2, 3, 4], "a copy");
+    assert.equal(reason, "");
+    assert.deepEqual(asked, [[1, 8, 4], [8, 4], ["source", "unmap"]]);
+    source.mapAsync = async () => { throw new Error("the device was lost"); };
+    assert.deepEqual(await mapped(), { bytes: null, reason: "the device was lost" });
 });

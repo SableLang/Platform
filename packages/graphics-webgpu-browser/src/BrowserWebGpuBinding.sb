@@ -26,7 +26,8 @@ import Sable.Diagnostics
 ///
 /// Nothing is waited for, as the page's one thread is the one that would have
 /// to hear of it: `wait` and `waitIdle` are false and `readBuffer` throws
-/// `GraphicsError.Unsupported`.
+/// `GraphicsError.Unsupported`. `WebGpuDevice.readLater` reads, and is told in
+/// a later frame.
 ///
 /// ```sable
 /// // A page's device, drawing to a window's canvas, or why there is none.
@@ -51,6 +52,12 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
     var isLossLogged: Bool = false
     var disposed: Bool = false
 
+    // Who waits for a buffer to be mapped, by a number of its own, and what
+    // the page has said, for the next tick to pass on.
+    var readings: [Int: (WebGpuReading) -> Void] = [:]
+    var answers: (reading: Int, said: WebGpuReading)[] = []
+    var asked: Int = 0
+
     /// What the browser says of the adapter: a name at most, and no kind but
     /// a CPU's.
     public let adapterInfo: WebGpuAdapterInfo
@@ -71,7 +78,8 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
     }
 
     /// Asks the browser for an adapter and a device that has all of the
-    /// adapter's limits, and every feature of its that the backend uses.
+    /// adapter's limits, and every feature of its that the backend uses
+    /// (`WebGpuCapabilities.wanted`).
     /// `opened` is told how it went: later, from the page, but where there is
     /// no WebGPU at all, or a surface that is no canvas, at once.
     public static fn open(_ host: any WebGpuHost, _ options: BrowserWebGpuOptions = BrowserWebGpuOptions(), _ opened: @escaping (BrowserWebGpuOpening) -> Void) {
@@ -86,7 +94,8 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
             return
         }
 
-        host.open(canvas: surface.kind == .Web ? surface.handle : 0, powerPreference: Int(options.powerPreference as U32)) { device, reason in
+        let features = WebGpuCapabilities.wanted { _ in true }.map { Int($0 as U32) }.toArray()
+        host.open(canvas: surface.kind == .Web ? surface.handle : 0, powerPreference: Int(options.powerPreference as U32), features: features) { device, reason in
             if device == 0 {
                 opened(.Refused(.Unsupported("The browser gave no WebGPU device: \(reason)")))
             } else {
@@ -411,14 +420,21 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
         }
     }
 
-    /// Has the page forget an object: JavaScript releases it once nothing of
-    /// the browser's names it either.
+    /// Has the page forget an object. A buffer and a texture are
+    /// destroyed, which gives their memory back at once: the collector sees a
+    /// small object, and not what is behind it. The canvas's texture is not,
+    /// which the browser has yet to show.
     public fn release(_ kind: WebGpuObjectKind, _ handle: WebGpuObject) {
         if !handle.isValid || disposed {
             return
         }
 
-        stream.call(.Release) { $0.object(handle) }
+        let isDestroyed = (kind == .Buffer || kind == .Texture) && handle != acquired
+        stream.call(.Release) { into in
+            into.object(handle)
+            into.bool(isDestroyed)
+        }
+
         free(handle)
     }
 
@@ -438,7 +454,49 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
             throw .DeviceLost(reason)
         }
 
-        throw .Unsupported("A browser cannot be waited for, and gives what a buffer holds by a promise: nothing is read back from the GPU in a page.")
+        throw .Unsupported("A browser cannot be waited for, and gives what a buffer holds by a promise: WebGpuDevice.readLater asks for it, and a later frame has it.")
+    }
+
+    /// Has the page map the buffer. What it answers is told by the `tick`
+    /// after.
+    public fn readBufferLater(_ buffer: WebGpuObject, offset: Int, count: Int, _ done: @escaping (WebGpuReading) -> Void) {
+        asked += 1
+        let number = asked
+        readings[number] = done
+        if disposed || lossReason != none {
+            return
+        }
+
+        flush()
+        host.mapBuffer(device, Int(buffer.value), offset: offset, count: count) { bytes, reason in
+            if let held = bytes {
+                answers.append((reading: number, said: .Read(held)))
+            } else {
+                answers.append((reading: number, said: .Refused(.Refused("The browser could not map the buffer: \(reason)"))))
+            }
+        }
+    }
+
+    // Tells those who read what the page has said, or all of them where the
+    // device is gone. What they are told may ask for another reading.
+    fn answerReadings(_ gone: String?) {
+        var told = answers
+        answers = []
+        if let why = gone {
+            let already = told.map { $0.reading }.toArray()
+            for number in readings.keys.toArray().sorted() where !already.contains(number) {
+                told.append((reading: number, said: .Refused(.DeviceLost(why))))
+            }
+        }
+
+        for (number, said) in told {
+            // Not there for one told of the device's end, whose answer came
+            // later.
+            if let done = readings[number] {
+                readings[number] = none
+                done(said)
+            }
+        }
     }
 
     /// Hands over what was recorded, and submits it. Always 0, as no
@@ -478,6 +536,8 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
             isLossLogged = true
             logger?.error("The WebGPU device was lost: \(reason)")
         }
+
+        answerReadings(lossReason)
     }
 
     // Encoding.
@@ -955,6 +1015,7 @@ public final class BrowserWebGpuBinding: WebGpuBinding {
     public fn dispose() {
         if !disposed {
             disposed = true
+            answerReadings("The WebGPU device was disposed.")
             stream.clear()
             host.close(device)
         }
