@@ -93,8 +93,20 @@ int poll(struct pollfd *descriptors, nfds_t count, int milliseconds);
 
 /* Terminals. */
 int ttyname_r(int descriptor, char *name, size_t size);
-int tcgetattr(int descriptor, struct termios *mode);
-int tcsetattr(int descriptor, int when, const struct termios *mode);
+
+/* tcgetattr and tcsetattr, by names of our own that take a TerminalMode: a
+   struct termios would be bound with them, and its fields are written otherwise
+   in glibc 2.42 (the speeds are in unions), though they lie as they did. */
+#ifdef __APPLE__
+#define CALLED(name) __asm__("_" name)
+#else
+#define CALLED(name) __asm__(name)
+#endif
+#define IS(function, type) _Static_assert(__builtin_types_compatible_p(__typeof__(function), type), #function " is declared otherwise")
+IS(tcgetattr, int(int, struct termios *));
+IS(tcsetattr, int(int, int, const struct termios *));
+int getTerminalMode(int descriptor, TerminalMode *mode) CALLED("tcgetattr");
+int setTerminalMode(int descriptor, int when, const TerminalMode *mode) CALLED("tcsetattr");
 
 /* Pseudoterminals. */
 int posix_openpt(int flags);
