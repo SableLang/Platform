@@ -23,87 +23,115 @@ public final class GamepadReader {
     /// What its events are folded into.
     public let pad: MobileGamepad
 
-    // What each axis was last read as, and the directions of each hat.
-    var last: [Int: GamepadTarget] = [:]
-    var hats: [Int: Int] = [:]
+    // How far each binding's source is from its start to its end; none for one
+    // that is at rest, or was not read yet. Two may be of one button or axis.
+    var parts: F32?[]
 
     /// A reader of a pad.
     public init(_ layout: GamepadLayout, _ pad: MobileGamepad) {
         self.layout = layout
         self.pad = pad
+        parts = layout.bindings.map { _ in none as F32? }.toArray()
     }
 
     /// Takes whether a button is held.
     public fn press(_ button: Int, _ isDown: Bool, at now: Instant) -> PlatformEvent[] {
-        guard let target = layout.bindings.first(where: { $0.source == .Button(button) })?.target else {
+        guard let index = layout.bindings.firstIndex(where: { $0.source == .Button(button) }) else {
             return []
         }
 
-        return put(target, isDown ? 1 : 0, at: now)
+        return read([(index, isDown ? 1 : 0)], at: now)
     }
 
     /// Takes where an axis is, from -1 to 1 over all it does, a trigger's
     /// among them.
     public fn move(_ axis: Int, to position: F32, at now: Instant) -> PlatformEvent[] {
-        var found: GamepadTarget? = none
-        var part: F32 = 0
-        for binding in layout.bindings {
-            if case .Axis(let number, let from, let to) = binding.source, number == axis && position >= from.min(other: to) && position <= from.max(other: to) {
-                found = binding.target
-                part = (position - from) / (to - from)
-                break
+        var found = false
+        var changes: (Int, F32?)[] = []
+        for (index, binding) in layout.bindings.enumerated() {
+            guard case .Axis(let number, let from, let to) = binding.source, number == axis else {
+                continue
+            }
+
+            // The first that has it, and no other: the halves of a cross meet.
+            if !found && position >= from.min(other: to) && position <= from.max(other: to) {
+                found = true
+                changes.append((index, (position - from) / (to - from)))
+            } else {
+                changes.append((index, none))
             }
         }
 
-        var events: PlatformEvent[] = []
-        // It left what it was read as: the other half of a cross, say.
-        if let before = last[axis], found?.isSame(as: before) != true {
-            events.append(contentsOf: rest(before, at: now))
-        }
-
-        last[axis] = found
-        if let target = found {
-            events.append(contentsOf: put(target, part, at: now))
-        }
-
-        return events
+        return read(changes, at: now)
     }
 
     /// Takes the directions a hat is pressed in, added: 1 for up, 2 for right,
     /// 4 for down, 8 for left.
     public fn turn(_ hat: Int, to directions: Int, at now: Instant) -> PlatformEvent[] {
-        let changed = (hats[hat] ?? 0) ^ directions
-        hats[hat] = directions
+        var changes: (Int, F32?)[] = []
+        for (index, binding) in layout.bindings.enumerated() {
+            if case .Hat(let number, let direction) = binding.source, number == hat {
+                let part: F32? = (directions & direction) != 0 ? 1 : none
+                changes.append((index, part))
+            }
+        }
+
+        return read(changes, at: now)
+    }
+
+    /// Lets go of everything, as `MobileGamepad.release` does.
+    public fn release(at now: Instant) -> PlatformEvent[] {
+        for index in 0..<parts.count {
+            parts[index] = none
+        }
+
+        return pad.release(at: now)
+    }
+
+    // Takes what some of the bindings are read as now, and tells of the
+    // buttons and axes it changes: those that went to rest first.
+    fn read(_ changes: (Int, F32?)[], at now: Instant) -> PlatformEvent[] {
+        let changed = changes.filter { parts[$0.0] != $0.1 }.toArray()
+        for (index, part) in changed {
+            parts[index] = part
+        }
+
         var events: PlatformEvent[] = []
-        for binding in layout.bindings {
-            if case .Hat(let number, let direction) = binding.source, number == hat && (changed & direction) != 0 {
-                events.append(contentsOf: (directions & direction) != 0 ? put(binding.target, 1, at: now) : rest(binding.target, at: now))
+        for isResting in [true, false] {
+            for (index, part) in changed where (part == none) == isResting {
+                if let event = settle(layout.bindings[index].target, at: now) {
+                    events.append(event)
+                }
             }
         }
 
         return events
     }
 
-    /// Lets go of everything, as `MobileGamepad.release` does.
-    public fn release(at now: Instant) -> PlatformEvent[] {
-        last = [:]
-        hats = [:]
-        return pad.release(at: now)
-    }
+    // Puts a button or an axis where all that is read as it has it: a button is
+    // down while any of them is, from half of its way on, and an axis is where
+    // the one farthest from rest is.
+    fn settle(_ target: GamepadTarget, at now: Instant) -> PlatformEvent? {
+        match target {
+            case .Button(let button) => {
+                var isDown = false
+                for (index, binding) in layout.bindings.enumerated() where binding.target == target {
+                    isDown = isDown || (parts[index] ?? 0) >= 0.5
+                }
 
-    // `part` is how far the source is from its start to its end. A button is
-    // down from half of it on.
-    fn put(_ target: GamepadTarget, _ part: F32, at now: Instant) -> PlatformEvent[] {
-        return match target {
-            case .Button(let button)               => pad.press(button, part >= 0.5, at: now).map { [$0] } ?? []
-            case .Axis(let axis, let from, let to) => pad.move(axis, to: from + part * (to - from), at: now).map { [$0] } ?? []
-        }
-    }
+                return pad.press(button, isDown, at: now)
+            }
+            case .Axis(let axis, _, _) => {
+                var farthest: F32 = 0
+                for (index, binding) in layout.bindings.enumerated() {
+                    if case .Axis(let other, let from, let to) = binding.target, other == axis, let part = parts[index] {
+                        let position = from + part * (to - from)
+                        farthest = position.abs() > farthest.abs() ? position : farthest
+                    }
+                }
 
-    fn rest(_ target: GamepadTarget, at now: Instant) -> PlatformEvent[] {
-        return match target {
-            case .Button(let button)   => pad.press(button, false, at: now).map { [$0] } ?? []
-            case .Axis(let axis, _, _) => pad.move(axis, to: 0, at: now).map { [$0] } ?? []
+                return pad.move(axis, to: farthest, at: now)
+            }
         }
     }
 }
