@@ -30,18 +30,21 @@ fi
 sable=${SABLE:-sable}
 frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 
-messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSAttributedString string],+[NSArray array],-[NSArray arrayByAddingObject:]"
+messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSAttributedString string]"
 messages="$messages,-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:],-[NSNumber unsignedIntValue]"
 messages="$messages,+[NSURL fileURLWithPath:],+[NSURL URLWithString:],-[NSURL path],-[NSURL isFileURL],-[NSURL absoluteString]"
-messages="$messages,+[NSDate distantPast],+[NSDate dateWithTimeIntervalSinceNow:],+[NSProcessInfo processInfo],-[NSProcessInfo systemUptime]"
+messages="$messages,+[NSEvent mouseLocation],+[NSDate distantPast],+[NSDate dateWithTimeIntervalSinceNow:],+[NSProcessInfo processInfo],-[NSProcessInfo systemUptime]"
 messages="$messages,-[NSProcessInfo processIdentifier]"
 messages="$messages,+[NSData dataWithBytes:length:],-[NSData bytes],-[NSData length]"
 messages="$messages,-[NSProcessInfo beginActivityWithOptions:reason:],-[NSProcessInfo endActivity:]"
 
+messages="$messages,+[NSArray arrayWithObjects:count:],+[NSThread isMainThread],+[NSNotificationCenter defaultCenter]"
+messages="$messages,-[NSNotificationCenter addObserver:selector:name:object:],-[NSNotificationCenter postNotificationName:object:]"
+
 # The application and its events.
 messages="$messages,+[NSApplication sharedApplication],-[NSApplication setActivationPolicy:],-[NSApplication finishLaunching]"
 messages="$messages,-[NSApplication setDelegate:],-[NSApplication delegate],-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]"
-messages="$messages,-[NSApplication sendEvent:],-[NSApplication postEvent:atStart:],-[NSApplication updateWindows]"
+messages="$messages,-[NSApplication sendEvent:],-[NSApplication postEvent:atStart:]"
 messages="$messages,-[NSApplication activateIgnoringOtherApps:],-[NSApplication isActive],-[NSApplication requestUserAttention:]"
 messages="$messages,-[NSApplication setApplicationIconImage:],-[NSApplication keyWindow],-[NSApplication hide:],-[NSApplication unhide:]"
 messages="$messages,-[NSApplication effectiveAppearance],-[NSAppearance name],+[NSAppearance appearanceNamed:]"
@@ -51,7 +54,6 @@ messages="$messages,-[NSEvent type],-[NSEvent window],-[NSEvent timestamp],-[NSE
 messages="$messages,-[NSEvent characters],-[NSEvent buttonNumber],-[NSEvent clickCount],-[NSEvent locationInWindow]"
 messages="$messages,-[NSEvent deltaX],-[NSEvent deltaY],-[NSEvent scrollingDeltaX],-[NSEvent scrollingDeltaY],-[NSEvent hasPreciseScrollingDeltas]"
 messages="$messages,-[NSEvent phase],-[NSEvent momentumPhase],-[NSEvent magnification],-[NSEvent rotation]"
-messages="$messages,+[NSEvent mouseLocation],+[NSEvent pressedMouseButtons]"
 messages="$messages,+[NSEvent otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:]"
 
 messages="$messages,+[NSEvent keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:]"
@@ -65,7 +67,7 @@ messages="$messages,-[NSApplication helpMenu],-[NSApplication setHelpMenu:],-[NS
 messages="$messages,-[NSMenu addItem:],-[NSMenu initWithTitle:],-[NSMenu numberOfItems],-[NSMenu itemAtIndex:],-[NSMenu setAutoenablesItems:]"
 messages="$messages,-[NSMenuItem initWithTitle:action:keyEquivalent:],-[NSMenuItem setSubmenu:],-[NSMenuItem setKeyEquivalentModifierMask:]"
 messages="$messages,+[NSMenuItem separatorItem],-[NSMenuItem setTarget:],-[NSMenuItem setTag:],-[NSMenuItem tag],-[NSMenuItem setEnabled:]"
-messages="$messages,-[NSMenuItem setState:],-[NSMenuItem title],-[NSMenuItem submenu],-[NSMenuItem keyEquivalent],-[NSMenuItem keyEquivalentModifierMask],-[NSMenuItem state],-[NSMenuItem isEnabled],-[NSMenu performActionForItemAtIndex:],-[NSEvent charactersByApplyingModifiers:],-[NSApplication isHidden]"
+messages="$messages,-[NSMenuItem setState:],-[NSMenuItem title],-[NSMenuItem submenu],-[NSMenuItem keyEquivalent],-[NSMenuItem keyEquivalentModifierMask],-[NSMenuItem state],-[NSMenuItem isEnabled],-[NSMenuItem isSeparatorItem],-[NSMenu performActionForItemAtIndex:],-[NSEvent charactersByApplyingModifiers:],-[NSApplication isHidden]"
 
 # The items beside the clock.
 messages="$messages,+[NSStatusBar systemStatusBar],-[NSStatusBar statusItemWithLength:],-[NSStatusBar removeStatusItem:]"
@@ -73,7 +75,7 @@ messages="$messages,-[NSStatusItem button],-[NSStatusItem setMenu:],-[NSStatusIt
 messages="$messages,-[NSButton setImagePosition:],-[NSView setToolTip:],-[NSImage initWithData:],-[NSImage setSize:],-[NSImage setTemplate:]"
 messages="$messages,-[NSImage isTemplate],-[NSImage setAccessibilityDescription:],-[NSImage size]"
 messages="$messages,-[NSStatusBar thickness],-[NSControl setTarget:],-[NSControl setAction:],-[NSControl setTag:],-[NSControl tag]"
-messages="$messages,-[NSView effectiveAppearance],-[NSView window],-[NSButton performClick:],-[NSControl sendActionOn:],-[NSApplication currentEvent]"
+messages="$messages,-[NSView effectiveAppearance],-[NSView window],-[NSButton performClick:],-[NSControl sendActionOn:]"
 
 # A title bar the application draws in.
 messages="$messages,-[NSView frame],-[NSView superview],-[NSView setHidden:],-[NSWindow contentLayoutRect],-[NSWindow toolbar],-[NSWindow setToolbar:]"
@@ -107,28 +109,28 @@ messages="$messages,-[NSSpellChecker ignoreWord:inSpellDocumentWithTag:],-[NSSpe
 
 # Windows.
 messages="$messages,-[NSWindow initWithContentRect:styleMask:backing:defer:],-[NSWindow setReleasedWhenClosed:],-[NSWindow setDelegate:]"
-messages="$messages,-[NSWindow setContentView:],-[NSWindow contentView],-[NSWindow setTitle:],-[NSWindow frame],-[NSWindow setFrame:display:]"
+messages="$messages,-[NSWindow setContentView:],-[NSWindow setTitle:],-[NSWindow frame],-[NSWindow setFrame:display:]"
 messages="$messages,-[NSWindow contentRectForFrameRect:],-[NSWindow frameRectForContentRect:],-[NSWindow styleMask],-[NSWindow setStyleMask:]"
-messages="$messages,-[NSWindow setContentMinSize:],-[NSWindow setContentMaxSize:],-[NSWindow setContentAspectRatio:],-[NSWindow setResizeIncrements:],-[NSWindow setLevel:],-[NSWindow setAlphaValue:],-[NSWindow sharingType],-[NSWindow setSharingType:]"
+messages="$messages,-[NSWindow setContentMinSize:],-[NSWindow setContentMaxSize:],-[NSWindow setContentAspectRatio:],-[NSWindow setResizeIncrements:],-[NSWindow setLevel:],-[NSWindow level],-[NSWindow setAlphaValue:],-[NSWindow sharingType],-[NSWindow setSharingType:]"
 messages="$messages,-[NSWindow alphaValue],-[NSWindow setAppearance:],-[NSWindow makeKeyAndOrderFront:],-[NSWindow orderFront:]"
-messages="$messages,-[NSWindow orderOut:],-[NSWindow close],-[NSWindow miniaturize:],-[NSWindow deminiaturize:],-[NSWindow isMiniaturized]"
-messages="$messages,-[NSWindow isKeyWindow],-[NSWindow isVisible],-[NSWindow isZoomed],-[NSWindow zoom:],-[NSWindow toggleFullScreen:]"
+messages="$messages,-[NSWindow orderOut:],-[NSWindow close],-[NSWindow performClose:],-[NSWindow miniaturize:],-[NSWindow deminiaturize:],-[NSWindow isMiniaturized]"
+messages="$messages,-[NSWindow isVisible],-[NSWindow isZoomed],-[NSWindow zoom:],-[NSWindow toggleFullScreen:]"
 messages="$messages,-[NSWindow occlusionState],-[NSWindow backingScaleFactor],-[NSWindow screen],-[NSWindow setCollectionBehavior:]"
 messages="$messages,-[NSWindow addChildWindow:ordered:],-[NSWindow removeChildWindow:],-[NSWindow makeFirstResponder:],-[NSWindow sendEvent:]"
 messages="$messages,-[NSWindow setTabbingMode:],-[NSWindow setAcceptsMouseMovedEvents:],-[NSWindow convertRectToScreen:]"
 
 # A popup, and any window that is see-through.
-messages="$messages,-[NSWindow setOpaque:],-[NSWindow isOpaque],-[NSWindow setBackgroundColor:],+[NSColor clearColor],-[NSWindow setHasShadow:]"
-messages="$messages,-[NSWindow setIgnoresMouseEvents:],-[NSWindow setHidesOnDeactivate:],-[NSWindow parentWindow],+[NSEvent removeMonitor:]"
+messages="$messages,-[NSWindow setOpaque:],-[NSWindow setBackgroundColor:],+[NSColor clearColor],-[NSWindow setHasShadow:]"
+messages="$messages,-[NSWindow setIgnoresMouseEvents:],-[NSWindow setHidesOnDeactivate:],+[NSEvent removeMonitor:]"
 
 # The view, its layer and what is drawn in it by the CPU.
 messages="$messages,-[NSView initWithFrame:],-[NSView setWantsLayer:],-[NSView layer],-[NSView bounds],-[NSView convertPoint:fromView:]"
 messages="$messages,-[NSView convertRect:toView:],-[NSView addTrackingArea:],-[NSTrackingArea initWithRect:options:owner:userInfo:]"
-messages="$messages,-[NSView registerForDraggedTypes:],-[NSView unregisterDraggedTypes],-[NSView setLayerContentsRedrawPolicy:]"
+messages="$messages,-[NSView registerForDraggedTypes:],-[NSView unregisterDraggedTypes]"
 messages="$messages,-[NSView inputContext],-[NSTextInputContext discardMarkedText],-[NSTextInputContext invalidateCharacterCoordinates]"
-messages="$messages,-[NSTextInputContext handleEvent:],-[CAMetalLayer setDrawableSize:],-[CALayer setContentsScale:],-[CALayer addSublayer:]"
+messages="$messages,-[CALayer setContentsScale:],-[CALayer addSublayer:]"
 messages="$messages,-[CALayer setFrame:],-[CALayer setContents:],-[CALayer setOpaque:],+[CATransaction begin],+[CATransaction setDisableActions:]"
-messages="$messages,+[CATransaction commit],+[CATransaction flush]"
+messages="$messages,+[CATransaction commit]"
 messages="$messages,-[NSBitmapImageRep initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:]"
 messages="$messages,-[NSBitmapImageRep bitmapData],-[NSBitmapImageRep CGImage],-[NSBitmapImageRep pixelsWide],-[NSBitmapImageRep pixelsHigh]"
 messages="$messages,-[NSBitmapImageRep representationUsingType:properties:],+[NSDictionary dictionary]"
@@ -143,7 +145,7 @@ messages="$messages,-[NSBitmapImageRep bitmapFormat],-[NSBitmapImageRep samplesP
 for cursor in arrow IBeam crosshair pointingHand resizeLeftRight resizeUpDown operationNotAllowed openHand closedHand; do
     messages="$messages,+[NSCursor ${cursor}Cursor]"
 done
-messages="$messages,-[NSCursor initWithImage:hotSpot:],-[NSCursor set],+[NSCursor frameResizeCursorFromPosition:inDirections:]"
+messages="$messages,-[NSCursor initWithImage:hotSpot:],-[NSCursor set],+[NSCursor currentCursor],+[NSCursor frameResizeCursorFromPosition:inDirections:]"
 
 # Displays.
 messages="$messages,+[NSScreen screens],-[NSScreen frame],-[NSScreen visibleFrame],-[NSScreen backingScaleFactor],-[NSScreen localizedName]"

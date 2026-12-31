@@ -313,6 +313,8 @@ simulator and in headless Chromium. These have not been tried:
 - **`platform-windows`:** run on one Windows 11 machine with one display, and in
   tests; not tried with a real gamepad, touch screen, pen or input method, or on
   displays of differing scale.
+- **`platform-macos`:** not with a gamepad held in the hand, nor with a display
+  switched to another mode.
 - **`platform-clipboard`:** not on Wayland or WSL.
 
 If something does not work for you,
