@@ -38,6 +38,12 @@ public final class AudioStreamDevice: AudioDevice {
     // return.
     let renderer: RenderingThread = RenderingThread()
 
+    // The thread that is in its prepare, which `start` finishes a stop of.
+    let preparer: RenderingThread = RenderingThread()
+
+    // The queue to ask for each time it starts.
+    let askedFrames: Int
+
     // The thread that plays, until a stop has joined it. It closes the stream
     // as it ends, whoever stopped it.
     var pump: JoinHandle<(), Never>? = none
@@ -48,6 +54,8 @@ public final class AudioStreamDevice: AudioDevice {
         self.format = format
         self.bufferFrames = bufferFrames
         self.bufferCount = bufferCount
+        latencyFrames = bufferFrames * bufferCount
+        askedFrames = bufferFrames * bufferCount
     }
 
     /// Which device this is.
@@ -59,8 +67,15 @@ public final class AudioStreamDevice: AudioDevice {
     /// How many frames it asks its source for at a time.
     public let bufferFrames: Int
 
-    /// How many blocks the card's queue holds.
-    public let bufferCount: Int
+    /// How many blocks the card's queue holds: as many as were asked for until it
+    /// was started, and then what the system granted, a part of one counted as
+    /// one. `latencyFrames` has it exactly.
+    public private(set) var bufferCount: Int
+
+    /// How many frames the card's queue holds, all of which are filled before the
+    /// first is heard: what was asked for until it was started, and then what
+    /// the system granted.
+    public private(set) var latencyFrames: Int
 
     /// Whether it is pulling: no longer, once the card has gone away.
     public var isRunning: Bool => playing.load()
@@ -78,8 +93,8 @@ public final class AudioStreamDevice: AudioDevice {
     /// Starts pulling: starts the thread, which opens the device, and prepares
     /// the source. What is heard begins once the card's queue is full.
     public fn start(_ renderSource: any AudioRenderSource) throws(AudioError) {
-        if renderer.isCurrent {
-            throw .Refused("A source cannot start its device from its own render.")
+        if renderer.isCurrent || preparer.isCurrent {
+            throw .Refused("A source cannot start its device from its own render or prepare.")
         }
 
         if disposed.load() {
@@ -111,16 +126,24 @@ public final class AudioStreamDevice: AudioDevice {
             throw failure
         }
 
+        latencyFrames = opening.queuedFrames
+        bufferCount = ((latencyFrames + bufferFrames - 1) / bufferFrames).max(other: 1)
+        preparer.enter()
         renderSource.prepare(format, maxFrames: bufferFrames)
+        preparer.leave()
         opening.ready.release()
+        if !playing.load() && !gone.load() {
+            // The source stopped it.
+            stop()
+        }
     }
 
     /// Stops pulling, closes the device, and lets go of the source. From the
-    /// source's own `render` it returns at once, and the rest is done once that
-    /// has.
+    /// source's own `render` or `prepare` it returns at once, and the rest is
+    /// done once that has.
     public fn stop() {
         playing.store(false)
-        if renderer.isCurrent {
+        if renderer.isCurrent || preparer.isCurrent {
             return
         }
 
@@ -138,7 +161,7 @@ public final class AudioStreamDevice: AudioDevice {
 
     // The thread.
     fn play(_ source: any AudioRenderSource, _ opening: StreamOpening) {
-        guard let stream = opening.open(host, info.id, format, queuedFrames: bufferFrames * bufferCount, recording: false) else {
+        guard let stream = opening.open(host, info.id, format, queuedFrames: askedFrames, recording: false) else {
             return
         }
 
