@@ -2,8 +2,10 @@ module Platform.Wayland
 
 import Platform
 import Sable.Collections
+import Sable.Interop
 import Sable.Math.Geometry
 import Sable.Text
+import Sable.Time
 
 // The seat's data device (wl_data_device): what another program drags over a
 // window, and the clipboard's selection, which comes the same way.
@@ -16,6 +18,9 @@ final class WaylandDrag {
     var offers: [Int: WaylandOffer] = [:]
     var over: (window: WaylandWindow, offer: WaylandOffer, type: String)? = none
     var position: Vector2 = .zero
+
+    // What was dropped, while it comes.
+    var reading: WaylandDrop? = none
 
     init(_ session: WaylandSession, _ device: WaylandObject, clipboard: WaylandSelection) {
         self.session = session
@@ -46,6 +51,8 @@ final class WaylandDrag {
     }
 
     fn enter(_ surface: Int, _ offer: WaylandOffer, serial: Int) {
+        // One at a time: what was dropped before has had its time.
+        cancel()
         // Files before the text that names them.
         var wanted = WaylandSelection.textTypes
         wanted.insert(WaylandSelection.fileListType, at: 0)
@@ -71,38 +78,91 @@ final class WaylandDrag {
         }
     }
 
+    // It is read as it comes, by the pumps from this one on: the program it was
+    // dragged from may take its time.
     fn drop() {
         guard let (window, offer, type) = over else {
             return
         }
 
-        let bytes = offer.read(type) ?? []
-        var isAny = false
-        var text = type == WaylandSelection.fileListType ? "" : .fromUtf8Lossy(bytes)
-        if type == WaylandSelection.fileListType {
-            for file in FileUrl.files(in: bytes).files {
-                isAny = true
-                session.events.post(.drop(file: file, windowId: window.id, at: session.now, position: position))
-            }
-
-            // A link out of a browser is a list of no files, and a text.
-            if !isAny, let other = WaylandSelection.textTypes.first(where: { offer.types.contains($0) }) {
-                text = .fromUtf8Lossy(offer.read(other) ?? [])
-            }
-        }
-
-        if !text.isEmpty {
-            isAny = true
-            session.events.post(.drop(.DropText, windowId: window.id, at: session.now, text: text, position: position))
-        }
-
-        if isAny && offer.object.version >= 3 {
-            offer.object.send(WlDataOffer.finish)
-        }
-
-        tell(isAny ? .DropComplete : .DropCanceled)
-        offer.end()
         over = none
+        let drop = WaylandDrop(window, offer, type, at: position, since: session.now)
+        reading = drop
+        drop.file = offer.open(type)
+        if drop.file == none {
+            cancel()
+        }
+    }
+
+    // What to wait for.
+    var files: CInt[] => reading?.file.map { [$0] } ?? []
+
+    // Reads what there is of a drop.
+    fn pump(at now: Instant) {
+        // No more in one pump than it has the time for.
+        var room = WaylandDrop.step
+        while room > 0, let drop = reading, let file = drop.file, SystemCalls.poll([file], milliseconds: 0)[0] {
+            let part = SystemCalls.read(file)
+            if part.isEmpty {
+                ended(drop)
+                continue
+            }
+
+            room -= part.count
+            drop.bytes.append(contentsOf: part)
+            if drop.bytes.count > WaylandDrop.most {
+                session.logger?.warning("More than \(WaylandDrop.most >> 20) MB were dropped as \(drop.type), which is not taken.")
+                cancel()
+            }
+        }
+
+        if let drop = reading, now - drop.since > WaylandDrop.patience {
+            session.logger?.warning("The program that has what was dropped as \(drop.type) did not give all of it.")
+            cancel()
+        }
+    }
+
+    // All of a type came.
+    fn ended(_ drop: WaylandDrop) {
+        drop.close()
+        let isList = drop.type == WaylandSelection.fileListType
+        let files = isList ? FileUrl.files(in: drop.bytes).files : []
+        // A link out of a browser is a list of no files, and a text.
+        if isList && files.isEmpty, let other = WaylandSelection.textTypes.first(where: { drop.offer.types.contains($0) }), let file = drop.offer.open(other) {
+            drop.type = other
+            drop.bytes = []
+            drop.file = file
+            return
+        }
+
+        for file in files {
+            session.events.post(.drop(file: file, windowId: drop.window.id, at: session.now, position: drop.position))
+        }
+
+        let text = isList ? "" : .fromUtf8Lossy(drop.bytes)
+        if !text.isEmpty {
+            session.events.post(.drop(.DropText, windowId: drop.window.id, at: session.now, text: text, position: drop.position))
+        }
+
+        let isAny = !files.isEmpty || !text.isEmpty
+        if isAny && drop.offer.object.version >= 3 {
+            drop.offer.object.send(WlDataOffer.finish)
+        }
+
+        finish(drop, isAny ? .DropComplete : .DropCanceled)
+    }
+
+    fn cancel() {
+        if let drop = reading {
+            finish(drop, .DropCanceled)
+        }
+    }
+
+    fn finish(_ drop: WaylandDrop, _ kind: PlatformEventKind) {
+        drop.close()
+        drop.offer.end()
+        reading = none
+        session.events.post(.drop(kind, windowId: drop.window.id, at: session.now, text: "", position: drop.position))
     }
 
     // It goes, or the window does.
@@ -113,6 +173,7 @@ final class WaylandDrag {
     }
 
     fn close() {
+        cancel()
         leave()
         for (_, offer) in offers {
             offer.end()
@@ -120,5 +181,38 @@ final class WaylandDrag {
 
         offers = [:]
         device.end(device.version >= 2 ? WlDataDevice.release : none)
+    }
+}
+
+// What was dropped on a window, while it comes.
+final class WaylandDrop {
+    // How long it may take in all, and how many bytes may be of it, and be read
+    // in one pump.
+    static let patience: Duration = .seconds(10)
+    static let most: Int = 64 << 20
+    static let step: Int = 4 << 20
+
+    let window: WaylandWindow
+    let offer: WaylandOffer
+    let position: Vector2
+    let since: Instant
+    var type: String
+    var file: CInt? = none
+    var bytes: U8[] = []
+
+    init(_ window: WaylandWindow, _ offer: WaylandOffer, _ type: String, at position: Vector2, since: Instant) {
+        self.window = window
+        self.offer = offer
+        self.type = type
+        self.position = position
+        self.since = since
+    }
+
+    fn close() {
+        if let open = file {
+            SystemCalls.close(open)
+        }
+
+        file = none
     }
 }

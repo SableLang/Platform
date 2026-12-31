@@ -48,7 +48,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     var gl: WaylandGlContext? = none
 
     // Where it is, for a part of the desktop; none for a window.
-    let layer: WaylandLayer?
+    var place: WaylandLayer?
 
     // Its role, while it is shown.
     var role: WaylandObject? = none
@@ -86,6 +86,10 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
     // What the compositor told and has not yet asked to be taken.
     var pendingSize: Int2 = .zero
+
+    // How much room it says there is for the window and its title bar; 0 where
+    // it does not.
+    var bounds: Int2 = .zero
     var pendingStates: Int[] = []
     var states: Int[] = []
     var isConfigured: Bool = false
@@ -154,7 +158,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     // One of the application's, or, with an id of its own, a message box's.
     init(_ session: WaylandSession, _ options: WindowOptions, _ layer: WaylandLayer? = none, id given: U32? = none) throws(WindowUnavailable) {
         self.session = session
-        self.layer = layer
+        place = layer
         guard let surface = session.compositor?.make(WlCompositor.createSurface, "wl_surface") else {
             throw WindowUnavailable(reason: "The compositor would not make a surface.")
         }
@@ -191,6 +195,9 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         statusItem = options.statusItem
         takesDrops = options.acceptsDrops
         scale = session.displays.largestScale * 120
+        // Within its limits from the first.
+        floating = held(floating)
+        extent = floating
         drawn.pixelSize = pixelSize
         surface.hear { opcode, values in self.hearSurface(opcode, values) }
         fractional?.hear { opcode, values in
@@ -262,7 +269,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             content.send(WlSurface.setBufferScale, [.Int(scale / 120)])
         }
 
-        if layer == none {
+        if place == none {
             let own = geometry
             role?.send(XdgSurface.setWindowGeometry, [.Int(own.x), .Int(own.y), .Int(own.width), .Int(own.height)])
         }
@@ -271,7 +278,26 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             tellInput()
         }
 
-        frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), isActive: isFocused, painted: painted)
+        frame?.lay(extent, scale: scale, isMaximized: isIn(XdgToplevel.State.maximized), closed: closedSides, isActive: isFocused, painted: painted)
+    }
+
+    // Has the compositor take what was changed of it. There may be no next
+    // picture to take it with: none is drawn where nothing in the window did.
+    fn commitState() {
+        if isConfigured {
+            content.send(WlSurface.commit)
+        }
+    }
+
+    // The sides that are held to the screen's, or to another window's.
+    var closedSides: Int {
+        get {
+            if isIn(XdgToplevel.State.maximized) {
+                return 15
+            }
+
+            return [(XdgToplevel.State.tiledLeft, XdgToplevel.ResizeEdge.left), (XdgToplevel.State.tiledRight, XdgToplevel.ResizeEdge.right), (XdgToplevel.State.tiledTop, XdgToplevel.ResizeEdge.top), (XdgToplevel.State.tiledBottom, XdgToplevel.ResizeEdge.bottom)].reduce(0) { all, side in isIn(side.0) ? all | side.1 : all }
+        }
     }
 
     fn isIn(_ state: Int) -> Bool => states.contains(state)
@@ -310,23 +336,37 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
     }
 
+    // How large the compositor said last that it is, without the title bar; its
+    // own size where that leaves it to the window.
+    var sizeTold: Int2 {
+        get {
+            let top = (frame?.top ?? 0) as I32
+            let width = pendingSize.x <= 0 ? floating.x : pendingSize.x
+            let height = pendingSize.y <= 0 ? floating.y : pendingSize.y - top
+            return Int2(width.max(other: 1), height.max(other: 1))
+        }
+    }
+
     // Is what the compositor said last.
     fn take() {
+        let wasFloating = isConfigured && isFloating
         let before = (mode: isConfigured ? mode : .Windowed, isOccluded: isOccluded, isFirst: !isConfigured)
         states = pendingStates
         isConfigured = true
         updateFrame()
-        let top = (frame?.top ?? 0) as I32
-        var next = Int2(pendingSize.x, pendingSize.y - top)
-        if pendingSize.x <= 0 {
-            next.x = floating.x
+        var next = sizeTold
+        if isFloating && !wasFloating && canResize && beside == none && place == none {
+            // It chooses its size, within the room there is.
+            let top = (frame?.top ?? 0) as I32
+            if pendingSize.x <= 0 && bounds.x > 0 {
+                next.x = next.x.min(other: bounds.x.max(other: least?.x ?? 1))
+            }
+
+            if pendingSize.y <= 0 && bounds.y > 0 {
+                next.y = next.y.min(other: (bounds.y - top).max(other: least?.y ?? 1))
+            }
         }
 
-        if pendingSize.y <= 0 {
-            next.y = floating.y
-        }
-
-        next = Int2(next.x.max(other: 1), next.y.max(other: 1))
         if isFloating && beside == none {
             // It may be smaller than the user drags it to, and not larger.
             next = WindowShape.held(next, to: ratio, atLeast: least)
@@ -385,8 +425,9 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
                 pendingSize = Int2(values[0].integer as I32, values[1].integer as I32)
                 pendingStates = values[2].numbers
             }
-            case _ where opcode == XdgToplevel.Event.close => { askToClose() }
-            case _                                         => { }
+            case _ where opcode == XdgToplevel.Event.configureBounds => { bounds = Int2(values[0].integer as I32, values[1].integer as I32) }
+            case _ where opcode == XdgToplevel.Event.close           => { askToClose() }
+            case _                                                   => { }
         }
     }
 
@@ -419,6 +460,12 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             frame = none
         } else if frame == none {
             frame = WaylandFrame.make(session, content, hasBar: bar == .System, scheme: askedScheme, count: isMessage ? 1 : 3)
+            frame?.setOpacity(strength)
+            frame?.whenOwed([weak self] {
+                self?.lay()
+                self?.commitState()
+            })
+
             tellLimits()
         }
     }
@@ -429,24 +476,27 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             return
         }
 
+        // Neither below 1, nor the largest below the smallest, which ends the
+        // connection.
         let bar = (frame?.top ?? 0) as I32
-        let smallest = canResize ? least : floating
-        let largest = canResize ? most : floating
+        let smallest = canResize ? least.map { Int2($0.x.max(other: 1), $0.y.max(other: 1)) } : floating
+        let largest = canResize ? most.map { Int2($0.x.max(other: smallest?.x ?? 1), $0.y.max(other: smallest?.y ?? 1)) } : floating
         top.send(XdgToplevel.setMinSize, [.Int(smallest.map { $0.x as Int } ?? 0), .Int(smallest.map { ($0.y + bar) as Int } ?? 0)])
         top.send(XdgToplevel.setMaxSize, [.Int(largest.map { $0.x as Int } ?? 0), .Int(largest.map { ($0.y + bar) as Int } ?? 0)])
     }
 
+    // The smallest counts over the largest, and 1 over both.
     fn held(_ size: Int2) -> Int2 {
-        var held = Int2(size.x.max(other: 1), size.y.max(other: 1))
-        if let limit = least {
-            held = Int2(held.x.max(other: limit.x), held.y.max(other: limit.y))
-        }
-
+        var held = size
         if let limit = most {
             held = Int2(held.x.min(other: limit.x), held.y.min(other: limit.y))
         }
 
-        return WindowShape.held(held, to: ratio, atLeast: least)
+        if let limit = least {
+            held = Int2(held.x.max(other: limit.x), held.y.max(other: limit.y))
+        }
+
+        return WindowShape.held(Int2(held.x.max(other: 1), held.y.max(other: 1)), to: ratio, atLeast: least)
     }
 
     // It has the keyboard, or no more, or the system's appearance is another:
@@ -472,7 +522,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         set {
             checkOpen()
             name = newValue.replacing("\0", with: "")
-            toplevel?.send(XdgToplevel.setTitle, [.Text(name)])
+            toplevel?.send(XdgToplevel.setTitle, [.Text(WaylandObject.fitting(name))])
         }
     }
 
@@ -492,7 +542,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
                 return
             }
 
-            if layer != none {
+            if place != none {
                 // The compositor answers with the size it has then.
                 tellLayerSize()
                 content.send(WlSurface.commit)
@@ -630,6 +680,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             checkOpen()
             canResize = newValue
             tellLimits()
+            commitState()
         }
     }
 
@@ -691,6 +742,8 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         if held(floating) != floating {
             size = floating
         }
+
+        commitState()
     }
 
     /// Whether it has a title bar and a border: the compositor's, or the plain
@@ -710,7 +763,13 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             tellDecoration()
             if isConfigured {
                 updateFrame()
+                if !isFloating {
+                    // It is as large as it was told, with the bar and without.
+                    resize(to: sizeTold)
+                }
+
                 lay()
+                commitState()
             }
         }
     }
@@ -729,8 +788,8 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     }
 
     /// How opaque the window is, where the compositor can make it less
-    /// (`wp_alpha_modifier_v1`); 1 elsewhere. NaN traps. It shows with the next
-    /// picture.
+    /// (`wp_alpha_modifier_v1`), with the title bar drawn here; 1 elsewhere. NaN
+    /// traps.
     public var opacity: F32 {
         get {
             checkOpen()
@@ -741,10 +800,15 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             precondition(!newValue.isNaN, "an opacity must be a number")
             if let modifier = alpha {
                 strength = newValue < 0 ? 0 : newValue > 1 ? 1 : newValue
-                modifier.send(WpAlphaModifierSurfaceV1.setMultiplier, [.Int((F64(strength) * 4_294_967_295).rounded() as Int)])
+                modifier.send(WpAlphaModifierSurfaceV1.setMultiplier, [.Int(WaylandWindow.multiplier(strength))])
+                frame?.setOpacity(strength)
+                commitState()
             }
         }
     }
+
+    // An opacity as the protocol counts it, in 32 bits.
+    static fn multiplier(_ strength: F32) -> Int => (F64(strength) * 4_294_967_295).rounded() as Int
 
     /// Has what is behind these parts of the window blurred
     /// (`ext_background_effect_v1`), where its picture lets it through; with
@@ -768,11 +832,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             let covered = area(of: parts.isEmpty ? none : parts)
             asked.send(ExtBackgroundEffectSurfaceV1.setBlurRegion, [.Object(covered?.address ?? 0)])
             covered?.end(WlRegion.destroy)
-            // There may be no next picture: none is drawn where nothing in
-            // the window changed.
-            if isConfigured {
-                content.send(WlSurface.commit)
-            }
+            commitState()
         }
 
         return frosted != none && session.canBlur
@@ -798,9 +858,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             guard newValue != touchable else { return }
             touchable = newValue
             tellInput()
-            if isConfigured {
-                content.send(WlSurface.commit)
-            }
+            commitState()
         }
     }
 
@@ -946,6 +1004,13 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             return
         }
 
+        // What comes while it waits for its size comes now, and not when the
+        // events were last pumped.
+        let now = Instant.now()
+        if now > session.now {
+            session.now = now
+        }
+
         if let popup = beside {
             guard let above = owner, !above.isClosed && above.role != none else {
                 return
@@ -959,7 +1024,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         // A surface that has a picture may be given no role.
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
         content.send(WlSurface.commit)
-        if let place = layer {
+        if let place {
             showLayer(place)
             return
         }
@@ -983,8 +1048,8 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
         toplevel = top
         top.hear { opcode, values in self.hearToplevel(opcode, values) }
-        top.send(XdgToplevel.setTitle, [.Text(name)])
-        top.send(XdgToplevel.setAppId, [.Text(session.applicationId)])
+        top.send(XdgToplevel.setTitle, [.Text(WaylandObject.fitting(name))])
+        top.send(XdgToplevel.setAppId, [.Text(WaylandObject.fitting(session.applicationId))])
         if let above = owner?.root.toplevel {
             top.send(XdgToplevel.setParent, [.Object(above.address)])
         }
@@ -1032,23 +1097,88 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             output = session.displays.outputs[index].output.address
         }
 
-        guard let made = session.layers?.make(ZwlrLayerShellV1.getLayerSurface, "zwlr_layer_surface_v1", [.New, .Object(content.address), .Object(output), .Int(place.level.number), .Text(name)]) else {
+        guard let made = session.layers?.make(ZwlrLayerShellV1.getLayerSurface, "zwlr_layer_surface_v1", [.New, .Object(content.address), .Object(output), .Int(place.level.number), .Text(WaylandObject.fitting(name))]) else {
             return
         }
 
         role = made
         made.hear { opcode, values in self.hearLayer(opcode, values) }
         tellLayerSize()
-        made.send(ZwlrLayerSurfaceV1.setAnchor, [.Int((place.edges as U32) as Int)])
-        made.send(ZwlrLayerSurfaceV1.setExclusiveZone, [.Int(place.reserved)])
-        made.send(ZwlrLayerSurfaceV1.setMargin, [.Int(place.margins.top), .Int(place.margins.right), .Int(place.margins.bottom), .Int(place.margins.left)])
-        made.send(ZwlrLayerSurfaceV1.setKeyboardInteractivity, [.Int(place.keyboard.number)])
+        tellPlace(place, but: none)
         appear()
+    }
+
+    /// Where it is on the desktop, for one made as a part of it
+    /// (`WaylandPlatform.create(_:layer:)`); none for a window. Setting it moves
+    /// what is shown, and of one that is hidden counts as that is shown next;
+    /// it traps for a window, and with none. `isTransparent` stays what it was.
+    /// A compositor of before version 2 of `zwlr_layer_shell_v1` takes another
+    /// `level` only as it is shown next.
+    ///
+    /// ```sable
+    /// // A dock out of the way, but for a strip that takes the pointer.
+    /// fn tuck(_ dock: WaylandWindow) {
+    ///     var hidden = dock.layer!
+    ///     hidden.reserved = 0
+    ///     hidden.margins.bottom = -46
+    ///     dock.layer = hidden
+    /// }
+    /// ```
+    public var layer: WaylandLayer? {
+        get {
+            checkOpen()
+            return place
+        }
+        set {
+            checkOpen()
+            guard var next = newValue, let last = place else {
+                preconditionFailure("window \(id) was made \(place == none ? "without a layer" : "as a layer"), and stays so")
+            }
+
+            next.isTransparent = last.isTransparent
+            place = next
+            if role != none {
+                if next.edges != last.edges {
+                    tellLayerSize()
+                }
+
+                tellPlace(next, but: last)
+                content.send(WlSurface.commit)
+                session.wire.flush()
+            }
+        }
+    }
+
+    // What of a place is another than before.
+    fn tellPlace(_ next: WaylandLayer, but last: WaylandLayer?) {
+        guard let made = role else {
+            return
+        }
+
+        if let before = last, before.level != next.level && made.version >= 2 {
+            made.send(ZwlrLayerSurfaceV1.setLayer, [.Int(next.level.number)])
+        }
+
+        if last?.edges != next.edges {
+            made.send(ZwlrLayerSurfaceV1.setAnchor, [.Int((next.edges as U32) as Int)])
+        }
+
+        if last?.reserved != next.reserved {
+            made.send(ZwlrLayerSurfaceV1.setExclusiveZone, [.Int(next.reserved)])
+        }
+
+        if last?.margins != next.margins {
+            made.send(ZwlrLayerSurfaceV1.setMargin, [.Int(next.margins.top), .Int(next.margins.right), .Int(next.margins.bottom), .Int(next.margins.left)])
+        }
+
+        if last?.keyboard != next.keyboard {
+            made.send(ZwlrLayerSurfaceV1.setKeyboardInteractivity, [.Int(next.keyboard.number(version: made.version))])
+        }
     }
 
     // Its size, but for the sides that the edges it is held to say.
     fn tellLayerSize() {
-        if let place = layer {
+        if let place {
             let width = place.edges.contains(WaylandLayer.Edges.Left | .Right) ? 0 : floating.x as Int
             let height = place.edges.contains(WaylandLayer.Edges.Top | .Bottom) ? 0 : floating.y as Int
             role?.send(ZwlrLayerSurfaceV1.setSize, [.Int(width), .Int(height)])
@@ -1090,7 +1220,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         hasGrab = false
         shownArea = none
         pendingArea = none
-        role?.end(layer == none ? XdgSurface.destroy : ZwlrLayerSurfaceV1.destroy)
+        role?.end(place == none ? XdgSurface.destroy : ZwlrLayerSurfaceV1.destroy)
         role = none
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
         content.send(WlSurface.commit)
@@ -1098,9 +1228,8 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         states = []
         pendingStates = []
         pendingSize = .zero
-        extent = floating
+        bounds = .zero
         outputs = []
-        drawn.pixelSize = pixelSize
         gl?.follow(glTarget)
     }
 
@@ -1151,6 +1280,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         checkOpen()
         icon = WindowIcon.checked(image)
         tellIcon()
+        commitState()
     }
 
     fn tellIcon() {

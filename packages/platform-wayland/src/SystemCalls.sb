@@ -1,6 +1,7 @@
 module Platform.Wayland
 
 import Sable.Interop
+import Sable.Time
 
 // The few calls of the system a Wayland client needs that Sable's library has
 // not: a pipe another process writes to, waiting for several files at once, and
@@ -8,6 +9,41 @@ import Sable.Interop
 package struct SystemCalls {
     package static let readable: Int = 1
     package static let writable: Int = 4
+
+    // Where this thread's last error is, by the C library.
+    package static var lastError: RawPtr<CInt>? {
+        get {
+            unsafe {
+                #if os(linux)
+                let itsPlace: (() -> RawPtr<CInt>)? = DynamicLibrary.program.symbol("__errno_location")
+                #else
+                let itsPlace: (() -> RawPtr<CInt>)? = DynamicLibrary.program.symbol("__error")
+                #endif
+                return itsPlace.map { $0() }
+            }
+        }
+    }
+
+    // Asks the system, and again where a signal the program handles came
+    // meanwhile, which is no error of what was asked (EINTR).
+    package static fn again(_ ask: () -> Int) -> Int {
+        let error = lastError
+        while true {
+            let answer = ask()
+            let isInterrupted = unsafe { answer < 0 && error?.load() == 4 }
+            if !isInterrupted {
+                return answer
+            }
+        }
+    }
+
+    // Another descriptor of a file; -1 where there is none to have.
+    static fn copy(of file: CInt) -> CInt {
+        unsafe {
+            let itsCopy: ((CInt) -> CInt)? = DynamicLibrary.program.symbol("dup")
+            return itsCopy.map { $0(file) } ?? -1
+        }
+    }
 
     // Both ends of a pipe, to read from and to write to; closed in a program
     // this one starts, on Linux.
@@ -103,7 +139,7 @@ package struct SystemCalls {
 
     // Writes a few bytes, which there is room for, and says whether it did.
     @discardable
-    static fn write(_ bytes: U8[], to file: CInt) -> Bool {
+    package static fn write(_ bytes: U8[], to file: CInt) -> Bool {
         unsafe {
             let itsWrite: ((CInt, RawPtr<U8>, CSize) -> CLong)? = DynamicLibrary.program.symbol("write")
             guard let write = itsWrite else {
@@ -111,9 +147,11 @@ package struct SystemCalls {
             }
 
             return bytes.withPointer { place in
-                unsafe {
-                    write(file, RawPtr(address: place.address), bytes.count as CSize) as Int == bytes.count
-                }
+                again {
+                    unsafe {
+                        write(file, RawPtr(address: place.address), bytes.count as CSize) as Int
+                    }
+                } == bytes.count
             }
         }
     }
@@ -149,7 +187,14 @@ package struct SystemCalls {
                 asked.initialize(to: events as U32, at: index * 2 + 1)
             }
 
-            if poll(asked, files.count as CUnsignedLong, milliseconds as CInt) <= 0 {
+            // After a signal, for what is left of the time.
+            let start = Instant.now()
+            let answered = again {
+                let left = milliseconds <= 0 ? milliseconds : (milliseconds - Int((Instant.now() - start).totalMilliseconds)).max(other: 0)
+                return unsafe { poll(asked, files.count as CUnsignedLong, left as CInt) as Int }
+            }
+
+            if answered <= 0 {
                 return files.map { _ in false }
             }
 
@@ -176,7 +221,12 @@ package struct SystemCalls {
                 place.deallocate()
             }
 
-            let got = read(file, place, count as CSize) as Int
+            let got = again {
+                unsafe {
+                    read(file, place, count as CSize) as Int
+                }
+            }
+
             return copied(place, got)
         }
     }
@@ -197,7 +247,12 @@ package struct SystemCalls {
 
             var got = 0
             while got < count {
-                let more = read(file, place.advanced(by: got), (count - got) as CSize, got as I64) as Int
+                let more = again {
+                    unsafe {
+                        read(file, place.advanced(by: got), (count - got) as CSize, got as I64) as Int
+                    }
+                }
+
                 if more <= 0 {
                     break
                 }
@@ -244,7 +299,12 @@ package struct SystemCalls {
                         // No more than a pipe always has room for once it says
                         // it is ready, so that this waits in poll alone.
                         let part = bytes.count - sent < 4096 ? bytes.count - sent : 4096
-                        let more = write(file, RawPtr(address: place.address + sent), part as CSize) as Int
+                        let more = again {
+                            unsafe {
+                                write(file, RawPtr(address: place.address + sent), part as CSize) as Int
+                            }
+                        }
+
                         if more <= 0 {
                             return
                         }

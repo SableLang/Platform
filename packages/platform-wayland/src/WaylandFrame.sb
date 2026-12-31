@@ -36,6 +36,11 @@ final class WaylandFrame {
     // the one that closes it.
     let count: Int
 
+    // The sides it cannot be resized at, as edges are numbered
+    // (`XdgToplevel.ResizeEdge`): those that are held to the screen's or to
+    // another window's.
+    var closed: Int = 0
+
     // Where the buttons are in the picture shown as the bar, if one is.
     var buttons: TitleBarButtons? = none
 
@@ -78,11 +83,32 @@ final class WaylandFrame {
         return edges.first(where: { $0.surface.address == surface })?.part
     }
 
-    // Puts the parts round a window of so many units, and draws them.
-    fn lay(_ size: Int2, scale: Int, isMaximized: Bool, isActive: Bool, painted: WaylandPaintedBar?) {
+    // How opaque the bar is; the strips show nothing.
+    fn setOpacity(_ strength: F32) {
+        if let modifier = title?.alpha {
+            modifier.send(WpAlphaModifierSurfaceV1.setMultiplier, [.Int(WaylandWindow.multiplier(strength))])
+            if title?.drawn.isEmpty == false {
+                title?.surface.send(WlSurface.commit)
+            }
+        }
+    }
+
+    // Has `again` called once a part can be drawn that could not, as the
+    // compositor still read all its pictures.
+    fn whenOwed(_ again: @escaping () -> ()) {
+        title?.pictures.freed = again
+        for edge in edges {
+            edge.pictures.freed = again
+        }
+    }
+
+    // Puts the parts round a window of so many units, and draws them. A side
+    // that is `closed` has no strip.
+    fn lay(_ size: Int2, scale: Int, isMaximized: Bool, closed: Int, isActive: Bool, painted: WaylandPaintedBar?) {
         let (width, height) = (size.x as Int, size.y as Int)
         let (bar, strip) = (top, WaylandFrame.strip)
         self.width = width
+        self.closed = closed
         let isDark = (scheme ?? session.scheme) == .Dark
         buttons = painted?.buttons
         if let shown = painted {
@@ -97,16 +123,36 @@ final class WaylandFrame {
             }
         }
 
+        // The upper and the lower strip have the corners, but at a closed side.
+        let left = isClosed(.Left) ? 0 : strip
+        let right = isClosed(.Right) ? 0 : strip
         for edge in edges {
+            if isClosed(edge.part) {
+                edge.hide()
+                continue
+            }
+
             let (x, y, wide, high) = match edge.part {
                 case .Left  => (-strip, -bar, strip, height + bar)
                 case .Right => (width, -bar, strip, height + bar)
-                case .Top   => (-strip, -bar - strip, width + 2 * strip, strip)
-                case _      => (-strip, height, width + 2 * strip, strip)
+                case .Top   => (-left, -bar - strip, width + left + right, strip)
+                case _      => (-left, height, width + left + right, strip)
             }
 
             edge.show(x: x, y: y, width: wide, height: high, scale: 0, look: "") { WaylandPixels.clear($0, 0) }
         }
+    }
+
+    fn isClosed(_ part: WaylandPart) -> Bool {
+        let side = match part {
+            case .Left   => XdgToplevel.ResizeEdge.left
+            case .Right  => XdgToplevel.ResizeEdge.right
+            case .Top    => XdgToplevel.ResizeEdge.top
+            case .Bottom => XdgToplevel.ResizeEdge.bottom
+            case _       => 0
+        }
+
+        return (closed & side) != 0
     }
 
     // The pixels to the right of those of a picture, for a window that grew
@@ -143,10 +189,13 @@ final class WaylandFrame {
     }
 
     // Which edge a press on a part of it resizes the window by, 0 for none.
-    fn edge(_ part: WaylandPart, at place: Vector2, _ size: Int2) -> Int {
+    fn edge(_ part: WaylandPart, at place: Vector2, _ size: Int2) -> Int => corner(part, at: place, size) & ~closed
+
+    fn corner(_ part: WaylandPart, at place: Vector2, _ size: Int2) -> Int {
         // The ends of a strip are its corners.
         let corner = F32(4 * WaylandFrame.strip)
-        let long = part == .Left || part == .Right ? size.y as F32 + F32(top) : size.x as F32 + F32(2 * WaylandFrame.strip)
+        let ends = (isClosed(.Left) ? 0 : 1) + (isClosed(.Right) ? 0 : 1)
+        let long = part == .Left || part == .Right ? size.y as F32 + F32(top) : size.x as F32 + F32(ends * WaylandFrame.strip)
         let along = part == .Left || part == .Right ? place.y : place.x
         let (first, last) = (along < corner, along > long - corner)
         return match part {
@@ -212,15 +261,19 @@ final class WaylandFramePart {
     let viewport: WaylandObject?
     let pictures: WaylandBuffers
 
+    // How opaque it is, of the bar alone.
+    let alpha: WaylandObject?
+
     // Where it is, how large and how it looked when it was drawn last.
     var drawn: String = ""
 
-    init(_ part: WaylandPart, _ surface: WaylandObject, _ place: WaylandObject, _ viewport: WaylandObject?, _ pictures: WaylandBuffers) {
+    init(_ part: WaylandPart, _ surface: WaylandObject, _ place: WaylandObject, _ viewport: WaylandObject?, _ pictures: WaylandBuffers, alpha: WaylandObject?) {
         self.part = part
         self.surface = surface
         self.place = place
         self.viewport = viewport
         self.pictures = pictures
+        self.alpha = alpha
     }
 
     static fn make(_ session: WaylandSession, _ window: WaylandObject, _ part: WaylandPart) -> WaylandFramePart? {
@@ -236,7 +289,8 @@ final class WaylandFramePart {
         // What it shows does not wait for the application to draw.
         place.send(WlSubsurface.setDesync)
         let viewport = session.viewporter?.make(WpViewporter.getViewport, "wp_viewport", [.New, .Object(surface.address)])
-        return WaylandFramePart(part, surface, place, viewport, WaylandBuffers(shm, memory, hasAlpha: true))
+        let alpha = part == .Title ? session.alphas?.make(WpAlphaModifierV1.getSurface, "wp_alpha_modifier_surface_v1", [.New, .Object(surface.address)]) : none
+        return WaylandFramePart(part, surface, place, viewport, WaylandBuffers(shm, memory, hasAlpha: true), alpha: alpha)
     }
 
     // Shows it at a place beside what the application draws: at a scale in
@@ -251,7 +305,7 @@ final class WaylandFramePart {
         let whole = viewport == none ? 120 : scale
         let (wide, high) = scale == 0 ? (1, 1) : ((width * whole + 60) / 120, (height * whole + 60) / 120)
         guard let picture = pictures.take(wide, high) else {
-            // The next time: it reads all of them still.
+            // Once it gives one back: it reads all of them still.
             return
         }
 
@@ -262,7 +316,17 @@ final class WaylandFramePart {
         drawn = wanted
     }
 
+    // Takes it from the screen until it is shown again.
+    fn hide() {
+        if !drawn.isEmpty {
+            surface.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
+            surface.send(WlSurface.commit)
+            drawn = ""
+        }
+    }
+
     fn close() {
+        alpha?.end(WpAlphaModifierSurfaceV1.destroy)
         viewport?.end(WpViewport.destroy)
         place.end(WlSubsurface.destroy)
         surface.end(WlSurface.destroy)
