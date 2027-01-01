@@ -32,7 +32,9 @@ public final class MediaFoundationPicture: VideoPicture {
 
     // None once it is released.
     var memory: PictureMemory?
-    var made: VideoTextures? = none
+
+    // Whether the graphics device has them now.
+    var isTaken: Bool = false
 
     // Of memory counted for it, which it lets go of.
     init(_ machine: VideoMachine, _ memory: PictureMemory, _ shape: PictureShape, time: Duration, duration: Duration?, _ color: VideoColor, _ importer: (any VideoImageImporter)?) {
@@ -58,7 +60,8 @@ public final class MediaFoundationPicture: VideoPicture {
             throw .Invalid("The planes of a released picture were asked for.")
         }
 
-        if let held = made {
+        let known = memory.textures.textures
+        if isTaken, let held = known {
             return held.planes
         }
 
@@ -68,19 +71,35 @@ public final class MediaFoundationPicture: VideoPicture {
 
         // The other API knows nothing of what this one has still to do.
         try wait(for: memory)
-        let luma = try share(memory.textures.planes.0)
+        let textures = memory.textures
+        if let held = known {
+            try held.takeAgain()
+            isTaken = true
+            return held.planes
+        }
+
+        let luma = try share(textures.planes.0)
         defer {
             close(luma)
         }
 
-        let chroma = try share(memory.textures.planes.1)
+        let chroma = try share(textures.planes.1)
         defer {
             close(chroma)
         }
 
-        let textures = try VideoTextures(luma: luma.address, chroma: chroma.address, size: size, bitDepth: bitDepth, importer, keep: { memory.keep() }, whenFreed: { memory.letGo() })
-        made = textures
-        return textures.planes
+        let mark = ImportMark()
+        let made = try VideoTextures(luma: luma.address, chroma: chroma.address, size: size, bitDepth: bitDepth, importer, keep: { textures.holds.add(1) }, whenFreed: {
+            mark.isGone.store(true)
+            textures.letGo()
+        })
+
+        unsafe {
+            textures.imported.withLock { $0 = (textures: made, mark: mark) }
+        }
+
+        isTaken = true
+        return made.planes
     }
 
     fn wait(for memory: PictureMemory) throws(GraphicsError) {
@@ -144,34 +163,42 @@ public final class MediaFoundationPicture: VideoPicture {
         }
     }
 
-    /// Its bytes, copied row by row, by way of memory the processor reads.
+    /// Its bytes, copied row by row, by way of memory the processor reads,
+    /// which the decoder's pictures of one size share. It waits for the GPU
+    /// once.
     public fn copy() throws(VideoError) -> VideoPixels {
         guard let memory = memory else {
             throw .Refused("A released picture was copied.")
         }
 
-        return VideoPixels(size: size, bitDepth: bitDepth, luma: try read(memory.textures.planes.0, 0), chroma: try read(memory.textures.planes.1, 1))
-    }
-
-    // The bytes of a plane's texture, without what is between its rows.
-    fn read(_ texture: Int, _ plane: Int) throws(VideoError) -> U8[] {
-        let height = shape.height(ofPlane: plane)
-        let staging = machine.makeTexture(width: shape.width(ofPlane: plane), height: height, shape.format(ofPlane: plane), bind: 0)
-        if staging.isNull {
+        guard let staging = memory.pool.takeStaging(machine) else {
             throw .Refused("The system has no memory for a copy of the picture.")
         }
 
         defer {
-            MediaLibrary.release(staging)
+            memory.pool.give(staging)
         }
 
-        let arena = CArena()
-        let width = shape.rowBytes(ofPlane: plane)
-        var made = U8[](repeating: 0, count: width * height)
         unsafe {
             let context = machine.context
+            let copied = context.load().calls.load().CopySubresourceRegion.function()
+            copied(context, RawPtr(address: staging.planes.0), 0, 0, 0, 0, RawPtr(address: memory.textures.planes.0), 0, .null)
+            copied(context, RawPtr(address: staging.planes.1), 0, 0, 0, 0, RawPtr(address: memory.textures.planes.1), 0, .null)
+        }
+
+        return VideoPixels(size: size, bitDepth: bitDepth, luma: try read(staging.planes.0, 0), chroma: try read(staging.planes.1, 1))
+    }
+
+    // The bytes of a plane copied there, without what is between its rows.
+    fn read(_ from: Int, _ plane: Int) throws(VideoError) -> U8[] {
+        let arena = CArena()
+        let width = shape.rowBytes(ofPlane: plane)
+        let height = shape.height(ofPlane: plane)
+        var made = U8[](repeating: 0, count: width * height)
+        unsafe {
+            let staging = RawPtr<Texture>(address: from)
+            let context = machine.context
             let calls = context.load().calls.load()
-            calls.CopySubresourceRegion.function()(context, staging, 0, 0, 0, 0, RawPtr(address: texture), 0, .null)
             let mapped = arena.put(MappedTexture())
             let status = calls.Map.function()(context, staging, 0, D3D11_MAP_READ, 0, mapped)
             if status < 0 {
@@ -179,11 +206,11 @@ public final class MediaFoundationPicture: VideoPicture {
             }
 
             let place = mapped.load()
-            let from = place.bytes.cast(to: U8.self)
+            let bytes = place.bytes.cast(to: U8.self)
             made.withMutablePointer { into in
                 unsafe {
                     for row in 0..<height {
-                        into.advanced(by: row * width).moveInitialize(from: from.advanced(by: row * Int(place.rowPitch)), count: width)
+                        into.advanced(by: row * width).moveInitialize(from: bytes.advanced(by: row * Int(place.rowPitch)), count: width)
                     }
                 }
             }
@@ -195,11 +222,18 @@ public final class MediaFoundationPicture: VideoPicture {
     }
 
     /// Gives it back. Its memory is used again once the graphics device is done
-    /// with the textures.
+    /// with the textures, which it keeps for the pictures after it.
     public fn release() {
-        made?.release()
-        made = none
-        memory?.letGo()
+        guard let held = memory else {
+            return
+        }
+
         memory = none
+        if isTaken, let textures = held.textures.textures {
+            held.keep()
+            textures.lend { held.letGo() }
+        }
+
+        held.letGo()
     }
 }

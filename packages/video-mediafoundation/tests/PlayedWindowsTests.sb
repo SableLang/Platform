@@ -198,16 +198,56 @@ fn thePlanesOfAPictureTheGpuLostSayThatItIsLost() throws {
     expect(windows.count(of: "texture") == 0 && windows.count(of: "shared resource") == 0)
 }
 
-// An importer into the GPU of a number.
+// What is called once something is read.
+struct Reader {
+    let tell: @Sendable () -> Void
+}
+
+// An importer into the GPU of a number, which counts what it takes in, and can
+// be slow to say that nothing reads it.
 final class NumberedImporter: VideoImageImporter {
     let inner: NullVideoImageImporter = NullVideoImageImporter(NullDevice())
     let adapter: U64?
+    var adoptions: Int = 0
+    var takenAgain: Int = 0
+    var failing: Int? = none
+    var isSlow: Bool = false
+    var reading: Reader[] = []
 
     init(_ adapter: U64) {
         self.adapter = adapter
     }
 
-    fn adopt(_ image: Int, plane: Int, _ description: TextureDescription, whenFreed: @escaping @Sendable () -> Void) throws(GraphicsError) -> TextureHandle => try inner.adopt(image, plane: plane, description, whenFreed: whenFreed)
+    fn adopt(_ image: Int, plane: Int, _ description: TextureDescription, whenFreed: @escaping @Sendable () -> Void) throws(GraphicsError) -> TextureHandle {
+        if plane == failing {
+            failing = none
+            throw .Refused("Not this one.")
+        }
+
+        adoptions += 1
+        return try inner.adopt(image, plane: plane, description, whenFreed: whenFreed)
+    }
+
+    fn lend(_ textures: TextureHandle[], whenUnread: @escaping @Sendable () -> Void) {
+        if isSlow {
+            reading.append(Reader(tell: whenUnread))
+        } else {
+            whenUnread()
+        }
+    }
+
+    fn takeAgain(_ textures: TextureHandle[]) {
+        takenAgain += textures.count
+    }
+
+    fn finishReading() {
+        let all = reading
+        reading = []
+        for one in all {
+            one.tell()
+        }
+    }
+
     fn createView(_ texture: TextureHandle) throws(GraphicsError) -> TextureViewHandle => try inner.createView(texture)
     fn release(_ texture: TextureHandle) => inner.release(texture)
     fn release(_ view: TextureViewHandle) => inner.release(view)
@@ -252,4 +292,106 @@ fn aProfileInTheSetupBytesIsNamedAsWell() {
     video.setup[1] = 244
     let error = require(expectThrows(VideoError.self) { _ = try PlayedWindows().backend().makeDecoder(video) })
     expect(error.description().contains("profile 244"), error.description())
+}
+
+// Not for every picture: it is the same few textures (#1555).
+@test
+fn aTextureIsTakenInOnceAndUsedAgain() throws {
+    let windows = PlayedWindows()
+    let importer = NumberedImporter(1)
+    let decoder = try windows.backend().makeDecoder(film, importer: importer)
+    var seen: TextureViewHandle[] = []
+    for number in 1...9 {
+        try decoder.decode(packet(U8(number), isKeyFrame: number == 1))
+        let picture = require(decoder.next())
+        seen.append(try picture.planes().luma)
+        expect((try picture.planes()).luma == seen[number - 1])
+        picture.release()
+    }
+
+    expect(importer.adoptions == 2 && importer.takenAgain == 16 && seen.allSatisfy { $0 == seen[0] })
+    // One that is still read is not drawn into.
+    importer.isSlow = true
+    for number in 10...13 {
+        try decoder.decode(packet(U8(number)))
+        let picture = require(decoder.next())
+        _ = try picture.planes()
+        picture.release()
+    }
+
+    expect(importer.adoptions == 8 && importer.reading.count == 4)
+    // The last of them goes with the last that reads it, after the decoder.
+    decoder.dispose()
+    expect(importer.inner.adoptedCount == 8 && windows.objectCount > 0)
+    importer.finishReading()
+    expect(importer.inner.adoptedCount == 0 && windows.objectCount == 0 && windows.handleCount == 0)
+}
+
+// (#1555)
+@test
+fn whatIsHalfTakenInIsTakenInAnew() throws {
+    let windows = PlayedWindows()
+    let importer = NumberedImporter(1)
+    let decoder = try windows.backend().makeDecoder(film, importer: importer)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    let picture = require(decoder.next())
+    importer.failing = 1
+    expectThrows(GraphicsError.self) { _ = try picture.planes() }
+    expect(importer.inner.adoptedCount == 0)
+    _ = try picture.planes()
+    picture.release()
+    try decoder.decode(packet(2))
+    let next = require(decoder.next())
+    _ = try next.planes()
+    expect(importer.adoptions == 3 && importer.inner.adoptedCount == 2)
+    next.release()
+    decoder.dispose()
+    expect(importer.inner.adoptedCount == 0)
+}
+
+// (#1556)
+@test
+fn picturesOfOneSizeAreCopiedByTheSameTwoTextures() throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    let picture = require(decoder.next())
+    let before = windows.count(of: "texture")
+    for _ in 0..<10 {
+        expect(try isWhole(picture, 1))
+    }
+
+    expect(windows.count(of: "texture") == before + 2)
+    windows.fail("Map")
+    expect(isRefused(expectThrows(VideoError.self) { _ = try picture.copy() }))
+    expect(try isWhole(picture, 1))
+    expect(windows.count(of: "texture") == before + 2)
+    picture.release()
+    decoder.dispose()
+}
+
+// What ProcessInput is given is not to blame for it (#1557).
+@test
+fn aDamagedPacketIsInvalidAndALostGpuIsNot() throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    guard case .Invalid(_) = require(expectThrows(VideoError.self) { try decoder.decode(packet(255)) }) else {
+        recordFailure("the packet is not said to be damaged")
+        return
+    }
+
+    windows.isLost = true
+    expect(require(expectThrows(VideoError.self) { try decoder.decode(packet(2)) }).description().contains("The GPU was reset"))
+}
+
+// Nothing is waited for where nothing can come before it (#1558).
+@test
+fn aVideoInItsOrderIsDecodedAtOnce() throws {
+    for (video, isPrompt) in [(film, true), (VideoClip.cropped.video, true), (VideoClip.of(.H264).video, false)] {
+        let windows = PlayedWindows()
+        let decoder = try windows.backend().makeDecoder(video)
+        expect(windows.isPrompt == isPrompt, "\(video.codec) of \(video.size)")
+        decoder.dispose()
+    }
 }
