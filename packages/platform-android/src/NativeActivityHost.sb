@@ -9,8 +9,13 @@ import Platform
 /// The `AndroidHost` over an `android.app.NativeActivity`: JNI for what the
 /// system's Java answers, the NDK for the rest.
 ///
-/// Made by `AndroidActivity.start`. Each answer is asked for when it is
-/// asked, but for what does not change while the activity lives.
+/// Made by `AndroidActivity.start`. Each answer is asked for when it is asked,
+/// but for two kinds. What does not change while the activity lives is read
+/// once, as the host is made: the device, Android's version and the folders. And
+/// the configuration and the settings, `density`, `uiMode`, `fontScale`,
+/// `animatorScale` and those of accessibility, are read then and again when the
+/// system says that its configuration or the window's content changed, and as
+/// the focus comes back.
 ///
 /// ```sable
 /// // Where the process has an activity, its host is the application's.
@@ -22,6 +27,7 @@ public final class NativeActivityHost: AndroidHost {
     let java: JavaObjects
     let context: RawPtr<Opaque>
     let apiLevel: Int
+    let covers: AndroidCoverage
     var frame: (() -> Void)? = none
     var isPosted: Bool = false
 
@@ -81,6 +87,7 @@ public final class NativeActivityHost: AndroidHost {
             java = objects
             context = owner
             apiLevel = Int(given.sdkVersion)
+            covers = AndroidCoverage(objects, apiLevel: Int(given.sdkVersion))
             filesPath = CStr.viewing(given.internalDataPath).string
             release = objects.scoped { objects.staticText("android/os/Build$VERSION", "RELEASE") ?? "" }
             manufacturer = objects.scoped { objects.staticText("android/os/Build", "MANUFACTURER") ?? "" }
@@ -137,21 +144,13 @@ public final class NativeActivityHost: AndroidHost {
 
     /// The bars and the cutout, asked for each time: a phone turned from one
     /// landscape to the other moves the cutout, and Android calls nothing back.
-    public var insets: AndroidInsets => readInsets()
+    public var insets: AndroidInsets => coverage.insets
 
     /// The keyboard's inset, which Android says from version 11.
-    public var keyboardHeight: Int {
-        get {
-            if apiLevel < 30 {
-                return 0
-            }
+    public var keyboardHeight: Int => coverage.keyboardHeight
 
-            return java.scoped {
-                guard let kind = java.staticInteger("android/view/WindowInsets$Type", "ime") else { return 0 }
-                return insets(of: kind).bottom
-            }
-        }
-    }
+    /// Both, of the window's one answer.
+    public var coverage: (insets: AndroidInsets, keyboardHeight: Int) => covers.read(context)
 
     /// The configuration's.
     public var uiMode: Int => storedUiMode
@@ -252,14 +251,11 @@ public final class NativeActivityHost: AndroidHost {
     }
 
     /// Puts a clip of plain text on the clipboard, or takes away the one that
-    /// is there. Before Android 9, which cannot, that is a clip of no text.
+    /// is there.
     public fn setClipboardText(_ text: String?) -> Bool {
         return java.scoped {
-            if text == none && apiLevel >= 28 {
-                return java.call(service("clipboard"), "clearPrimaryClip", "()V")
-            }
-
-            let clip = java.staticObject("android/content/ClipData", "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", jvalue(l: java.string("text")), jvalue(l: java.string(text ?? "")))
+            guard let given = text else { return java.call(service("clipboard"), "clearPrimaryClip", "()V") }
+            let clip = java.staticObject("android/content/ClipData", "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", jvalue(l: java.string("text")), jvalue(l: java.string(given)))
             return !clip.isNull && java.call(service("clipboard"), "setPrimaryClip", "(Landroid/content/ClipData;)V", jvalue(l: clip))
         }
     }
@@ -288,7 +284,10 @@ public final class NativeActivityHost: AndroidHost {
     public var isPowerSaving: Bool => java.scoped { java.boolean(service("power"), "isPowerSaveMode", "()Z") }
 
     /// The power manager's, from Android 10.
-    public var thermalStatus: Int => apiLevel < 29 ? -1 : java.scoped { java.integer(service("power"), "getCurrentThermalStatus", "()I") ?? 0 }
+    public var thermalStatus: Int => apiLevel < 29 ? -1 : java.scoped { java.integer(service("power"), "getCurrentThermalStatus", "()I") ?? -1 }
+
+    /// The power manager's, from Android 12: a `java.time.Duration`, or null.
+    public var batteryTimeRemaining: Duration? => apiLevel < 31 ? none : java.scoped { java.long(java.object(service("power"), "getBatteryDischargePrediction", "()Ljava/time/Duration;"), "getSeconds", "()J").map { .seconds($0) } }
 
     /// The activity manager's.
     public var isMemoryLow: Bool {
@@ -365,23 +364,52 @@ public final class NativeActivityHost: AndroidHost {
         cutoutMode = lies ? before : none
     }
 
+    // What the bars are to be, before Android 11, which has one number for both.
+    var areBarsHidden: Bool = false
+    var areBarIconsDark: Bool = false
+
+    fn showBarsByFlags() {
+        // LAYOUT_STABLE, LAYOUT_HIDE_NAVIGATION, LAYOUT_FULLSCREEN,
+        // HIDE_NAVIGATION, FULLSCREEN and IMMERSIVE_STICKY; and
+        // LIGHT_STATUS_BAR and LIGHT_NAVIGATION_BAR.
+        let hidden = areBarsHidden ? 0x100 | 0x200 | 0x400 | 0x2 | 0x4 | 0x1000 : 0
+        let dark = areBarIconsDark ? 0x2000 | 0x10 : 0
+        _ = java.call(decoration(), "setSystemUiVisibility", "(I)V", jvalue(i: (hidden | dark) as jint))
+    }
+
+    fn insetsController() -> RawPtr<Opaque> {
+        let window = java.object(context, "getWindow", "()Landroid/view/Window;")
+        return java.object(window, "getInsetsController", "()Landroid/view/WindowInsetsController;")
+    }
+
+    /// The same controller's, or flags of the same number before Android 11.
+    public fn setBarIconsDark(_ dark: Bool) {
+        areBarIconsDark = dark
+        java.scoped {
+            if apiLevel < 30 {
+                showBarsByFlags()
+                return
+            }
+
+            // APPEARANCE_LIGHT_STATUS_BARS and APPEARANCE_LIGHT_NAVIGATION_BARS.
+            _ = java.call(insetsController(), "setSystemBarsAppearance", "(II)V", jvalue(i: dark ? 24 : 0), jvalue(i: 24))
+        }
+    }
+
     /// The window's insets controller's to do, from Android 11; before, the
     /// flags of its decoration, with the ones that keep the content the size
     /// it is with the bars away. With them hidden the window lies under a
     /// cutout too.
     public fn setBarsHidden(_ hidden: Bool) {
+        areBarsHidden = hidden
         java.scoped {
             setLiesUnderCutout(hidden)
             if apiLevel < 30 {
-                // LAYOUT_STABLE, LAYOUT_HIDE_NAVIGATION, LAYOUT_FULLSCREEN,
-                // HIDE_NAVIGATION, FULLSCREEN and IMMERSIVE_STICKY.
-                let flags = hidden ? 0x100 | 0x200 | 0x400 | 0x2 | 0x4 | 0x1000 : 0
-                _ = java.call(decoration(), "setSystemUiVisibility", "(I)V", jvalue(i: flags as jint))
+                showBarsByFlags()
                 return
             }
 
-            let window = java.object(context, "getWindow", "()Landroid/view/Window;")
-            let controller = java.object(window, "getInsetsController", "()Landroid/view/WindowInsetsController;")
+            let controller = insetsController()
             let bars = java.staticInteger("android/view/WindowInsets$Type", "systemBars") ?? 0
             if hidden {
                 // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -563,6 +591,11 @@ public final class NativeActivityHost: AndroidHost {
     /// `InputDevice.getDeviceIds`.
     public var inputDeviceIds: Int[] => java.scoped { java.integers(java.staticObject("android/view/InputDevice", "getDeviceIds", "()[I")) }
 
+    // How far an axis goes on a touchpad, from one end to the other.
+    fn range(_ device: RawPtr<Opaque>, _ axis: Int) -> F32 {
+        return java.float(java.object(device, "getMotionRange", "(II)Landroid/view/InputDevice$MotionRange;", jvalue(i: axis as jint), jvalue(i: 0x100008)), "getRange", "()F") ?? 0
+    }
+
     /// `InputDevice.getDevice`, whose devices the process has by it.
     public fn inputDevice(_ id: Int) -> AndroidInputDevice? {
         return java.scoped {
@@ -574,8 +607,10 @@ public final class NativeActivityHost: AndroidHost {
             let motorCount = apiLevel >= 31 ? motors(device).count : java.boolean(java.object(device, "getVibrator", "()Landroid/os/Vibrator;"), "hasVibrator", "()Z") ? 1 : 0
             let hasLight = apiLevel >= 31 && light(java.object(device, "getLightsManager", "()Landroid/hardware/lights/LightsManager;")) != none
             // AXIS_LTRIGGER, AXIS_RTRIGGER, AXIS_GAS and AXIS_BRAKE.
+            let isTouchpad = ((java.integer(device, "getSources", "()I") ?? 0) & 0x100008) == 0x100008
+            let touchpadSize = isTouchpad ? Vector2(range(device, 0), range(device, 1)) : .zero
             let hasAnalogTriggers = ([17, 18, 22, 23] as jint[]).contains { !java.object(device, "getMotionRange", "(I)Landroid/view/InputDevice$MotionRange;", jvalue(i: $0)).isNull }
-            return AndroidInputDevice(name: java.text(java.object(device, "getName", "()Ljava/lang/String;")) ?? "", vendorId: java.integer(device, "getVendorId", "()I") ?? 0, productId: java.integer(device, "getProductId", "()I") ?? 0, sources: java.integer(device, "getSources", "()I") ?? 0, hasAnalogTriggers: hasAnalogTriggers, controllerNumber: java.integer(device, "getControllerNumber", "()I") ?? 0, motorCount: motorCount, hasLight: hasLight)
+            return AndroidInputDevice(name: java.text(java.object(device, "getName", "()Ljava/lang/String;")) ?? "", vendorId: java.integer(device, "getVendorId", "()I") ?? 0, productId: java.integer(device, "getProductId", "()I") ?? 0, sources: java.integer(device, "getSources", "()I") ?? 0, hasAnalogTriggers: hasAnalogTriggers, controllerNumber: java.integer(device, "getControllerNumber", "()I") ?? 0, motorCount: motorCount, hasLight: hasLight, touchpadSize: touchpadSize)
         }
     }
 
@@ -641,6 +676,7 @@ public final class NativeActivityHost: AndroidHost {
         }
 
         ringing.close()
+        covers.close()
         for session in lightSessions.values {
             java.letGo(session)
         }
@@ -692,35 +728,5 @@ public final class NativeActivityHost: AndroidHost {
     fn decoration() -> RawPtr<Opaque> {
         let window = java.object(context, "getWindow", "()Landroid/view/Window;")
         return java.object(window, "getDecorView", "()Landroid/view/View;")
-    }
-
-    // The window's insets, null until it is on screen.
-    fn windowInsets() -> RawPtr<Opaque> {
-        return java.object(decoration(), "getRootWindowInsets", "()Landroid/view/WindowInsets;")
-    }
-
-    // Those of the kinds, from Android 11.
-    fn insets(of kinds: Int) -> AndroidInsets {
-        let found = java.object(windowInsets(), "getInsets", "(I)Landroid/graphics/Insets;", jvalue(i: kinds as jint))
-        return AndroidInsets(left: java.integerField(found, "left") ?? 0, top: java.integerField(found, "top") ?? 0, right: java.integerField(found, "right") ?? 0, bottom: java.integerField(found, "bottom") ?? 0)
-    }
-
-    fn readInsets() -> AndroidInsets {
-        return java.scoped {
-            if apiLevel >= 30 {
-                let bars = java.staticInteger("android/view/WindowInsets$Type", "systemBars") ?? 0
-                let cutout = java.staticInteger("android/view/WindowInsets$Type", "displayCutout") ?? 0
-                return insets(of: bars | cutout)
-            }
-
-            let found = windowInsets()
-            let cutout = java.object(found, "getDisplayCutout", "()Landroid/view/DisplayCutout;")
-            return .older(system: insets(found, "getSystemWindowInset"), stable: insets(found, "getStableInset"), cutout: insets(cutout, "getSafeInset"))
-        }
-    }
-
-    // Four answers, by the name they begin with.
-    fn insets(_ found: RawPtr<Opaque>, _ name: String) -> AndroidInsets {
-        return AndroidInsets(left: java.integer(found, name + "Left", "()I") ?? 0, top: java.integer(found, name + "Top", "()I") ?? 0, right: java.integer(found, name + "Right", "()I") ?? 0, bottom: java.integer(found, name + "Bottom", "()I") ?? 0)
     }
 }
