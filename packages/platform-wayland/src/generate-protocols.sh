@@ -15,8 +15,13 @@
 # else pkg-config is asked for them. WLR_LAYER_SHELL gives
 # wlr-layer-shell-unstable-v1.xml, which is not in wayland-protocols: wlroots'
 # source has it (protocol/), as has wlr-protocols. JinX's jinx-menu-v1.xml is
-# beside this file, and so is ext-background-effect-v1.xml, which
-# wayland-protocols has from 1.47 on. Python 3 reads them.
+# beside this file, and so are ext-background-effect-v1.xml and
+# pointer-warp-v1.xml, which only newer releases of wayland-protocols have.
+# Python 3 reads them.
+#
+# The version of each interface is below. A file with an older one stops this,
+# and what a newer one adds is left out: so any release that has them all gives
+# the same binding.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1:-}" = check ]; then
@@ -28,13 +33,13 @@ protocols=${WAYLAND_PROTOCOLS:-$(pkg-config --variable=pkgdatadir wayland-protoc
 layers=${WLR_LAYER_SHELL:-$(pkg-config --variable=pkgdatadir wlr-protocols)/unstable/wlr-layer-shell-unstable-v1.xml}
 made=$(mktemp)
 trap 'rm -f "$made"' EXIT
-python3 -I - "$core" "$protocols" "$layers" "$here/ext-background-effect-v1.xml" "$here/jinx-menu-v1.xml" > "$made" <<'END'
+python3 -I - "$core" "$protocols" "$layers" "$here/ext-background-effect-v1.xml" "$here/jinx-menu-v1.xml" "$here/pointer-warp-v1.xml" > "$made" <<'END'
 import os
 import re
 import sys
 import xml.etree.ElementTree as tree
 
-core, directory, layers, effects, menus = sys.argv[1:]
+core, directory, layers, effects, menus, warps = sys.argv[1:]
 
 # Each file, and the interfaces of it that are called, with the newest version
 # the package knows: what a compositor has beyond that it is not asked for.
@@ -68,6 +73,7 @@ wanted = [
     (layers, {"zwlr_layer_shell_v1": 4, "zwlr_layer_surface_v1": 4}),
     (effects, {"ext_background_effect_manager_v1": 1, "ext_background_effect_surface_v1": 1}),
     (menus, {"jinx_menu_manager_v1": 1, "jinx_menu_v1": 1, "jinx_status_manager_v1": 1, "jinx_status_item_v1": 1}),
+    (warps, {"wp_pointer_warp_v1": 1}),
 ]
 
 letters = {"int": "i", "uint": "u", "fixed": "f", "string": "s", "object": "o", "new_id": "n", "array": "a", "fd": "h"}

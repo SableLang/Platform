@@ -57,6 +57,15 @@ if [ "$found" != "$pango $cairo" ]; then
     exit 1
 fi
 
+# What GObject offers that is called here is of 2.70 or before, and no later
+# header up to 2.90 declares a function more.
+kinds=$(find_header glibconfig.h "$@")
+minor=$(sed -n 's/^#define GLIB_M[AI][JN]OR_VERSION *\([0-9]*\).*/\1/p' "$kinds" | paste -s -d. -)
+if [ "${minor%%.*}" != 2 ] || [ "${minor#*.}" -lt 70 ]; then
+    echo "the headers are of GLib $minor, and 2.70 or later is needed: set PANGO_CFLAGS" >&2
+    exit 1
+fi
+
 headers=$(mktemp -d)
 trap 'rm -rf "$headers"' EXIT
 echo '#include <pango/pangocairo.h>' > "$headers/text.h"

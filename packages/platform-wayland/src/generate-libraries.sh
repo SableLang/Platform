@@ -14,7 +14,9 @@
 # WAYLAND_INCLUDE gives the directory of wayland-client-core.h,
 # wayland-cursor.h, wayland-egl-core.h and xkbcommon/ (else pkg-config is asked for it: Debian's are
 # in libwayland-dev and libxkbcommon-dev); SABLE names the sable to run. The
-# headers of Wayland have to be of the version pinned here.
+# headers have to be of the versions pinned here. libxkbcommon's do not say
+# theirs, which pkg-config does; XKBCOMMON_VERSION says it of a directory given
+# by hand.
 #
 # The headers are bound together, copied to a directory of their own, since the
 # system's has every other library's too. --dynamic makes LibraryFunctions the
@@ -27,6 +29,7 @@ if [ "${1:-}" = check ]; then
 fi
 sable=${SABLE:-sable}
 version=1.23.1
+keys=1.7.0
 include=${WAYLAND_INCLUDE:-$(pkg-config --variable=includedir wayland-client)}
 if [ ! -f "$include/wayland-client-core.h" ]; then
     echo "no wayland-client-core.h found: set WAYLAND_INCLUDE" >&2
@@ -36,6 +39,17 @@ fi
 found=$(sed -n 's/^#define WAYLAND_VERSION "\(.*\)".*/\1/p' "$include/wayland-version.h")
 if [ "$found" != "$version" ]; then
     echo "$include has Wayland $found, not the pinned $version: set WAYLAND_INCLUDE, or raise the pin" >&2
+    exit 1
+fi
+
+if [ -n "${WAYLAND_INCLUDE:-}" ]; then
+    found=${XKBCOMMON_VERSION:-unknown}
+else
+    found=$(pkg-config --modversion xkbcommon)
+fi
+
+if [ "$found" != "$keys" ]; then
+    echo "libxkbcommon is $found, not the pinned $keys: set WAYLAND_INCLUDE and XKBCOMMON_VERSION, or raise the pin" >&2
     exit 1
 fi
 
