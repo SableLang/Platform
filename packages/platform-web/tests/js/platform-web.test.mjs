@@ -1419,6 +1419,7 @@ check(platform.showNotification("7", "Built", "den/main"), "a notification is sh
 equal(shown[0].title, "Built", "…with its title");
 equal(shown[0].options.body, "den/main", "…its body");
 equal(shown[0].options.tag, "7", "…and its tag, which one after it replaces");
+check(!shown[0].options.silent && !shown[0].options.requireInteraction && shown[0].options.icon === undefined, "…as any, with no picture");
 shown[0].onclick();
 const pressed = notificationRecords();
 equal(pressed.length, 1, "a press is one record");
@@ -1433,6 +1434,14 @@ check(!shown[1].closed, "closing one that is not there closes no other");
 platform.closeNotification("8");
 check(shown[1].closed, "one is closed by its tag");
 platform.closeNotification("8");
+
+platform.showNotification("8", "Synced", "", 0);
+check(shown[2].options.silent && !shown[2].options.requireInteraction, "one of low urgency is silent");
+platform.showNotification("8", "Ada", "", 2, new Uint8Array([1, 2, 3]));
+check(shown[3].options.requireInteraction && !shown[3].options.silent, "a critical one stays");
+equal((await (await fetch(shown[3].options.icon)).arrayBuffer()).byteLength, 3, "…with its picture, which the page holds");
+shown[3].onclose();
+equal(await fetch(shown[3].options.icon).then(() => "there", () => "gone"), "gone", "…until it is closed");
 
 Notification.throws = true;
 check(!platform.showNotification("8", "Built", ""), "a browser that lets only a service worker post is said to refuse");

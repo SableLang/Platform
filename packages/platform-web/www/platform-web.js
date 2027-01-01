@@ -2992,18 +2992,27 @@ export function requestNotificationPermission() {
     globalThis.Notification.requestPermission().then(answered, answered);
 }
 
-export function showNotification(tag, title, body) {
+// The urgency is NotificationUrgency's: 0 comes silently, 2 stays until the user has done with it. The picture is a PNG.
+export function showNotification(tag, title, body, urgency = 1, picture = null) {
     let shown;
+    const icon = picture?.length ? URL.createObjectURL(new Blob([picture.slice()], { type: "image/png" })) : undefined;
+    const letGo = () => {
+        if (icon) {
+            URL.revokeObjectURL(icon);
+        }
+    };
 
     try {
-        shown = new globalThis.Notification(title, { tag, body });
+        shown = new globalThis.Notification(title, { tag, body, icon, silent: urgency === 0, requireInteraction: urgency === 2 });
     } catch {
         // Chrome on Android has the constructor and throws from it: there, only a service worker may.
+        letGo();
         return false;
     }
 
     state.notifications.set(tag, shown);
     const forget = () => {
+        letGo();
         if (state.notifications.get(tag) === shown) {
             state.notifications.delete(tag);
         }

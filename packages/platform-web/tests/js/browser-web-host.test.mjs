@@ -153,12 +153,12 @@ equal(opened.at(-1), "https://example.org/", "…with the URL the program gave")
 const notified = [];
 globalThis.Notification = class {
     static permission = "granted";
-    constructor(title, options) { notified.push([options.tag, title, options.body]); }
+    constructor(title, options) { notified.push([options.tag, title, options.body, options.requireInteraction]); }
     close() { notified.push(["closed"]); }
 };
 equal(host.notificationPermission(), 1, "the permission crosses as a number");
-equal(host.showNotification(64, put("-7", 64), 128, put("Gebäut", 128), 256, put("", 256)), true, "a notification crosses as three strings");
-equal(notified.at(-1).join("|"), "-7|Gebäut|", "…the tag, the title and the body, in that order");
+equal(host.showNotification(64, put("-7", 64), 128, put("Gebäut", 128), 256, put("", 256), 2, 256, 0), true, "a notification crosses as three strings and its urgency");
+equal(notified.at(-1).join("|"), "-7|Gebäut||true", "…the tag, the title, the body and that, in that order");
 host.closeNotification(64, put("-7", 64));
 equal(notified.at(-1).join("|"), "closed", "…and it is closed by its tag");
 

@@ -168,8 +168,8 @@ export function imports(program) {
             openUrl: (address, count) => platform.openUrl(text(address, count)),
             notificationPermission: () => platform.notificationPermission(),
             requestNotificationPermission: () => platform.requestNotificationPermission(),
-            showNotification: (tag, tagCount, title, titleCount, body, bodyCount) =>
-                platform.showNotification(text(tag, tagCount), text(title, titleCount), text(body, bodyCount)),
+            showNotification: (tag, tagCount, title, titleCount, body, bodyCount, urgency, picture, pictureCount) =>
+                platform.showNotification(text(tag, tagCount), text(title, titleCount), text(body, bodyCount), urgency, bytes(picture, pictureCount)),
             closeNotification: (tag, count) => platform.closeNotification(text(tag, count)),
             droppedFileCount: () => platform.droppedFileCount(),
             droppedFileName: index => hold(platform.droppedFileName(index)),

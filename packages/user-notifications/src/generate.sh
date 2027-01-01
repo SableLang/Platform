@@ -35,6 +35,14 @@ messages="$messages,-[UNNotification request],-[UNUserNotificationCenter removeP
 messages="$messages,-[UNUserNotificationCenter removeDeliveredNotificationsWithIdentifiers:]"
 messages="$messages,+[UNNotificationSound defaultSound]"
 messages="$messages,-[UNMutableNotificationContent setSound:],-[UNNotificationSettings authorizationStatus]"
+messages="$messages,-[UNMutableNotificationContent setCategoryIdentifier:],-[UNMutableNotificationContent setAttachments:]"
+messages="$messages,-[UNMutableNotificationContent setInterruptionLevel:],+[NSURL fileURLWithPath:],+[NSSet setWithArray:]"
+messages="$messages,+[UNNotificationAttachment attachmentWithIdentifier:URL:options:error:]"
+messages="$messages,+[UNNotificationAction actionWithIdentifier:title:options:]"
+messages="$messages,+[UNTextInputNotificationAction actionWithIdentifier:title:options:textInputButtonTitle:textInputPlaceholder:]"
+messages="$messages,+[UNNotificationCategory categoryWithIdentifier:actions:intentIdentifiers:options:]"
+messages="$messages,-[UNNotificationCategory identifier],-[UNUserNotificationCenter setNotificationCategories:]"
+messages="$messages,-[UNTextInputNotificationResponse userText]"
 
 "$sable" bindgen --objc "$frameworks/UserNotifications.framework/Headers/UserNotifications.h" \
     --bind "$messages" --internal --module UserNotifications -o "$here/UserNotificationsBinding.sb"
