@@ -12,7 +12,7 @@ import Sable.Time
 /// import Sable.Time
 ///
 /// // The last in the file is shown before the one that comes ahead of it.
-/// let decoder = NullVideoDecoder(VideoConfiguration(.H264, size: Int2(4, 4)), importer: none, reorder: 1)
+/// let decoder = try! NullVideoDecoder(VideoConfiguration(.H264, size: Int2(4, 4)), importer: none, reorder: 1)
 /// try! decoder.decode(VideoPacket([], time: .zero, isKeyFrame: true))
 /// try! decoder.decode(VideoPacket([], time: .milliseconds(80)))
 /// assert(decoder.next()?.time == Duration.zero && decoder.next() == none)
@@ -27,7 +27,17 @@ public final class NullVideoDecoder: VideoDecoder {
     public let isHardware: Bool
 
     /// How many pictures it holds back.
-    public let reorder: Int
+    public var reorder: Int => order.reorder
+
+    /// How many of its pictures may be taken and not released at once: past
+    /// that `decode` throws `VideoError.Refused`, as a system's decoder with no
+    /// memory for another, until one is released. None, unless told otherwise.
+    public var maxLent: Int? = none
+
+    /// What the next `decode` throws, once, in place of taking its packet: a
+    /// packet that is damaged (`Invalid`), or a decoder the system took back
+    /// (`Refused`), which goes on from the next key frame.
+    public var nextError: VideoError? = none
 
     /// How many packets it took, since it was made.
     public private(set) var packetCount: Int = 0
@@ -42,19 +52,18 @@ public final class NullVideoDecoder: VideoDecoder {
 
     let importer: (any VideoImageImporter)?
     let lent: NullVideoLoans = NullVideoLoans()
-    var waiting: NullVideoPicture[] = []
-    var isEnded: Bool = false
-
-    // The time of the key frame begun with; none where one is to come.
-    var began: Duration? = none
-    var isDisposed: Bool = false
+    var order: PictureOrder<NullVideoPicture>
+    var state: VideoDecoderState = VideoDecoderState()
 
     /// A decoder of a video, whose pictures' textures are the importer's.
-    public init(_ configuration: VideoConfiguration, importer: (any VideoImageImporter)?, isHardware: Bool = true, reorder: Int = 0, setup: VideoSetup? = none) {
+    /// Throws `VideoError.Invalid` for what no video is
+    /// (`VideoConfiguration.validate`).
+    public init(_ configuration: VideoConfiguration, importer: (any VideoImageImporter)?, isHardware: Bool = true, reorder: Int = 0, setup: VideoSetup? = none) throws(VideoError) {
+        try configuration.validate()
         self.configuration = configuration
         self.importer = importer
         self.isHardware = isHardware
-        self.reorder = reorder
+        order = PictureOrder(reorder: reorder)
         self.setup = setup
     }
 
@@ -65,40 +74,35 @@ public final class NullVideoDecoder: VideoDecoder {
     /// Takes a packet, whose bytes it does not look at. One of a picture shown
     /// before the key frame begun with gives none, as a system's decoder.
     public fn decode(_ packet: VideoPacket) throws(VideoError) {
-        try check()
-        if isEnded {
-            throw .Refused("A packet was given after finish(). Call reset() first.")
+        try state.check(packet)
+        if let error = nextError {
+            nextError = none
+            if case .Refused(_) = error {
+                state.lose()
+            }
+
+            throw error
         }
 
-        if began == none && !packet.isKeyFrame {
-            throw .Invalid("The packet at \(packet.time) is not a key frame, which a decoder begins with.")
+        if let most = maxLent, lent.count >= most {
+            throw .Refused("The decoder has no memory for another picture, as \(lent.count) are taken. Release those that were shown.")
         }
 
-        let start = began ?? packet.time
-        began = start
-        if packet.time < start {
-            packetCount += 1
-            return
-        }
-
-        let made = NullVideoPicture(configuration, setup, packet, luma: NullVideoDecoder.luma(of: packetCount), importer, lent)
+        state.begin(with: packet)
+        let number = packetCount
         packetCount += 1
-        var at = waiting.count
-        while at > 0 && waiting[at - 1].time > made.time {
-            at -= 1
+        if !state.isPassedOver(packet.time) {
+            order.insert(NullVideoPicture(configuration, setup, packet, luma: NullVideoDecoder.luma(of: number), importer, lent), at: packet.time)
         }
-
-        waiting.insert(made, at: at)
     }
 
     /// The next to be shown, once `reorder` more are there or there are no
     /// more packets.
     public fn next() -> (any VideoPicture)? {
-        if waiting.isEmpty || !isEnded && waiting.count <= reorder {
+        guard let picture = order.next(isLast: state.isEnded) else {
             return none
         }
 
-        let picture = waiting.remove(at: 0)
         lent.count += 1
         picture.isLent = true
         return picture
@@ -106,27 +110,20 @@ public final class NullVideoDecoder: VideoDecoder {
 
     /// Lets the pictures held back go.
     public fn finish() throws(VideoError) {
-        try check()
-        isEnded = true
+        try state.check()
+        state.finish()
     }
 
     /// Forgets the pictures not taken, and begins again with a key frame.
     public fn reset() {
-        waiting = []
-        isEnded = false
-        began = none
+        order.removeAll()
+        state.reset()
     }
 
     /// Lets go of the pictures not taken.
     public fn dispose() {
-        waiting = []
-        isDisposed = true
-    }
-
-    fn check() throws(VideoError) {
-        if isDisposed {
-            throw .Refused("The decoder was used after it was disposed of.")
-        }
+        order.removeAll()
+        state.dispose()
     }
 }
 

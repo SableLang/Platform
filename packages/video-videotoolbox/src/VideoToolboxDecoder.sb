@@ -40,10 +40,7 @@ public final class VideoToolboxDecoder: VideoDecoder {
     // of, and how it went.
     let answer: DecodedImage = DecodedImage()
 
-    // The time of the key frame begun with; none where one is to come.
-    var began: Duration? = none
-    var isEnded: Bool = false
-    var isDisposed: Bool = false
+    var state: VideoDecoderState = VideoDecoderState()
 
     init(_ frameworks: VideoFrameworks, _ configuration: VideoConfiguration, _ importer: (any VideoImageImporter)?) throws(VideoError) {
         self.frameworks = frameworks
@@ -52,7 +49,13 @@ public final class VideoToolboxDecoder: VideoDecoder {
         setup = try .read(configuration)
         size = setup.size
         order = PictureOrder(reorder: setup.reorder)
-        try open()
+        // No 'deinit' runs for an object whose initializer threw.
+        do {
+            try open()
+        } catch {
+            letGo()
+            throw error
+        }
     }
 
     deinit {
@@ -66,8 +69,13 @@ public final class VideoToolboxDecoder: VideoDecoder {
         case .Vp9  => kCMVideoCodecType_VP9
     })
 
-    // Makes the system's session, and what describes the video to it.
+    // Makes the system's session, and what describes the video to it. In a pool,
+    // as a player's thread may have none for what the frameworks leave there.
     fn open() throws(VideoError) {
+        try frameworks.objc.withAutoreleasePool { () throws(VideoError) in try make() }
+    }
+
+    fn make() throws(VideoError) {
         let calls = frameworks.calls
         let codec = VideoToolboxDecoder.codec(configuration.codec)
         let arena = CArena()
@@ -142,7 +150,6 @@ public final class VideoToolboxDecoder: VideoDecoder {
         }
 
         wasOpened = true
-
         isHardware = asksHardware()
     }
 
@@ -196,15 +203,7 @@ public final class VideoToolboxDecoder: VideoDecoder {
     /// frame begun with is passed over, whether it could be decoded or not: a
     /// film gone to the middle of has those, which lean on what was not given.
     public fn decode(_ packet: VideoPacket) throws(VideoError) {
-        try check()
-        if isEnded {
-            throw .Refused("A packet was given after finish(). Call reset() first.")
-        }
-
-        if began == none && !packet.isKeyFrame {
-            throw .Invalid("The packet at \(packet.time) is not a key frame, which a decoder begins with.")
-        }
-
+        try state.check(packet)
         if packet.data.isEmpty {
             throw .Invalid("The packet at \(packet.time) has no bytes.")
         }
@@ -217,29 +216,29 @@ public final class VideoToolboxDecoder: VideoDecoder {
             try open()
         }
 
-        let start = began ?? packet.time
-        began = start
         let status = frameworks.objc.withAutoreleasePool { send(packet) }
         let image = answer.taken()
         if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderRemovedErr {
             frameworks.release(image)
             close()
-            began = none
+            state.lose()
             throw .Refused("The system took its video decoder back: error \(status).")
         }
 
         if status != 0 {
             frameworks.release(image)
-            if packet.time < start {
+            if state.isPassedOver(packet.time) {
                 return
             }
 
             throw .Invalid("The packet at \(packet.time) cannot be decoded: error \(status).")
         }
 
+        // Only now: a key frame that cannot be decoded is none to begin with.
+        state.begin(with: packet)
         // Decoded from what the session kept of before a reset, it may be the
         // wrong one.
-        if packet.time < start {
+        if state.isPassedOver(packet.time) {
             frameworks.release(image)
         } else if !image.isNull {
             order.insert(VideoToolboxPicture(frameworks, image, packet, setup.color, isSaid: configuration.color != none, importer), at: packet.time)
@@ -286,26 +285,30 @@ public final class VideoToolboxDecoder: VideoDecoder {
     /// The next picture to be shown: once as many more are there as the
     /// video's setup bytes say may come before it, or there are no more
     /// packets.
-    public fn next() -> (any VideoPicture)? => order.next(isLast: isEnded)
+    public fn next() -> (any VideoPicture)? => order.next(isLast: state.isEnded)
 
     /// Says that there are no more packets, and lets the pictures held back
     /// go.
     public fn finish() throws(VideoError) {
-        try check()
-        isEnded = true
+        try state.check()
+        state.finish()
     }
 
     /// Forgets the pictures not taken, and begins again with a key frame.
     public fn reset() {
-        order.waiting = []
-        isEnded = false
-        began = none
+        order.removeAll()
+        state.reset()
     }
 
     /// Lets go of the system's decoder. Pictures taken stay.
     public fn dispose() {
-        isDisposed = true
-        order.waiting = []
+        state.dispose()
+        order.removeAll()
+        letGo()
+    }
+
+    // Everything of the system's.
+    fn letGo() {
         close()
         frameworks.release(format.raw)
         format = .null
@@ -316,18 +319,15 @@ public final class VideoToolboxDecoder: VideoDecoder {
             return
         }
 
-        unsafe {
-            frameworks.calls.VTDecompressionSessionInvalidate(session)
+        frameworks.objc.withAutoreleasePool {
+            unsafe {
+                frameworks.calls.VTDecompressionSessionInvalidate(session)
+            }
+
+            frameworks.release(session.raw)
         }
 
-        frameworks.release(session.raw)
         session = .null
         output = none
-    }
-
-    fn check() throws(VideoError) {
-        if isDisposed {
-            throw .Refused("The decoder was used after it was disposed of.")
-        }
     }
 }

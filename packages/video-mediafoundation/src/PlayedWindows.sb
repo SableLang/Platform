@@ -1,0 +1,270 @@
+module Platform.Video.MediaFoundation
+
+import Sable.Interop
+
+// A Windows of a test's own: a GPU and a decoder on it that do what Windows'
+// do, in the processor's memory, so that what calls them is tested on any
+// system, and with faults no machine has when asked. For one thread.
+//
+// A packet is three bytes: the number of its picture, and half its width and
+// height. The picture has that number for its lightness, and 100 more for its
+// colors, where it was copied and drawn from the right place, and nothing
+// elsewhere. 255 for a number is a packet that cannot be decoded.
+package final class PlayedWindows {
+    // The GPUs, by number, and whether each decodes.
+    package var adapters: (number: U64, decodes: Bool)[] = [(1, true)]
+
+    // How many pictures the decoder gathers before it gives them, all at once.
+    package var batch: Int = 1
+
+    // Whether the GPU was reset: nothing it is asked is done.
+    package var isLost: Bool = false
+
+    // The GPU a device was last made on.
+    package var chosen: U64 = 0
+
+    // Handles made and not closed.
+    package var handleCount: Int = 0
+
+    // How many objects there are of each kind.
+    var living: [String: Int] = [:]
+    var faults: [String: (after: Int, status: Int)] = [:]
+
+    // The decoder's: what it was given, and whether it gives that now.
+    var waiting: (number: U8, time: LONGLONG, width: Int, height: Int)[] = []
+    var isGiving: Bool = false
+    var size: (width: Int, height: Int) = (0, 0)
+
+    // What is bound to draw with.
+    weak var target: PlayedObject? = none
+    weak var source: PlayedObject? = none
+    var area: (width: Int, height: Int) = (0, 0)
+    let tables: PlayedTables = PlayedTables()
+
+    package init() { }
+
+    // E_OUTOFMEMORY, and DXGI_ERROR_DEVICE_REMOVED.
+    package static let noMemory: Int = Int(E_OUTOFMEMORY)
+    static let removed: HRESULT = .truncating(0x887A_0005)
+
+    // Where in its texture a picture begins, and the layer it is in.
+    static let left: Int = 2
+    static let top: Int = 4
+    static let layer: UINT = 1
+
+    // Has a call fail once, when it was made so many times more.
+    package fn fail(_ call: String, after: Int = 0, with status: Int = PlayedWindows.noMemory) {
+        faults[call] = (after, status)
+    }
+
+    // All the objects there are.
+    package var objectCount: Int => living.values.reduce(0) { $0 + $1 }
+
+    // How many there are of a kind.
+    package fn count(of name: String) -> Int => living[name] ?? 0
+
+    package fn backend() -> MediaFoundationBackend => MediaFoundationBackend(MediaLibrary(none, functions()))
+
+    // A packet of a picture.
+    package static fn packet(_ number: U8, _ width: Int, _ height: Int) -> U8[] => [number, U8(width / 2), U8(height / 2)]
+
+    // The size of the picture given next: a small one's before the first.
+    var next: (width: Int, height: Int) {
+        get {
+            return waiting.first.map { ($0.width, $0.height) } ?? (size.width > 0 ? size : (16, 16))
+        }
+    }
+
+    fn answer(_ call: String) -> HRESULT {
+        if isLost {
+            return PlayedWindows.removed
+        }
+
+        guard let fault = faults[call] else {
+            return 0
+        }
+
+        if fault.after > 0 {
+            faults[call] = (fault.after - 1, fault.status)
+            return 0
+        }
+
+        faults[call] = none
+        return HRESULT(fault.status)
+    }
+
+    fn make(_ name: String, _ table: Int, of base: PlayedObject? = none) -> PlayedObject => PlayedObject(self, name, table: table, of: base)
+
+    // Gives a new object by a call, or has it fail.
+    fn give<T>(_ call: String, _ name: String, _ table: Int, of base: PlayedObject? = none, to place: RawPtr<RawPtr<T>>) -> HRESULT {
+        let status = answer(call)
+        unsafe {
+            place.store(status < 0 ? .null : make(name, table, of: base).pointer())
+        }
+
+        return status
+    }
+
+    fn functions() -> MediaFunctions {
+        unsafe {
+            var calls = MediaFunctions { _ in .null }
+            calls.PFN_D3D11CreateDevice = { adapter, _, _, _, _, _, _, device, _, context in
+                let status = give("D3D11CreateDevice", "device", tables.device, to: device)
+                if status >= 0 {
+                    chosen = adapter.isNull ? adapters[0].number : U64(PlayedObject.at(adapter).time)
+                    _ = give("", "context", tables.context, to: context)
+                }
+
+                return status
+            }
+
+            calls.PFN_MFCreateDXGIDeviceManager = { token, manager in
+                unsafe {
+                    token.store(7)
+                }
+
+                return give("MFCreateDXGIDeviceManager", "manager", tables.manager, to: manager)
+            }
+
+            calls.PFN_MFCreateMediaType = { type in give("MFCreateMediaType", "type", tables.attributes, to: type) }
+            calls.PFN_MFCreateSample = { sample in give("MFCreateSample", "sample", tables.sample, to: sample) }
+            calls.PFN_MFCreateMemoryBuffer = { count, buffer in
+                let status = give("MFCreateMemoryBuffer", "buffer", tables.buffer, to: buffer)
+                if status >= 0 {
+                    unsafe {
+                        PlayedObject.at(buffer.load()).memory = .allocate(count: Int(count))
+                    }
+                }
+
+                return status
+            }
+
+            calls.PFN_MFTEnumEx = { _, _, _, _, found, count in
+                unsafe {
+                    let list = RawPtr<RawPtr<Activator>>.allocate(count: 1)
+                    list.initialize(to: make("activator", tables.activator).pointer())
+                    found.store(list)
+                    count.store(1)
+                }
+
+                return 0
+            }
+
+            calls.PFN_CoTaskMemFree = { memory in
+                unsafe {
+                    memory.cast(to: RawPtr<Activator>.self).deallocate()
+                }
+            }
+
+            calls.PFN_CreateDXGIFactory1 = { _, made in give("CreateDXGIFactory1", "list", tables.adapterList, to: made) }
+            calls.PFN_CloseHandle = { _ in
+                handleCount -= 1
+                return 1
+            }
+
+            return calls
+        }
+    }
+
+    // Gives the next picture, or says why not.
+    fn output(_ sample: RawPtr<DecodedSample>) -> HRESULT {
+        let status = answer("ProcessOutput")
+        if status < 0 {
+            return status
+        }
+
+        if waiting.isEmpty {
+            isGiving = false
+        }
+
+        guard isGiving, let next = waiting.first else {
+            return MF_E_TRANSFORM_NEED_MORE_INPUT
+        }
+
+        if next.width != size.width || next.height != size.height {
+            return MF_E_TRANSFORM_STREAM_CHANGE
+        }
+
+        waiting.remove(at: 0)
+        let texture = make("texture", tables.texture)
+        texture.shape = PlayedWindows.coded(size, layers: 4)
+        texture.value = next.number
+        texture.filled = size
+        let made = make("sample", tables.sample, of: texture)
+        // The sample keeps it now.
+        texture.letGo()
+        made.time = next.time
+        unsafe {
+            var given = DecodedSample()
+            given.sample = made.pointer()
+            sample.store(given)
+        }
+
+        return 0
+    }
+
+    // A texture of a decoder's: whole blocks, with room before the picture.
+    static fn coded(_ size: (width: Int, height: Int), layers: UINT) -> TextureShape {
+        var shape = TextureShape()
+        shape.width = UINT((size.width + left + 15) / 16 * 16)
+        shape.height = UINT((size.height + top + 15) / 16 * 16)
+        shape.layers = layers
+        shape.format = DXGI_FORMAT_NV12
+        return shape
+    }
+
+    // Copies a box of a texture to the start of another: of the picture what
+    // is in the box, where that begins with it.
+    fn copy(_ from: PlayedObject, _ layer: UINT, _ box: TextureBox?, to: PlayedObject) {
+        to.value = from.value
+        guard let box = box else {
+            to.filled = from.filled
+            return
+        }
+
+        let isRight = Int(box.left) == PlayedWindows.left && Int(box.top) == PlayedWindows.top && layer == PlayedWindows.layer && box.right <= from.shape.width && box.bottom <= from.shape.height
+        let wide = Int(box.right - box.left).min(other: Int(to.shape.width)).min(other: from.filled.width)
+        let tall = Int(box.bottom - box.top).min(other: Int(to.shape.height)).min(other: from.filled.height)
+        to.filled = isRight ? (wide, tall) : (0, 0)
+    }
+
+    // Draws the texture bound over all of the one drawn into, as large as the
+    // area, of which a color is for two by two.
+    fn draw() {
+        guard let into = target?.base, let from = source?.base else {
+            return
+        }
+
+        let isColor = into.shape.format == DXGI_FORMAT_R8G8_UNORM || into.shape.format == DXGI_FORMAT_R16G16_UNORM
+        into.value = from.value + (isColor ? 100 : 0)
+        let scale = isColor ? 2 : 1
+        into.filled = ((from.filled.width + scale - 1) / scale, (from.filled.height + scale - 1) / scale)
+        if area.width != Int(into.shape.width) || area.height != Int(into.shape.height) {
+            into.filled = (0, 0)
+        }
+    }
+
+    // Lends a texture's bytes: its value where it has it, and nothing else.
+    fn map(_ texture: PlayedObject) -> MappedTexture {
+        let size = texel(texture.shape.format)
+        let (wide, tall) = (Int(texture.shape.width), Int(texture.shape.height))
+        let pitch = wide * size + 8
+        unsafe {
+            texture.memory = .allocate(count: pitch * tall)
+            for row in 0..<tall {
+                for column in 0..<pitch {
+                    let isIn = row < texture.filled.height && column < texture.filled.width * size
+                    texture.memory.advanced(by: row * pitch + column).initialize(to: isIn ? texture.value : 0)
+                }
+            }
+        }
+
+        var mapped = MappedTexture()
+        mapped.bytes = texture.memory.cast(to: BYTE.self)
+        mapped.rowPitch = UINT(pitch)
+        return mapped
+    }
+
+    // The bytes of a texel.
+    fn texel(_ format: UINT) -> Int => format == DXGI_FORMAT_R8_UNORM ? 1 : format == DXGI_FORMAT_R16G16_UNORM ? 4 : 2
+}

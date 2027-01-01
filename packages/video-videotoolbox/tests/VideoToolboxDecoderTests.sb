@@ -26,90 +26,14 @@ fn decoder(_ clip: VideoClip, _ importer: (any VideoImageImporter)? = none) thro
     return try backend.makeDecoder(clip.video, importer: importer)
 }
 
-// The number of a picture, by its lightness, and whether its colors are the
-// clip's.
-fn number(_ picture: any VideoPicture) throws -> Int {
-    let pixels = try picture.copy()
-    let scale = picture.bitDepth == 8 ? 1 : 4
-    let left = pixels.value(x: 32, y: 64)
-    let right = pixels.value(x: 96, y: 64)
-    expect((right.y - 200 * scale).abs() <= 3 * scale)
-    expect((left.cb - 90 * scale).abs() <= 3 * scale && (left.cr - 160 * scale).abs() <= 3 * scale)
-    return (left.y / scale - 40 + 7) / 15
-}
-
-// Adds the numbers of the pictures there are, each held to the clip.
-fn take(_ decoder: any VideoDecoder, _ clip: VideoClip, _ numbers: inout Int[]) throws {
-    while let picture = decoder.next() {
-        expect(picture.size == Int2(128, 128) && picture.bitDepth == clip.video.bitDepth)
-        expect(picture.color == VideoColor(.Bt709) && picture.duration == .milliseconds(40))
-        expect(picture.time == .milliseconds(numbers.count * 40))
-        numbers.append(try number(picture))
-        picture.release()
-    }
-}
+// Which picture of the clip one is; a failure where it is none.
+fn number(_ picture: any VideoPicture) throws -> Int => require(try VideoClip.number(of: picture))
 
 @test(arguments: [VideoCodec.H264, .H265, .Av1, .Vp9])
-fn everyPictureComesInTheOrderItIsShown(codec: VideoCodec) throws {
+fn itKeepsWhatEveryDecoderPromises(codec: VideoCodec) throws {
     let clip = VideoClip.of(codec)
-    let decoder = try decoder(clip)
-    var numbers: Int[] = []
-    for packet in clip.packets {
-        try decoder.decode(packet)
-        try take(decoder, clip, &numbers)
-    }
-
-    expect(numbers.count >= 7)
-    try decoder.finish()
-    try take(decoder, clip, &numbers)
-    expect(numbers == (0..<10).toArray())
-    decoder.dispose()
-}
-
-// From the second key frame on, whose pictures shown before it lean on what
-// was not given.
-@test(arguments: [VideoCodec.H264, .H265])
-fn aFilmIsGoneToTheMiddleOf(codec: VideoCodec) throws {
-    let clip = VideoClip.of(codec)
-    let decoder = try decoder(clip)
-    let second = clip.packets.lastIndex { $0.isKeyFrame }!
-    expect(second > 0)
-    // What was decoded before is of no use to what comes after (#1559).
-    for packet in clip.packets[0..<second] {
-        try decoder.decode(packet)
-    }
-
-    decoder.reset()
-    expectThrows(VideoError.self) { try decoder.decode(clip.packets[1]) }
-    for packet in clip.packets[second...] {
-        try decoder.decode(packet)
-    }
-
-    try decoder.finish()
-    var numbers: Int[] = []
-    while let picture = decoder.next() {
-        numbers.append(try number(picture))
-    }
-
-    let first = Int(clip.packets[second].time.totalMilliseconds) / 40
-    expect(numbers == (first..<10).toArray())
-}
-
-@test
-fn aPictureOutlivesItsDecoder() throws {
-    let clip = VideoClip.of(.H264)
-    let decoder = try decoder(clip)
-    try decoder.decode(clip.packets[0])
-    try decoder.finish()
-    let picture = require(decoder.next())
-    expectThrows(VideoError.self) { try decoder.decode(clip.packets[1]) }
-    decoder.dispose()
-    expectThrows(VideoError.self) { try decoder.decode(clip.packets[0]) }
-    expect(try number(picture) == 0)
-    expectThrows(GraphicsError.self) { _ = try picture.planes() }
-    picture.release()
-    expectThrows(VideoError.self) { _ = try picture.copy() }
-    expectThrows(GraphicsError.self) { _ = try picture.planes() }
+    _ = try decoder(clip)
+    expect(DecoderPromises.wrong(of: VideoToolboxBackend(), clip, early: 7) == [])
 }
 
 @test
@@ -125,6 +49,120 @@ fn aPacketThatIsNoneIsRefusedAndTheNextTaken() throws {
     expect(try number(require(decoder.next())) == 0)
 }
 
+// Cut at every side out of what is decoded, which is whole blocks (#2143).
+@test
+fn aPictureIsCutAtItsEdges() throws {
+    let clip = VideoClip.cropped
+    let decoder = try decoder(clip)
+    try decoder.decode(clip.packets[0])
+    try decoder.finish()
+    let pixels = try require(decoder.next()).copy()
+    expect(pixels.size == Int2(130, 98))
+    for (x, y, luma, cb, cr) in VideoClip.edges {
+        let value = pixels.value(x: x, y: y)
+        expect((value.y - luma).abs() <= 4 && (value.cb - cb).abs() <= 4 && (value.cr - cr).abs() <= 4, "\(x), \(y): \(value) and not \(luma), \(cb), \(cr)")
+    }
+}
+
+// (#2143, #1223)
+@test
+fn aVideoMayGoOnInAnotherSize() throws {
+    _ = try decoder(.resized)
+    expect(DecoderPromises.wrong(of: VideoToolboxBackend(), .resized) == [])
+}
+
+// Of H.264, whose setup says it at bit 4 of its byte 18: the decoder gives the
+// range the video has, and the picture says which (#2154).
+@test
+fn aVideoOfTheFullRangeSaysSo() throws {
+    let clip = VideoClip.of(.H264)
+    _ = try decoder(clip)
+    var video = clip.video
+    video.setup[18] ^= 0x10
+    expect(try VideoSetup.read(video).color == VideoColor(.Bt709, isFullRange: true))
+    let decoder = try VideoToolboxBackend().makeDecoder(video)
+    try decoder.decode(clip.packets[0])
+    try decoder.finish()
+    let picture = require(decoder.next())
+    expect(picture.color == VideoColor(.Bt709, isFullRange: true) && (try number(picture)) == 0)
+}
+
+// As the system says of the codec, asked apart from any decoder (#2154).
+@test(arguments: [VideoCodec.H264, .H265, .Vp9])
+fn itIsHardwareWhereTheSystemSaysSo(codec: VideoCodec) throws {
+    let clip = VideoClip.of(codec)
+    let decoder = try decoder(clip)
+    var bare = clip.video
+    bare.setup = []
+    expect(decoder.isHardware == (VideoToolboxBackend().support(for: bare) == .Hardware))
+}
+
+// What the system takes back, as from an app in the background (#2154).
+@test
+fn aDecoderTakenBackGoesOnFromTheNextKeyFrame() throws {
+    let clip = VideoClip.of(.H265)
+    _ = try decoder(clip)
+    let faults = VideoToolboxFaults()
+    let decoder = try faults.backend().makeDecoder(clip.video)
+    try decoder.decode(clip.packets[0])
+    faults.packetStatus = VideoToolboxFaults.lost
+    guard case .Refused(let text) = require(expectThrows(VideoError.self) { try decoder.decode(clip.packets[1]) }) else {
+        recordFailure("it is not refused")
+        return
+    }
+
+    expect(text.contains("\(VideoToolboxFaults.lost)"))
+    expectThrows(VideoError.self) { try decoder.decode(clip.packets[2]) }
+    // It may be busy still, and is asked again at the next.
+    let key = clip.packets.lastIndex { $0.isKeyFrame }!
+    faults.sessionStatus = VideoToolboxFaults.busy
+    expectThrows(VideoError.self) { try decoder.decode(clip.packets[key]) }
+    for packet in clip.packets[key...] {
+        try decoder.decode(packet)
+    }
+
+    try decoder.finish()
+    var numbers: Int[] = []
+    while let picture = decoder.next() {
+        numbers.append(try number(picture))
+    }
+
+    expect(numbers == [0, 5, 6, 7, 8, 9])
+    decoder.dispose()
+    expect(faults.descriptionCount == 0)
+}
+
+// (#2150)
+@test
+fn aDecoderThatCannotBeMadeLeavesNothing() throws {
+    let clip = VideoClip.of(.H264)
+    _ = try decoder(clip)
+    let faults = VideoToolboxFaults()
+    faults.sessionStatus = VideoToolboxFaults.busy
+    expectThrows(VideoError.self) { _ = try faults.backend().makeDecoder(clip.video) }
+    expect(faults.descriptionCount == 0)
+    let decoder = try faults.backend().makeDecoder(clip.video)
+    expect(faults.descriptionCount == 1)
+    decoder.dispose()
+    expect(faults.descriptionCount == 0)
+}
+
+// What comes after it is refused for want of one, and what is shown before the
+// next that is good is passed over (#2153).
+@test
+fn aKeyFrameThatCannotBeDecodedIsNotBegunWith() throws {
+    let clip = VideoClip.of(.H265)
+    let decoder = try decoder(clip)
+    expectThrows(VideoError.self) { try decoder.decode(VideoPacket([0, 0, 0, 3, 1, 2, 3], time: .zero, isKeyFrame: true)) }
+    expect(expectThrows(VideoError.self) { try decoder.decode(clip.packets[1]) } == .Invalid("The packet at 120ms is not a key frame, which a decoder begins with."))
+    for packet in clip.packets[clip.packets.lastIndex { $0.isKeyFrame }!...] {
+        try decoder.decode(packet)
+    }
+
+    try decoder.finish()
+    expect(try number(require(decoder.next())) == 5)
+}
+
 @test
 fn aVideoTheSystemCannotReadIsRefused() throws {
     let backend = VideoToolboxBackend()
@@ -134,6 +172,14 @@ fn aVideoTheSystemCannotReadIsRefused() throws {
     video.setup = [1, 2, 3]
     expect(backend.support(for: video) == .None)
     expectThrows(VideoError.self) { _ = try backend.makeDecoder(video) }
+    // In the middle of the pictures' parameter set (#2151).
+    video.setup = VideoClip.of(.H264).video.setup[0..<41].toArray()
+    expect(backend.support(for: video) == .None)
+    guard case .Invalid(_) = require(expectThrows(VideoError.self) { _ = try backend.makeDecoder(video) }) else {
+        recordFailure("it is not said to be invalid")
+        return
+    }
+
     video.setup = []
     expect(backend.support(for: video) != .None)
     video.size = Int2(0, 0)
@@ -143,22 +189,20 @@ fn aVideoTheSystemCannotReadIsRefused() throws {
 @test
 fn whereThereIsNoVideoToolboxItSaysSo() throws {
     let backend = VideoToolboxBackend()
+    expect(backend.isAvailable == (backend.unavailableReason == none))
     try skip(if: backend.isAvailable, "this is macOS, which has VideoToolbox")
     expect(backend.support(for: VideoClip.of(.H264).video) == .None)
     expectThrows(VideoError.self) { _ = try backend.makeDecoder(VideoClip.of(.H264).video) }
 }
 
-// Where the decoder left it, drawn with VideoColor.rows: nothing is copied.
-@test(arguments: [VideoCodec.H264, .H265])
-fn aPictureIsSampledWhereItIs(codec: VideoCodec) throws {
-    try skip(if: !VideoToolboxBackend().isAvailable, "VideoToolbox is macOS's and iOS's alone")
-    try MetalTestDevice.run { device in
-        let clip = VideoClip.of(codec)
-        let decoder = try VideoToolboxBackend().makeDecoder(clip.video, importer: MetalVideoImageImporter(device))
-        for packet in clip.packets[0..<6] {
-            try decoder.decode(packet)
-        }
+// Draws pictures with VideoColor.rows, where the decoder left them.
+struct Drawing {
+    let device: MetalDevice
+    let pipeline: PipelineHandle
+    let descriptors: DescriptorSetHandle
 
+    init(_ device: MetalDevice) throws {
+        self.device = device
         let vertex = try device.createShader(.Vertex, TestShaders.source("vertex float4 all_of_it(uint id [[vertex_id]]) { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0); }"), name: "all of it")
         let fragment = try device.createShader(.Fragment, TestShaders.source("""
             struct Picture { texture2d<float> luma [[id(0)]]; texture2d<float> chroma [[id(1)]]; };
@@ -173,29 +217,48 @@ fn aPictureIsSampledWhereItIs(codec: VideoCodec) throws {
         let bindings = [0 as U32, 1].map { DescriptorBinding(binding: $0, kind: .SampledTexture, stages: .Fragment) }.toArray()
         let setLayout = try device.createDescriptorSetLayout(DescriptorSetLayoutDescription(slot: .PerFrame, bindings: bindings, name: "picture"))
         let layout = try device.createPipelineLayout(PipelineLayoutDescription(sets: [setLayout], pushConstants: [PushConstantRange(stages: .Fragment, offset: 0, size: 48)], name: "picture"))
-        let pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "picture"))
-        let descriptors = try device.createDescriptorSet(setLayout, name: "picture")
+        pipeline = try device.createGraphicsPipeline(GraphicsPipelineDescription(vertex: vertex, fragment: fragment, layout: layout, colorTargets: [ColorTargetState(format: .Rgba8UNorm)], rasterizer: .twoSided, depthStencil: .disabled, name: "picture"))
+        descriptors = try device.createDescriptorSet(setLayout, name: "picture")
+    }
+
+    fn draw(_ picture: any VideoPicture) throws -> TestPicture {
+        let planes = try picture.planes()
+        try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, planes.luma), DescriptorWrite.texture(1, planes.chroma)])
+        let rows = picture.color.rows(bitDepth: picture.bitDepth)
+        var bytes = U8[](repeating: 0, count: 48)
+        for (at, row) in [rows.red, rows.green, rows.blue].enumerated() {
+            for (offset, value) in [row.x, row.y, row.z, row.w].enumerated() {
+                bytes.writeF32(value, at: at * 16 + offset * 4, endian: .Little)
+            }
+        }
+
+        return try .draw(device, width: Int(picture.size.x), height: Int(picture.size.y)) { list in
+            list.bindPipeline(pipeline)
+            list.bindDescriptorSet(.PerFrame, descriptors)
+            list.pushConstants(.Fragment, offset: 0, bytes)
+            list.draw(3)
+        }
+    }
+}
+
+// Where the decoder left it, drawn with VideoColor.rows: nothing is copied.
+@test(arguments: [VideoCodec.H264, .H265])
+fn aPictureIsSampledWhereItIs(codec: VideoCodec) throws {
+    try skip(if: !VideoToolboxBackend().isAvailable, "VideoToolbox is macOS's and iOS's alone")
+    try MetalTestDevice.run { device in
+        let clip = VideoClip.of(codec)
+        let decoder = try VideoToolboxBackend().makeDecoder(clip.video, importer: MetalVideoImageImporter(device))
+        for packet in clip.packets[0..<6] {
+            try decoder.decode(packet)
+        }
+
+        let drawing = try Drawing(device)
         for index in 0..<3 {
             let picture = require(decoder.next())
             let before = device.liveResourceCount
             let planes = try picture.planes()
             expect((try picture.planes()).luma == planes.luma)
-            try device.updateDescriptorSet(descriptors, [DescriptorWrite.texture(0, planes.luma), DescriptorWrite.texture(1, planes.chroma)])
-            let rows = picture.color.rows(bitDepth: picture.bitDepth)
-            var bytes = U8[](repeating: 0, count: 48)
-            for (at, row) in [rows.red, rows.green, rows.blue].enumerated() {
-                for (offset, value) in [row.x, row.y, row.z, row.w].enumerated() {
-                    bytes.writeF32(value, at: at * 16 + offset * 4, endian: .Little)
-                }
-            }
-
-            let drawn = try TestPicture.draw(device, width: 128, height: 128) { list in
-                list.bindPipeline(pipeline)
-                list.bindDescriptorSet(.PerFrame, descriptors)
-                list.pushConstants(.Fragment, offset: 0, bytes)
-                list.draw(3)
-            }
-
+            let drawn = try drawing.draw(picture)
             let left = picture.color.rgb(F32(40 + 15 * index) / 255, 90.0 / 255.0, 160.0 / 255.0)
             let right = picture.color.rgb(200.0 / 255.0, 90.0 / 255.0, 160.0 / 255.0)
             for (x, color) in [(32, left), (96, right)] {
@@ -207,6 +270,28 @@ fn aPictureIsSampledWhereItIs(codec: VideoCodec) throws {
             expect(device.liveResourceCount <= before)
         }
 
+        decoder.dispose()
+    }
+}
+
+// Its edges too, where it is cut out of a larger one (#2143).
+@test
+fn aCutPictureIsSampledToItsEdges() throws {
+    try skip(if: !VideoToolboxBackend().isAvailable, "VideoToolbox is macOS's and iOS's alone")
+    try MetalTestDevice.run { device in
+        let clip = VideoClip.cropped
+        let decoder = try VideoToolboxBackend().makeDecoder(clip.video, importer: MetalVideoImageImporter(device))
+        try decoder.decode(clip.packets[0])
+        try decoder.finish()
+        let picture = require(decoder.next())
+        let drawn = try Drawing(device).draw(picture)
+        for (x, y, luma, cb, cr) in VideoClip.edges {
+            let color = picture.color.rgb(F32(luma) / 255, F32(cb) / 255, F32(cr) / 255)
+            let wanted = [color.x, color.y, color.z, 1].map { ($0.clamped(to: 0...1) * 255).rounded() as U8 }.toArray()
+            expect(drawn.isNear(x, y, wanted[0..<4], within: 8), "\(x), \(y): \(drawn[x, y]) and not \(wanted)")
+        }
+
+        picture.release()
         decoder.dispose()
     }
 }
@@ -248,40 +333,20 @@ fn thePicturesHaveTheVideosSizeWhateverTheContainerSays(codec: VideoCodec, side:
     expect(picture.size == Int2(128, 128) && (try number(picture)) == 0)
 }
 
-// The clip's first key frame, one of 64 by 64 made of it, and the first again
-// (#1223).
-@test
-fn aVp9FilmMayGoOnInAnotherSize() throws {
-    let clip = VideoClip.of(.Vp9)
-    let decoder = try decoder(clip)
-    var small = clip.packets[0].data
-    (small[5], small[7]) = (3, 3)
-    try decoder.decode(clip.packets[0])
-    try decoder.decode(VideoPacket(small, time: .milliseconds(400), isKeyFrame: true))
-    try decoder.decode(VideoPacket(clip.packets[0].data, time: .milliseconds(800), isKeyFrame: true))
-    try decoder.finish()
-    expect(try number(require(decoder.next())) == 0)
-    let less = require(decoder.next())
-    expect(less.size == Int2(64, 64) && less.time == .milliseconds(400))
-    let pixels = try less.copy()
-    expect((pixels.value(x: 32, y: 32).y - 40).abs() <= 3 && (pixels.value(x: 60, y: 60).cb - 90).abs() <= 3)
-    let last = require(decoder.next())
-    expect(last.size == Int2(128, 128) && (try number(last)) == 0 && decoder.next() == none)
-}
-
-// A record cut by a byte is the file's fault and not the system's (#1560).
+// A record the system cannot read is the file's fault and not the system's
+// (#1560).
 @test
 fn aDamagedRecordIsNotSaidToBeAMissingDecoder() throws {
     let clip = VideoClip.of(.H265)
     _ = try decoder(clip)
-    var video = clip.video
-    video.setup.removeLast(1)
-    let error = require(expectThrows(VideoError.self) { _ = try VideoToolboxBackend().makeDecoder(video) })
-    if case .Invalid(let text) = error {
-        expect(text.contains("may be damaged"), text)
-    } else {
-        expect(false, "\(error)")
+    let faults = VideoToolboxFaults()
+    faults.sessionStatus = VideoToolboxFaults.damaged
+    guard case .Invalid(let text) = require(expectThrows(VideoError.self) { _ = try faults.backend().makeDecoder(clip.video) }) else {
+        recordFailure("it is not said to be invalid")
+        return
     }
+
+    expect(text.contains("may be damaged"))
 }
 
 // (#1562)

@@ -96,10 +96,13 @@ directory that holds the library.
 output play silence on each; the one that hears a microphone skips unless the
 program may.
 
-`video-videotoolbox`'s decode four clips of our own on a Mac
+`video-videotoolbox`'s decode clips of our own on a Mac
 (`Platform.Video.Testing`), those of a codec it has no decoder for skipped, and
 `video-mediafoundation`'s the same on Windows, where a GPU decodes them; its
-pictures are also sampled with Vulkan. CI's Windows machine has no such GPU.
+pictures are also sampled with Vulkan. CI's Windows machine has no such GPU, so
+the rest of its tests are on a Windows of their own (`PlayedWindows`), and run
+everywhere. `tools/win32-guids.sh` compares the GUIDs written in Sable with the
+SDK's on Windows.
 
 `audio-alsa`'s run on ALSA's `null` device, and need its library (`apt install libasound2t64`), and skip with
 the reason without it (`PLATFORM_REQUIRE_ALSA=1` makes that a failure, as the CI
@@ -211,8 +214,8 @@ frames.
 4. Its tests `skip(if:)` with the reason where the runner has no driver or
    display.
 5. Run the checks every backend shares: `Platform.Graphics.Testing`'s for
-   graphics, and `Platform.Audio.Streams` and its `.Testing` for audio over
-   blocking streams.
+   graphics, `Platform.Audio.Streams` and its `.Testing` for audio over
+   blocking streams, and `Platform.Video.Testing`'s `DecoderPromises` for video.
 6. Add a row to its table in [README.md](README.md): where it runs and what a
    user has to install. Say under "What has not been tried" what has not.
 

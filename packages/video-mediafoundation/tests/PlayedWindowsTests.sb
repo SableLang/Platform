@@ -1,0 +1,255 @@
+module PlayedWindowsTests
+
+// MediaFoundationDecoder (Platform.Video.MediaFoundation) on a Windows of the
+// test's own (PlayedWindows), on every system: its pictures, and what no Windows
+// does when it is asked to.
+
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Video
+import Platform.Video.MediaFoundation
+import Platform.Video.Null
+import Platform.Video.Testing
+
+let film = VideoConfiguration(.Vp9, size: Int2(30, 20))
+
+fn packet(_ number: U8, _ width: Int = 30, _ height: Int = 20, isKeyFrame: Bool = false) -> VideoPacket {
+    return VideoPacket(PlayedWindows.packet(number, width, height), time: .milliseconds(Int(number) * 40), duration: .milliseconds(40), isKeyFrame: isKeyFrame)
+}
+
+// Whether a picture is all its own number, to its edges.
+fn isWhole(_ picture: any VideoPicture, _ number: U8, _ width: Int = 30, _ height: Int = 20) throws -> Bool {
+    let pixels = try picture.copy()
+    return pixels.size == Int2(width as I32, height as I32) && pixels.luma.allSatisfy { $0 == number } && pixels.chroma.allSatisfy { $0 == number + 100 }
+}
+
+fn numbers(_ decoder: any VideoDecoder) throws -> Int[] {
+    var numbers: Int[] = []
+    while let picture = decoder.next() {
+        let number = Int(picture.time.totalMilliseconds) / 40
+        expect(try isWhole(picture, U8(number), Int(picture.size.x), Int(picture.size.y)), "picture \(number)")
+        numbers.append(number)
+        picture.release()
+    }
+
+    return numbers
+}
+
+fn isRefused(_ error: VideoError?) -> Bool {
+    guard case .Refused(_) = require(error) else {
+        return false
+    }
+
+    return true
+}
+
+@test
+fn itsPicturesAreCutOutOfTheDecodersTextures() throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    try decoder.decode(packet(2))
+    let first = require(decoder.next())
+    expect(try isWhole(first, 1))
+    first.release()
+    // In another size, without a word before it.
+    try decoder.decode(packet(3, 50, 36, isKeyFrame: true))
+    try decoder.finish()
+    let second = require(decoder.next())
+    let third = require(decoder.next())
+    decoder.dispose()
+    expect((try isWhole(second, 2)) && (try isWhole(third, 3, 50, 36)) && decoder.next() == none)
+    second.release()
+    third.release()
+    expect(windows.count(of: "texture") == 0 && windows.count(of: "view") == 0 && windows.count(of: "transform") == 0)
+}
+
+// The one from before the change would draw them as large as they were (#2145).
+@test
+fn aSplitterThatIsNotMadeAsTheSizeChangesIsMadeForTheNext() throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    windows.fail("CreateTexture2D")
+    expect(isRefused(expectThrows(VideoError.self) { try decoder.decode(packet(2, 50, 36, isKeyFrame: true)) }))
+    try decoder.decode(packet(3, 50, 36))
+    try decoder.finish()
+    expect(try numbers(decoder) == [1, 3])
+    decoder.dispose()
+}
+
+// (#2144)
+@test(arguments: [("CreateTexture2D", 0), ("CreateVertexShader", 0), ("CreatePixelShader", 0), ("CreateShaderResourceView", 0), ("CreateShaderResourceView", 1), ("CreateTexture2D", 2), ("CreateRenderTargetView", 1), ("CreateQuery", 0)])
+fn whatTheFirstPictureNeedsIsLetGoOfWhereItIsNotAllMade(call: String, after: Int) throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    windows.fail(call, after: after)
+    expect(isRefused(expectThrows(VideoError.self) { try decoder.decode(packet(1, isKeyFrame: true)) }))
+    decoder.dispose()
+    expect(windows.objectCount == 0)
+}
+
+// (#2144)
+@test(arguments: ["D3D11CreateDevice", "MFCreateDXGIDeviceManager", "ResetDevice", "ActivateObject", "MFCreateMediaType", "SetInputType", "GetOutputAvailableType", "SetOutputType", "ProcessMessage"])
+fn aDecoderThatIsNotMadeLeavesNothing(call: String) {
+    let windows = PlayedWindows()
+    windows.fail(call)
+    expectThrows(VideoError.self) { _ = try windows.backend().makeDecoder(film) }
+    expect(windows.objectCount == 0)
+}
+
+// The memory for the first of two fails: the other waits in Windows' decoder,
+// which takes nothing until it is taken (#2139).
+@test
+fn aPictureThatHadNoMemoryCostsNoOther() throws {
+    let windows = PlayedWindows()
+    windows.batch = 2
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    windows.fail("CreateTexture2D", after: 1)
+    expect(isRefused(expectThrows(VideoError.self) { try decoder.decode(packet(2)) }))
+    for number in [3, 4, 5] as U8[] {
+        try decoder.decode(packet(number))
+    }
+
+    try decoder.finish()
+    expect(try numbers(decoder) == [2, 3, 4, 5])
+    decoder.dispose()
+}
+
+// (#2139)
+@test
+fn aChangeThatFailsHasItBeginAnew() throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    windows.fail("SetOutputType")
+    expect(isRefused(expectThrows(VideoError.self) { try decoder.decode(packet(2, 50, 36, isKeyFrame: true)) }))
+    expectThrows(VideoError.self) { try decoder.decode(packet(3, 50, 36)) }
+    try decoder.decode(packet(4, 50, 36, isKeyFrame: true))
+    try decoder.finish()
+    expect(try numbers(decoder) == [1, 4])
+    decoder.dispose()
+    expect(windows.objectCount == 0)
+}
+
+@test
+fn aGpuThatIsResetIsMadeAnewAtTheNextKeyFrame() throws {
+    let windows = PlayedWindows()
+    let decoder = try windows.backend().makeDecoder(film)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    windows.isLost = true
+    expect(isRefused(expectThrows(VideoError.self) { try decoder.decode(packet(2)) }))
+    windows.isLost = false
+    expectThrows(VideoError.self) { try decoder.decode(packet(3)) }
+    try decoder.decode(packet(4, isKeyFrame: true))
+    try decoder.finish()
+    expect(try numbers(decoder) == [1, 4])
+}
+
+// What comes after it is refused for want of one (#2153).
+@test
+fn aKeyFrameThatCannotBeDecodedIsNotBegunWith() throws {
+    let decoder = try PlayedWindows().backend().makeDecoder(film)
+    expectThrows(VideoError.self) { try decoder.decode(packet(255, isKeyFrame: true)) }
+    expect(expectThrows(VideoError.self) { try decoder.decode(packet(1)) } == .Invalid("The packet at 40ms is not a key frame, which a decoder begins with."))
+    try decoder.decode(packet(2, isKeyFrame: true))
+    try decoder.decode(packet(1))
+    try decoder.finish()
+    expect(try numbers(decoder) == [2])
+}
+
+// A player that falls back for good on a GPU that lacks something is not to for
+// one that was reset (#2140).
+@test
+fn thePlanesOfAPictureTheGpuLostSayThatItIsLost() throws {
+    let windows = PlayedWindows()
+    let importer = NullVideoImageImporter(NullDevice())
+    let decoder = try windows.backend().makeDecoder(film, importer: importer)
+    try decoder.decode(packet(1, isKeyFrame: true))
+    let picture = require(decoder.next())
+    for (call, wanted) in [("GetData", "Refused"), ("CreateSharedHandle", "Unsupported")] {
+        windows.fail(call, with: -1)
+        let error = require(expectThrows(GraphicsError.self) { _ = try picture.planes() })
+        expect("\(error:?)".contains(wanted), "\(error)")
+    }
+
+    windows.fail("CreateSharedHandle")
+    guard case .OutOfMemory(_) = require(expectThrows(GraphicsError.self) { _ = try picture.planes() }) else {
+        recordFailure("it is not said that there is no memory")
+        return
+    }
+
+    windows.isLost = true
+    guard case .DeviceLost(_) = require(expectThrows(GraphicsError.self) { _ = try picture.planes() }) else {
+        recordFailure("it is not said to be lost")
+        return
+    }
+
+    windows.isLost = false
+    expect(windows.handleCount == 0)
+    _ = try picture.planes()
+    expect(windows.handleCount == 0 && importer.adoptedCount == 2)
+    picture.release()
+    decoder.dispose()
+    expect(windows.count(of: "texture") == 0 && windows.count(of: "shared resource") == 0)
+}
+
+// An importer into the GPU of a number.
+final class NumberedImporter: VideoImageImporter {
+    let inner: NullVideoImageImporter = NullVideoImageImporter(NullDevice())
+    let adapter: U64?
+
+    init(_ adapter: U64) {
+        self.adapter = adapter
+    }
+
+    fn adopt(_ image: Int, plane: Int, _ description: TextureDescription, whenFreed: @escaping @Sendable () -> Void) throws(GraphicsError) -> TextureHandle => try inner.adopt(image, plane: plane, description, whenFreed: whenFreed)
+    fn createView(_ texture: TextureHandle) throws(GraphicsError) -> TextureViewHandle => try inner.createView(texture)
+    fn release(_ texture: TextureHandle) => inner.release(texture)
+    fn release(_ view: TextureViewHandle) => inner.release(view)
+}
+
+// With setup bytes and without (#2148).
+@test(arguments: [[], [1, 0, 0, 0, 0, 10, 0x82, 2, 2, 2, 0, 0]] as U8[][])
+fn theImportersGpuIsTheOneAsked(setup: U8[]) throws {
+    let windows = PlayedWindows()
+    windows.adapters = [(1, false), (0x1_0000_0002, true)]
+    var video = film
+    video.setup = setup
+    let backend = windows.backend()
+    expect(backend.support(for: video) == .None && windows.chosen == 1)
+    let importer = NumberedImporter(0x1_0000_0002)
+    expect(backend.support(for: video, importer: importer) == .Hardware && windows.chosen == 0x1_0000_0002)
+    expect(backend.support(for: video, importer: NumberedImporter(1)) == .None)
+    let decoder = try backend.makeDecoder(video, importer: importer)
+    decoder.dispose()
+    expect(windows.objectCount == 0)
+}
+
+// VP9 and AV1 have 12 bits as well, which no GPU here is asked for (#2146).
+@test(arguments: [(VideoCodec.Vp9, 0x82, 0, VideoSupport.Hardware), (.Vp9, 0xA2, 2, .Hardware), (.Vp9, 0xC2, 2, .None), (.Av1, 0x00, 0, .Hardware), (.Av1, 0x40, 0, .Hardware), (.Av1, 0x60, 0, .None)])
+fn aDepthThatIsNeitherEightNorTenIsNotDecoded(codec: VideoCodec, layout: Int, profile: Int, support: VideoSupport) {
+    var video = VideoConfiguration(codec, size: Int2(64, 64))
+    video.setup = codec == .Av1 ? [0x81, 0, U8(layout), 0] : [1, 0, 0, 0, U8(profile), 10, U8(layout), 2, 2, 2, 0, 0]
+    expect(PlayedWindows().backend().support(for: video) == support)
+}
+
+// By name, and not as a GPU that does not decode H.264 (#2149).
+@test
+fn aProfileWithFinerColorsIsSaidToBeTheReason() {
+    let video = VideoConfiguration(.Vp9, size: Int2(64, 64), profile: 1)
+    let error = require(expectThrows(VideoError.self) { _ = try PlayedWindows().backend().makeDecoder(video) })
+    expect(error.description().contains("This backend does not decode profile 1 of Vp9"), error.description())
+}
+
+@test
+fn aProfileInTheSetupBytesIsNamedAsWell() {
+    var video = VideoClip.of(.H264).video
+    video.setup[1] = 244
+    let error = require(expectThrows(VideoError.self) { _ = try PlayedWindows().backend().makeDecoder(video) })
+    expect(error.description().contains("profile 244"), error.description())
+}

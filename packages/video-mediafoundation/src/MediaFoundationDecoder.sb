@@ -42,10 +42,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
     var awaited: (ticks: I64, time: Duration, duration: Duration?)[] = []
     var ready: MediaFoundationPicture[] = []
 
-    // The time of the key frame begun with; none where one is to come.
-    var began: Duration? = none
-    var isEnded: Bool = false
-    var isDisposed: Bool = false
+    var state: VideoDecoderState = VideoDecoderState()
 
     init(_ library: MediaLibrary, _ configuration: VideoConfiguration, _ importer: (any VideoImageImporter)?) throws(VideoError) {
         self.library = library
@@ -60,9 +57,10 @@ public final class MediaFoundationDecoder: VideoDecoder {
         dispose()
     }
 
-    // Whether its colors are kept as every GPU's decoder has them, one for
-    // four pixels, as far as its profile says.
-    static fn isUsual(_ video: VideoConfiguration) -> Bool {
+    // The number of its profile, where that is one whose colors are not kept as
+    // every GPU's decoder has them, one for four pixels; none where they are,
+    // or it does not say.
+    static fn unusualProfile(_ video: VideoConfiguration) -> Int? {
         let setup = video.setup
         let said = match video.codec {
             case .H264 => setup.count > 1 ? Int(setup[1]) : none
@@ -72,7 +70,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
         }
 
         guard let profile = said ?? video.profile else {
-            return true
+            return none
         }
 
         let usual = match video.codec {
@@ -82,14 +80,18 @@ public final class MediaFoundationDecoder: VideoDecoder {
             case .Vp9  => [0, 2]
         }
 
-        return usual.contains(profile)
+        return usual.contains(profile) ? none : profile
     }
 
     fn open() throws(VideoError) {
-        let made = try VideoMachine(library, adapter: importer?.adapter)
         let size = setup.size
         let what = "\(configuration.codec) of \(size.x)×\(size.y) pixels and \(setup.bitDepth) bits a channel"
-        if !MediaFoundationDecoder.isUsual(configuration) || !made.decodes(configuration.codec, bitDepth: setup.bitDepth, width: Int(size.x), height: Int(size.y)) {
+        if let profile = MediaFoundationDecoder.unusualProfile(configuration) {
+            throw .Unsupported("This backend does not decode profile \(profile) of \(configuration.codec), which the video has: it is \(what).")
+        }
+
+        let made = try VideoMachine(library, adapter: importer?.adapter)
+        if !made.decodes(configuration.codec, bitDepth: setup.bitDepth, width: Int(size.x), height: Int(size.y)) {
             throw .Unsupported("This GPU does not decode the video, which is \(what).")
         }
 
@@ -215,15 +217,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
     /// key frame begun with, which lean on what was before that, are passed
     /// over.
     public fn decode(_ packet: VideoPacket) throws(VideoError) {
-        try check()
-        if isEnded {
-            throw .Refused("A packet was given after finish(). Call reset() first.")
-        }
-
-        if began == none && !packet.isKeyFrame {
-            throw .Invalid("The packet at \(packet.time) is not a key frame, which a decoder begins with.")
-        }
-
+        try state.check(packet)
         if packet.data.isEmpty {
             throw .Invalid("The packet at \(packet.time) has no bytes.")
         }
@@ -231,10 +225,6 @@ public final class MediaFoundationDecoder: VideoDecoder {
         let bytes = try stream.bytes(of: packet)
         if transform.isNull {
             try open()
-        }
-
-        if began == none {
-            began = packet.time
         }
 
         do {
@@ -254,7 +244,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
         }
 
         close()
-        began = none
+        state.lose()
         return .Refused("The GPU was reset, or its driver updated (\(MediaLibrary.code(reason))). The decoder goes on from the next key frame.")
     }
 
@@ -265,13 +255,22 @@ public final class MediaFoundationDecoder: VideoDecoder {
             MediaLibrary.release(sample)
         }
 
-        awaited.append((ticks: ticks, time: packet.time, duration: packet.duration))
-        let status = unsafe { transform.load().calls.load().ProcessInput.function()(transform, 0, sample, 0) }
+        let process = unsafe { transform.load().calls.load().ProcessInput.function() }
+        var status = unsafe { process(transform, 0, sample, 0) }
+        // Pictures wait that were not taken, as where there was no memory for
+        // the one before them.
+        if status == MF_E_NOTACCEPTING {
+            try takePictures()
+            status = unsafe { process(transform, 0, sample, 0) }
+        }
+
         if status < 0 {
-            awaited.popLast()
             throw .Invalid("The packet at \(packet.time) cannot be decoded (\(MediaLibrary.code(status))).")
         }
 
+        // Only now: a key frame that is not taken is none to begin with.
+        state.begin(with: packet)
+        awaited.append((ticks: ticks, time: packet.time, duration: packet.duration))
         try takePictures()
     }
 
@@ -334,7 +333,15 @@ public final class MediaFoundationDecoder: VideoDecoder {
                 }
 
                 if result == MF_E_TRANSFORM_STREAM_CHANGE {
-                    try chooseOutput()
+                    do {
+                        try chooseOutput()
+                    } catch {
+                        // It gives nothing more, whatever it is given.
+                        close()
+                        state.lose()
+                        throw error
+                    }
+
                     isChanged = true
                     continue
                 }
@@ -342,7 +349,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
                 if result < 0 {
                     // The GPU's device, most likely: a new one is made.
                     close()
-                    began = none
+                    state.lose()
                     throw .Refused("Windows' decoder failed (\(MediaLibrary.code(result))).")
                 }
 
@@ -367,7 +374,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
         // Those before it are shown already, or were passed over.
         let packet = awaited.remove(at: which)
         awaited.removeAll { $0.ticks < packet.ticks }
-        if let start = began, packet.time < start {
+        if state.isPassedOver(packet.time) {
             return
         }
 
@@ -402,8 +409,11 @@ public final class MediaFoundationDecoder: VideoDecoder {
         // What the texture is, whatever was asked for.
         let actual = PictureShape(width: shape.width, height: shape.height, bitDepth: kind.load().format == DXGI_FORMAT_P010 ? 10 : 8)
         if pool == none || pool!.shape != actual {
+            // The splitter first, which may fail: one of the shape before would
+            // draw the pictures of this one wrongly.
+            let made = try PlaneSplitter(machine, actual)
+            splitter = made
             pool = PicturePool(actual, isShared: importer != none)
-            splitter = try PlaneSplitter(machine, actual)
         }
 
         guard let splitter = splitter, let memory = pool!.take(machine) else {
@@ -423,12 +433,12 @@ public final class MediaFoundationDecoder: VideoDecoder {
     /// Says that there are no more packets, and has the pictures held back
     /// given.
     public fn finish() throws(VideoError) {
-        try check()
-        if isEnded {
+        try state.check()
+        if state.isEnded {
             return
         }
 
-        isEnded = true
+        state.finish()
         if transform.isNull {
             return
         }
@@ -458,8 +468,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
     public fn reset() {
         ready = []
         awaited = []
-        isEnded = false
-        began = none
+        state.reset()
         if transform.isNull {
             return
         }
@@ -473,7 +482,7 @@ public final class MediaFoundationDecoder: VideoDecoder {
 
     /// Lets go of Windows' decoder. Pictures taken stay.
     public fn dispose() {
-        isDisposed = true
+        state.dispose()
         ready = []
         close()
     }
@@ -485,12 +494,6 @@ public final class MediaFoundationDecoder: VideoDecoder {
         splitter = none
         machine = none
         awaited = []
-    }
-
-    fn check() throws(VideoError) {
-        if isDisposed {
-            throw .Refused("The decoder was used after it was disposed of.")
-        }
     }
 
     fn accept(_ status: HRESULT, _ what: String) throws(VideoError) {

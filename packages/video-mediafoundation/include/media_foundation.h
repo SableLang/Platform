@@ -9,7 +9,8 @@
    the interfaces' tables. On Windows, with PLATFORM_WINDOWS_SDK defined, the
    SDK's headers are included instead, and clang then checks every function,
    constant, struct and method's place here against them (generate.sh check;
-   CI's Windows job runs it). */
+   CI's Windows job runs it). The GUIDs are not here but in src/MediaIds.sb, and
+   tools/win32-guids.sh compares those. */
 #pragma once
 
 #include <stddef.h>
@@ -578,6 +579,8 @@ BOOL WINAPI CloseHandle(HANDLE handle);
 #endif
 
 CONSTANT(MF_VERSION, ULONG, 0x00020070u);
+CONSTANT(E_OUTOFMEMORY, HRESULT, (HRESULT)0x8007000E);
+CONSTANT(MF_E_NOTACCEPTING, HRESULT, (HRESULT)0xC00D36B5);
 CONSTANT(MF_E_TRANSFORM_STREAM_CHANGE, HRESULT, (HRESULT)0xC00D6D61);
 CONSTANT(MF_E_TRANSFORM_NEED_MORE_INPUT, HRESULT, (HRESULT)0xC00D6D72);
 CONSTANT(MFT_ENUM_FLAG_SYNCMFT, UINT32, 1u);
