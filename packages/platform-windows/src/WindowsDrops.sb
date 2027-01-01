@@ -17,6 +17,10 @@ final class WindowsDrops {
     var isOver: Bool = false
     var position: Vector2 = .zero
 
+    // What it allows, and the keys held, as last told of.
+    var allowed: DragEffect = .None
+    var modifiers: Platform.KeyModifiers = .None
+
     // None where Windows would not register it, as on a thread that has COM
     // the other way.
     static fn open(_ window: WindowsWindow) -> WindowsDrops? {
@@ -91,30 +95,56 @@ final class WindowsDrops {
     }
 
     // What answers a drag that came in or moved: what would be done with it.
-    fn entered(_ isTaken: Bool, _ place: CLongLong) -> CUnsignedInt {
-        isOver = isTaken
-        if !isTaken {
+    fn entered(_ isTaken: Bool, _ place: CLongLong, allows: CUnsignedInt, keys: CUnsignedInt) -> CUnsignedInt {
+        allowed = WindowsDrops.effects(allows)
+        modifiers = WindowsDrops.modifiers(keys)
+        isOver = isTaken && allowed != .None
+        if !isOver {
             return DROPEFFECT_NONE
         }
 
+        window?.storedDropEffect = .Copy
         locate(place)
-        tell(.DropBegin)
-        return DROPEFFECT_COPY
+        tell(.DropBegin, effects: allowed)
+        return answer as CUnsignedInt
     }
 
-    fn moved(_ place: CLongLong) -> CUnsignedInt {
+    fn moved(_ place: CLongLong, allows: CUnsignedInt, keys: CUnsignedInt) -> CUnsignedInt {
         if !isOver {
             return DROPEFFECT_NONE
         }
 
         // Told again and again while it stays where it is.
-        let before = position
+        let before = (position, allowed, modifiers)
         locate(place)
-        if position != before {
-            tell(.DropMoved)
+        allowed = WindowsDrops.effects(allows)
+        modifiers = WindowsDrops.modifiers(keys)
+        if position != before.0 || allowed != before.1 || modifiers != before.2 {
+            tell(.DropMoved, effects: allowed)
         }
 
-        return DROPEFFECT_COPY
+        return answer as CUnsignedInt
+    }
+
+    // What the window says is done here, where the drag allows it.
+    var answer: DragEffect {
+        get {
+            let asked = window?.storedDropEffect ?? .None
+            return allowed.contains(asked) ? asked : .None
+        }
+    }
+
+    // DROPEFFECT's are DragEffect's; the rest of its bits say that it scrolls.
+    static fn effects(_ bits: CUnsignedInt) -> DragEffect => (bits & 7) as DragEffect
+
+    // The keys held, of the MK_ that OLE gives, which does not say which side's.
+    static fn modifiers(_ keys: CUnsignedInt) -> Platform.KeyModifiers {
+        var held: Platform.KeyModifiers = .None
+        for (bit, modifier) in [(4 as CUnsignedInt, Platform.KeyModifiers.LeftShift), (8, .LeftControl), (32, .LeftAlt)] where (keys & bit) != 0 {
+            held = held | modifier
+        }
+
+        return held
     }
 
     fn left() {
@@ -124,16 +154,21 @@ final class WindowsDrops {
         }
     }
 
-    fn dropped(files: FilePath[], text: String?, _ place: CLongLong) -> CUnsignedInt {
+    // What is done with it, which is not yet what Windows is told: a file that
+    // is moved is the application's to move (`movesItself`).
+    fn dropped(files: FilePath[], text: String?, _ place: CLongLong, allows: CUnsignedInt, keys: CUnsignedInt) -> DragEffect {
         if !isOver {
-            return DROPEFFECT_NONE
+            return .None
         }
 
         isOver = false
         locate(place)
-        guard let window = window, !files.isEmpty || text != none else {
+        allowed = WindowsDrops.effects(allows)
+        modifiers = WindowsDrops.modifiers(keys)
+        let outcome = answer
+        guard let window = window, outcome != .None, !files.isEmpty || text != none else {
             tell(.DropCanceled)
-            return DROPEFFECT_NONE
+            return .None
         }
 
         for file in files {
@@ -144,8 +179,52 @@ final class WindowsDrops {
             tell(.DropText, text)
         }
 
-        tell(.DropComplete)
-        return DROPEFFECT_COPY
+        tell(.DropComplete, effects: outcome)
+        return outcome
+    }
+
+    // Says in what was dropped that its files are moved, and that there is
+    // nothing left of them for the program they came from to do. Told of a move
+    // as of any other, it would delete them: the shell's "optimized move".
+    unsafe fn movesItself(_ data: RawPtr<WinData>) {
+        guard let clipboard = session.clipboard, let api = clipboard.api else {
+            return
+        }
+
+        for (name, outcome) in [("Performed DropEffect", DROPEFFECT_NONE), ("Logical Performed DropEffect", DROPEFFECT_MOVE)] {
+            unsafe {
+                WindowsDrops.put(clipboard.named(name), [U8.truncating(outcome), 0, 0, 0], in: data, api)
+            }
+        }
+    }
+
+    // Gives what is dragged one format more; whether it took it.
+    @discardable
+    unsafe static fn put(_ format: CUnsignedInt, _ bytes: U8[], in data: RawPtr<WinData>, _ api: Win32ClipboardFunctions) -> Bool {
+        unsafe {
+            var medium = WinMedium()
+            medium.kind = TYMED_HGLOBAL
+            medium.memory = WindowsFileClipboard.memory(api, bytes)
+            if medium.memory.isNull {
+                return false
+            }
+
+            var wanted = WindowsDrops.wanting(format)
+            let isTaken = Memory.withPointer(to: &wanted) { wanted in
+                Memory.withPointer(to: &medium) { medium in
+                    unsafe {
+                        // The memory is the object's once it takes it.
+                        data.load().calls.load().SetData.function()(data, wanted, medium, 1) >= 0
+                    }
+                }
+            }
+
+            if !isTaken {
+                _ = api.GlobalFree(medium.memory)
+            }
+
+            return isTaken
+        }
     }
 
     // The files a drag has, or its text.
@@ -203,9 +282,9 @@ final class WindowsDrops {
         }
     }
 
-    fn tell(_ kind: PlatformEventKind, _ text: String = "") {
+    fn tell(_ kind: PlatformEventKind, _ text: String = "", effects: DragEffect = .Copy) {
         if let window = window, !window.isClosed {
-            session.events.post(.drop(kind, windowId: window.id, at: .now(), text: text, position: position))
+            session.events.post(.drop(kind, windowId: window.id, at: .now(), text: text, position: position, effects: effects, modifiers: modifiers))
         }
     }
 }

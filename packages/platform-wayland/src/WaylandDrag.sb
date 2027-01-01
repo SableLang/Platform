@@ -19,6 +19,21 @@ final class WaylandDrag {
     var over: (window: WaylandWindow, offer: WaylandOffer, type: String)? = none
     var position: Vector2 = .zero
 
+    // The number it came in with, which accepting it names, and whether its
+    // type was accepted last.
+    var entry: Int = 0
+    var isAccepted: Bool = false
+
+    // The action asked for last, the one the compositor chose, and that one
+    // again where it is another, which the keys held ask for; 0 for none.
+    var preferred: Int = 0
+    var chosen: Int = 0
+    var insisted: Int = 0
+
+    // Whether the window would not have what the keys asked for, so that its own
+    // answer is all there is to choose from.
+    var isFirm: Bool = false
+
     // What was dropped, while it comes.
     var reading: WaylandDrop? = none
 
@@ -63,19 +78,109 @@ final class WaylandDrag {
             return
         }
 
-        offer.object.send(WlDataOffer.accept, [.Int(serial), .Text(type)])
-        if offer.object.version >= 3 {
-            offer.object.send(WlDataOffer.setActions, [.Int(WlDataDeviceManager.DndAction.copy), .Int(WlDataDeviceManager.DndAction.copy)])
+        over = (window: window, offer: offer, type: type)
+        entry = serial
+        isAccepted = false
+        isFirm = false
+        preferred = 0
+        chosen = 0
+        insisted = 0
+        window.storedDropEffect = .Copy
+        window.dropAnswered = [weak self] { self?.answered() }
+        offer.chosen = [weak self] { action in self?.chose(action) }
+        ask()
+        tell(.DropBegin)
+    }
+
+    static fn action(_ outcome: DragEffect) -> Int {
+        return match outcome {
+            case .Copy => WlDataDeviceManager.DndAction.copy
+            case .Move => WlDataDeviceManager.DndAction.move_
+            case _     => WlDataDeviceManager.DndAction.none_
+        }
+    }
+
+    // Copies and moves have the numbers that DragEffect gives them.
+    static fn effects(_ actions: Int) -> DragEffect => (actions & 3) as U32 as DragEffect
+
+    // What is allowed, as the application is told.
+    var allowed: DragEffect => WaylandDrag.effects(insisted != 0 ? insisted : over?.offer.allowed ?? 0)
+
+    // Tells the compositor what the window answers.
+    fn ask() {
+        guard let (window, offer, type) = over else {
+            return
         }
 
-        over = (window: window, offer: offer, type: type)
-        tell(.DropBegin)
+        let wanted = WaylandDrag.action(window.storedDropEffect) & offer.allowed
+        if isAccepted != (wanted != 0) {
+            isAccepted = wanted != 0
+            offer.object.send(WlDataOffer.accept, [.Int(entry), isAccepted ? .Text(type) : .Object(0)])
+        }
+
+        preferred = wanted
+        if offer.object.version >= 3 {
+            // The rest is the keys' to choose.
+            let choice = wanted == 0 || isFirm ? wanted : offer.allowed & 3
+            offer.object.send(WlDataOffer.setActions, [.Int(choice), .Int(wanted)])
+        }
+    }
+
+    // The application answered.
+    fn answered() {
+        guard let (window, offer, _) = over else {
+            return
+        }
+
+        let wanted = WaylandDrag.action(window.storedDropEffect) & offer.allowed
+        if insisted != 0 {
+            // It does as the keys ask, or it never will: what it would do
+            // instead is then asked again.
+            if wanted == insisted {
+                return
+            }
+
+            isFirm = true
+            insisted = 0
+            ask()
+            tell(.DropMoved)
+        } else if wanted != preferred {
+            ask()
+        }
+    }
+
+    // The compositor chose.
+    fn chose(_ action: Int) {
+        let before = allowed
+        chosen = action
+        insisted = !isFirm && preferred != 0 && action != preferred ? action & 3 : 0
+        if allowed != before {
+            tell(.DropMoved)
+        }
+    }
+
+    // What is done with it, let go now.
+    var outcome: DragEffect {
+        get {
+            guard let (_, offer, _) = over, isAccepted else {
+                return .None
+            }
+
+            return WaylandDrag.effects(offer.object.version >= 3 ? chosen : preferred)
+        }
     }
 
     fn tell(_ kind: PlatformEventKind) {
         if let (window, _, _) = over {
-            session.events.post(.drop(kind, windowId: window.id, at: session.now, text: "", position: position))
+            session.events.post(.drop(kind, windowId: window.id, at: session.now, text: "", position: position, effects: allowed))
         }
+    }
+
+    // What is over it is told no more.
+    fn forget() {
+        over?.window.dropAnswered = none
+        over?.offer.chosen = none
+        over = none
     }
 
     // It is read as it comes, by the pumps from this one on: the program it was
@@ -85,8 +190,15 @@ final class WaylandDrag {
             return
         }
 
-        over = none
-        let drop = WaylandDrop(window, offer, type, at: position, since: session.now)
+        // Nothing would be done with it.
+        let made = outcome
+        if made == .None {
+            leave()
+            return
+        }
+
+        forget()
+        let drop = WaylandDrop(window, offer, type, at: position, since: session.now, made)
         reading = drop
         drop.file = offer.open(type)
         if drop.file == none {
@@ -162,14 +274,14 @@ final class WaylandDrag {
         drop.close()
         drop.offer.end()
         reading = none
-        session.events.post(.drop(kind, windowId: drop.window.id, at: session.now, text: "", position: drop.position))
+        session.events.post(.drop(kind, windowId: drop.window.id, at: session.now, text: "", position: drop.position, effects: drop.outcome))
     }
 
     // It goes, or the window does.
     fn leave() {
         tell(.DropCanceled)
         over?.offer.end()
-        over = none
+        forget()
     }
 
     fn close() {
@@ -196,11 +308,13 @@ final class WaylandDrop {
     let offer: WaylandOffer
     let position: Vector2
     let since: Instant
+    let outcome: DragEffect
     var type: String
     var file: CInt? = none
     var bytes: U8[] = []
 
-    init(_ window: WaylandWindow, _ offer: WaylandOffer, _ type: String, at position: Vector2, since: Instant) {
+    init(_ window: WaylandWindow, _ offer: WaylandOffer, _ type: String, at position: Vector2, since: Instant, _ outcome: DragEffect) {
+        self.outcome = outcome
         self.window = window
         self.offer = offer
         self.type = type
