@@ -24,7 +24,7 @@ sable=${SABLE:-sable}
 frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 
 messages="+[NSString stringWithUTF8String:],-[NSString UTF8String],-[NSMutableArray addObject:]"
-messages="$messages,-[NSError code],-[NSError localizedDescription]"
+messages="$messages,-[NSError code],-[NSError domain],-[NSError localizedDescription]"
 messages="$messages,+[NSBundle mainBundle],-[NSBundle bundleIdentifier],-[NSBundle bundlePath]"
 messages="$messages,+[UNUserNotificationCenter currentNotificationCenter],-[UNUserNotificationCenter delegate]"
 messages="$messages,-[UNUserNotificationCenter setDelegate:],-[UNMutableNotificationContent setTitle:]"

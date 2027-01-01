@@ -257,8 +257,10 @@ timing are not here. There is no decoder yet for Linux, Android or browsers.
 ### Bindings
 
 The C and Objective-C interfaces the backends call are packages too, if you
-want to call one yourself: `vulkan`, `opengl`, `metal`, `webgpu`, `openxr`,
-`user-notifications` and `game-controller`.
+want to call one yourself: `vulkan`, `opengl`, `metal`, `webgpu` and `openxr`.
+`user-notifications` and `game-controller` are no bindings: they are the
+notifications and the gamepads that the macOS and iOS packages share, and come
+with either.
 
 ## Examples
 
@@ -273,7 +275,7 @@ cd examples/ui-window && sable run
 | [desktop-window](examples/desktop-window) | a window that prints every event it is given |
 | [ui-window](examples/ui-window) | an Anbu document with buttons and a text box |
 | [vulkan-window](examples/vulkan-window) | a window cleared through Vulkan |
-| [metal-window](examples/metal-window) | a turning triangle, on Metal or on Vulkan |
+| [metal-window](examples/metal-window) | a turning triangle on a Mac, on Metal or on Vulkan |
 | [xr-vulkan](examples/xr-vulkan) | frames for a headset, drawn through Vulkan |
 | [mobile-window](examples/mobile-window) | one application for Android and iOS, with a `run.sh` for each |
 | [web-canvas](examples/web-canvas) | a canvas in a browser that answers clicks and keys |
