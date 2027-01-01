@@ -27,6 +27,7 @@
 #include <imm.h>
 #include <ole2.h>
 #include <shellscalingapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #define SAME(ours, field, theirs, its) \
     _Static_assert(offsetof(ours, field) == offsetof(theirs, its), #ours "." #field " is not where " #its " is")
@@ -60,6 +61,10 @@
 #define DPI_AWARENESS_CONTEXT void *
 #define LPVOID void *
 #define LPDROPTARGET void *
+#define IDataObject void
+#define IDropSource void
+#define PCIDLIST_ABSOLUTE const void *
+#define PCUITEMID_CHILD_ARRAY const void *
 #define LPCWSTR const unsigned short *
 #define LPWSTR unsigned short *
 #define LPCSTR const char *
@@ -529,6 +534,9 @@ CONSTANT(CF_DIB, UINT, 8u);
 CONSTANT(CF_UNICODETEXT, UINT, 13u);
 CONSTANT(DROPEFFECT_NONE, unsigned int, 0);
 CONSTANT(DROPEFFECT_COPY, unsigned int, 1);
+CONSTANT(DROPEFFECT_MOVE, unsigned int, 2);
+CONSTANT(DROPEFFECT_LINK, unsigned int, 4);
+CONSTANT(DRAGDROP_S_DROP, int, 0x40100);
 CONSTANT(TYMED_HGLOBAL, unsigned int, 1);
 CONSTANT(DVASPECT_CONTENT, unsigned int, 1);
 
@@ -563,6 +571,8 @@ typedef struct WinDataCalls {
     int (WINAPI *GetData)(WinData *self, WinFormat *format, WinMedium *medium);
     void *GetDataHere;
     int (WINAPI *QueryGetData)(WinData *self, WinFormat *format);
+    void *GetCanonicalFormatEtc;
+    int (WINAPI *SetData)(WinData *self, WinFormat *format, WinMedium *medium, int isGiven);
 } WinDataCalls;
 
 struct WinData {
@@ -571,6 +581,38 @@ struct WinData {
 
 SAME(WinDataCalls, GetData, IDataObjectVtbl, GetData);
 SAME(WinDataCalls, QueryGetData, IDataObjectVtbl, QueryGetData);
+SAME(WinDataCalls, SetData, IDataObjectVtbl, SetData);
+
+/* What is dragged out: the shell's own data object and drop source. */
+HRESULT WINAPI SHCreateDataObject(PCIDLIST_ABSOLUTE folder, UINT count, PCUITEMID_CHILD_ARRAY items, IDataObject *inner, REFIID id, void **made);
+HRESULT WINAPI SHDoDragDrop(HWND window, IDataObject *data, IDropSource *source, DWORD allowed, DWORD *effect);
+
+typedef struct WinDragImage {
+    int width;
+    int height;
+    int x;
+    int y;
+    void *bitmap;
+    unsigned int colorKey;
+} WinDragImage;
+
+SIZED(WinDragImage, SHDRAGIMAGE);
+SAME(WinDragImage, x, SHDRAGIMAGE, ptOffset);
+SAME(WinDragImage, bitmap, SHDRAGIMAGE, hbmpDragImage);
+SAME(WinDragImage, colorKey, SHDRAGIMAGE, crColorKey);
+
+typedef struct WinDragHelper WinDragHelper;
+typedef struct WinDragHelperCalls {
+    void *others[2];
+    unsigned int (WINAPI *Release)(WinDragHelper *self);
+    int (WINAPI *InitializeFromBitmap)(WinDragHelper *self, WinDragImage *image, WinData *data);
+} WinDragHelperCalls;
+
+struct WinDragHelper {
+    const WinDragHelperCalls *calls;
+};
+
+SAME(WinDragHelperCalls, InitializeFromBitmap, IDragSourceHelperVtbl, InitializeFromBitmap);
 
 /* Where a drag is comes by value: a POINTL, whose two numbers are one of
    eight bytes to the machine. */

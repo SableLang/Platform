@@ -161,6 +161,10 @@ messages="$messages,+[NSBitmapImageRep imageRepWithData:]"
 messages="$messages,+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally],+[UTType typeWithMIMEType:],-[UTType identifier]"
 messages="$messages,-[NSDraggingInfo draggingPasteboard],-[NSDraggingInfo draggingLocation]"
 
+# What is dragged out.
+messages="$messages,-[NSView beginDraggingSessionWithItems:event:source:],-[NSDraggingItem initWithPasteboardWriter:],-[NSDraggingItem setDraggingFrame:contents:]"
+messages="$messages,+[NSEvent pressedMouseButtons],-[NSWorkspace iconForFile:]"
+
 # Pickers and message boxes.
 messages="$messages,+[NSOpenPanel openPanel],+[NSSavePanel savePanel],-[NSOpenPanel setCanChooseFiles:],-[NSOpenPanel setCanChooseDirectories:]"
 messages="$messages,-[NSOpenPanel setAllowsMultipleSelection:],-[NSOpenPanel URLs],-[NSSavePanel URL],-[NSSavePanel setMessage:]"

@@ -1,0 +1,247 @@
+module Platform.Windows
+
+import Platform
+import Sable.Interop
+import Sable.Math.Geometry
+
+// What is dragged out of a window, as OLE has it: the shell's own data object,
+// filled with what is carried, and its drop source. Windows keeps the thread
+// until it is over, so it waits for the next pump.
+package final class WindowsDragOut {
+    let session: WindowsSession
+    let window: WindowsWindow
+    let effects: DragEffect
+
+    // The data object, this one's to release; null once it is.
+    package private(set) var data: RawPtr<Opaque> = .null
+
+    // None where Windows cannot have what it carries.
+    static fn make(_ drag: WindowDrag, from window: WindowsWindow) -> WindowsDragOut? {
+        let made = WindowsDragOut(window, drag.effects)
+        if !made.fill(drag) {
+            made.letGo()
+            return none
+        }
+
+        return made
+    }
+
+    init(_ window: WindowsWindow, _ effects: DragEffect) {
+        session = window.session
+        self.window = window
+        self.effects = effects
+    }
+
+    fn fill(_ drag: WindowDrag) -> Bool {
+        guard let clipboard = session.clipboard, let api = clipboard.api, let (formats, pictures) = clipboard.formats(of: drag.contents) else {
+            return false
+        }
+
+        var interface = WindowsGuid.dataObject
+        var made = RawPtr<Opaque>.null
+        let result = Memory.withPointer(to: &interface) { interface in
+            Memory.withPointer(to: &made) { made in
+                unsafe {
+                    session.calls.api.SHCreateDataObject(.null, 0, .null, .null, interface.cast(to: Opaque.self), made)
+                }
+            }
+        }
+
+        data = made
+        if result < 0 || made.isNull {
+            session.logger?.warning("Windows would not have anything dragged: \(WindowsReason.of(result as Int))")
+            return false
+        }
+
+        for (format, bytes) in formats {
+            if !put(format, bytes, api) {
+                return false
+            }
+        }
+
+        for (format, picture) in pictures {
+            if let bytes = ClipboardImage.encoded(picture.image, as: picture.type).flatMap({ WindowsClipboard.encoded($0, as: picture.type) }), !put(format, bytes, api) {
+                return false
+            }
+        }
+
+        show(drag)
+        return true
+    }
+
+    fn put(_ format: CUnsignedInt, _ bytes: U8[], _ api: Win32ClipboardFunctions) -> Bool {
+        unsafe {
+            var medium = WinMedium()
+            medium.kind = TYMED_HGLOBAL
+            medium.memory = WindowsFileClipboard.memory(api, bytes)
+            if medium.memory.isNull {
+                return false
+            }
+
+            var wanted = WindowsDrops.wanting(format)
+            let object = data.cast(to: WinData.self)
+            let isTaken = Memory.withPointer(to: &wanted) { wanted in
+                Memory.withPointer(to: &medium) { medium in
+                    unsafe {
+                        // The memory is the object's once it takes it.
+                        object.load().calls.load().SetData.function()(object, wanted, medium, 1) >= 0
+                    }
+                }
+            }
+
+            if !isTaken {
+                _ = api.GlobalFree(medium.memory)
+            }
+
+            return isTaken
+        }
+    }
+
+    // Has the shell show the picture at the pointer. Without, it shows one of
+    // its own.
+    fn show(_ drag: WindowDrag) {
+        guard let picture = drag.picture, let shell = WindowsShell.shared else {
+            return
+        }
+
+        let helper = shell.make(.dragHelperClass, as: .dragHelper).cast(to: WinDragHelper.self)
+        if helper.isNull {
+            return
+        }
+
+        unsafe {
+            var image = WinDragImage()
+            image.width = picture.width as CInt
+            image.height = picture.height as CInt
+            image.x = drag.hotspot.x
+            image.y = drag.hotspot.y
+            image.bitmap = WindowsPicture.multiplied(session.calls, picture, width: picture.width, height: picture.height)
+            // CLR_NONE: no color of it is to be seen through.
+            image.colorKey = 0xFFFF_FFFF
+            let calls = helper.load().calls.load()
+            let isTaken = Memory.withPointer(to: &image) { image in
+                unsafe {
+                    image.load().bitmap.isNull ? false : calls.InitializeFromBitmap.function()(helper, image, data.cast(to: WinData.self)) >= 0
+                }
+            }
+
+            // It is the shell's once it takes it.
+            if !isTaken && !image.bitmap.isNull {
+                _ = session.calls.api.DeleteObject(image.bitmap)
+            }
+
+            _ = calls.Release.function()(helper)
+        }
+    }
+
+    // Drags it: back once it was let go of or canceled. The window is drawn
+    // meanwhile, as while its edge is held.
+    fn run() {
+        if let outcome = session.playedDrag {
+            end(outcome)
+            return
+        }
+
+        var done: CUnsignedLong = 0
+        unsafe {
+            let handle = window.handle
+            session.held = window.id
+            _ = session.calls.user.SetTimer(handle, WindowsWindow.heldTimer, WindowsWindow.heldInterval, .null)
+            let result = Memory.withPointer(to: &done) { place in
+                unsafe {
+                    session.calls.api.SHDoDragDrop(handle.cast(to: Opaque.self), data, .null, effects as U32 as CUnsignedLong, place)
+                }
+            }
+
+            if session.held == window.id {
+                session.held = none
+            }
+
+            if !window.isClosed {
+                _ = session.calls.user.KillTimer(handle, WindowsWindow.heldTimer)
+            }
+
+            end(WindowsDragOut.outcome(result as Int, done as Int, moved: performed))
+        }
+    }
+
+    // What the program that took it says it did, where it said so in the object:
+    // Explorer moves files itself, and then answers that nothing is left to do.
+    var performed: Int {
+        get {
+            guard let clipboard = session.clipboard, let api = clipboard.api, !data.isNull else {
+                return 0
+            }
+
+            unsafe {
+                var wanted = WindowsDrops.wanting(clipboard.named("Logical Performed DropEffect"))
+                var medium = WinMedium()
+                let object = data.cast(to: WinData.self)
+                let isThere = Memory.withPointer(to: &wanted) { wanted in
+                    Memory.withPointer(to: &medium) { medium in
+                        unsafe {
+                            object.load().calls.load().GetData.function()(object, wanted, medium) >= 0
+                        }
+                    }
+                }
+
+                if !isThere {
+                    return 0
+                }
+
+                let bytes = clipboard.bytes(in: medium.memory, api) ?? []
+                Memory.withPointer(to: &medium) { medium in
+                    unsafe {
+                        session.calls.api.ReleaseStgMedium(medium)
+                    }
+                }
+
+                return bytes.isEmpty ? 0 : bytes[0] as Int
+            }
+        }
+    }
+
+    /// What became of a drag, by what DoDragDrop came back with, the effect it
+    /// gave, and the one the program that took it left word of (0 for none).
+    ///
+    /// ```sable
+    /// // Dropped on Explorer, which moved the file itself.
+    /// assert(WindowsDragOut.outcome(0x40100, 0, moved: 2) == .Move)
+    /// assert(WindowsDragOut.outcome(0x40100, 1, moved: 0) == .Copy)
+    /// // Canceled.
+    /// assert(WindowsDragOut.outcome(0x40101, 0, moved: 0) == .None)
+    /// ```
+    package static fn outcome(_ result: Int, _ done: Int, moved performed: Int) -> DragEffect {
+        if result != DRAGDROP_S_DROP as Int {
+            return .None
+        }
+
+        let effects = (done & 7) == 0 ? performed : done
+        if (effects & DROPEFFECT_MOVE as Int) != 0 {
+            return .Move
+        }
+
+        return (effects & DROPEFFECT_COPY as Int) != 0 ? .Copy : (effects & DROPEFFECT_LINK as Int) != 0 ? .Link : .None
+    }
+
+    // Over, and told of once: its window may have gone before.
+    fn end(_ outcome: DragEffect) {
+        letGo()
+        if session.dragOut === self {
+            session.dragOut = none
+            session.events.post(.dragEnded(outcome, windowId: window.id, at: .now()))
+        }
+    }
+
+    fn letGo() {
+        if data.isNull {
+            return
+        }
+
+        unsafe {
+            let object = data.cast(to: WinData.self)
+            data = .null
+            _ = object.load().calls.load().Release.function()(object)
+        }
+    }
+}

@@ -66,7 +66,7 @@ sed -i.old -E '/^(GamepadDevices|HidFile|HidTransfer|HidTransfer\+Testing)\.sb c
 check WindowsCalls.sb 'WindowsCalls.sb:api' '*:((session|window)[.])?calls[.](api|user)' '*:WindowsCalls.shared[?].(api|user)'
 check Win32.sb 'Win32.sb:api' '*:win32.api' '*:Win32.shared[?!].api'
 check WindowsShell.sb 'WindowsShell.sb:api' '*:shell.api'
-check WindowsFileClipboard.sb 'WindowsFileClipboard.sb:api' 'WindowsClipboard.sb:api'
+check WindowsFileClipboard.sb 'WindowsFileClipboard.sb:api' 'WindowsClipboard.sb:api' 'WindowsDragOut.sb:api'
 check WindowsGl.sb 'WindowsGl.sb:api' '*:gl.api'
 check WindowsMessageBox.sb 'WindowsMessageBox.sb:(kernel|win32|controls.api)'
 check WindowsBrightness.sb 'WindowsBrightness.sb:api'
