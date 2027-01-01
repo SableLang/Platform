@@ -155,6 +155,12 @@ const state = {
     // Those shown, by tag: held, since a browser may collect one nothing refers to, and its onclick
     // with it.
     notifications: new Map(),
+
+    // The page's service worker, by its registration; what this page's notifications say they are of; and
+    // the last thing asked of it.
+    notificationWorker: null,
+    page: null,
+    notificationWork: Promise.resolve(),
     waking: false,
     // Whether the last key event said that Control is down.
     controlHeld: false,
@@ -2992,8 +2998,54 @@ export function requestNotificationPermission() {
     globalThis.Notification.requestPermission().then(answered, answered);
 }
 
+const pageToken = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(16)).join("-");
+
+/**
+ * For the page: has notifications with buttons go through its service worker, whose script is
+ * notification-worker.js or takes it in. Before the program starts, which asks whether there are any.
+ */
+export function useNotificationWorker(registration) {
+    const { serviceWorker } = navigator;
+
+    if (!state.notificationWorker) {
+        serviceWorker.addEventListener("message", event => {
+            const { data } = event;
+
+            if (data?.platformNotification === "whose") {
+                event.ports[0].postMessage(data.page === state.page);
+            } else if (data?.platformNotification === "pressed") {
+                pushText(Kind.notificationPressed, 0, performance.now(), 0, 0, 0, data.text, 0);
+            }
+        });
+        serviceWorker.startMessages?.();
+    }
+
+    state.page ??= pageToken();
+    state.notificationWorker = registration;
+    registration.active?.postMessage({ platformNotification: "ready" });
+}
+
+/** Whether a notification has buttons: the page gave its service worker, and the browser shows some. */
+export function hasNotificationActions() {
+    return Boolean(state.notificationWorker?.active) && globalThis.Notification?.maxActions > 0;
+}
+
+// Shown and closed one after another, as they were asked for: each is a promise of the worker's.
+function throughWorker(what) {
+    state.notificationWork = state.notificationWork.then(what).catch(error => console.warn(`A notification was not shown: ${error.message}`));
+}
+
+// The program's list of actions: a unit separator between the parts of one, a record separator between two.
+function actionsOf(list) {
+    return !list ? [] : list.split("\u001e").map(one => {
+        const [action, title, placeholder] = one.split("\u001f");
+        // A field is not in every browser that has buttons: another shows the button alone.
+        return action.includes("?") ? { action, title, type: "text", placeholder } : { action, title };
+    });
+}
+
 // The urgency is NotificationUrgency's: 0 comes silently, 2 stays until the user has done with it. The picture is a PNG.
-export function showNotification(tag, title, body, urgency = 1, picture = null) {
+export function showNotification(tag, title, body, urgency = 1, picture = null, actions = "") {
     let shown;
     const icon = picture?.length ? URL.createObjectURL(new Blob([picture.slice()], { type: "image/png" })) : undefined;
     const letGo = () => {
@@ -3002,10 +3054,26 @@ export function showNotification(tag, title, body, urgency = 1, picture = null) 
         }
     };
 
+    const options = { tag, body, icon, silent: urgency === 0, requireInteraction: urgency === 2 };
+    const worker = state.notificationWorker?.active ? state.notificationWorker : null;
+    const showThroughWorker = () => {
+        const data = { platformNotification: true, page: state.page, url: location.href };
+        throughWorker(() => worker.showNotification(title, { ...options, data, actions: actionsOf(actions) }).finally(letGo));
+        return true;
+    };
+
+    if (worker && actions) {
+        return showThroughWorker();
+    }
+
     try {
-        shown = new globalThis.Notification(title, { tag, body, icon, silent: urgency === 0, requireInteraction: urgency === 2 });
+        shown = new globalThis.Notification(title, options);
     } catch {
         // Chrome on Android has the constructor and throws from it: there, only a service worker may.
+        if (worker) {
+            return showThroughWorker();
+        }
+
         letGo();
         return false;
     }
@@ -3033,6 +3101,14 @@ export function showNotification(tag, title, body, urgency = 1, picture = null) 
 export function closeNotification(tag) {
     state.notifications.get(tag)?.close();
     state.notifications.delete(tag);
+
+    if (state.notificationWorker) {
+        throughWorker(async () => {
+            for (const shown of await state.notificationWorker.getNotifications({ tag })) {
+                shown.close();
+            }
+        });
+    }
 }
 
 // ── Dropped files ────────────────────────────────────────────────────────────────────────────
@@ -3156,6 +3232,7 @@ export function shutDown() {
     }
 
     state.notifications.clear();
+    state.page = state.notificationWorker ? pageToken() : null;
     state.taken += state.count;
     state.count = 0;
     state.lastPress = null;

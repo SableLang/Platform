@@ -76,7 +76,8 @@ const files = {
     "/web-canvas.wasm": join(resolve(build), "web-canvas.wasm"),
     "/sable.mjs": join(resolve(build), "sable.mjs"),
     "/platform-web.js": join(root, "packages/platform-web/www/platform-web.js"),
-    "/browser-web-host.js": join(root, "packages/platform-web/www/browser-web-host.js")
+    "/browser-web-host.js": join(root, "packages/platform-web/www/browser-web-host.js"),
+    "/notification-worker.js": join(root, "packages/platform-web/www/notification-worker.js")
 };
 
 const types = { html: "text/html", js: "text/javascript", mjs: "text/javascript", wasm: "application/wasm" };
@@ -380,6 +381,36 @@ const focused = await evaluate(`(() => {
     return said.join();
 })()`);
 check(focused === "true,false,false,false,true", `a canvas has the keyboard only while it is shown (${focused})`);
+
+// A notification with buttons, which Chrome shows through a service worker alone: the one that is
+// shipped. Nothing here can press it; notification-worker.test.mjs plays that.
+await send("Browser.grantPermissions", { origin: new URL(address).origin, permissions: ["notifications"] });
+const notified = await evaluate(`(async () => {
+    const platform = await import("/platform-web.js");
+    await navigator.serviceWorker.register("/notification-worker.js");
+    const registration = await navigator.serviceWorker.ready;
+    platform.useNotificationWorker(registration);
+    const surface = new OffscreenCanvas(8, 8);
+    surface.getContext("2d").fillRect(0, 0, 8, 8);
+    const picture = new Uint8Array(await (await surface.convertToBlob({ type: "image/png" })).arrayBuffer());
+    const given = { has: platform.hasNotificationActions(), took: platform.showNotification("7", "Ada", "Coming?", 2, picture, "3?\\u001fReply\\u001fMessage\\u001e4!\\u001fCall\\u001f") };
+    const seen = async count => {
+        for (let turn = 0; turn < 100; turn++) {
+            const shown = await registration.getNotifications();
+            if (shown.length === count) {
+                return shown.map(one => [one.tag, one.title, one.body, one.requireInteraction, ...one.actions.flatMap(action => [action.action, action.title])].join("|")).join();
+            }
+            await new Promise(done => setTimeout(done, 50));
+        }
+        return "never " + count;
+    };
+    given.shown = await seen(1);
+    platform.closeNotification("7");
+    given.left = await seen(0);
+    return given;
+})()`);
+check(notified.has && notified.took && notified.shown === "7|Ada|Coming?|true|3?|Reply|4!|Call" && notified.left === "",
+    `a notification with buttons is shown by the page's worker, and closed (${JSON.stringify(notified)})`);
 
 console.log(`\n${passed} checks passed. The program printed:\n${await evaluate(output())}`);
 finish(0);

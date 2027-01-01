@@ -348,6 +348,7 @@ const calls = {
     notificationPermission: ["notificationPermission"],
     requestNotificationPermission: ["requestNotificationPermission"],
     showNotification: ["showNotification"],
+    hasNotificationActions: ["hasNotificationActions"],
     closeNotification: ["closeNotification"],
     droppedFileCount: ["droppedFileCount"],
     droppedFileName: ["droppedFileName"],
@@ -372,7 +373,10 @@ for (const member of members) {
 
 const called = new Set(Object.values(calls).flat());
 
-for (const name of Object.keys(platform)) {
+// The page's to call, before the program starts.
+const calledByPages = ["useNotificationWorker"];
+
+for (const name of Object.keys(platform).filter(name => !calledByPages.includes(name))) {
     check(called.has(name), `the export ${name} is called by a WebHost member`);
 }
 
@@ -1445,6 +1449,62 @@ equal(await fetch(shown[3].options.icon).then(() => "there", () => "gone"), "gon
 
 Notification.throws = true;
 check(!platform.showNotification("8", "Built", ""), "a browser that lets only a service worker post is said to refuse");
+
+// Through the page's service worker, which alone has buttons.
+const posted = [];
+const workerSaid = [];
+const workerMessages = {};
+const worker = {
+    active: { postMessage: message => workerSaid.push(message.platformNotification) },
+    showNotification: (title, options) => {
+        posted.push({ title, ...options, close() { this.closed = true; } });
+        return options.body === "refused" ? Promise.reject(new Error("no")) : Promise.resolve();
+    },
+    getNotifications: ({ tag }) => Promise.resolve(posted.filter(one => one.tag === tag))
+};
+const settled = () => new Promise(resolve => setTimeout(resolve, 0));
+navigator.serviceWorker = { addEventListener: (kind, handler) => { workerMessages[kind] = handler; }, startMessages() {} };
+globalThis.location ??= { href: "https://app.invalid/" };
+check(!platform.hasNotificationActions(), "there are no buttons before the page gives its worker");
+platform.useNotificationWorker(worker);
+check(!platform.hasNotificationActions(), "…nor in a browser that shows none");
+Notification.maxActions = 2;
+check(platform.hasNotificationActions() && workerSaid.join() === "ready", "…and then there are, and the worker knows of the page");
+check(platform.showNotification("8", "Built", "", 1, new Uint8Array([1])), "where the page may not post, its worker does");
+await settled();
+equal(posted[0].actions.length, 0, "…with no buttons, where none are asked for");
+equal(await fetch(posted[0].icon).then(() => "there", () => "gone"), "gone", "…whose picture is let go of once it is shown");
+Notification.throws = false;
+const shownByPage = shown.length;
+platform.showNotification("9", "Ada", "Coming?", 2, null, "3?\u001fReply\u001fMessage\u001e4!\u001fCall\u001f");
+await settled();
+equal(shown.length, shownByPage, "one with buttons is the worker's");
+equal(JSON.stringify(posted[1].actions), JSON.stringify([{ action: "3?", title: "Reply", type: "text", placeholder: "Message" }, { action: "4!", title: "Call" }]), "…as the program listed them");
+check(posted[1].requireInteraction && posted[1].tag === "9" && posted[1].data.platformNotification, "…with the rest of it");
+const answers = [];
+const ask = page => workerMessages.message({ data: { platformNotification: "whose", page }, ports: [{ postMessage: answer => answers.push(answer) }] });
+ask(posted[1].data.page);
+ask("another");
+equal(answers.join(), "true,false", "the page knows its own notifications");
+notificationRecords();
+workerMessages.message({ data: { platformNotification: "pressed", text: "9\n3?\nYes" } });
+workerMessages.message({ data: "the page's own" });
+const replied = notificationRecords();
+equal(replied.length, 1, "a press by way of the worker is one record");
+equal(platform.takeString(replied[0][8]), "9\n3?\nYes", "…with the action and the reply");
+platform.closeNotification("9");
+await settled();
+check(posted[1].closed && !posted[0].closed, "one of the worker's is closed by its tag");
+const { warn } = console;
+const warned = [];
+console.warn = text => warned.push(text);
+platform.showNotification("9", "Ada", "refused", 1, null, "4!\u001fCall\u001f");
+await settled();
+console.warn = warn;
+equal(warned.length, 1, "one the worker could not show is said in the console");
+worker.active = null;
+check(!platform.hasNotificationActions(), "a worker that is not active has no buttons");
+Notification.throws = true;
 
 // ── The issues found by reading the script against a browser's rules ─────────────────────────
 //

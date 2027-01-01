@@ -81,7 +81,8 @@ const declared = [...source.matchAll(/@extern\("js", "platformWeb\.(\w+)"\)/g)].
 check(declared.length > 0, "BrowserWebHost's imports were read");
 equal(new Set(declared).size, declared.length, "no function is imported twice");
 
-const exported = Object.keys(platform);
+// The page calls useNotificationWorker, and the program does not.
+const exported = Object.keys(platform).filter(name => name !== "useNotificationWorker");
 const expected = new Set([...exported, "received"]);
 
 for (const name of declared) {
