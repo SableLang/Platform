@@ -67,6 +67,7 @@
 #define XINPUT_STATE WinPadState
 #define XINPUT_VIBRATION WinPadMotors
 #define XINPUT_BATTERY_INFORMATION WinPadBattery
+#define XINPUT_CAPABILITIES WinPadAbilities
 #endif
 
 typedef struct WinGuid {
@@ -110,6 +111,21 @@ typedef struct WinPadBattery {
 
 SIZED(WinPadBattery, XINPUT_BATTERY_INFORMATION);
 
+/* What a pad has, of which its motors alone are read. */
+typedef struct WinPadAbilities {
+    unsigned char type;
+    unsigned char subtype;
+    unsigned short flags;
+    unsigned short pad[6];
+    unsigned short left;
+    unsigned short right;
+} WinPadAbilities;
+
+SIZED(WinPadAbilities, XINPUT_CAPABILITIES);
+SAME(WinPadAbilities, left, XINPUT_CAPABILITIES, Vibration.wLeftMotorSpeed);
+SAME(WinPadAbilities, right, XINPUT_CAPABILITIES, Vibration.wRightMotorSpeed);
+
+DWORD WINAPI XInputGetCapabilities(DWORD slot, DWORD flags, XINPUT_CAPABILITIES *abilities);
 DWORD WINAPI XInputGetState(DWORD slot, XINPUT_STATE *state);
 DWORD WINAPI XInputSetState(DWORD slot, XINPUT_VIBRATION *motors);
 DWORD WINAPI XInputGetBatteryInformation(DWORD slot, BYTE of, XINPUT_BATTERY_INFORMATION *battery);
@@ -260,6 +276,7 @@ HANDLE WINAPI CreateEventW(LPSECURITY_ATTRIBUTES security, BOOL isManual, BOOL i
 BOOL WINAPI ReadFile(HANDLE file, LPVOID bytes, DWORD count, LPDWORD done, LPOVERLAPPED running);
 BOOL WINAPI WriteFile(HANDLE file, LPCVOID bytes, DWORD count, LPDWORD done, LPOVERLAPPED running);
 BOOL WINAPI GetOverlappedResult(HANDLE file, LPOVERLAPPED running, LPDWORD done, BOOL isWaited);
+DWORD WINAPI WaitForSingleObject(HANDLE object, DWORD milliseconds);
 BOOL WINAPI CancelIoEx(HANDLE file, LPOVERLAPPED running);
 BOOL WINAPI CloseHandle(HANDLE handle);
 DWORD WINAPI GetLastError(void);

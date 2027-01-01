@@ -34,6 +34,15 @@ package final class WindowsGamepads {
     var refused: [String: Int] = [:]
     var isHeard: Bool = false
 
+    // Sony's receivers with no pad on them, which are no gamepads.
+    var receivers: [String: (line: any HidLine, about: HidAbout)] = [:]
+
+    // The HID devices of XInput's pads; and how many of those went for which no
+    // slot was seen empty. A slot answers for whichever pad has it and does not
+    // say which, so one that took another's between two pumps is known by these.
+    var xboxes: Set<String>? = none
+    var unseen: Int = 0
+
     package init(_ devices: GamepadDevices, input: MobileInputSource, events: PlatformEventBuffer) {
         self.devices = devices
         self.input = input
@@ -42,6 +51,8 @@ package final class WindowsGamepads {
 
     // In the order they came.
     package var connected: (any Gamepad)[] => pads.values.toArray().sorted(by: { $0.deviceId < $1.deviceId }).map { $0 as any Gamepad }.toArray()
+
+    package fn gamepad(id deviceId: Int) -> (any Gamepad)? => pads.values.first { $0.deviceId == deviceId }.map { $0 as any Gamepad }
 
     // Windows said that a device came or went.
     package fn changed() {
@@ -64,7 +75,7 @@ package final class WindowsGamepads {
 
         let wasHeard = isHeard
         isHeard = isInFront
-        for name in pads.keys.toArray().sorted() {
+        for name in pads.keys.sorted() {
             guard let pad = pads[name] else {
                 continue
             }
@@ -76,6 +87,10 @@ package final class WindowsGamepads {
 
             guard let said = pad.link.pump(isHeard: isInFront && wasHeard, at: now) else {
                 forget(name, at: now)
+                if name.hasPrefix("XInput") {
+                    unseen -= 1
+                }
+
                 // It may be back at once; but one that opens and never reads is
                 // not tried for good.
                 refused[name] = (refused[name] ?? 0) + 1
@@ -85,14 +100,57 @@ package final class WindowsGamepads {
 
             post(isInFront && !wasHeard ? pad.link.resume(at: now) : said)
             pad.motors?.pump(at: now)
+            if let (line, about) = pad.link.emptied {
+                receivers[name] = (line: line, about: about)
+                pads[name] = none
+                post(input.disconnect(pad.pad, at: now))
+            }
+        }
+
+        for name in receivers.keys.sorted() {
+            hear(name, at: now)
         }
 
         forgetTwice(at: now)
     }
 
+    // A receiver says that a pad is on it by its first report of one.
+    fn hear(_ name: String, at now: Instant) {
+        guard let (line, about) = receivers[name], let model = PlayStationModel.of(about) else {
+            return
+        }
+
+        while true {
+            guard let bytes = line.read() else {
+                line.close()
+                receivers[name] = none
+                refused[name] = (refused[name] ?? 0) + 1
+                changed()
+                return
+            }
+
+            if bytes.isEmpty {
+                return
+            }
+
+            if let report = PlayStationReport.read(bytes, model, isBluetooth: about.isBluetooth), report.hasPad {
+                receivers[name] = none
+                let pad = input.connect(about.identity.name, .PlayStation)
+                let link = PlayStationLink(line, model, about, address: PlayStationLink.address(line, model, about), pad)
+                link.last = report
+                add(name, WindowsGamepad(link, pad), at: now)
+                return
+            }
+        }
+    }
+
     // A pad on the cable that has only now told its address may be on Bluetooth
     // too.
     fn forgetTwice(at now: Instant) {
+        if pads.count < 2 {
+            return
+        }
+
         let cabled = pads.values.filter { !$0.link.isBluetooth && !$0.link.address.isEmpty }.map { $0.link.address }.toArray()
         for name in pads.keys.toArray() {
             if let link = pads[name]?.link, link.isBluetooth && cabled.contains(link.address) {
@@ -105,7 +163,7 @@ package final class WindowsGamepads {
         for slot in 0..<4 where pads["XInput\(slot)"] == none {
             if let state = devices.slot(slot) {
                 let pad = input.connect("Xbox Controller", .Xbox)
-                add("XInput\(slot)", WindowsGamepad(XInputLink(devices, slot: slot, state, pad), pad), at: now)
+                add("XInput\(slot)", WindowsGamepad(XInputLink(devices, slot: slot, state, pad, at: now), pad), at: now)
             }
         }
     }
@@ -114,9 +172,16 @@ package final class WindowsGamepads {
     fn look(at now: Instant) {
         // One that XInput has is there by a name with this in it, as Microsoft
         // says to tell them.
-        let names = devices.names().filter { !$0.uppercased().contains("IG_") }
+        let all = devices.names()
+        lookForSwaps(Set(all.filter { $0.uppercased().contains("IG_") }), at: now)
+        let names = all.filter { !$0.uppercased().contains("IG_") }
         for name in pads.keys.toArray() where !name.hasPrefix("XInput") && !names.contains(name) {
             forget(name, at: now)
+        }
+
+        for name in receivers.keys.toArray() where !names.contains(name) {
+            receivers[name]?.line.close()
+            receivers[name] = none
         }
 
         for name in others.toArray() where !names.contains(name) {
@@ -127,7 +192,7 @@ package final class WindowsGamepads {
             refused[name] = none
         }
 
-        for name in names.sorted() where pads[name] == none && !others.contains(name) && (refused[name] ?? 0) < WindowsGamepads.tries {
+        for name in names.sorted() where pads[name] == none && receivers[name] == none && !others.contains(name) && (refused[name] ?? 0) < WindowsGamepads.tries {
             let known: HidAbout?
             do {
                 known = try devices.about(name)
@@ -146,6 +211,11 @@ package final class WindowsGamepads {
                 continue
             }
 
+            if PlayStationModel.of(about) == .DualShock4Receiver {
+                receivers[name] = (line: line, about: about)
+                continue
+            }
+
             // The same pad may be on Bluetooth and on the cable, which is the
             // faster. It is looked at again once the cable is out.
             let address = PlayStationModel.of(about).map { PlayStationLink.address(line, $0, about) } ?? (SwitchModel.of(about) == none ? "" : SwitchLink.address(about))
@@ -158,8 +228,27 @@ package final class WindowsGamepads {
                 forget(other, at: now)
             }
 
-            let pad = input.connect(about.identity.name, WindowsGamepads.kind(about.identity.vendor))
+            let pad = input.connect(about.identity.name, .of(vendor: about.identity.vendor, product: about.identity.product, name: about.identity.name))
             add(name, WindowsGamepad(speak(line, address, pad), pad), at: now)
+        }
+    }
+
+    // One of XInput's that went, with no slot seen empty for it, and another
+    // that came: the slots are taken as new.
+    fn lookForSwaps(_ found: Set<String>, at now: Instant) {
+        let known = xboxes ?? found
+        xboxes = found
+        unseen += known.count { !found.contains($0) }
+        if unseen > 0 && found.contains(where: { !known.contains($0) }) {
+            unseen = 0
+            slotsDue = none
+            for slot in 0..<4 {
+                forget("XInput\(slot)", at: now)
+            }
+        }
+
+        if looksLeft == 0 {
+            unseen = 0
         }
     }
 
@@ -190,15 +279,6 @@ package final class WindowsGamepads {
         }
     }
 
-    static fn kind(_ vendor: Int) -> GamepadKind {
-        return match vendor {
-            case 0x045E => .Xbox
-            case 0x054C => .PlayStation
-            case 0x057E => .Nintendo
-            case _      => .Unknown
-        }
-    }
-
     fn add(_ name: String, _ pad: WindowsGamepad, at now: Instant) {
         pads[name] = pad
         events.post(.gamepadConnection(.GamepadConnected, at: now, deviceId: pad.deviceId))
@@ -221,10 +301,17 @@ package final class WindowsGamepads {
     }
 
     package fn close() {
+        // What comes of it is nobody's to hear any more.
         for pad in pads.values {
             pad.close()
+            _ = input.disconnect(pad.pad, at: .now())
+        }
+
+        for (_, receiver) in receivers {
+            receiver.line.close()
         }
 
         pads = [:]
+        receivers = [:]
     }
 }
