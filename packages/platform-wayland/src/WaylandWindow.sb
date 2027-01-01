@@ -53,6 +53,9 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     // Where it is, for a part of the desktop; none for a window.
     var place: WaylandLayer?
 
+    /// What it covers a display for, where it is no window.
+    let lock: WaylandLock?
+
     // Its role, while it is shown.
     var role: WaylandObject? = none
     var toplevel: WaylandObject? = none
@@ -199,15 +202,16 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
     var gone: ((WaylandWindow) -> ())? = none
 
     // One of the application's, or, with an id of its own, a message box's.
-    init(_ session: WaylandSession, _ options: WindowOptions, _ layer: WaylandLayer? = none, id given: U32? = none) throws(WindowUnavailable) {
+    init(_ session: WaylandSession, _ options: WindowOptions, _ layer: WaylandLayer? = none, lock: WaylandLock? = none, id given: U32? = none) throws(WindowUnavailable) {
         self.session = session
         place = layer
+        self.lock = lock
         guard let surface = session.compositor?.make(WlCompositor.createSurface, "wl_surface") else {
             throw WindowUnavailable(reason: "The compositor would not make a surface.")
         }
 
         content = surface
-        beside = layer == none ? options.popup : none
+        beside = layer == none && lock == none ? options.popup : none
         isTransparent = layer?.isTransparent ?? (options.isTransparent || options.popup != none)
         viewport = session.viewporter?.make(WpViewporter.getViewport, "wp_viewport", [.New, .Object(surface.address)])
         fractional = session.fractionalScales?.make(WpFractionalScaleManagerV1.getFractionalScale, "wp_fractional_scale_v1", [.New, .Object(surface.address)])
@@ -233,7 +237,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         most = options.maximumSize
         ratio = options.aspectRatio.map { WindowShape.checked($0) }
         canResize = options.isResizable
-        wantsDecoration = options.isDecorated && beside == none
+        wantsDecoration = options.isDecorated && beside == none && lock == none
         bar = options.titleBar
         statusItem = options.statusItem
         takesDrops = options.acceptsDrops
@@ -315,7 +319,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             content.send(WlSurface.setBufferScale, [.Int(scale / 120)])
         }
 
-        if place == none {
+        if place == none && lock == none {
             let own = geometry
             role?.send(XdgSurface.setWindowGeometry, [.Int(own.x), .Int(own.y), .Int(own.width), .Int(own.height)])
         }
@@ -401,7 +405,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         isConfigured = true
         updateFrame()
         var next = sizeTold
-        if isFloating && !wasFloating && canResize && beside == none && place == none {
+        if isFloating && !wasFloating && canResize && beside == none && place == none && lock == none {
             // It chooses its size, within the room there is.
             let top = (frame?.top ?? 0) as I32
             if pendingSize.x <= 0 && bounds.x > 0 {
@@ -589,6 +593,11 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             checkOpen()
             let wanted = held(newValue)
             floating = wanted
+            // It has the size of the display it covers.
+            if lock != none && role != none {
+                return
+            }
+
             if beside != none && role != none {
                 // The compositor answers with where it is then.
                 reposition()
@@ -1098,6 +1107,11 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
             return
         }
 
+        if let lock {
+            showLock(lock)
+            return
+        }
+
         guard let base = session.windowBase, let made = base.make(XdgWmBase.getXdgSurface, "xdg_surface", [.New, .Object(content.address)]) else {
             return
         }
@@ -1150,7 +1164,11 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
 
     fn appear() {
         keepAwake(session.isKeptAwake)
-        content.send(WlSurface.commit)
+        // One that locks is told its size without, and may not before it is.
+        if lock == none {
+            content.send(WlSurface.commit)
+        }
+
         session.events.post(.window(.WindowShown, windowId: id, at: session.now))
 
         // Nothing may be drawn before the first size it is given. The second
@@ -1160,11 +1178,36 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         }
     }
 
-    fn showLayer(_ place: WaylandLayer) {
-        var output = 0
+    // The display that was asked for; 0 for none.
+    fn outputWanted() -> Int {
         if let index = displayWanted, index >= 0 && index < session.displays.outputs.count {
-            output = session.displays.outputs[index].output.address
+            return session.displays.outputs[index].output.address
         }
+
+        return 0
+    }
+
+    // Over a display, which it has to name, while the screen is locked.
+    fn showLock(_ lock: WaylandLock) {
+        let output = outputWanted() != 0 ? outputWanted() : session.displays.outputs.first?.output.address ?? 0
+        guard output != 0, !lock.isOver, let made = lock.object.make(ExtSessionLockV1.getLockSurface, "ext_session_lock_surface_v1", [.New, .Object(content.address), .Object(output)]) else {
+            return
+        }
+
+        role = made
+        made.hear { opcode, values in
+            if opcode == ExtSessionLockSurfaceV1.Event.configure {
+                self.role?.send(ExtSessionLockSurfaceV1.ackConfigure, [values[0]])
+                self.pendingSize = Int2(values[1].integer as I32, values[2].integer as I32)
+                self.take()
+            }
+        }
+
+        appear()
+    }
+
+    fn showLayer(_ place: WaylandLayer) {
+        let output = outputWanted()
 
         guard let made = session.layers?.make(ZwlrLayerShellV1.getLayerSurface, "zwlr_layer_surface_v1", [.New, .Object(content.address), .Object(output), .Int(place.level.number), .Text(WaylandObject.fitting(name))]) else {
             return
@@ -1289,7 +1332,7 @@ public final class WaylandWindow: Window, GlContextSource, PixelPresenter, Title
         hasGrab = false
         shownArea = none
         pendingArea = none
-        role?.end(place == none ? XdgSurface.destroy : ZwlrLayerSurfaceV1.destroy)
+        role?.end(lock != none ? ExtSessionLockSurfaceV1.destroy : place == none ? XdgSurface.destroy : ZwlrLayerSurfaceV1.destroy)
         role = none
         content.send(WlSurface.attach, [.Object(0), .Int(0), .Int(0)])
         content.send(WlSurface.commit)

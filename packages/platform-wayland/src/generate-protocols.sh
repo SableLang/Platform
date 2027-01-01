@@ -70,6 +70,7 @@ wanted = [
         "zwp_primary_selection_offer_v1": 1, "zwp_primary_selection_source_v1": 1,
     }),
     ("unstable/xdg-foreign/xdg-foreign-unstable-v2.xml", {"zxdg_exporter_v2": 1, "zxdg_exported_v2": 1}),
+    ("staging/ext-session-lock/ext-session-lock-v1.xml", {"ext_session_lock_manager_v1": 1, "ext_session_lock_v1": 1, "ext_session_lock_surface_v1": 1}),
     (layers, {"zwlr_layer_shell_v1": 4, "zwlr_layer_surface_v1": 4}),
     (effects, {"ext_background_effect_manager_v1": 1, "ext_background_effect_surface_v1": 1}),
     (menus, {"jinx_menu_manager_v1": 1, "jinx_menu_v1": 1, "jinx_status_manager_v1": 1, "jinx_status_item_v1": 1}),
