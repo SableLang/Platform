@@ -49,7 +49,7 @@ messages="$messages,+[NSFileManager defaultManager],-[NSFileManager URLsForDirec
 messages="$messages,+[UIPasteboard generalPasteboard],-[UIPasteboard hasStrings],-[UIPasteboard string],-[UIPasteboard setString:],-[UIPasteboard setItems:]"
 messages="$messages,-[UIPasteboard hasImages],-[UIPasteboard image],-[UIImage size],-[UIImage scale],-[UIImage drawAtPoint:]"
 messages="$messages,-[UIPasteboard dataForPasteboardType:],-[UIPasteboard setData:forPasteboardType:],-[NSData bytes],-[NSData length]"
-messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication isIdleTimerDisabled],-[UIApplication setIdleTimerDisabled:]"
+messages="$messages,+[NSURL URLWithString:],+[UIApplication sharedApplication],-[UIApplication isIdleTimerDisabled],-[UIApplication setIdleTimerDisabled:],-[UIApplication endBackgroundTask:]"
 messages="$messages,+[NSDictionary dictionary],+[NSArray array],+[NSData dataWithBytes:length:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"
 
 # The scene, the window and the view.
