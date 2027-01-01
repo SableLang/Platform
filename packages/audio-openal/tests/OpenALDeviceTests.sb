@@ -12,6 +12,7 @@ module OpenALDeviceTests
 
 import Sable.Concurrency
 import Sable.Testing
+import Sable.Time
 import Platform.Audio
 import Platform.Audio.OpenAL
 import Platform.Audio.OpenAL.Testing
@@ -130,8 +131,9 @@ fn startingPreparesTheSourceAndQueuesEveryBuffer() throws {
 fn whatOpenALPlaysIsWhatTheSourceRendered(_ channels: Int) throws {
     let device = try loopback(channels: channels, bufferFrames: 64)
     try device.start(Ramp())
-    var heard = F32[](repeating: 0, count: 64 * 10 * channels)
-    expect(device.renderLoopback(&heard) == 640)
+    // Ten blocks and a part of one.
+    var heard = F32[](repeating: 0, count: 661 * channels)
+    expect(device.renderLoopback(&heard) == 661)
     var differs = 0
     for i in 0..<heard.count {
         if heard[i] != Ramp.sample(i) {
@@ -182,11 +184,11 @@ fn startingTwiceIsRefused() throws {
 // would; the rest is the real library.
 @test
 fn aFailedStartLeavesTheDeviceAbleToStartAgain() throws {
-    let backend = try OpenALRequirement.backend(failing: ["alSourcePlay"])
+    let backend = try OpenALRequirement.backend(failing: [.PlayFails])
     try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
     let device = try backend.openLoopbackDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 48000, channels: 1), bufferFrames: 64, bufferCount: 4))
     let refused = expectThrows(AudioError.self) { try device.start(Ramp()) }
-    expect(refused == AudioError.Refused("OpenAL reported AL error 0xA004 while starting the device."))
+    expect(refused == AudioError.Refused("OpenAL reported Invalid Operation (AL error 0xA004) while starting the device."))
     expect(!device.isRunning)
     var heard = F32[](repeating: 1, count: 64)
     expect(device.renderLoopback(&heard) == 0)
@@ -361,7 +363,7 @@ fn aRenderSlowerThanTheQueuePlaysNothingTwice() throws {
 // says that it is gone, and the device stops and says so.
 @test
 fn aDeviceThatIsUnpluggedStopsAndSaysSo() throws {
-    let backend = try OpenALRequirement.backend(failing: ["ALC_CONNECTED"])
+    let backend = try OpenALRequirement.backend(failing: [.UnplugsAtStart])
     try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
     let device = try backend.openLoopbackDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 64))
     let source = Blocks()
@@ -382,7 +384,7 @@ fn aDeviceThatIsUnpluggedStopsAndSaysSo() throws {
 // faster.
 @test
 fn anUnpluggedDeviceNobodyToldOfIsPulledInRealTime() throws {
-    let backend = try OpenALRequirement.backend(failing: ["ALC_CONNECTED", "ALC_EXT_disconnect"])
+    let backend = try OpenALRequirement.backend(failing: [.UnplugsAtStart, .NoDisconnect])
     try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
     let device = try backend.openLoopbackDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 64))
     let source = Blocks()
@@ -399,7 +401,7 @@ fn anUnpluggedDeviceNobodyToldOfIsPulledInRealTime() throws {
 // OpenAL forbids and this backend's traps on.
 @test
 fn withoutThreadContextsTheContextIsLetGoOfFirst() throws {
-    let backend = try OpenALRequirement.backend(failing: ["ALC_EXT_thread_local_context"])
+    let backend = try OpenALRequirement.backend(failing: [.NoThreadContexts])
     try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
     let device = try backend.openLoopbackDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 64))
     try device.start(Ramp())
@@ -528,4 +530,71 @@ fn aSourceMayEndItsDeviceFromItsPrepare(_ disposes: Bool) throws {
     }
 
     device.dispose()
+}
+
+// The same few values again and again, past both rails too.
+final class Values: AudioRenderSource {
+    static let all: F32[] = [0, 0.25, 1, -1, 1.5, -1.5, 0.1, -0.7]
+    var next: Int = 0
+
+    fn prepare(_ format: AudioFormat, maxFrames: Int) { }
+
+    fn render(_ destination: inout F32[:], frameCount: Int) {
+        for i in 0..<destination.count {
+            destination[i] = Values.all[next % Values.all.count]
+            next += 1
+        }
+    }
+}
+
+// An OpenAL that takes no floats is given 16 bits, which are the same but for
+// the steps between them (#2080).
+@test(arguments: [1, 2])
+fn withoutFloatsItPlaysSixteenBits(_ channels: Int) throws {
+    let backend = try OpenALRequirement.backend(failing: [.NoFloats])
+    try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
+    let device = try backend.openLoopbackDevice(AudioDeviceOptions(format: AudioFormat(sampleRate: 48000, channels: channels), bufferFrames: 64))
+    expect(!device.isFloatOutput)
+    try device.start(Values())
+    var heard = F32[](repeating: 0, count: 64 * 4 * channels)
+    expect(device.renderLoopback(&heard) == 64 * 4)
+    for i in 0..<heard.count {
+        let said = Values.all[i % Values.all.count].clamped(to: -1...1)
+        expect((heard[i] - said).abs() <= 2.0 / 32768, "sample \(i): \(heard[i]), not \(said)")
+    }
+
+    device.dispose()
+}
+
+@test
+fn withoutDirectChannelsStereoIsStillHeard() throws {
+    let backend = try OpenALRequirement.backend(failing: [.NoDirectChannels])
+    try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
+    let device = try backend.openLoopbackDevice(AudioDeviceOptions(bufferFrames: 64))
+    try device.start(Blocks())
+    var heard = F32[](repeating: 0, count: 64 * 4)
+    expect(device.renderLoopback(&heard) == 128 && heard[200] > 0)
+    device.dispose()
+}
+
+// The context and the device stayed open until somebody disposed of it again
+// (#1575).
+@test
+fn aDeviceDisposedOfInAStartThatFailsIsLetGoOf() throws {
+    let faults = OpenALFaults([.FillFails])
+    let backend = try OpenALRequirement.backend(with: faults)
+    try skip(if: !backend.supportsLoopback, "this OpenAL has no ALC_SOFT_loopback")
+    let device = try backend.openLoopbackDevice(AudioDeviceOptions(format: .mono48k, bufferFrames: 64))
+    expect(faults.openContexts == 1)
+    let source = Blocks()
+    source.during = { _ in device.dispose() }
+    let refused = expectThrows(AudioError.self) { try device.start(source) }
+    expect(refused == .Refused("OpenAL reported Out of Memory (AL error 0xA005) while starting the device."))
+    expect(faults.openContexts == 0 && source.calls == 1 && !device.isRunning)
+}
+
+// A stop waits for no more than one, however long the block (#2076).
+@test(arguments: [(2000, 20), (20, 20), (7, 7)])
+fn aLongWaitIsCutIntoNaps(_ left: Int, _ nap: Int) {
+    expect(OpenALDevice.nap(of: .milliseconds(left)) == .milliseconds(nap))
 }

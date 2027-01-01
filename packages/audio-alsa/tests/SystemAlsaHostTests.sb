@@ -6,10 +6,13 @@ module SystemAlsaHostTests
 // says that there is to be one.
 
 import Sable.Concurrency
+import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Platform.Audio
 import Platform.Audio.Alsa
 import Platform.Audio.Alsa.Testing
+import Platform.Audio.Streams
 
 class Silence: AudioRenderSource {
     let rendered: Semaphore = Semaphore(permits: 0)
@@ -45,9 +48,11 @@ fn theDevicesHaveIdsAndNames() throws {
     }
 }
 
-@test(arguments: [AudioFormat.stereo48k, .mono48k, AudioFormat(sampleRate: 44100, channels: 2)])
-fn thePlayingIsAlsas(_ format: AudioFormat) throws {
-    let device = try AlsaRequirement.backend().openAlsaDevice(AudioDeviceOptions(deviceId: "null", format: format))
+// `plug:null` is a name that is not listed, and goes through ALSA's conversion
+// (#2065).
+@test(arguments: [("null", AudioFormat.stereo48k), ("null", .mono48k), ("null", AudioFormat(sampleRate: 44100, channels: 2)), ("plug:null", .stereo48k)])
+fn thePlayingIsAlsas(_ id: String, _ format: AudioFormat) throws {
+    let device = try AlsaRequirement.backend().openStreamDevice(AudioDeviceOptions(deviceId: id, format: format))
     for _ in 0..<2 {
         let source = Silence()
         try device.start(source)
@@ -65,7 +70,7 @@ fn thePlayingIsAlsas(_ format: AudioFormat) throws {
 
 @test
 fn theListeningIsAlsas() throws {
-    let microphone = try AlsaRequirement.backend().openAlsaCaptureDevice(AudioCaptureOptions(deviceId: "null"))
+    let microphone = try AlsaRequirement.backend().openStreamCaptureDevice(AudioCaptureOptions(deviceId: "null"))
     try microphone.start()
     while microphone.available < 960 && microphone.isRunning {
         Thread.yield()
@@ -87,4 +92,73 @@ fn aNameAlsaDoesNotHaveIsUnavailable() throws {
     } else {
         expect(false, "\(error:?)")
     }
+}
+
+// ALSA writes its own lines to the error output unless it is told where else,
+// and a machine without a sound card is no error (#2063). In a process of its
+// own, for an error output of its own.
+@test
+async fn nothingIsSaidOnTheErrorOutput() throws {
+    let backend = try AlsaRequirement.backend()
+    let mark = "PLATFORM_ALSA_LISTS"
+    if Environment.variable(mark) != none {
+        _ = backend.enumerateDevices()
+        _ = backend.enumerateCaptureDevices()
+        _ = try? backend.openDevice(AudioDeviceOptions(deviceId: "no_such_pcm"))
+        _ = try? backend.openDevice(AudioDeviceOptions())
+        return
+    }
+
+    let again = try await Command(Runtime.executablePath()).arguments(["--run-test", "SystemAlsaHostTests.nothingIsSaidOnTheErrorOutput"]).environment(mark, "1").output()
+    expect(again.succeeded && !again.errors.contains("ALSA lib"), again.output + again.errors)
+}
+
+// The cards are played from here on (#2066).
+
+let cards: PlayedAlsaCard[] = [
+    PlayedAlsaCard(id: "PCH", name: "HDA Intel", devices: [(name: "Analog", plays: true, records: true), (name: "HDMI", plays: true, records: false)]),
+    PlayedAlsaCard(id: "Broken", name: "Broken", devices: [(name: "", plays: true, records: true)], isBroken: true),
+    PlayedAlsaCard(id: "Webcam", name: "USB Camera", devices: [(name: "", plays: false, records: true)]),
+]
+
+@test
+fn theCardsAreListedByTheirIdsAndNames() {
+    let alsa = PlayedAlsa()
+    alsa.cards = cards
+    let host = alsa.host()
+    expect(host.devices(recording: false) == [
+        AudioDeviceInfo(id: "default", name: "Default output", isDefault: true),
+        AudioDeviceInfo(id: "plughw:CARD=PCH,DEV=0", name: "HDA Intel, Analog", isDefault: false),
+        AudioDeviceInfo(id: "plughw:CARD=PCH,DEV=1", name: "HDA Intel, HDMI", isDefault: false),
+    ])
+
+    expect(host.devices(recording: true) == [
+        AudioDeviceInfo(id: "default", name: "Default microphone", isDefault: true),
+        AudioDeviceInfo(id: "plughw:CARD=PCH,DEV=0", name: "HDA Intel, Analog", isDefault: false),
+        AudioDeviceInfo(id: "plughw:CARD=Webcam,DEV=0", name: "USB Camera", isDefault: false),
+    ])
+
+    expect(alsa.isOpen == 0 && alsa.allocated == 0, "all is closed, and given back")
+    expect(alsa.loud == 0)
+}
+
+// One another program has to itself is there; one that does not open is not,
+// and what ALSA said is the error (#2062).
+@test(arguments: [(0, true), (-16, true), (-2, false), (-5, false)])
+fn aDefaultIsListedWhereItIsThere(_ status: Int, _ isThere: Bool) {
+    let alsa = PlayedAlsa()
+    alsa.opens = [status]
+    expect(alsa.host().devices(recording: false).count == (isThere ? 1 : 0))
+    expect(alsa.isOpen == 0)
+}
+
+@test(arguments: [(-2, true), (-6, true), (-19, true), (-5, false)])
+fn whyThereIsNoDefaultIsSaid(_ status: Int, _ isMissing: Bool) {
+    let alsa = PlayedAlsa()
+    let backend = AudioStreamBackend(alsa.host())
+    alsa.opens = [status, status]
+    let said = "ALSA did not open 'default': It said so (\(status))."
+    expect(expectThrows(AudioError.self) { _ = try backend.openDevice(AudioDeviceOptions()) } == (isMissing ? .Unavailable(said) : .Refused(said)))
+    expect(alsa.host().defaultFailure(recording: true) == none, "one that opens now")
+    expect(alsa.isOpen == 0 && alsa.loud == 0)
 }

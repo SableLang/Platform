@@ -1,0 +1,146 @@
+module Platform.Audio.Wasapi
+
+import Platform.Audio.Streams
+
+// A shared stream of WASAPI's, for the one thread that has it: what is done
+// with a client until it is gone.
+package final class WasapiClientStream: WasapiStream {
+    let client: any WasapiClient
+    let channels: Int
+    let recording: Bool
+
+    package private(set) var wasInvalidated: Bool = false
+    package private(set) var gaps: Int = 0
+
+    // Whether it had a packet yet, and whether it is being played.
+    var hasHeard: Bool = false
+    var isStarted: Bool = false
+
+    // What a packet had past what was asked for: WASAPI gives a packet whole.
+    var rest: F32[] = []
+    var given: Int = 0
+
+    // A microphone's client is started already.
+    package init(_ client: any WasapiClient, channels: Int, recording: Bool) {
+        self.client = client
+        self.channels = channels
+        self.recording = recording
+    }
+
+    // All of it is filled before it is started.
+    package var queuedFrames: Int => client.size
+
+    // What the system said, after which the stream is gone.
+    fn end(_ fault: WasapiFault) -> String {
+        wasInvalidated = wasInvalidated || fault == .Failed(WasapiLibrary.invalidated)
+        return fault.reason(recording: recording)
+    }
+
+    package fn write(_ samples: F32[:]) -> AudioStreamWrite {
+        do {
+            return try put(samples) ? .Late : .Taken
+        } catch {
+            return .Gone(end(error))
+        }
+    }
+
+    // As much as there is room for, waiting for more: whether it was late.
+    // Started once it is full, so that there is a whole buffer between the
+    // source and a gap.
+    fn put(_ samples: F32[:]) throws(WasapiFault) -> Bool {
+        let frames = samples.count / channels
+        var written = 0
+        var naps = 0
+        var isLate = false
+        while written < frames {
+            let queued = try client.queued()
+            isLate = isLate || (isStarted && queued == 0)
+            let count = (client.size - queued).min(other: frames - written)
+            if count > 0 {
+                let target = try client.room(count)
+                for i in 0..<(count * channels) {
+                    unsafe {
+                        target.store(samples[written * channels + i], at: i)
+                    }
+                }
+
+                try client.put(count)
+                written += count
+                naps = 0
+                continue
+            }
+
+            if !isStarted {
+                try client.start()
+                isStarted = true
+            }
+
+            naps += 1
+            if naps > 20 {
+                throw .Stuck
+            }
+
+            client.wait()
+        }
+
+        return isLate
+    }
+
+    package fn read(_ samples: inout F32[:]) -> AudioStreamRead {
+        do {
+            if given == rest.count && !(try takePacket()) {
+                client.wait()
+                if !(try takePacket()) {
+                    return .Frames(0)
+                }
+            }
+
+            return .Frames(give(&samples))
+        } catch {
+            return .Gone(end(error))
+        }
+    }
+
+    package fn readReady(_ samples: inout F32[:]) -> Int {
+        do {
+            return given == rest.count && !(try takePacket()) ? 0 : give(&samples)
+        } catch {
+            _ = end(error)
+            return 0
+        }
+    }
+
+    // What is left of the packet, as much as there is room for.
+    fn give(_ samples: inout F32[:]) -> Int {
+        let count = (samples.count / channels * channels).min(other: rest.count - given)
+        for i in 0..<count {
+            samples[i] = rest[given + i]
+        }
+
+        given += count
+        return count / channels
+    }
+
+    // The next packet, into `rest`: whether there was one.
+    fn takePacket() throws(WasapiFault) -> Bool {
+        guard let packet = try client.take() else {
+            return false
+        }
+
+        // The first says it of what was before it was started.
+        gaps += hasHeard && packet.followsGap ? 1 : 0
+        hasHeard = true
+        rest.removeAll(keepingCapacity: true)
+        given = 0
+        for i in 0..<(packet.frames * channels) {
+            rest.append(packet.isSilent ? 0 : unsafe { packet.samples.load(at: i) })
+        }
+
+        try client.giveBack(packet)
+        return packet.frames > 0
+    }
+
+    package fn close() {
+        client.close()
+    }
+}

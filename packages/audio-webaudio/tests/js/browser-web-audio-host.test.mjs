@@ -103,6 +103,16 @@ test("BrowserWebAudioHost answers every WebAudioHost member, and each is an expo
     assert.ok(source.includes('@export("js", "webAudioPump")'), "the module exports the pump the script calls");
 });
 
+test("both lists of the microphone's failures are the same, and say what a browser names", () => {
+    const list = text => [...text.match(/failures(?:: String\[\])? = \[([^\]]*)\]/)[1].matchAll(/"(\w*)"/g)].map(match => match[1]);
+    const names = list(source);
+    assert.deepEqual(list(read(join(pkg, "www/browser-web-audio-host.js"))), names);
+
+    for (const name of ["NotAllowedError", "NotFoundError", "NotReadableError", "OverconstrainedError", "SecurityError", "AbortError"]) {
+        assert.ok(names.includes(name), name);
+    }
+});
+
 test("a block crosses as its address and count, from the memory as it is then", () => {
     const output = host.create(48000, 2, 2, 2);
     assert.equal(host.sampleRate(output), 48000);

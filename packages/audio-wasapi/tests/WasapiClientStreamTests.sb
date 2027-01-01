@@ -1,0 +1,208 @@
+module WasapiClientStreamTests
+
+// WasapiClientStream (Platform.Audio.Wasapi), over a client the test plays:
+// what is done with a stream of Windows', on every system (#2086).
+
+import Sable.Interop
+import Sable.Testing
+import Platform.Audio
+import Platform.Audio.Streams
+import Platform.Audio.Wasapi
+import Platform.Native
+
+// WASAPI's buffer, which is played while the stream waits, and the packets of a
+// microphone.
+class PlayedClient: WasapiClient {
+    let size: Int
+    let arena: CArena = CArena()
+    let buffer: RawPtr<F32>
+    var heard: F32[] = []
+    var waiting: Int = 0
+
+    // How many frames are played at each wait, once it is started.
+    var playing: Int = 4
+    var starts: Int = 0
+    var waits: Int = 0
+    var packets: WasapiPacket[] = []
+    var late: WasapiPacket[] = []
+    var isOut: Bool = false
+    var closed: Int = 0
+
+    // The call that fails, and with what.
+    var failing: String = ""
+    var fault: WasapiFault = .Failed(.truncating(0x8889_000A))
+
+    init(size: Int = 8) {
+        self.size = size
+        buffer = arena.room(size * 2, 0)
+    }
+
+    fn call(_ name: String) throws(WasapiFault) {
+        if name == failing {
+            throw fault
+        }
+    }
+
+    fn start() throws(WasapiFault) {
+        try call("start")
+        starts += 1
+    }
+
+    fn wait() {
+        waits += 1
+        waiting = starts == 0 ? waiting : (waiting - playing).max(other: 0)
+        packets.append(contentsOf: late)
+        late = []
+    }
+
+    fn queued() throws(WasapiFault) -> Int {
+        try call("queued")
+        return waiting
+    }
+
+    fn room(_ frames: Int) throws(WasapiFault) -> RawPtr<F32> {
+        try call("room")
+        expect(waiting + frames <= size)
+        return buffer
+    }
+
+    fn put(_ frames: Int) throws(WasapiFault) {
+        try call("put")
+        waiting += frames
+        for i in 0..<(frames * 2) {
+            heard.append(unsafe { buffer.load(at: i) })
+        }
+    }
+
+    fn take() throws(WasapiFault) -> WasapiPacket? {
+        try call("take")
+        expect(!isOut, "the one before was given back")
+        if packets.isEmpty {
+            return none
+        }
+
+        isOut = true
+        return packets.remove(at: 0)
+    }
+
+    fn giveBack(_ _packet: WasapiPacket) throws(WasapiFault) {
+        try call("giveBack")
+        isOut = false
+    }
+
+    fn close() {
+        closed += 1
+    }
+
+    fn packet(_ samples: F32[], isSilent: Bool = false, followsGap: Bool = false) -> WasapiPacket {
+        return WasapiPacket(samples: unsafe { arena.array(samples) }, frames: samples.count / 2, isSilent: isSilent, followsGap: followsGap)
+    }
+
+    fn stream(recording: Bool = false) -> WasapiClientStream => WasapiClientStream(self, channels: 2, recording: recording)
+}
+
+fn counting(_ frames: Int) -> F32[] => (0..<(frames * 2)).map { F32($0) }
+
+@test
+fn playingStartsOnceTheBufferIsFull() {
+    let client = PlayedClient()
+    let stream = client.stream()
+    expect(stream.queuedFrames == 8)
+    expect(stream.write(counting(4)) == .Taken && stream.write(counting(4)) == .Taken)
+    expect(client.starts == 0 && client.waits == 0)
+    expect(stream.write(counting(4)) == .Taken)
+    expect(client.starts == 1 && client.waits == 1)
+    stream.close()
+    expect(client.closed == 1)
+}
+
+@test
+fn aBlockLargerThanTheBufferIsWrittenWhole() {
+    let client = PlayedClient()
+    expect(client.stream().write(counting(30)) == .Taken)
+    expect(client.heard == counting(30))
+}
+
+@test
+fn aBufferThatRanDryIsLate() {
+    let client = PlayedClient()
+    let stream = client.stream()
+    expect(stream.write(counting(9)) == .Taken)
+    client.waiting = 0
+    expect(stream.write(counting(1)) == .Late && stream.write(counting(1)) == .Taken)
+}
+
+@test
+fn aDeviceThatTakesNothingIsGone() {
+    let client = PlayedClient()
+    client.playing = 0
+    let stream = client.stream()
+    expect(stream.write(counting(9)) == .Gone("It played nothing for two seconds"))
+    expect(client.waits == 20 && !stream.wasInvalidated)
+}
+
+@test(arguments: ["queued", "room", "put", "start"])
+fn aCallThatFailsAsItPlaysIsSaid(_ call: String) {
+    let client = PlayedClient()
+    client.failing = call
+    let stream = client.stream()
+    expect(stream.write(counting(9)) == .Gone("another program has it to itself (0x8889000A)"))
+    expect(!stream.wasInvalidated)
+}
+
+@test
+fn aPacketIsGivenInPartsAndThenTheNext() {
+    let client = PlayedClient()
+    let stream = client.stream(recording: true)
+    client.packets = [client.packet(counting(3)), client.packet([9, 9])]
+    var block: F32[:] = F32[](repeating: 7, count: 4)
+    expect(stream.read(&block) == .Frames(2) && block.toArray() == [0, 1, 2, 3])
+    expect(stream.read(&block) == .Frames(1) && block.toArray() == [4, 5, 2, 3])
+    expect(stream.readReady(&block) == 1 && block.toArray() == [9, 9, 2, 3])
+    expect(stream.readReady(&block) == 0 && client.waits == 0)
+}
+
+@test
+fn whatComesWhileItWaitsIsRead() {
+    let client = PlayedClient()
+    let stream = client.stream(recording: true)
+    var block: F32[:] = F32[](repeating: 7, count: 4)
+    expect(stream.read(&block) == .Frames(0) && client.waits == 1)
+    client.late = [client.packet([1, 2])]
+    expect(stream.read(&block) == .Frames(1) && client.waits == 2)
+}
+
+@test
+fn aSilentPacketIsZeros() {
+    let client = PlayedClient()
+    let stream = client.stream(recording: true)
+    client.packets = [client.packet([5, 5, 5, 5], isSilent: true)]
+    var block: F32[:] = F32[](repeating: 7, count: 4)
+    expect(stream.read(&block) == .Frames(2) && block.toArray() == [0, 0, 0, 0])
+}
+
+// The first says it of what was before the stream.
+@test
+fn whatWasDroppedIsCountedButForTheFirst() {
+    let client = PlayedClient()
+    let stream = client.stream(recording: true)
+    client.packets = [client.packet([0, 0], followsGap: true), client.packet([0, 0], followsGap: true), client.packet([0, 0])]
+    var block: F32[:] = F32[](repeating: 7, count: 2)
+    for gaps in [0, 1, 1] {
+        expect(stream.read(&block) == .Frames(1) && stream.gaps == gaps)
+    }
+}
+
+@test(arguments: ["take", "giveBack"])
+fn aCallThatFailsAsItListensIsSaid(_ call: String) {
+    let client = PlayedClient()
+    let stream = client.stream(recording: true)
+    client.packets = [client.packet([1, 2])]
+    client.failing = call
+    client.fault = .Failed(.truncating(0x8889_0004))
+    var block: F32[:] = F32[](repeating: 7, count: 2)
+    expect(stream.read(&block) == .Gone("it was unplugged, or its settings were changed (0x88890004)"))
+    expect(stream.wasInvalidated, "so that another is opened")
+    // What was heard is still given.
+    expect(stream.readReady(&block) == (call == "giveBack" ? 1 : 0))
+}

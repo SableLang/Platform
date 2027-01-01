@@ -10,8 +10,12 @@ import Platform.Audio
 /// microphone hears nothing) is about buffering and hand-off, and none of it
 /// needs a real microphone to be true.
 ///
+/// What goes wrong with a real one can be had too: a person who is asked
+/// whether the program may listen (`asksFirst`, `answer`), and a microphone
+/// that is unplugged (`disconnect`).
+///
 /// ```sable
-/// let microphone = try! NullAudioCaptureDevice(AudioCaptureOptions(bufferedFrames: 4))
+/// let microphone = try! NullAudioBackend().openNullCaptureDevice(AudioCaptureOptions(bufferedFrames: 4))
 /// try! microphone.start()
 /// assert(microphone.push([0.5, 0.25]) == 2)
 ///
@@ -20,25 +24,22 @@ import Platform.Audio
 /// assert(heard[0] == 0.5 && heard[1] == 0.25)
 /// ```
 public final class NullAudioCaptureDevice: AudioCaptureDevice {
-    let ring: AudioRingBuffer
-    let lost: Atomic<Int> = Atomic(0)
+    let ring: CaptureRing
     let running: Atomic<Bool> = Atomic(false)
-    var disposed: Bool = false
+    let gone: Atomic<Bool> = Atomic(false)
 
     // Why the last start was refused.
     var refused: AudioError? = none
 
-    /// A microphone opened as the options say: the format asked for (mono at
-    /// 48 kHz where that is not a format), holding `bufferedFrames` frames
-    /// (at least one). Throws `AudioError.Unavailable` for more than any
-    /// device has (`AudioFormat.checkBuffers`), and for the id of another.
-    public init(_ options: AudioCaptureOptions = AudioCaptureOptions()) throws(AudioError) {
-        try NullAudioBackend.check(options.deviceId, "microphone")
-        format = options.format.isValid ? options.format : .mono48k
-        bufferedFrames = options.bufferedFrames.max(other: 1)
-        try format.checkBuffers(of: bufferedFrames)
-        ring = AudioRingBuffer(capacity: bufferedFrames * format.channels)
-        info = NullAudioBackend.microphone
+    // Whether a start waits for its answer.
+    var isAsking: Bool = false
+
+    // A microphone as the backend opens it: a format and a count that are some.
+    init(info: AudioDeviceInfo, format: AudioFormat, bufferedFrames: Int) {
+        self.info = info
+        self.format = format
+        self.bufferedFrames = bufferedFrames
+        ring = CaptureRing(format, frames: bufferedFrames)
     }
 
     /// Which device this is.
@@ -54,77 +55,89 @@ public final class NullAudioCaptureDevice: AudioCaptureDevice {
     public var isRunning: Bool => running.load()
 
     /// Whether it is still there: until `disconnect`.
-    public private(set) var isConnected: Bool = true
+    public var isConnected: Bool => !gone.load()
 
-    /// Why it is not capturing: the last `start` was refused, or it was
-    /// disconnected.
+    /// Whether the next `start` waits for an `answer`, as a browser's does for
+    /// the person's: it returns, and the microphone is not running yet. Asked
+    /// once: after a yes, a start runs at once.
+    ///
+    /// ```sable
+    /// let microphone = try! NullAudioBackend().openNullCaptureDevice()
+    /// microphone.asksFirst = true
+    /// try! microphone.start()
+    /// assert(!microphone.isRunning && microphone.failure == none)
+    /// microphone.answer(allow: true)
+    /// assert(microphone.isRunning)
+    /// ```
+    public var asksFirst: Bool = false
+
+    /// Answers a `start` that waits: it runs, or has the refusal as its
+    /// `failure`, and the next start asks again. Nothing, where none waits.
+    public fn answer(allow: Bool) {
+        if !isAsking {
+            return
+        }
+
+        isAsking = false
+        asksFirst = !allow
+        running.store(allow)
+        refused = allow ? none : .Refused("The person does not let this program hear the microphone.")
+    }
+
+    /// Why it is not capturing: the last `start` was refused, by the person or
+    /// for good, or it was disconnected.
     public var failure: AudioError? => refused ?? (isConnected ? none : .Unavailable("The Null microphone is no longer connected."))
 
     /// How many frames are waiting to be read.
-    public var available: Int => disposed ? 0 : ring.count / format.channels
+    public var available: Int => ring.available
 
     /// How many frames were thrown away because nobody read them in time.
-    public var overruns: Int => lost.load()
+    public var overruns: Int => ring.overruns
 
-    /// Starts capturing; nothing, where it is already. Throws `AudioError.Refused` once disposed.
+    /// Starts capturing, or asks first (`asksFirst`); nothing, where it is
+    /// already. Throws `AudioError.Refused` once disposed.
     public fn start() throws(AudioError) {
-        refused = disposed ? .Refused("The Null microphone was disposed.") : isConnected ? none : .Refused("The Null microphone is no longer connected.")
+        refused = ring.isClosed ? .Refused("The Null microphone was disposed.") : isConnected ? none : .Refused("The Null microphone is no longer connected.")
         if let reason = refused {
             throw reason
+        }
+
+        if asksFirst && !running.load() {
+            isAsking = true
+            return
         }
 
         running.store(true)
     }
 
-    /// Stops capturing.
+    /// Stops capturing, or waiting for an answer.
     public fn stop() {
+        isAsking = false
         running.store(false)
     }
 
     /// Pretends the microphone heard `samples` (interleaved, in this
-    /// device's format), and says how many samples it took: whole frames
-    /// only, so what is left over after the last whole one is not taken, or
-    /// every later frame would have its channels swapped. Fewer frames than
-    /// offered means the buffer is full, and those are counted as lost.
-    /// Nothing, while stopped: a stopped microphone hears nothing.
+    /// device's format), and says how many frames it took: whole ones only, so
+    /// what is left over after the last is not taken, or every later frame
+    /// would have its channels swapped. Fewer whole frames than offered means
+    /// the buffer is full, and those are counted as lost. Nothing, while
+    /// stopped: a stopped microphone hears nothing.
     @discardable
-    public fn push(_ samples: F32[:]) -> Int {
-        if !running.load() {
-            return 0
-        }
-
-        // The ring holds a whole number of frames and only ever takes and
-        // gives whole ones, so what it has room for is whole frames too.
-        let whole = samples.count / format.channels * format.channels
-        let written = ring.write(samples[0..<whole])
-        if written < whole {
-            lost.add((whole - written) / format.channels)
-        }
-
-        return written
-    }
+    public fn push(_ samples: F32[:]) -> Int => running.load() ? ring.write(samples) : 0
 
     /// Takes up to `frameCount` frames of what was pushed.
-    public fn read(_ destination: inout F32[:], frameCount: Int) -> Int {
-        let channels = format.channels
-        let wanted = frameCount.min(other: destination.count / channels) * channels
-        if disposed || wanted <= 0 {
-            return 0
-        }
-
-        return ring.read(&destination[0..<wanted]) / channels
-    }
+    public fn read(_ destination: inout F32[:], frameCount: Int) -> Int => ring.read(&destination, frameCount: frameCount)
 
     /// Has the microphone go away: it stops, and never starts again. What it
     /// heard is still to be read.
     public fn disconnect() {
+        gone.store(true)
         stop()
-        isConnected = false
     }
 
     /// Stops, for good.
     public fn dispose() {
         stop()
-        disposed = true
+        ring.close()
     }
 }

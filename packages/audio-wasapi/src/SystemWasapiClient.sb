@@ -1,0 +1,195 @@
+module Platform.Audio.Wasapi
+
+import Platform.Audio
+import Platform.Native
+
+// WASAPI's own, of a device that is there, for the one thread that has it, which
+// it lets go of as it is closed.
+final class SystemWasapiClient: WasapiClient {
+    let system: WasapiLibrary
+    let thread: WasapiThread
+    let recording: Bool
+
+    // What is let go of in `free`; null where it was not made.
+    var client: RawPtr<AudioClient> = .null
+    var render: RawPtr<RenderClient> = .null
+    var capture: RawPtr<CaptureClient> = .null
+    var event: RawPtr<Opaque> = .null
+
+    var size: Int = 0
+
+    // What the device is called, for what went wrong with it.
+    var label: String
+
+    // Where WASAPI writes what it answers.
+    let arena: CArena = CArena()
+    let number: RawPtr<UINT32>
+    let bytes: RawPtr<RawPtr<BYTE>>
+    let flags: RawPtr<DWORD>
+
+    init(_ system: WasapiLibrary, _ id: String, _ format: AudioFormat, queuedFrames: Int, recording: Bool, _ thread: WasapiThread) throws(AudioError) {
+        self.system = system
+        self.thread = thread
+        self.recording = recording
+        label = id
+        unsafe {
+            number = arena.put(0 as UINT32)
+            bytes = arena.put(RawPtr<BYTE>.null)
+            flags = arena.put(0 as DWORD)
+        }
+
+        do {
+            try activate(id)
+            try prepare(format, queuedFrames)
+        } catch {
+            free()
+            throw error
+        }
+    }
+
+    // The device's audio client.
+    fn activate(_ id: String) throws(AudioError) {
+        let endpoints = try WasapiEndpoints(system)
+        defer {
+            endpoints.close()
+        }
+
+        let endpoint = try endpoints.endpoint(id)
+        unsafe {
+            defer {
+                unsafe {
+                    endpoints.release(endpoint)
+                }
+            }
+
+            label = endpoints.name(of: endpoint) ?? id
+            let made = arena.put(RawPtr<Opaque>.null)
+            try accept(endpoint.load().calls.load().Activate.function()(endpoint, arena.put(WasapiIds.client), CLSCTX_ALL, .null, made), "open \(device)")
+            client = made.load().cast(to: AudioClient.self)
+        }
+    }
+
+    // The stream: woken by an event, Windows converting between its format and
+    // the device's.
+    fn prepare(_ format: AudioFormat, _ queuedFrames: Int) throws(AudioError) {
+        let request = try WasapiRequest(format, queuedFrames: queuedFrames)
+        unsafe {
+            let calls = client.load().calls.load()
+            let wanted = arena.put(WaveFormat(tag: WAVE_FORMAT_IEEE_FLOAT, channels: WORD(format.channels), rate: DWORD(format.sampleRate), bytesPerSecond: request.bytesPerSecond, blockAlign: WORD(request.bytesPerFrame), bitsPerSample: 32, extra: 0))
+            let how = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            try accept(calls.Initialize.function()(client, AUDCLNT_SHAREMODE_SHARED, how, LONGLONG(request.duration), 0, wanted, .null), "set \(device) to \(format)")
+            try accept(calls.GetBufferSize.function()(client, number), "give \(device) a buffer")
+            size = Int(number.load())
+            event = system.calls.CreateEventW(.null, 0, 0, .null)
+            if event.isNull {
+                throw .Refused("Windows made no event for \(device).")
+            }
+
+            try accept(calls.SetEventHandle.function()(client, event), "take the event of \(device)")
+            let made = arena.put(RawPtr<Opaque>.null)
+            try accept(calls.GetService.function()(client, arena.put(recording ? WasapiIds.capture : WasapiIds.render), made), "give the samples of \(device)")
+            if recording {
+                capture = made.load().cast(to: CaptureClient.self)
+                try accept(calls.Start.function()(client), "start \(device)")
+            } else {
+                render = made.load().cast(to: RenderClient.self)
+            }
+        }
+    }
+
+    var device: String => "the \(recording ? "microphone" : "output") '\(label)'"
+
+    fn accept(_ status: HRESULT, _ what: String) throws(AudioError) {
+        if status < 0 {
+            throw WasapiLibrary.refusal(status, what, recording: recording)
+        }
+    }
+
+    // A call that a stream makes.
+    fn check(_ status: HRESULT) throws(WasapiFault) {
+        if status < 0 {
+            throw .Failed(status)
+        }
+    }
+
+    fn start() throws(WasapiFault) {
+        unsafe {
+            try check(client.load().calls.load().Start.function()(client))
+        }
+    }
+
+    fn wait() {
+        unsafe {
+            _ = system.calls.WaitForSingleObject(event, 100)
+        }
+    }
+
+    fn queued() throws(WasapiFault) -> Int {
+        unsafe {
+            try check(client.load().calls.load().GetCurrentPadding.function()(client, number))
+            return Int(number.load())
+        }
+    }
+
+    fn room(_ frames: Int) throws(WasapiFault) -> RawPtr<F32> {
+        unsafe {
+            try check(render.load().calls.load().GetBuffer.function()(render, UINT32(frames), bytes))
+            return bytes.load().cast(to: F32.self)
+        }
+    }
+
+    fn put(_ frames: Int) throws(WasapiFault) {
+        unsafe {
+            try check(render.load().calls.load().ReleaseBuffer.function()(render, UINT32(frames), 0))
+        }
+    }
+
+    fn take() throws(WasapiFault) -> WasapiPacket? {
+        unsafe {
+            let calls = capture.load().calls.load()
+            try check(calls.GetNextPacketSize.function()(capture, number))
+            if number.load() == 0 {
+                return none
+            }
+
+            try check(calls.GetBuffer.function()(capture, bytes, number, flags, .null, .null))
+            let said = flags.load()
+            return WasapiPacket(samples: bytes.load().cast(to: F32.self), frames: Int(number.load()), isSilent: (said & AUDCLNT_BUFFERFLAGS_SILENT) != 0, followsGap: (said & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0)
+        }
+    }
+
+    fn giveBack(_ packet: WasapiPacket) throws(WasapiFault) {
+        unsafe {
+            try check(capture.load().calls.load().ReleaseBuffer.function()(capture, UINT32(packet.frames)))
+        }
+    }
+
+    fn close() {
+        unsafe {
+            _ = client.load().calls.load().Stop.function()(client)
+        }
+
+        free()
+        thread.leave()
+    }
+
+    fn free() {
+        unsafe {
+            if !render.isNull {
+                _ = render.load().calls.load().Release.function()(render)
+            }
+
+            if !capture.isNull {
+                _ = capture.load().calls.load().Release.function()(capture)
+            }
+
+            if !client.isNull {
+                _ = client.load().calls.load().Release.function()(client)
+            }
+
+            if !event.isNull {
+                _ = system.calls.CloseHandle(event)
+            }
+        }
+    }
+}

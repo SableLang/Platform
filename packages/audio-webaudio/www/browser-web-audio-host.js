@@ -39,6 +39,7 @@ export function imports(program) {
             isAvailable: () => audio.isAvailable(),
             create: (sampleRate, channels, blockFrames, blockCount) => audio.create(sampleRate, channels, blockFrames, blockCount),
             sampleRate: output => audio.sampleRate(output),
+            channels: output => audio.channels(output),
             isRunning: output => audio.isRunning(output),
             underruns: output => audio.underruns(output),
             resume: output => audio.resume(output),
@@ -53,7 +54,7 @@ export function imports(program) {
             captureFailure: microphone => {
                 // A number, as a string does not cross: its place in the list
                 // BrowserWebAudioHost.failures, and after it for any other.
-                const failures = ["", "NotAllowedError", "NotFoundError", "Ended"];
+                const failures = ["", "NotAllowedError", "NotFoundError", "NotReadableError", "OverconstrainedError", "SecurityError", "AbortError", "Ended"];
                 const at = failures.indexOf(audio.captureFailure(microphone));
                 return at < 0 ? failures.length : at;
             },

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fails where a function of Windows is looked up and nothing calls it, or is
-# called and nothing looks it up, in platform-windows.
+# called and nothing looks it up, in platform-windows, audio-wasapi and
+# video-mediafoundation.
 #
 #     tools/win32-calls.sh
 #
@@ -78,5 +79,26 @@ if [ -n "$left" ]; then
     echo "$left" | sed 's/^/not known whose table this is: /' >&2
     failed=1
 fi
+
+# The other two have one table each, 'calls', whose functions are called at once:
+# what is got from an interface's 'calls' is made a function first.
+for package in audio-wasapi video-mediafoundation; do
+    cd "../../$package/src"
+    case $package in audio-wasapi) list=WasapiLibrary.sb ;; *) list=MediaLibrary.sb ;; esac
+    names "$list" > "$here/named"
+    for file in *.sb; do
+        case $file in *Binding.sb) continue ;; esac
+        sed 's,//.*,,' "$file" | grep -oE 'calls\.[A-Z][A-Za-z0-9_]*\(' | sed -E 's/^calls\.//; s/\($//' || true
+    done | sort -u > "$here/made"
+    for name in $(comm -23 "$here/named" "$here/made"); do
+        echo "$package/src/$list looks up $name, which nothing calls" >&2
+        failed=1
+    done
+
+    for name in $(comm -13 "$here/named" "$here/made"); do
+        echo "$name is called, which $package/src/$list does not look up" >&2
+        failed=1
+    done
+done
 
 exit $failed

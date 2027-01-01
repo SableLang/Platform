@@ -16,12 +16,14 @@
 # pinned tag. SABLE names the sable to run (default: the one on the path).
 #
 # The three headers are bound together, as one module: efx.h, which alext.h
-# includes, is not (the backend uses none of OpenAL's effects). --dynamic
+# includes, is not (the backend uses none of OpenAL's effects), though it is
+# read, and so checked as they are. --dynamic
 # makes no @extern function but OpenALFunctions, a table of every function,
 # which OpenAL.sb fills from the libopenal Platform.Native opens: nothing
 # links with OpenAL, so a machine without it still builds and runs the
-# package's tests, which skip. --internal keeps the declarations inside
-# Platform.Audio.OpenAL.
+# package's tests, which skip. The declarations are the package's own, for
+# Platform.Audio.OpenAL.Testing to put faults in front of them: bindgen has them
+# public or internal alone.
 #
 # AL_ALEXT_PROTOTYPES is defined, so that the extensions' functions
 # (ALC_SOFT_loopback's among them) are declared and in the table.
@@ -56,9 +58,11 @@ check() {
 check al.h c239b51b32ec10214c3e0a3678876795133150909001ee6cc338d89993ea3c14
 check alc.h 41c0ab1cbab67aa95e791d875ff3c744210ce441b6d7658dbcd1090c69c8bf10
 check alext.h aaefb57565e53e550d3f827b54bbe0960649daf79805cbb9de86a65081dfa4b5
+check efx.h 0bf640937082c652db7bdcbb8c4f47dcd106cfcb17a4e814d898ac505f642101
 
 "$sable" bindgen "$include/AL/al.h" "$include/AL/alc.h" "$include/AL/alext.h" \
-    --module Platform.Audio.OpenAL --dynamic OpenALFunctions --internal \
-    -o "$here/OpenALBinding.sb" -- -I "$include" -I "$include/AL" -DAL_ALEXT_PROTOTYPES
+    --module Platform.Audio.OpenAL --dynamic OpenALFunctions \
+    -o "$work/OpenALBinding.sb" -- -I "$include" -I "$include/AL" -DAL_ALEXT_PROTOTYPES
+sed 's/^public /package /' "$work/OpenALBinding.sb" > "$here/OpenALBinding.sb"
 # Not with exec, which would leave the trap, and so the directory, behind.
 "$sable" fmt "$here/OpenALBinding.sb"

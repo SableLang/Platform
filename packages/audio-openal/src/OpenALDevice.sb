@@ -67,6 +67,9 @@ public final class OpenALDevice: AudioDevice {
     // channels: it places a buffer of one as a point in space, which is quieter,
     // and is filtered for headphones.
     var spread: F32[]
+
+    // Where a loopback of a mono source hears both speakers, to give one.
+    var heard: F32[]
     var quantized: I16[]
     var renderSource: (any AudioRenderSource)? = none
     var pump: JoinHandle<(), Never>? = none
@@ -119,6 +122,7 @@ public final class OpenALDevice: AudioDevice {
         taken = CUnsignedInt[](repeating: 0, count: buffers.count)
         mix = F32[](repeating: 0, count: bufferFrames * format.channels)
         spread = F32[](repeating: 0, count: format.channels == 1 ? bufferFrames * 2 : 0)
+        heard = F32[](repeating: 0, count: loopback && format.channels == 1 ? bufferFrames * 2 : 0)
         quantized = floatOutput ? [] : I16[](repeating: 0, count: bufferFrames * 2)
     }
 
@@ -308,9 +312,10 @@ public final class OpenALDevice: AudioDevice {
         if let reason = failure {
             // Undone as stop undoes a start, or the buffers stay queued on
             // the source, OpenAL refuses to fill a queued buffer, and the
-            // device never starts again.
-            unqueue()
-            self.renderSource = none
+            // device never starts again. And let go of, where the source
+            // disposed of it meanwhile.
+            started = true
+            finish()
             throw .Refused("OpenAL reported \(reason) while starting the device.")
         }
 
@@ -397,15 +402,13 @@ public final class OpenALDevice: AudioDevice {
                 // more than it holds between refills.
                 let block = bufferFrames.min(other: frames - done)
                 // Two channels, whatever the source has.
-                var chunk = F32[](repeating: 0, count: block * 2)
-                chunk.withMutablePointer { place in
-                    unsafe {
-                        al.api.alcRenderSamplesSOFT(device, place.cast(to: Opaque.self), CInt(block))
+                if channels == 2 {
+                    destination.withMutablePointer { place in mixNext(block, into: place.advanced(by: done * 2)) }
+                } else {
+                    heard.withMutablePointer { place in mixNext(block, into: place) }
+                    for i in 0..<block {
+                        destination[done + i] = heard[i * 2]
                     }
-                }
-
-                for i in 0..<block * channels {
-                    destination[done * channels + i] = chunk[channels == 1 ? i * 2 : i]
                 }
 
                 done += block
@@ -422,6 +425,13 @@ public final class OpenALDevice: AudioDevice {
         return done
     }
 
+    // Has OpenAL mix the next frames of a loopback, with the context current.
+    fn mixNext(_ frames: Int, into place: RawPtr<F32>) {
+        unsafe {
+            al.api.alcRenderSamplesSOFT(device, place.cast(to: Opaque.self), CInt(frames))
+        }
+    }
+
     // Stops the source and empties its queue, so that every buffer may be
     // filled again: what stop does, and what a failed start undoes.
     fn unqueue() {
@@ -435,19 +445,28 @@ public final class OpenALDevice: AudioDevice {
         }
     }
 
+    // How long the thread sleeps of what is left to wait: 20 ms at most, which
+    // is as long as a stop waits for it.
+    package static fn nap(of left: Duration) -> Duration => left > .milliseconds(20) ? .milliseconds(20) : left
+
     // The thread: refills what OpenAL has played, waking four times a block,
-    // and every 20 ms at least, which is as long as a stop waits for it, so the queue never drains while it sleeps through a refill. Where
-    // OpenAL plays nothing it is told to, a turn is a block, and the sleep is
-    // as long as the block would have played.
+    // and every 20 ms at least, so the queue never drains while it sleeps
+    // through a refill. Where OpenAL plays nothing it is told to, a turn is a
+    // block, and the sleep is as long as the block would have played.
     fn pumpLoop() {
         renderer.prepare()
         let block = format.durationOf(frames: bufferFrames)
-        let nap = Duration.nanoseconds((block.totalNanoseconds / 4).max(other: 1_000_000).min(other: 20_000_000))
+        let nap = OpenALDevice.nap(of: .nanoseconds((block.totalNanoseconds / 4).max(other: 1_000_000)))
         al.current(context) {
             while running.load() {
                 let refilled = refill()
                 if stalled {
-                    Thread.sleep(block)
+                    var left = block
+                    while left > .zero && running.load() {
+                        let next = OpenALDevice.nap(of: left)
+                        Thread.sleep(next)
+                        left = left - next
+                    }
                 } else if refilled == 0 {
                     Thread.sleep(nap)
                 }

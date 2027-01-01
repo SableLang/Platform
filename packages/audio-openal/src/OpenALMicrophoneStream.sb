@@ -1,0 +1,127 @@
+module Platform.Audio.OpenAL
+
+import Platform.Audio
+import Platform.Audio.Streams
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Time
+
+// An open microphone of OpenAL's, for the one thread that has it.
+//
+// Sixteen bits, converted on the way in: float capture is far rarer than float
+// playback, and a microphone is a 16-bit converter in every consumer machine,
+// so the format that always works loses nothing.
+final class OpenALMicrophoneStream: AudioStream {
+    let al: OpenAL
+    let device: RawPtr<ALCdevice>
+    let channels: Int
+    let queuedFrames: Int
+
+    // Whether OpenAL says of this microphone that it was unplugged.
+    let reportsLoss: Bool
+    var scratch: I16[] = []
+    var isStarted: Bool = false
+
+    // OpenAL drops what it has no room for, and does not say so.
+    let gaps: Int = 0
+
+    init(_ al: OpenAL, _ device: RawPtr<ALCdevice>, _ format: AudioFormat, queuedFrames: Int) {
+        self.al = al
+        self.device = device
+        self.queuedFrames = queuedFrames
+        channels = format.channels
+        reportsLoss = al.contextExtension("ALC_EXT_disconnect", device: device)
+    }
+
+    // Has OpenAL capture. One that it will not start for being unplugged is
+    // found so.
+    fn start() throws(AudioError) {
+        let gone = AudioError.Unavailable("The OpenAL microphone is no longer connected.")
+        if isLost {
+            throw gone
+        }
+
+        // An error left from before this start is not this start's.
+        _ = al.deviceError(device)
+        unsafe {
+            al.api.alcCaptureStart(device)
+        }
+
+        if let said = al.deviceError(device) {
+            throw isLost ? gone : .Refused("OpenAL reported \(said) while starting the microphone.")
+        }
+
+        isStarted = true
+    }
+
+    // Whether the microphone went away, as OpenAL says where it can.
+    var isLost: Bool => reportsLoss && al.integer(ALC_CONNECTED, device: device) == 0
+
+    // OpenAL is only to be asked: where nothing has come it is asked once more
+    // after half a block's time.
+    fn read(_ samples: inout F32[:]) -> AudioStreamRead {
+        let found = take(&samples)
+        if found > 0 {
+            return .Frames(found)
+        }
+
+        if isLost {
+            return .Gone(none)
+        }
+
+        Thread.sleep(.milliseconds(5))
+        return .Frames(take(&samples))
+    }
+
+    // The microphone is stopped first: OpenAL keeps what it heard past that,
+    // and gets no more.
+    fn readReady(_ samples: inout F32[:]) -> Int {
+        stop()
+        return take(&samples)
+    }
+
+    fn take(_ samples: inout F32[:]) -> Int {
+        let frames = al.integer(ALC_CAPTURE_SAMPLES, device: device).min(other: samples.count / channels)
+        if frames <= 0 {
+            return 0
+        }
+
+        let count = frames * channels
+        if scratch.count < count {
+            scratch = I16[](repeating: 0, count: count)
+        }
+
+        scratch.withMutablePointer { place in
+            unsafe {
+                al.api.alcCaptureSamples(device, place.cast(to: Opaque.self), CInt(frames))
+            }
+        }
+
+        for i in 0..<count {
+            // -32,768 is exactly -1 and 32,767 a hair under 1, which keeps a
+            // full-scale input from wrapping when something negates it.
+            samples[i] = F32(scratch[i]) / 32768
+        }
+
+        return frames
+    }
+
+    // Nothing is played on it.
+    fn write(_ samples: F32[:]) -> AudioStreamWrite => .Gone(none)
+
+    fn stop() {
+        if isStarted {
+            isStarted = false
+            unsafe {
+                al.api.alcCaptureStop(device)
+            }
+        }
+    }
+
+    fn close() {
+        stop()
+        unsafe {
+            _ = al.api.alcCaptureCloseDevice(device)
+        }
+    }
+}

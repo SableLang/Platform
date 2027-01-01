@@ -15,6 +15,9 @@
 #define CONSTANT(name, value) _Static_assert((int)(name) == (value), #name " is not " #value)
 #else
 #define CONSTANT(name, value) static const int name = value
+/* The last is a va_list, which no system passes as anything but a pointer;
+   nothing here reads it. */
+typedef void (*snd_local_error_handler_t)(const char *file, int line, const char *function, int error, const char *format, void *arguments);
 typedef struct _snd_pcm snd_pcm_t;
 typedef struct _snd_ctl snd_ctl_t;
 typedef struct _snd_pcm_info snd_pcm_info_t;
@@ -44,6 +47,7 @@ CONSTANT(SND_PCM_FORMAT_FLOAT_LE, 14);
 #endif
 
 const char *snd_strerror(int errnum);
+snd_local_error_handler_t snd_lib_error_set_local(snd_local_error_handler_t func);
 
 int snd_card_next(int *card);
 int snd_ctl_open(snd_ctl_t **ctl, const char *name, int mode);

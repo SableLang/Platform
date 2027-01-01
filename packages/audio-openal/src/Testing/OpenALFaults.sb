@@ -1,29 +1,31 @@
-module Platform.Audio.OpenAL
+module Platform.Audio.OpenAL.Testing
 
+import Platform.Audio.OpenAL
 import Sable.Interop
 import Sable.Text
 
-// What a backend made with `OpenALBackend(failing:)` has wrong with it, put in
-// front of the real library's functions. Everything else is the real OpenAL,
-// so what a failed start leaves behind (buffers queued on a source) is what
-// the real library holds.
-//
-// Three kinds, by name: a call that fails once, as a driver that refuses it
-// would (it does nothing, and the next error query, alGetError for an AL call
-// and alcGetError for an ALC one, says so); an extension the library lacks;
-// and a machine that is not this one: a device pulled out as it plays, no
-// devices to list, a microphone. `OpenALBackend(failing:)` says what each is.
-final class OpenALFaults {
-    static let known: String[] = ["alSourcePlay", "alcCaptureStart", "ALC_EXT_thread_local_context", "ALC_EXT_disconnect", "ALC_ENUMERATE_ALL_EXT", "ALC_ENUMERATION_EXT", "ALC_CONNECTED", "ALC_ALL_DEVICES_SPECIFIER", "ALC_CAPTURE_DEVICE_SPECIFIER", "microphone", "cut names", "unplugged"]
-
+/// An OpenAL with something wrong with it: the real library, with each
+/// `OpenALFault` put in front of its functions. What a failed start leaves
+/// behind, such as buffers queued on a source, is so what the real library
+/// holds.
+///
+/// ```sable
+/// import Platform.Audio.OpenAL
+///
+/// let backend = OpenALFaults([.PlayFails]).backend()
+/// assert(backend.isAvailable == OpenALBackend().isAvailable)
+/// ```
+public final class OpenALFaults {
     // The microphone's handle, which is no address of the library's, and what
     // it hears as it is stopped.
     static let microphoneAddress: Int = 0x4D49_4330
     static let heardFrames: Int = 1500
 
-    let names: String[]
+    let faults: OpenALFault[]
     let play: Atomic<Bool>
+    let fills: Atomic<Bool>
     let capture: Atomic<Bool>
+    let contexts: Atomic<Int> = Atomic(0)
     let pendingAL: Atomic<Int> = Atomic(0)
     let pendingALC: Atomic<Int> = Atomic(0)
 
@@ -44,19 +46,17 @@ final class OpenALFaults {
     let microphones: RawPtr<CChar>
     let defaultMicrophone: RawPtr<CChar> = OpenALFaults.lent("Webcam\0")
 
-    init(_ names: String[:]) {
-        for name in names {
-            precondition(OpenALFaults.known.contains(name), "OpenALBackend(failing:) cannot fail \(name): only \(OpenALFaults.known.joined(separator: ", ")).")
-        }
-
-        self.names = names.map { $0 }
+    /// A library with these, and no other, wrong with it.
+    public init(_ faults: OpenALFault[:]) {
+        self.faults = faults.toArray()
         // "Desk" and the first byte of a character of two, before "Webcam" and
         // after it.
         let cut: U8[] = [68, 101, 115, 107, 0xC3, 0, 87, 101, 98, 99, 97, 109, 0, 68, 101, 115, 107, 0xC3, 0, 0]
-        microphones = names.contains("cut names") ? OpenALFaults.lent(cut) : OpenALFaults.lent("Desk\0Webcam\0\0")
-        play = Atomic(names.contains("alSourcePlay"))
-        capture = Atomic(names.contains("alcCaptureStart"))
-        unplugged = Atomic(names.contains("unplugged"))
+        microphones = faults.contains(.CutNames) ? OpenALFaults.lent(cut) : OpenALFaults.lent("Desk\0Webcam\0\0")
+        play = Atomic(faults.contains(.PlayFails))
+        fills = Atomic(faults.contains(.FillFails))
+        capture = Atomic(faults.contains(.CaptureStartFails))
+        unplugged = Atomic(faults.contains(.Unplugged))
     }
 
     deinit {
@@ -67,8 +67,25 @@ final class OpenALFaults {
         }
     }
 
-    // Whether a fault is one of these; of an extension, whether it is lacked.
-    fn lacks(_ name: String) -> Bool => names.contains(name)
+    /// A backend on it. Every other backend's library is untouched.
+    public fn backend() -> OpenALBackend => OpenALBackend(calling: wrap)
+
+    /// How many contexts its backend's devices made and have not destroyed.
+    public var openContexts: Int => contexts.load()
+
+    // Whether an extension, AL's or ALC's, is one it lacks.
+    fn lacks(_ name: String) -> Bool => faults.contains { $0.missingExtension == name }
+
+    // The error a fault that refuses has for OpenAL to give; none without it.
+    fn refusal(_ code: (OpenALFault) -> Int?) -> Int? {
+        for fault in faults {
+            if let found = code(fault) {
+                return found
+            }
+        }
+
+        return none
+    }
 
     static fn lent(_ text: String) -> RawPtr<CChar> => lent(text.utf8Bytes())
 
@@ -96,10 +113,10 @@ final class OpenALFaults {
         let realExtension = real.PFN_alcIsExtensionPresent
         let realString = real.PFN_alcGetString
         let realInteger = real.PFN_alcGetIntegerv
-        let unplugs = lacks("ALC_CONNECTED")
-        let noOutputs = lacks("ALC_ALL_DEVICES_SPECIFIER")
-        let noMicrophones = lacks("ALC_CAPTURE_DEVICE_SPECIFIER")
-        let microphone = lacks("microphone")
+        let unplugs = faults.contains(.UnplugsAtStart)
+        let noOutputs = faults.contains(.NoOutputs)
+        let noMicrophones = faults.contains(.NoMicrophones)
+        let microphone = faults.contains(.FakeMicrophones)
         api.PFN_alSourcePlay = { source in
             if self.play.exchange(false) {
                 self.pendingAL.store(AL_INVALID_OPERATION)
@@ -188,17 +205,54 @@ final class OpenALFaults {
             realInteger!(device, param, size, values)
         }
 
-        if lacks("ALC_EXT_thread_local_context") {
-            let current = real.PFN_alcGetCurrentContext
-            let destroy = real.PFN_alcDestroyContext
-            api.PFN_alcDestroyContext = { context in
-                precondition(current!().address != context.address, "A context was destroyed while it was current, which OpenAL forbids.")
-                destroy!(context)
-            }
-        }
-
+        wrapDevice(&api, real)
         wrapCapture(&api, real, microphone: microphone)
         return api
+    }
+
+    // The functions of an output and its context, and what the context has.
+    fn wrapDevice(_ api: inout OpenALFunctions, _ real: OpenALFunctions) {
+        let realFill = real.PFN_alBufferData
+        api.PFN_alBufferData = { buffer, format, data, size, rate in
+            if self.fills.exchange(false) {
+                self.pendingAL.store(AL_OUT_OF_MEMORY)
+                return
+            }
+
+            realFill!(buffer, format, data, size, rate)
+        }
+
+        let realExtension = real.PFN_alIsExtensionPresent
+        api.PFN_alIsExtensionPresent = { name in
+            return self.lacks(unsafe { CStr.viewing(name).string }) ? 0 : realExtension!(name)
+        }
+
+        let refused = refusal { $0.outputRefusal }
+        let realOpen = real.PFN_alcOpenDevice
+        api.PFN_alcOpenDevice = { name in
+            if let code = refused {
+                self.pendingALC.store(code)
+                return .null
+            }
+
+            return realOpen!(name)
+        }
+
+        let realCreate = real.PFN_alcCreateContext
+        api.PFN_alcCreateContext = { device, attributes in
+            let made = realCreate!(device, attributes)
+            self.contexts.add(made.isNull ? 0 : 1)
+            return made
+        }
+
+        let current = real.PFN_alcGetCurrentContext
+        let destroy = real.PFN_alcDestroyContext
+        let isOnlyOne = lacks("ALC_EXT_thread_local_context")
+        api.PFN_alcDestroyContext = { context in
+            precondition(!isOnlyOne || current!().address != context.address, "A context was destroyed while it was current, which OpenAL forbids.")
+            self.contexts.add(-1)
+            destroy!(context)
+        }
     }
 
     // The functions of a microphone: its start, which may fail, and all of
@@ -213,21 +267,29 @@ final class OpenALFaults {
 
             if !microphone {
                 realStart!(device)
-            } else if self.lacks("ALC_CONNECTED") {
+            } else if self.faults.contains(.UnplugsAtStart) {
                 self.unplugged.store(true)
             }
         }
 
-        if !microphone {
-            return
-        }
+        let refused = refusal { $0.microphoneRefusal }
+        let realOpen = real.PFN_alcCaptureOpenDevice
+        api.PFN_alcCaptureOpenDevice = { name, rate, format, size in
+            if let code = refused {
+                self.pendingALC.store(code)
+                return .null
+            }
 
-        api.PFN_alcCaptureOpenDevice = { name, _, format, _ in
+            if !microphone {
+                return realOpen!(name, rate, format, size)
+            }
+
             var isDefault = true
             unsafe {
                 if !name.isNull {
                     let asked = CStr.viewing(name).bytes
                     if asked != CStr.viewing(self.microphones).bytes && asked != "Webcam".utf8Bytes() {
+                        self.pendingALC.store(ALC_INVALID_VALUE)
                         return .null
                     }
 
@@ -238,6 +300,10 @@ final class OpenALFaults {
             self.isDefaultOpen.store(isDefault)
             self.channels.store(Int(format) == AL_FORMAT_STEREO16 ? 2 : 1)
             return RawPtr(address: OpenALFaults.microphoneAddress)
+        }
+
+        if !microphone {
+            return
         }
 
         api.PFN_alcCaptureStop = { _ in

@@ -2,13 +2,42 @@ module Platform.Audio.Alsa
 
 import Platform.Audio
 import Platform.Audio.Streams
+import Platform.Native
 import Sable.Interop
 
 // ALSA's library played by the package's tests: one PCM, whose answers a test
-// chooses, and what it was asked for. Everything it is not asked traps.
+// chooses, the cards there are, and what it was asked for. Everything it is not
+// asked traps.
 //
 // `package`, not `public`: ALSA stays inside this package.
 package final class PlayedAlsa {
+    /// What each opening of a PCM answers, the first first: 0 once there are no
+    /// more.
+    package var opens: Int[] = []
+
+    /// What each write answers, the first first: once there are no more, all
+    /// the frames it is given.
+    package var writes: Int[] = []
+
+    /// What it was asked to recover from, in order.
+    package private(set) var recovered: Int[] = []
+
+    /// The cards, by number.
+    package var cards: PlayedAlsaCard[] = []
+
+    /// How many PCMs and cards are open.
+    package private(set) var isOpen: Int = 0
+
+    /// How much ALSA allocated that was not given back.
+    package private(set) var allocated: Int = 0
+
+    /// How many calls that may fail were made while ALSA's own lines were not
+    /// held back, which would be on the program's error output.
+    package private(set) var loud: Int = 0
+
+    /// How long the queue was asked to be, in microseconds.
+    package private(set) var latency: Int = 0
+
     /// What each start answers, the first first: 0 once there are no more.
     package var starts: Int[] = []
 
@@ -28,11 +57,21 @@ package final class PlayedAlsa {
     /// The queue ALSA says it made, in frames; 0 for one it does not say.
     package var granted: Int = 0
 
+    // Whose handler ALSA's lines go to, which device is asked of, and what the
+    // strings are in.
+    var listener: snd_local_error_handler_t = .null
+    var device: Int = 0
+    var isRecording: Bool = false
+    let texts: CArena = CArena()
+
     package init() { }
+
+    /// The host over it.
+    package fn host() -> SystemAlsaHost => SystemAlsaHost(AlsaLibrary(calls()))
 
     /// Opens the PCM.
     package fn open(_ format: AudioFormat, queuedFrames: Int, recording: Bool) throws(AudioError) -> any AudioStream {
-        return try SystemAlsaStream(AlsaLibrary(.program, calls()), "played", format, queuedFrames: queuedFrames, recording: recording)
+        return try SystemAlsaStream(AlsaLibrary(calls()), "played", format, queuedFrames: queuedFrames, recording: recording)
     }
 
     fn calls() -> AlsaFunctions {
@@ -40,16 +79,34 @@ package final class PlayedAlsa {
             AlsaFunctions { _ in .null }
         }
 
-        api.PFN_snd_strerror = { _ in .null }
-        api.PFN_snd_pcm_open = { _, _, _, _ in 0 }
+        api.PFN_snd_strerror = { _ in self.texts.text("It said so") }
+        api.PFN_snd_lib_error_set_local = { next in
+            let before = self.listener
+            self.listener = next
+            return before
+        }
+
+        api.PFN_snd_pcm_open = { _, _, _, _ in
+            self.hear()
+            let status = self.opens.isEmpty ? 0 : self.opens.remove(at: 0)
+            self.isOpen += status < 0 ? 0 : 1
+            return CInt(status)
+        }
+
         api.PFN_snd_pcm_close = { _ in
             self.closed += 1
+            self.isOpen -= 1
             return 0
         }
 
         api.PFN_snd_pcm_drop = { _ in 0 }
         api.PFN_snd_pcm_nonblock = { _, _ in 0 }
-        api.PFN_snd_pcm_set_params = { _, _, _, _, _, _, _ in 0 }
+        api.PFN_snd_pcm_set_params = { _, _, _, _, _, _, latency in
+            self.hear()
+            self.latency = Int(latency)
+            return 0
+        }
+
         api.PFN_snd_pcm_get_params = { _, queue, _ in
             unsafe {
                 queue.store(snd_pcm_uframes_t(self.granted))
@@ -64,10 +121,100 @@ package final class PlayedAlsa {
         }
 
         api.PFN_snd_pcm_wait = { _, _ in 1 }
-        api.PFN_snd_pcm_recover = { _, _, _ in 0 }
+        api.PFN_snd_pcm_recover = { _, status, _ in
+            self.recovered.append(Int(status))
+            return 0
+        }
+
+        api.PFN_snd_pcm_writei = { _, _, frames in snd_pcm_sframes_t(self.writes.isEmpty ? Int(frames) : self.writes.remove(at: 0)) }
         api.PFN_snd_pcm_readi = { _, _, _ in snd_pcm_sframes_t(self.reads.isEmpty ? 0 : self.reads.remove(at: 0)) }
         setUp(&api)
+        list(&api)
         return api
+    }
+
+    // A call that may fail is made: into the handler, or out loud.
+    fn hear() {
+        loud += listener.isNull ? 1 : 0
+    }
+
+    // The cards, whose control is their number and 1.
+    fn list(_ api: inout AlsaFunctions) {
+        api.PFN_snd_card_next = { card in
+            unsafe {
+                let next = Int(card.load()) + 1
+                card.store(next < self.cards.count ? CInt(next) : -1)
+            }
+
+            return 0
+        }
+
+        api.PFN_snd_ctl_open = { control, name, _ in
+            self.hear()
+            let card = try! Int.parse(unsafe { AlsaLibrary.text(name) }.replacing("hw:", with: ""))
+            if self.cards[card].isBroken {
+                return -5
+            }
+
+            self.isOpen += 1
+            unsafe {
+                control.store(RawPtr(address: card + 1))
+            }
+
+            return 0
+        }
+
+        api.PFN_snd_ctl_close = { _ in
+            self.isOpen -= 1
+            return 0
+        }
+
+        api.PFN_snd_ctl_card_info_malloc = { info in
+            self.allocated += 1
+            unsafe {
+                info.store(RawPtr(address: 64))
+            }
+
+            return 0
+        }
+
+        api.PFN_snd_ctl_card_info_free = { _ in self.allocated -= 1 }
+        api.PFN_snd_pcm_info_malloc = { info in
+            self.allocated += 1
+            unsafe {
+                info.store(RawPtr(address: 128))
+            }
+
+            return 0
+        }
+
+        api.PFN_snd_pcm_info_free = { _ in self.allocated -= 1 }
+        var card = PlayedAlsaCard(id: "", name: "", devices: [])
+        api.PFN_snd_ctl_card_info = { control, _ in
+            card = self.cards[control.address - 1]
+            return 0
+        }
+
+        api.PFN_snd_ctl_card_info_get_id = { _ in self.texts.text(card.id) }
+        api.PFN_snd_ctl_card_info_get_name = { _ in self.texts.text(card.name) }
+        api.PFN_snd_ctl_pcm_next_device = { _, device in
+            unsafe {
+                let next = Int(device.load()) + 1
+                device.store(next < card.devices.count ? CInt(next) : -1)
+            }
+
+            return 0
+        }
+
+        api.PFN_snd_pcm_info_set_device = { _, device in self.device = Int(device) }
+        api.PFN_snd_pcm_info_set_subdevice = { _, _ in }
+        api.PFN_snd_pcm_info_set_stream = { _, stream in self.isRecording = stream == .SND_PCM_STREAM_CAPTURE }
+        api.PFN_snd_ctl_pcm_info = { _, _ in
+            let asked = card.devices[self.device]
+            return (self.isRecording ? asked.records : asked.plays) ? 0 : -2
+        }
+
+        api.PFN_snd_pcm_info_get_name = { _ in self.texts.text(card.devices[self.device].name) }
     }
 
     fn setUp(_ api: inout AlsaFunctions) {

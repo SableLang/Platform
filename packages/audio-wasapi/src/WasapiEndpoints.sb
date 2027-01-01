@@ -22,39 +22,47 @@ final class WasapiEndpoints {
         }
     }
 
-    // The active outputs, or the microphones: the default first.
-    fn devices(recording: Bool) -> AudioDeviceInfo[] {
+    // The active outputs, or the microphones: the default first. And what
+    // Windows said, where it did not give them all.
+    fn devices(recording: Bool) -> (devices: AudioDeviceInfo[], failure: AudioError?) {
         let arena = CArena()
         let flow = recording ? eCapture : eRender
+        let kind = recording ? "microphone" : "output"
         var first: AudioDeviceInfo[] = []
         var others: AudioDeviceInfo[] = []
+        var failure: AudioError? = none
         unsafe {
             let calls = enumerator.load().calls.load()
-            var usual = ""
             let one = arena.put(RawPtr<Endpoint>.null)
-            if calls.GetDefaultAudioEndpoint.function()(enumerator, flow, eConsole, one) >= 0 {
-                usual = id(of: one.load())
+            let usual = calls.GetDefaultAudioEndpoint.function()(enumerator, flow, eConsole, one)
+            if usual >= 0 {
+                first.append(about(one.load(), isDefault: true))
                 release(one.load())
+            } else if usual != WasapiLibrary.notFound {
+                failure = WasapiLibrary.refusal(usual, "say which \(kind) is the default", recording: recording)
             }
 
             let list = arena.put(RawPtr<EndpointList>.null)
-            if calls.EnumAudioEndpoints.function()(enumerator, flow, DEVICE_STATE_ACTIVE, list) < 0 {
-                return []
+            let enumerated = calls.EnumAudioEndpoints.function()(enumerator, flow, DEVICE_STATE_ACTIVE, list)
+            if enumerated < 0 {
+                return (devices: first, failure: failure ?? WasapiLibrary.refusal(enumerated, "list its audio devices", recording: recording))
             }
 
             let listed = list.load().load().calls.load()
             let count = arena.put(0 as UINT)
-            _ = listed.GetCount.function()(list.load(), count)
+            let counted = listed.GetCount.function()(list.load(), count)
+            if counted < 0 {
+                failure = failure ?? WasapiLibrary.refusal(counted, "count its audio devices", recording: recording)
+            }
+
             for index in 0..<Int(count.load()) {
                 if listed.Item.function()(list.load(), UINT(index), one) < 0 {
                     continue
                 }
 
-                let device = AudioDeviceInfo(id: id(of: one.load()), name: name(of: one.load()), isDefault: !usual.isEmpty && id(of: one.load()) == usual)
+                let device = about(one.load(), isDefault: false)
                 release(one.load())
-                if device.isDefault {
-                    first.append(device)
-                } else if !device.id.isEmpty {
+                if !device.id.isEmpty && device.id != first.first?.id {
                     others.append(device)
                 }
             }
@@ -63,7 +71,11 @@ final class WasapiEndpoints {
         }
 
         first.append(contentsOf: others)
-        return first
+        return (devices: first, failure: failure)
+    }
+
+    unsafe fn about(_ endpoint: RawPtr<Endpoint>, isDefault: Bool) -> AudioDeviceInfo {
+        return AudioDeviceInfo(id: id(of: endpoint), name: name(of: endpoint) ?? "Audio device", isDefault: isDefault, preferredFormat: format(of: endpoint))
     }
 
     // The device of an id, where it is there: the caller's to release. Windows
@@ -119,23 +131,56 @@ final class WasapiEndpoints {
     }
 
     // As the settings have it: `Speakers (USB Audio)`.
-    unsafe fn name(of endpoint: RawPtr<Endpoint>) -> String {
+    unsafe fn name(of endpoint: RawPtr<Endpoint>) -> String? {
+        let arena = CArena()
+        let value = arena.put(PropertyValue())
+        if !read(WasapiIds.friendlyName, of: endpoint, into: value) || value.load().kind != VT_LPWSTR {
+            return none
+        }
+
+        let name = WasapiLibrary.text(value.load().text)
+        system.calls.CoTaskMemFree(value.load().text.cast(to: Opaque.self))
+        return name.isEmpty ? none : name
+    }
+
+    // What Windows mixes for it, and converts others to.
+    unsafe fn format(of endpoint: RawPtr<Endpoint>) -> AudioFormat? {
+        let arena = CArena()
+        let value = arena.put(PropertyBlob())
+        if !read(WasapiIds.deviceFormat, of: endpoint, into: value.cast(to: PropertyValue.self)) || value.load().kind != VT_BLOB {
+            return none
+        }
+
+        let blob = value.load()
+        defer {
+            unsafe {
+                system.calls.CoTaskMemFree(blob.bytes.cast(to: Opaque.self))
+            }
+        }
+
+        // WAVEFORMATEX is two bytes shorter than it is here, and what is read
+        // of it is before those.
+        if blob.bytes.isNull || Int(blob.size) < MemoryLayout<WaveFormat>.size - 2 {
+            return none
+        }
+
+        let wave = blob.bytes.cast(to: WaveFormat.self)
+        let format = AudioFormat(sampleRate: Int(wave.load().rate), channels: Int(wave.load().channels))
+        return format.isValid ? format : none
+    }
+
+    // A property of a device's: whether it is there.
+    unsafe fn read(_ key: PropertyKey, of endpoint: RawPtr<Endpoint>, into value: RawPtr<PropertyValue>) -> Bool {
         let arena = CArena()
         let store = arena.put(RawPtr<PropertyStore>.null)
         if endpoint.load().calls.load().OpenPropertyStore.function()(endpoint, STGM_READ, store) < 0 {
-            return "Audio device"
+            return false
         }
 
         let calls = store.load().load().calls.load()
-        let value = arena.put(PropertyValue())
-        var name = "Audio device"
-        if calls.GetValue.function()(store.load(), arena.put(WasapiIds.friendlyName), value) >= 0 && value.load().kind == VT_LPWSTR {
-            name = WasapiLibrary.text(value.load().text)
-            system.calls.CoTaskMemFree(value.load().text.cast(to: Opaque.self))
-        }
-
+        let status = calls.GetValue.function()(store.load(), arena.put(key), value)
         _ = calls.Release.function()(store.load())
-        return name
+        return status >= 0
     }
 
     fn close() {

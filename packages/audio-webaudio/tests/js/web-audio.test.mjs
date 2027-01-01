@@ -63,7 +63,7 @@ class AudioContext {
         this.sampleRate = options?.sampleRate ?? browser.hardwareRate;
         this.currentTime = 0;
         this.state = browser.allowsSound ? "running" : "suspended";
-        this.destination = new Node("destination");
+        this.destination = Object.assign(new Node("destination"), { channelCount: 2, maxChannelCount: browser.maxChannels });
         this.nodes = [];
         contexts.push(this);
     }
@@ -176,7 +176,7 @@ const rejections = [];
 process.on("unhandledRejection", error => rejections.push(error));
 
 beforeEach(() => {
-    browser = { allowsSound: true, refusesRates: false, hardwareRate: 44100, contextsLeft: 100, refusesMicrophoneRate: false, microphoneRate: 0, closes: true };
+    browser = { allowsSound: true, refusesRates: false, hardwareRate: 44100, contextsLeft: 100, refusesMicrophoneRate: false, microphoneRate: 0, closes: true, maxChannels: 2 };
     contexts = [];
     timers = new Map();
     questions = [];
@@ -261,6 +261,28 @@ test("a block is deinterleaved, and copied", () => {
     assert.deepEqual([...node.buffer.getChannelData(1)], [-1, -2, -3, -4]);
     assert.equal(node.buffer.sampleRate, 48000);
     assert.deepEqual(node.outputs, [contexts[0].destination]);
+});
+
+test("an output that has them is given the channels of a surround, in their order", () => {
+    browser.maxChannels = 6;
+    const output = audio.create(48000, 6, 2, 2);
+    const context = contexts.at(-1);
+    assert.equal(audio.channels(output), 6);
+    assert.equal(context.destination.channelCount, 6);
+    audio.start(output, () => audio.enqueue(output, Float32Array.of(1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16)));
+    tick();
+    assert.deepEqual(context.nodes[0].buffer.planes.map(plane => [...plane]), [[1, 11], [2, 12], [3, 13], [4, 14], [5, 15], [6, 16]]);
+});
+
+test("more channels than it has, or than a layout is named for, are those of one that fits", () => {
+    for (const [asked, most, granted] of [[1, 6, 1], [2, 6, 2], [6, 2, 2], [6, 4, 4], [5, 8, 4], [8, 8, 6], [3, 8, 2], [6, undefined, 2]]) {
+        browser.maxChannels = most;
+        const output = audio.create(48000, asked, 2, 2);
+        assert.equal(audio.channels(output), granted, `${asked} of ${most}`);
+        assert.equal(contexts.at(-1).destination.channelCount, Math.max(granted, 2));
+    }
+
+    assert.equal(audio.channels(99), 0);
 });
 
 test("the queue is filled a block ahead of now, each block where the last ends", () => {
@@ -773,6 +795,26 @@ test("nothing is thrown away while a rested context wakes", () => {
     clock += 10;
     tick();
     assert.equal(asked, 1, "one that does not wake is a browser that allows no sound");
+});
+
+test("nothing is thrown away where it is stopped again before it woke", () => {
+    const output = started({ frames: 480 });
+    let asked = 0;
+
+    for (let turn = 0; turn < 2; turn++) {
+        audio.stop(output.handle);
+        audio.start(output.handle, count => { asked += count; });
+        output.context.state = "suspended";
+    }
+
+    clock += 100;
+    tick();
+    assert.equal(asked, 0);
+    clock += 1000;
+    tick();
+    clock += 10;
+    tick();
+    assert.equal(asked, 1);
 });
 
 // ── The microphone through a worklet ─────────────────────────────────────────────────────────

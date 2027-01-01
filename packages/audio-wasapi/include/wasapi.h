@@ -43,6 +43,8 @@ typedef unsigned long long UINT64;
 typedef long long LONGLONG;
 typedef int HRESULT;
 typedef void *LPVOID;
+typedef const void *LPCVOID;
+typedef __builtin_va_list va_list;
 typedef void *HANDLE;
 typedef const WCHAR *LPCWSTR;
 typedef WCHAR *LPWSTR;
@@ -104,6 +106,23 @@ typedef struct PropertyValue {
 
 SIZED(PropertyValue, PROPVARIANT);
 SAME(PropertyValue, text, PROPVARIANT, pwszVal);
+
+/* The same, its union read as a blob's. */
+typedef struct PropertyBlob {
+    WORD kind;
+    WORD reserved1;
+    WORD reserved2;
+    WORD reserved3;
+    DWORD size;
+    BYTE *bytes;
+} PropertyBlob;
+
+SIZED(PropertyBlob, PROPVARIANT);
+SAME(PropertyBlob, size, PROPVARIANT, blob.cbSize);
+SAME(PropertyBlob, bytes, PROPVARIANT, blob.pBlobData);
+
+/* Windows' words for a number of an error's. */
+DWORD WINAPI FormatMessageW(DWORD flags, LPCVOID source, DWORD message, DWORD language, LPWSTR text, DWORD room, va_list *arguments);
 
 /* COM, and the event a stream signals. */
 HRESULT WINAPI CoInitializeEx(LPVOID reserved, DWORD apartment);
@@ -288,6 +307,10 @@ CONSTANT(COINIT_MULTITHREADED, DWORD, 0u);
 CONSTANT(CLSCTX_ALL, DWORD, 23u);
 CONSTANT(STGM_READ, DWORD, 0u);
 CONSTANT(VT_LPWSTR, WORD, 31);
+CONSTANT(VT_BLOB, WORD, 65);
+CONSTANT(FORMAT_MESSAGE_FROM_SYSTEM, DWORD, 0x1000u);
+CONSTANT(FORMAT_MESSAGE_IGNORE_INSERTS, DWORD, 0x200u);
+CONSTANT(FORMAT_MESSAGE_MAX_WIDTH_MASK, DWORD, 0xFFu);
 CONSTANT(DEVICE_STATE_ACTIVE, DWORD, 1u);
 CONSTANT(eRender, int, 0);
 CONSTANT(eCapture, int, 1);

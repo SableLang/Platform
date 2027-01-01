@@ -86,11 +86,36 @@ export function isAvailable() {
 
 /** Rests an output's context while it has no timer. */
 function restOutput(state) {
-    state.rested ||= state.context.state === "running";
+    // One that is still waking is one that was rested.
+    state.rested ||= state.context.state === "running" || performance.now() < state.wakingUntil;
     rest(state.context, () => state.timer !== null);
 }
 
-/** Opens an AudioContext, stopped. Returns a handle, or 0 if the browser opened none. */
+/**
+ * Has an output take up to `channels`, and says how many it does. A context's
+ * has two until it is told of more, which it takes up to what the system's has.
+ * Of those the layouts that Web Audio names alone: four, and six.
+ */
+function widen(destination, channels) {
+    const most = Math.min(channels, destination.maxChannelCount ?? 2);
+    const granted = [6, 4].find(count => count <= most);
+
+    if (!granted) {
+        return Math.min(channels, 2);
+    }
+
+    try {
+        destination.channelCount = granted;
+        return granted;
+    } catch {
+        return 2;
+    }
+}
+
+/**
+ * Opens an AudioContext, stopped. Returns a handle, or 0 if the browser opened
+ * none. How many channels its blocks are to have is what channels() says.
+ */
 export function create(sampleRate, channels, blockFrames, blockCount) {
     const context = openContext(sampleRate);
 
@@ -101,7 +126,7 @@ export function create(sampleRate, channels, blockFrames, blockCount) {
     const handle = nextOutput++;
     const state = {
         context,
-        channels,
+        channels: widen(context.destination, channels),
         blockFrames,
         blockCount,
         // The frame the next block starts on, in the context's time.
@@ -129,6 +154,10 @@ export function create(sampleRate, channels, blockFrames, blockCount) {
 export function sampleRate(handle) {
     const state = outputs.get(handle);
     return state ? Math.round(state.context.sampleRate) : 0;
+}
+
+export function channels(handle) {
+    return outputs.get(handle)?.channels ?? 0;
 }
 
 export function isRunning(handle) {
