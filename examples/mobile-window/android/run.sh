@@ -9,6 +9,10 @@
 # unless it said it was told of each. With --build the APK is made and nothing
 # more (SABLE_ANDROID_ABI, arm64-v8a or x86_64, says for what).
 #
+# Before Android 11 the check is of less, as the system says nothing of its
+# keyboard there, and of more: the emulator is given a cutout, which the window
+# is to lie under, and its safe area is to be the same with the keyboard up.
+#
 # ANDROID_SERIAL names the device where there are several. Needs the SDK
 # (ANDROID_HOME, or ~/Library/Android/sdk) with build-tools, a platform and an
 # NDK, and a JDK's keytool.
@@ -72,12 +76,17 @@ fi
 # the bars, Android puts a window over it that says how to get them back, which
 # has the focus until somebody dismisses it: the second says somebody did.
 settings="show_ime_with_hard_keyboard immersive_mode_confirmations"
+api=$("$adb" shell getprop ro.build.version.sdk | tr -d '\r')
+cutout=com.android.internal.display.cutout.emulation.tall
 if [ "$mode" = --check ]; then
     was=()
     for setting in $settings; do
         was+=("$("$adb" shell settings get secure "$setting" | tr -d '\r')")
     done
     restore() {
+        if [ "$api" -lt 30 ]; then
+            "$adb" shell cmd overlay disable "$cutout" || true
+        fi
         local index=0
         for setting in $settings; do
             # Nothing is not a value adb passes on.
@@ -92,6 +101,10 @@ if [ "$mode" = --check ]; then
     trap restore EXIT
     "$adb" shell settings put secure show_ime_with_hard_keyboard 1
     "$adb" shell settings put secure immersive_mode_confirmations confirmed
+    if [ "$api" -lt 30 ]; then
+        "$adb" shell cmd overlay enable "$cutout"
+        sleep 5
+    fi
 fi
 
 # Whether the application crashed since the log was cleared; then the system's
@@ -152,13 +165,41 @@ expect '^first frame$'
 expect '^WindowFocusGained$'
 "$adb" exec-out screencap -p > "$out/before.png"
 
+if [ "$api" -lt 30 ]; then
+    # The bars hidden, it is as large as the display, and lies under the cutout.
+    size=$("$adb" shell wm size | sed -n 's/^.*size: *//p' | tail -1 | tr -d '\r')
+    expect "^(window .*, |WindowResized .*, )$size pixels"
+    expect '^(screen .*, safe area|WindowSafeAreaChanged to) [0-9.]+,[1-9][0-9.]* '
+    "$adb" shell input keyevent KEYCODE_B
+    expect '^mode Maximized, '
+    sleep 3
+fi
+
 # One touch at a place, in pixels, that comes back in the window's units.
 "$adb" shell input tap 420 1050
 density=$("$adb" shell wm density | sed -n 's/^.*density: *\([0-9]*\).*$/\1/p' | tail -1 | tr -d '\r')
 place=$(awk "BEGIN { printf \"%d\", 420 * 160 / $density }")
 expect "^TouchDown finger 0 at $place(\.[0-9]+)?,"
 expect '^TouchUp finger 0 at '
-expect '^keyboard from [1-9]'
+if [ "$api" -ge 30 ]; then
+    expect '^keyboard from [1-9]'
+else
+    before=$(said | grep -c '^WindowSafeAreaChanged' || true)
+    for _ in $(seq 30); do
+        if "$adb" shell dumpsys input_method | grep 'mInputShown=true' >/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+    "$adb" shell dumpsys input_method | grep 'mInputShown=true' >/dev/null || { echo "run.sh: no keyboard came" >&2; exit 1; }
+    sleep 3
+    if [ "$(said | grep -c '^WindowSafeAreaChanged' || true)" != "$before" ]; then
+        echo "run.sh: the safe area is another with the keyboard up:" >&2
+        said >&2
+        exit 1
+    fi
+    echo "the safe area is the same with the keyboard up"
+fi
 "$adb" shell input swipe 300 1100 600 1100 1000
 expect '^TouchMoved finger 0 at '
 
