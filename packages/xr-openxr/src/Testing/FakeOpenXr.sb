@@ -2,6 +2,7 @@ module Platform.Xr.OpenXR.Testing
 
 import Sable.Math.Geometry
 import OpenXR as C
+import Platform.Native
 import Platform.Xr
 import Platform.Xr.OpenXR
 import Sable.Interop
@@ -25,14 +26,20 @@ import Vulkan
 /// once waited for. A frame is waited for, begun and ended in that order in a
 /// running session, and shows only swapchains that had an image released. A
 /// session's action sets are attached once, two living sets have not one
-/// name, and an enumeration has room for all of it. Session states come
+/// name, and an enumeration has room for all of it. An instance has only the
+/// extensions, a swapchain only a format and a frame only a blend mode that it
+/// offers, a frame no more layers than it takes, and a session that is not
+/// headless is made once the Vulkan requirements were asked for (`backend`
+/// asks). Session states come
 /// from `queue`, and from what a runtime does by itself: the first frame
 /// ended in a begun session moves it on through synchronized and visible
 /// to focused, an exit asked for is answered with stopping, and ending the
 /// session with idle (then exiting, after an exit). Each session has its own
 /// state, and the events of all of them are in one queue, each naming its
-/// own. A synced action is active on both hands where `actionsAreActive`, a
-/// float action's value then 0.5 and a two-axis one's (0.25, -0.5), and a
+/// own. A frame is to be drawn in a visible session, and a focused one. A
+/// synced action is active on both hands where `actionsAreActive`, a boolean
+/// one's value then `booleansArePressed`, a float one's 0.5 and a two-axis
+/// one's (0.25, -0.5), and a
 /// space is located at the origin, at any time but 0 or less, which a runtime
 /// refuses.
 ///
@@ -42,7 +49,7 @@ import Vulkan
 ///
 /// ```sable
 /// let fake = FakeOpenXr()
-/// let backend = OpenXrBackend(functions: { fake.table($0) })
+/// let backend = fake.backend()
 /// let session = try! backend.createSession(XrVulkanBinding())
 /// fake.queue(C.XrSessionState.XR_SESSION_STATE_READY)
 /// try! session.pollEvents()
@@ -59,6 +66,9 @@ public final class FakeOpenXr {
     // The changes of what a hand holds (no space) and of a space.
     var changes: (session: C.XrSession, space: C.XrReferenceSpaceType?, origin: C.XrPosef?, time: I64?)[] = []
     var instanceLoss: Bool = false
+
+    // Whether the Vulkan requirements were asked of the instance.
+    var isVulkanAsked: Bool = false
 
     // Events of extensions.
     var others: C.XrEventDataBuffer[] = []
@@ -111,6 +121,16 @@ public final class FakeOpenXr {
 
     /// Whether the actions of the sets synced are active, on both hands.
     public var actionsAreActive: Bool = false
+
+    /// Whether the boolean ones are pressed while they are active.
+    public var booleansArePressed: Bool = false
+
+    /// Whether it says that active actions, but for poses, changed since the
+    /// sync before.
+    public var actionsHaveChanged: Bool = false
+
+    /// The most layers it takes in a frame: OpenXR's least.
+    public var maximumLayerCount: Int = 16
 
     /// The sets the last `xrSyncActions` was given, by their handles
     /// (`XrActionSet.backendHandle`).
@@ -226,6 +246,34 @@ public final class FakeOpenXr {
         others.append(event)
     }
 
+    /// Has the runtime say that it dropped events, before all else.
+    public fn queueEventsLost(_ count: Int) {
+        let arena = CArena()
+        let room = arena.put(C.XrEventDataBuffer())
+        unsafe {
+            room.cast(to: C.XrEventDataEventsLost.self).store(C.XrEventDataEventsLost(lostEventCount: U32(count)))
+            others.append(room.load())
+        }
+    }
+
+    /// A backend on it, of which Vulkan's requirements were asked, as a program
+    /// does before it makes its device, unless it is headless or unavailable.
+    ///
+    /// ```sable
+    /// let fake = FakeOpenXr()
+    /// let backend = fake.backend(OpenXrOptions(applicationName: "Demo"))
+    /// assert(fake.applicationName == "Demo" && fake.calls.contains("xrGetVulkanGraphicsRequirementsKHR"))
+    /// backend.dispose()
+    /// ```
+    public fn backend(_ options: OpenXrOptions = OpenXrOptions()) -> OpenXrBackend {
+        let made = OpenXrBackend(options: options, functions: { self.table($0) })
+        if made.isAvailable && !options.headless {
+            _ = try! made.vulkanRequirements()
+        }
+
+        return made
+    }
+
     /// Has the runtime say, once its queue is empty, that the instance is
     /// being lost.
     public fn queueInstanceLoss() {
@@ -260,7 +308,15 @@ public final class FakeOpenXr {
                 return failed
             }
 
+            unsafe {
+                let asked = info.load()
+                for index in 0..<Int(asked.enabledExtensionCount) where !self.extensions.contains(CStr.viewing(asked.enabledExtensionNames.load(at: index)).string) {
+                    return .XR_ERROR_EXTENSION_NOT_PRESENT
+                }
+            }
+
             self.instanceDestroyed = false
+            self.isVulkanAsked = false
             unsafe {
                 self.applicationName = FakeOpenXr.text(info.load().applicationInfo.applicationName)
                 made.store(C.XrInstance(raw: self.make("instance")))
@@ -306,6 +362,7 @@ public final class FakeOpenXr {
 
             described.trackingProperties.orientationTracking = 1
             described.trackingProperties.positionTracking = 1
+            described.graphicsProperties.maxLayerCount = U32(self.maximumLayerCount)
             unsafe {
                 properties.store(described)
             }
@@ -452,9 +509,16 @@ public final class FakeOpenXr {
             return .XR_SUCCESS
         }
 
-        api.PFN_xrCreateSession = { _, _, made in
+        api.PFN_xrCreateSession = { _, info, made in
             if let failed = self.enter("xrCreateSession") {
                 return failed
+            }
+
+            unsafe {
+                // What is chained to it is the Vulkan device.
+                if !self.isVulkanAsked && !info.load().next.isNull {
+                    return .XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING
+                }
             }
 
             let session = FakeSession(C.XrSession(raw: self.make("session")))
@@ -574,7 +638,7 @@ public final class FakeOpenXr {
 
             session.isFrameWaited = true
             unsafe {
-                frame.store(C.XrFrameState(predictedDisplayTime: CLongLong(self.framesEnded + 1) * 11_111_111, predictedDisplayPeriod: 11_111_111, shouldRender: 1))
+                frame.store(C.XrFrameState(predictedDisplayTime: CLongLong(self.framesEnded + 1) * 11_111_111, predictedDisplayPeriod: 11_111_111, shouldRender: session.state == .XR_SESSION_STATE_VISIBLE || session.state == .XR_SESSION_STATE_FOCUSED ? 1 : 0))
             }
 
             return .XR_SUCCESS
@@ -696,6 +760,10 @@ public final class FakeOpenXr {
             }
 
             unsafe {
+                if !self.swapchainFormats.contains(info.load().format) {
+                    return .XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED
+                }
+
                 self.swapchainInfos.append(info.load())
                 made.store(C.XrSwapchain(raw: self.make("swapchain")))
             }
@@ -875,7 +943,7 @@ public final class FakeOpenXr {
             }
 
             unsafe {
-                state.store(C.XrActionStateBoolean(isActive: self.actionsAreActive ? 1 : 0))
+                state.store(self.actionsAreActive ? C.XrActionStateBoolean(currentState: self.booleansArePressed ? 1 : 0, changedSinceLastSync: self.actionsHaveChanged ? 1 : 0, isActive: 1) : C.XrActionStateBoolean())
             }
 
             return .XR_SUCCESS
@@ -887,7 +955,7 @@ public final class FakeOpenXr {
             }
 
             unsafe {
-                state.store(self.actionsAreActive ? C.XrActionStateFloat(currentState: 0.5, isActive: 1) : C.XrActionStateFloat())
+                state.store(self.actionsAreActive ? C.XrActionStateFloat(currentState: 0.5, changedSinceLastSync: self.actionsHaveChanged ? 1 : 0, isActive: 1) : C.XrActionStateFloat())
             }
 
             return .XR_SUCCESS
@@ -899,7 +967,7 @@ public final class FakeOpenXr {
             }
 
             unsafe {
-                state.store(self.actionsAreActive ? C.XrActionStateVector2f(currentState: C.XrVector2f(x: 0.25, y: -0.5), isActive: 1) : C.XrActionStateVector2f())
+                state.store(self.actionsAreActive ? C.XrActionStateVector2f(currentState: C.XrVector2f(x: 0.25, y: -0.5), changedSinceLastSync: self.actionsHaveChanged ? 1 : 0, isActive: 1) : C.XrActionStateVector2f())
             }
 
             return .XR_SUCCESS
@@ -915,6 +983,10 @@ public final class FakeOpenXr {
             }
 
             return .XR_SUCCESS
+        }
+
+        api.PFN_xrStopHapticFeedback = { _, _ in
+            return self.enter("xrStopHapticFeedback") ?? .XR_SUCCESS
         }
 
         api.PFN_xrGetActionStatePose = { _, _, state in
@@ -980,6 +1052,7 @@ public final class FakeOpenXr {
                 return failed
             }
 
+            self.isVulkanAsked = true
             unsafe {
                 requirements.store(C.XrGraphicsRequirementsVulkanKHR(minApiVersionSupported: OpenXrBackend.packVersion(1, 0, 0), maxApiVersionSupported: OpenXrBackend.packVersion(1, 3, 0)))
             }
@@ -1008,12 +1081,25 @@ public final class FakeOpenXr {
         }
     }
 
-    // Why a frame's layers are refused: one names a swapchain there is not,
-    // or one that never had an image released.
+    // Why a frame is refused: its time is none, its blend mode is not offered,
+    // it has more layers than are taken, or a layer names a swapchain there is
+    // not, or one that never had an image released.
     fn refusal(of info: RawPtr<C.XrFrameEndInfo>) -> C.XrResult? {
         var shown: Int[] = []
         unsafe {
             let ended = info.load()
+            if ended.displayTime <= 0 {
+                return .XR_ERROR_TIME_INVALID
+            }
+
+            if !blendModes.contains(ended.environmentBlendMode) {
+                return .XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED
+            }
+
+            if Int(ended.layerCount) > maximumLayerCount {
+                return .XR_ERROR_LAYER_LIMIT_EXCEEDED
+            }
+
             for index in 0..<Int(ended.layerCount) {
                 let layer = ended.layers.load(at: index)
                 if layer.load().type == .XR_TYPE_COMPOSITION_LAYER_QUAD {

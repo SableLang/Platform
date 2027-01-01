@@ -14,9 +14,10 @@ import Sable.Time
 /// rather than on a headset. As a runtime does, it leaves `Ready` only once
 /// a frame has been submitted there, so a game that waits for
 /// `Synchronized` before its first frame waits for ever here too. After
-/// `requestExit`, a running session walks down through stopping and idle to
-/// exiting, as a runtime walks it; one that is not running goes to exiting
-/// at the next poll. A call after `dispose` traps, as on a runtime's.
+/// `requestExit`, a running session walks down through visible, synchronized,
+/// stopping and idle to exiting, as a runtime walks it; one that is not running
+/// goes to exiting at the next poll. A call after `dispose` traps, as on a
+/// runtime's, and so does using a frame that is not the one begun last.
 ///
 /// ```sable
 /// let session = try! NullXrBackend().createSession(XrVulkanBinding()) as! NullXrSession
@@ -37,8 +38,10 @@ public final class NullXrSession: XrSession {
     let device: (any GraphicsDevice)?
     var swapchains: NullXrSwapchain[] = []
     var located: XrView[]
-    var exitRequested: Bool = false
-    var frameOpen: Bool = false
+
+    // The display time of the frame that is open, and of the one begun last.
+    var openFrame: Int? = none
+    var displayTime: Int = 0
     var submittedWhileReady: Bool = false
 
     // What was simulated.
@@ -47,6 +50,17 @@ public final class NullXrSession: XrSession {
     var isClosing: Bool = false
     var isLost: Bool = false
     var disposed: Bool = false
+
+    // Whether actions were synced with the focus, from which on the runtime
+    // knows what the hands hold.
+    var hasSynced: Bool = false
+
+    // Where the head was as its tracking was lost.
+    var lastSeen: XrPose = .identity
+
+    // What the backend was told to have.
+    let hasStage: Bool
+    let swapchainFormats: PixelFormat[]?
 
     // What `simulate` was told of each action and hand, the latest of each.
     var simulated: (action: XrAction, hand: XrHand, value: XrActionState)[] = []
@@ -57,7 +71,8 @@ public final class NullXrSession: XrSession {
     /// What the backend claimed.
     public let system: XrSystemInfo
 
-    /// What poses are relative to: the options'.
+    /// What poses are relative to: the options' space, or `Local` of a backend
+    /// with no stage (`NullXrBackend.hasStage`).
     public let referenceSpace: XrReferenceSpace
 
     /// Whether passthrough was asked for, of a backend that has it
@@ -73,13 +88,25 @@ public final class NullXrSession: XrSession {
     /// Where the simulated head is: move it to simulate a player moving.
     public var headPose: XrPose = .identity
 
+    /// Whether the head is tracked; false as where the cameras are covered.
+    /// Until it is again, where it is is not known: `locateSpace` gives none
+    /// for what it takes the head to say, `locateViews` the last views, and a
+    /// pose action nobody simulated is where the head was seen last.
+    public var isHeadTracked: Bool = true {
+        didSet {
+            if !isHeadTracked && oldValue {
+                lastSeen = headPose
+            }
+        }
+    }
+
     /// How fast both hands move, in meters a second; none until a test says.
     public var linearVelocity: Vector3? = none
 
     /// How fast they turn, in radians a second; none until a test says.
     public var angularVelocity: Vector3? = none
 
-    /// What the left and the right hand hold, once sets are attached: no
+    /// What the left and the right hand hold, once sets are synced: no
     /// controller until a test says, there being none.
     public var profiles: (left: String?, right: String?) = (left: none, right: none)
 
@@ -102,6 +129,10 @@ public final class NullXrSession: XrSession {
     /// How many frames have been begun.
     public private(set) var frameCount: Int = 0
 
+    /// The views of the frame ended last, in order: where the eyes were said to
+    /// be, and which layers they were drawn into. None after a frame of none.
+    public private(set) var submittedViews: XrCompositionView[] = []
+
     /// How many frames were submitted with at least one view.
     public private(set) var renderedFrames: Int = 0
 
@@ -114,33 +145,71 @@ public final class NullXrSession: XrSession {
     /// Every haptic pulse asked for, in order, so a test can say one was.
     public private(set) var haptics: (action: XrAction, hand: XrHand, pulse: XrHapticPulse)[] = []
 
+    /// Every time one was asked to stop, in order.
+    public private(set) var stoppedHaptics: (action: XrAction, hand: XrHand)[] = []
+
     init(backend: NullXrBackend, device: (any GraphicsDevice)?, system: XrSystemInfo, options: XrSessionOptions, isPassthrough: Bool) {
         self.backend = backend
         self.device = device
         self.system = system
-        referenceSpace = options.referenceSpace
+        hasStage = backend.hasStage
+        swapchainFormats = backend.swapchainFormats
+        referenceSpace = options.referenceSpace == .Stage && !backend.hasStage ? .Local : options.referenceSpace
         self.isPassthrough = isPassthrough
         located = XrView[](repeating: XrView(pose: .identity, fov: .symmetric(horizontal: 0, vertical: 0)), count: system.viewCount.max(other: 1))
     }
 
-    /// Recenters, as a player does: the head is at the origin from now on,
-    /// and the next `pollEvents` says where it was, and that it moved for the
-    /// next frame.
+    fn check() {
+        precondition(!disposed, "The null XR session was used after it was disposed.")
+    }
+
+    // What a call that a runtime answers does once the session was lost: it
+    // finds that out.
+    fn reach(_ call: String) throws(XrError) {
+        check()
+        if isLost {
+            state = .Lost
+            openFrame = none
+            throw .Runtime(call: call, result: "XR_ERROR_SESSION_LOST")
+        }
+    }
+
+    // A frame is the one that is open, as its poses are of its time.
+    fn checkFrame(_ frame: XrFrameState) {
+        if let open = openFrame {
+            precondition(frame.predictedDisplayTime == open, "A frame shown at \(frame.predictedDisplayTime) was used, and the one that is open is shown at \(open). Use the XrFrameState the last beginFrame gave.")
+        }
+    }
+
+    /// Recenters, as a player does. The space's origin moves under the head,
+    /// turned the way it faces, and level, as a runtime keeps it: a head that
+    /// looks down goes on doing so. The stage's stays on the floor, so that the
+    /// head is as high as before; another's is where the head is. The next
+    /// `pollEvents` says where the origin is, and that it moved for the next
+    /// frame. In the view space, which is the head's own, nothing moves.
     public fn recenter() {
-        recentered.append(XrRecentering(originInPreviousSpace: headPose, time: (frameCount + 1) * framePeriod.totalNanoseconds))
-        headPose = .identity
+        check()
+        if referenceSpace == .View {
+            return
+        }
+
+        let facing = Quaternion(axis: .unitY, angle: headPose.orientation.yawPitchRoll.yaw)
+        let under = XrPose(position: Vector3(headPose.position.x, referenceSpace == .Stage ? 0 : headPose.position.y, headPose.position.z), orientation: facing)
+        recentered.append(XrRecentering(originInPreviousSpace: under, time: displayTime + framePeriod.totalNanoseconds))
+        headPose = headPose.relative(to: under.inverse)
     }
 
-    /// `stage`.
+    /// `stage`, or none of a backend with no stage.
     public fn stageBounds() throws(XrError) -> Vector2? {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
-        return stage
+        check()
+        return hasStage ? stage : none
     }
 
-    /// The one of `profiles`, or none before sets are attached.
+    /// The one of `profiles`, or none before the first `syncActions` with the
+    /// focus.
     public fn interactionProfile(_ hand: XrHand) throws(XrError) -> String? {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
-        return attachedActionSets.isEmpty ? none : (hand == .Left ? profiles.left : profiles.right)
+        check()
+        return !hasSynced ? none : (hand == .Left ? profiles.left : profiles.right)
     }
 
     /// How many views a frame has: the system's, at least one.
@@ -149,15 +218,30 @@ public final class NullXrSession: XrSession {
     /// The views located last.
     public var views: XrView[] => located
 
-    /// A `NullXrSwapchain` of three images.
+    /// A `NullXrSwapchain` of three images, in the format asked for or, where
+    /// the backend has not got it (`NullXrBackend.swapchainFormats`), its first
+    /// of the same kind.
     public fn createSwapchain(_ description: XrSwapchainDescription) throws(XrError) -> any XrSwapchain {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        try reach("xrCreateSwapchain")
         let most = system.maximumImageSize
         if description.size.x > most.x || description.size.y > most.y {
             throw .Invalid("A swapchain of \(description.size.x) by \(description.size.y) pixels is larger than '\(system.name)' takes, which is \(most.x) by \(most.y).")
         }
 
-        let swapchain = try NullXrSwapchain(device: device, description: description)
+        if description.sampleCount > system.maximumSampleCount {
+            throw .Invalid("A swapchain of \(description.sampleCount) samples is more than '\(system.name)' takes, which is \(system.maximumSampleCount).")
+        }
+
+        var granted = description
+        if let offered = swapchainFormats, !offered.contains(description.format) {
+            guard let other = offered.first(where: { $0.isDepthStencil == description.format.isDepthStencil }) else {
+                throw .Invalid("'\(system.name)' offers no \(description.format.isDepthStencil ? "depth" : "color") format to make a swapchain of \(description.format) in.")
+            }
+
+            granted.format = other
+        }
+
+        let swapchain = try NullXrSwapchain(device: device, description: granted)
         swapchain.session = self
         swapchains.append(swapchain)
         return swapchain
@@ -165,9 +249,10 @@ public final class NullXrSession: XrSession {
 
     /// What a player or the runtime does to the session. The next polls walk it
     /// there, a state at a time and in the runtime's order, but for a loss,
-    /// which is the next poll's.
+    /// which the next call that a runtime answers finds: a poll is false, and
+    /// any other throws.
     public fn simulate(_ change: NullXrChange) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        check()
         match change {
             case .MenuOpened     => { isMenuOpen = true }
             case .MenuClosed     => { isMenuOpen = false }
@@ -182,23 +267,12 @@ public final class NullXrSession: XrSession {
     /// usable: false once it is exiting or lost.
     @discardable
     public fn pollEvents() throws(XrError) -> Bool {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        check()
         recenterings = recentered
         recentered = []
         if isLost {
             state = .Lost
             return false
-        }
-
-        if exitRequested {
-            state = match state {
-                case .Stopping => .Idle
-                case .Idle     => .Exiting
-                case .Exiting  => .Exiting
-                case _         => .Stopping
-            }
-
-            return state != .Exiting
         }
 
         let isStaying = isWorn && !isClosing
@@ -217,24 +291,26 @@ public final class NullXrSession: XrSession {
             // Begun anew, it waits for a frame again, and one left open went
             // with the run it was of.
             submittedWhileReady = false
-            frameOpen = false
+            openFrame = none
         }
 
         return state != .Exiting
     }
 
-    /// Begins a frame, paced by the count rather than a clock: frame n is
-    /// displayed at n periods. None while the session is not running, which
+    /// Begins a frame, paced by the count rather than a clock: each is
+    /// displayed a `framePeriod` after the one before. None while the session is not running, which
     /// from `Ready` on it is. Traps where a frame is open.
     public fn beginFrame() throws(XrError) -> XrFrameState? {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        check()
         if !state.isRunning {
             return none
         }
 
-        precondition(!frameOpen, "A frame was begun while one was still open. Every beginFrame must be closed by an endFrame, including the ones that draw nothing.")
-        frameOpen = true
-        let frame = XrFrameState(predictedDisplayTime: frameCount * framePeriod.totalNanoseconds, predictedDisplayPeriod: framePeriod, shouldRender: state.isVisible)
+        try reach("xrWaitFrame")
+        precondition(openFrame == none, "A frame was begun while one was still open. Every beginFrame must be closed by an endFrame, including the ones that draw nothing.")
+        displayTime += framePeriod.totalNanoseconds
+        openFrame = displayTime
+        let frame = XrFrameState(predictedDisplayTime: displayTime, predictedDisplayPeriod: framePeriod, shouldRender: state.isVisible)
         frameCount += 1
         return frame
     }
@@ -242,9 +318,15 @@ public final class NullXrSession: XrSession {
     /// Each eye at half the interpupillary distance from the head, along
     /// the head's own right: turned with it. The left eyes are the even views,
     /// as a runtime's are. A system of one view has it at the head: a phone's
-    /// screen is nobody's left eye.
+    /// screen is nobody's left eye. The last views where the head is not
+    /// tracked. Traps for a frame other than the one that is open, where one is.
     public fn locateViews(_ frame: XrFrameState) throws(XrError) -> XrView[] {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        try reach("xrLocateViews")
+        checkFrame(frame)
+        if !isHeadTracked {
+            return located
+        }
+
         let head = locatedHead
         let offset = located.count == 1 ? 0 : interpupillaryDistance * 0.5
         for index in 0..<located.count {
@@ -256,21 +338,27 @@ public final class NullXrSession: XrSession {
         return located
     }
 
-    /// Where a space is in the session's, always tracked: the view space is
-    /// the head's, and the others are one, whose origin `headPose` is from.
+    /// Where a space is in the session's: the view space is the head's, and the
+    /// others are one, whose origin `headPose` is from. None for a stage the
+    /// backend has not got, and where the head is not tracked and is what says
+    /// it. Traps as `locateViews` does.
     public fn locateSpace(_ space: XrReferenceSpace, _ frame: XrFrameState) throws(XrError) -> XrPose? {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
-        if space == .View {
-            return locatedHead
-        }
-
-        if referenceSpace != .View {
+        try reach("xrLocateSpace")
+        checkFrame(frame)
+        if space == referenceSpace {
             return .identity
         }
 
-        // The origin the head is from, as the head sees it.
-        let turned = headPose.orientation.conjugate
-        return XrPose(position: -turned.transform(headPose.position), orientation: turned)
+        if space == .Stage && !hasStage {
+            return none
+        }
+
+        if space != .View && referenceSpace != .View {
+            return .identity
+        }
+
+        // The head, or the origin it is from, as the head sees it.
+        return !isHeadTracked ? none : space == .View ? headPose : headPose.inverse
     }
 
     // The head in the session's space: at its origin, where that is the
@@ -279,29 +367,29 @@ public final class NullXrSession: XrSession {
 
     /// Ends the frame, counting it rendered where it has a view: the first
     /// ended while the session is ready lets the next poll move it on to
-    /// synchronized. Traps where no frame was begun. Throws, with the frame
-    /// still open, for what `checkLayers` refuses; and with the frame ended for
-    /// a session that stopped since it was begun, as a runtime does.
+    /// synchronized. Traps where no frame was begun, or another than this, and
+    /// for what `requireImages` does. Throws, with the frame still open, for
+    /// what `checkLayers` refuses and a quad in a stage the backend has not got;
+    /// and with the frame ended for a session that stopped since it was begun,
+    /// as a runtime does.
     public fn endFrame(_ frame: XrFrameState, _ views: XrCompositionView[:], quads: XrQuadLayer[:]) throws(XrError) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
-        precondition(frameOpen, "A frame was ended that had not been begun.")
-        for view in views {
-            NullXrSession.requireImage("A view", view.swapchain)
-            if let depth = view.depth {
-                NullXrSession.requireImage("A view's depth", depth.swapchain)
-            }
-        }
-
-        for quad in quads {
-            NullXrSession.requireImage("A quad", quad.swapchain)
-        }
-
+        check()
+        precondition(openFrame != none, "A frame was ended that had not been begun.")
+        checkFrame(frame)
+        requireImages(views, quads: quads) { ($0 as? NullXrSwapchain)?.session === self }
         try checkLayers(views, quads: quads)
-        frameOpen = false
+        for quad in quads where quad.space == .Stage && !hasStage {
+            throw .Invalid("A quad is in the Stage space, which the runtime does not have.")
+        }
+
+        try reach("xrEndFrame")
+        openFrame = none
         if !state.isRunning {
             throw .Runtime(call: "xrEndFrame", result: "XR_ERROR_SESSION_NOT_RUNNING")
         }
 
+        submittedViews = []
+        submittedViews.append(contentsOf: views)
         submittedQuads = []
         submittedQuads.append(contentsOf: quads)
         if state == .Ready {
@@ -313,16 +401,10 @@ public final class NullXrSession: XrSession {
         }
     }
 
-    static fn requireImage(_ what: String, _ images: any XrSwapchain) {
-        let swapchain = images as! NullXrSwapchain
-        precondition(!swapchain.disposed, "\(what)'s swapchain was disposed.")
-        precondition(swapchain.hasReleased, "\(what)'s swapchain has released no image, so there is none to show. Call releaseImage() before endFrame.")
-    }
-
     /// Freezes the sets and keeps them, or none where `XrActionSet.validate`
     /// throws. Traps where sets were attached before.
     public fn attachActionSets(_ sets: XrActionSet[:]) throws(XrError) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        try reach("xrAttachSessionActionSets")
         precondition(attachedActionSets.isEmpty, "Action sets have already been attached to this session.")
         try XrActionSet.validate(sets)
         for group in sets {
@@ -335,10 +417,15 @@ public final class NullXrSession: XrSession {
     /// `syncActions` publishes until another takes its place, an `isActive` of
     /// false for a controller that is off. Whether it changed is worked out
     /// from the sync before, whatever the state says. Traps for a haptic
-    /// action, which has no value.
+    /// action, which has no value, and for a value of another type than the
+    /// action's, which no runtime gives.
     public fn simulate(_ action: XrAction, _ hand: XrHand, _ value: XrActionState) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        check()
         precondition(!action.type.isOutput, "'\(action.name)' is a haptic action, which has no value to simulate.")
+        if let other = NullXrSession.stray(value, in: action.type) {
+            preconditionFailure("'\(action.name)' is a \(action.type) action, and was simulated with \(other), which one has not.")
+        }
+
         for index in 0..<simulated.count where simulated[index].action === action && simulated[index].hand == hand {
             simulated[index].value = value
             return
@@ -347,17 +434,39 @@ public final class NullXrSession: XrSession {
         simulated.append((action: action, hand: hand, value: value))
     }
 
+    // What a value has that an action of a type has not.
+    static fn stray(_ value: XrActionState, in type: XrActionType) -> String? {
+        if value.boolean && type != .Boolean {
+            return "a boolean"
+        }
+
+        if value.float != 0 && type != .Float {
+            return "a float"
+        }
+
+        if value.vector != .zero && type != .Vector2 {
+            return "a vector"
+        }
+
+        let isPosed = value.pose != .identity || value.isTracked || value.linearVelocity != none || value.angularVelocity != none
+        return isPosed && type != .Pose ? "a pose" : none
+    }
+
     // What a hand's action is worth now, as `simulate` had it, or active and
     // at rest: a pose at the head, there being no hardware to read.
     fn value(of action: XrAction, _ hand: XrHand) -> XrActionState {
         for entry in simulated where entry.action === action && entry.hand == hand {
-            var value = entry.value.isActive ? entry.value : .inactive
+            if !entry.value.isActive {
+                return .inactive
+            }
+
+            var value = entry.value
             let before = action.state(hand)
             value.changed = value.boolean != before.boolean || value.float != before.float || value.vector != before.vector
             return value
         }
 
-        return action.type == .Pose ? XrActionState(isActive: true, pose: locatedHead, isTracked: true, linearVelocity: linearVelocity, angularVelocity: angularVelocity) : XrActionState(isActive: true)
+        return action.type == .Pose ? XrActionState(isActive: true, pose: isHeadTracked || referenceSpace == .View ? locatedHead : lastSeen, isTracked: isHeadTracked, linearVelocity: linearVelocity, angularVelocity: angularVelocity) : XrActionState(isActive: true)
     }
 
     /// Publishes what each action was simulated to be on each hand, and where
@@ -365,7 +474,8 @@ public final class NullXrSession: XrSession {
     /// is. An unfocused session's actions, an inactive set's and a haptic
     /// action are inactive.
     public fn syncActions() throws(XrError) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        try reach("xrSyncActions")
+        hasSynced = hasSynced || (state.hasFocus && !attachedActionSets.isEmpty)
         for group in attachedActionSets {
             for action in group.actions {
                 if !state.hasFocus || !group.isActive || action.type.isOutput {
@@ -381,17 +491,24 @@ public final class NullXrSession: XrSession {
 
     /// Records the pulse in `haptics`, of a haptic action.
     public fn applyHaptics(_ action: XrAction, _ hand: XrHand, _ pulse: XrHapticPulse) throws(XrError) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
+        try reach("xrApplyHapticFeedback")
         try checkHaptics(action)
         haptics.append((action: action, hand: hand, pulse: pulse))
     }
 
-    /// Asks the session down: the next polls walk a running session to
-    /// stopping, idle, then exiting, and one not running (idle) straight to
+    /// Records it in `stoppedHaptics`, of a haptic action.
+    public fn stopHaptics(_ action: XrAction, _ hand: XrHand) throws(XrError) {
+        try reach("xrStopHapticFeedback")
+        try checkHaptics(action)
+        stoppedHaptics.append((action: action, hand: hand))
+    }
+
+    /// Asks the session down: the next polls walk a running session to visible,
+    /// synchronized, stopping, idle, then exiting, and one not running (idle) straight to
     /// exiting, as `XrSession.requestExit` says.
     public fn requestExit() throws(XrError) {
-        precondition(!disposed, "The null XR session was used after it was disposed.")
-        exitRequested = true
+        check()
+        isClosing = true
     }
 
     /// Lets go of the swapchains; the session is exiting, or lost where it was.
