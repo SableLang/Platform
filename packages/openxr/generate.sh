@@ -1,7 +1,6 @@
 #!/bin/sh
 # Writes src/OpenXR.sb, the binding of openxr.h and of openxr_platform.h's
-# Vulkan part (XR_KHR_vulkan_enable, _enable2, swapchain images), with
-# `sable bindgen`, from the headers of the OpenXR-SDK release pinned here, so
+# Vulkan, Windows and Android parts, with `sable bindgen`, from the headers of the OpenXR-SDK release pinned here, so
 # that the binding changes only when the pin does.
 #
 # openxr_platform.h is bound as the SDK ships it, with what it includes from
@@ -13,6 +12,11 @@
 # (`--import Vulkan=`), bound in ../vulkan: a Vulkan type the header names
 # is the vulkan package's own (Vulkan.VkInstance, Vulkan.VkResult), imported
 # and not declared again.
+#
+# The parts for Android (what starts the loader and makes an instance there), for
+# Windows and for a timespec (the system's clock as the runtime's time) are bound
+# too, on any machine: include/ holds stand-ins for the few types they name of
+# windows.h and time.h, and a jobject is a pointer.
 #
 # xrGetInstanceProcAddr(instance, name, &function) is the loader of
 # XrInstanceDispatch: Platform.Xr.OpenXR makes the table with the one it
@@ -61,9 +65,11 @@ fi
 . ../vulkan/headers.sh
 vulkan_headers "$fetched/vulkan"
 
-"$sable" bindgen "$include/openxr/openxr_platform.h" --bind-from "$include/openxr" --import Vulkan="$vulkan/vulkan" --module OpenXR -o src/OpenXR.sb -- -I "$include" -I "$vulkan" -include vulkan/vulkan_core.h -DXR_USE_GRAPHICS_API_VULKAN -DXR_EXTENSION_PROTOTYPES
+"$sable" bindgen "$include/openxr/openxr_platform.h" --bind-from "$include/openxr" --import Vulkan="$vulkan/vulkan" --module OpenXR --dynamic XrLibraryDispatch -o src/OpenXR.sb -- \
+    -I "$PWD/include" -I "$include" -I "$vulkan" -include windows.h -include time.h -include vulkan/vulkan_core.h \
+    -D XR_USE_GRAPHICS_API_VULKAN -D XR_USE_TIMESPEC -D XR_USE_PLATFORM_WIN32 -D XR_USE_PLATFORM_ANDROID -D "jobject=void*" -D XR_EXTENSION_PROTOTYPES
 # Say which release it was made of.
-sed -i.orig '1s/from openxr_platform.h:/from openxr_platform.h (Vulkan) and openxr.h of OpenXR-SDK '"$version"':/' src/OpenXR.sb
+sed -i.orig '1s/from openxr_platform.h:/from openxr_platform.h (Vulkan, Windows, Android) and openxr.h of OpenXR-SDK '"$version"':/' src/OpenXR.sb
 rm -f src/OpenXR.sb.orig
 # The types it writes and inference gives.
 "$sable" fix src/OpenXR.sb

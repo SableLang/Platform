@@ -184,7 +184,7 @@ install.
 | `platform-macos` | macOS | nothing |
 | `platform-desktop` | the three above, whichever your program is on | what they need |
 | `platform-web` | browsers | [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases), to build |
-| `platform-android` | Android 9 and later | the Android SDK and NDK, to build |
+| `platform-android` | Android 11 and later | the Android SDK and NDK, to build |
 | `platform-ios` | iPhone and iPad | Xcode, to build |
 | `platform-headless` | anywhere, with no screen: for tests | nothing |
 
@@ -242,11 +242,11 @@ timing are not here. There is no decoder yet for Linux, Android or browsers.
 
 | Package | Runs on | You need |
 |---|---|---|
-| `xr-openxr` | Linux, Windows | a headset's runtime, such as SteamVR or Monado, and the OpenXR loader: your distribution's package on Linux; on Windows, ship [`openxr_loader.dll`](https://github.com/KhronosGroup/OpenXR-SDK/releases) with your program |
+| `xr-openxr` | Linux, Windows, Android | a headset's runtime, such as SteamVR or Monado, and the OpenXR loader: your distribution's package on Linux; on Windows, ship [`openxr_loader.dll`](https://github.com/KhronosGroup/OpenXR-SDK/releases) with your program, and on Android `libopenxr_loader.so` |
 | `xr-null` | anywhere: a simulated headset, for tests | nothing |
 
-`xr-openxr` does not run on Android yet, so not on a standalone headset such as a
-Quest without a PC.
+On Android `xr-openxr` is given the application's `nativeObjects`
+(`OpenXrOptions.android`). It has not been tried on a headset yet.
 
 ### User interfaces and terminals
 

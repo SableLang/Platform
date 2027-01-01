@@ -30,9 +30,10 @@ import Vulkan
 /// runtime with handles it no longer has. A session disposed after its
 /// backend has nothing left to do.
 ///
-/// **It runs on Linux and Windows.** Not on Android yet, and so not on a
-/// headset that runs its own programs, as a Quest does: the loader there is to
-/// be given the Java VM and the activity first, which this does not do.
+/// **It runs on Linux and Windows, and on Android** where
+/// `OpenXrOptions.android` has the Java VM and the activity: on a headset that
+/// runs its own programs, as a Quest does. The application has the loader among
+/// its own libraries there (`libopenxr_loader.so`).
 ///
 /// `XR_KHR_vulkan_enable`, not `_enable2`: the second has the runtime make
 /// the Vulkan instance and device itself, which would hand this backend the
@@ -67,6 +68,10 @@ public final class OpenXrBackend: XrBackend {
         clock = options.clock
         onEvent = options.onEvent
         do {
+            if Sable.Core.Platform.operatingSystem == .Android && options.android == none {
+                throw XrError.Unavailable("OpenXR on Android is started with the Java VM and the activity, and OpenXrOptions.android has none.")
+            }
+
             let entry = try OpenXrLoader.entry()
             runtime = try OpenXrBackend.open(options) { entry.table($0) }
         } catch {
@@ -272,6 +277,10 @@ public final class OpenXrBackend: XrBackend {
     // asks for a system of the form factor.
     static fn open(_ options: OpenXrOptions, _ functions: (C.XrInstance) -> C.XrInstanceDispatch) throws(XrError) -> OpenXrRuntime {
         let global = functions(.null)
+        if let android = options.android {
+            try initializeLoader(global, android)
+        }
+
         let wanted = options.headless ? "XR_MND_headless" : "XR_KHR_vulkan_enable"
         let offered = try extensions(global)
         if !offered.contains(wanted) {
@@ -281,6 +290,19 @@ public final class OpenXrBackend: XrBackend {
         // Asked for where it is there, as a view's depth does without.
         let hasDepthLayers = offered.contains(C.XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)
         var enabled = hasDepthLayers ? [wanted, C.XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME] : [wanted]
+        let clock = options.conversion.flatMap { offered.contains($0.extensionName) ? $0 : none }
+        if let asked = clock {
+            enabled.append(asked.extensionName)
+        }
+
+        if options.android != none {
+            if !offered.contains(C.XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME) {
+                throw .Unavailable("The OpenXR runtime does not offer \(C.XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME), by which it is given the activity.")
+            }
+
+            enabled.append(C.XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME)
+        }
+
         for asked in options.extensions where !enabled.contains(asked) {
             if offered.contains(asked) {
                 enabled.append(asked)
@@ -289,18 +311,32 @@ public final class OpenXrBackend: XrBackend {
             }
         }
 
-        let instance = try createInstance(global, applicationName: options.applicationName, enabling: enabled)
+        let instance = try createInstance(global, applicationName: options.applicationName, enabling: enabled, options.android)
         let api = functions(instance)
         do {
             let systemId = try systemOf(api, instance, handheld: options.handheld)
             let views = try viewsOf(api, instance, systemId)
-            return OpenXrRuntime(api: api, instance: instance, systemId: systemId, views: views, system: try describe(api, instance, systemId, views), headless: options.headless, hasDepthLayers: hasDepthLayers, extensions: enabled)
+            return OpenXrRuntime(api: api, instance: instance, systemId: systemId, views: views, system: try describe(api, instance, systemId, views), headless: options.headless, hasDepthLayers: hasDepthLayers, clock: clock, extensions: enabled)
         } catch {
             unsafe {
                 _ = api.xrDestroyInstance(instance)
             }
 
             throw error
+        }
+    }
+
+    // Gives Android's loader what it finds the runtime with, before anything else
+    // is asked of it.
+    static fn initializeLoader(_ global: C.XrInstanceDispatch, _ android: OpenXrAndroid) throws(XrError) {
+        if global.PFN_xrInitializeLoaderKHR == none {
+            throw .Unavailable("The OpenXR loader has no xrInitializeLoaderKHR, so it is not one for Android.")
+        }
+
+        let arena = CArena()
+        let info = arena.put(C.XrLoaderInitInfoAndroidKHR(applicationVM: RawPtr(address: android.javaVM), applicationContext: RawPtr(address: android.activity)))
+        unsafe {
+            try global.xrInitializeLoaderKHR(info.cast(to: C.XrLoaderInitInfoBaseHeaderKHR.self)).check("xrInitializeLoaderKHR")
         }
     }
 
@@ -328,7 +364,7 @@ public final class OpenXrBackend: XrBackend {
         }
     }
 
-    static fn createInstance(_ global: C.XrInstanceDispatch, applicationName: String, enabling wanted: String[]) throws(XrError) -> C.XrInstance {
+    static fn createInstance(_ global: C.XrInstanceDispatch, applicationName: String, enabling wanted: String[], _ android: OpenXrAndroid?) throws(XrError) -> C.XrInstance {
         let arena = CArena()
         var application = C.XrApplicationInfo()
         let name = fixedBytes(applicationName, capacity: 128)
@@ -346,7 +382,12 @@ public final class OpenXrBackend: XrBackend {
         // 1.0: every runtime in the field has it, and asking for a version
         // the runtime lacks is a refused instance rather than a lesser one.
         application.apiVersion = packVersion(1, 0, 34)
-        let info = arena.put(C.XrInstanceCreateInfo(applicationInfo: application, enabledExtensionCount: U32(wanted.count), enabledExtensionNames: arena.texts(wanted)))
+        var described = C.XrInstanceCreateInfo(applicationInfo: application, enabledExtensionCount: U32(wanted.count), enabledExtensionNames: arena.texts(wanted))
+        if let owner = android {
+            described.chain(arena.put(C.XrInstanceCreateInfoAndroidKHR(applicationVM: RawPtr(address: owner.javaVM), applicationActivity: RawPtr(address: owner.activity))))
+        }
+
+        let info = arena.put(described)
         let made = arena.put(C.XrInstance.null)
         unsafe {
             try global.xrCreateInstance(info, made).check("xrCreateInstance")
