@@ -1,0 +1,153 @@
+module Platform.Windows
+
+import Platform
+import Sable.Concurrency
+import Sable.Interop
+
+// What a toast tells of its press (ITypedEventHandler), in memory as COM has an
+// object. There is one for the process, which is never let go of: the toast's
+// own arguments say whose press it is.
+//
+// Windows calls it on a thread of its own.
+struct WindowsToastHandler {
+    // Read by Windows.
+    // sable:allow unused_internal
+    var table: RawPtr<WinToastHandlerCalls> = .null
+
+    // Written once, and read by Windows from then on.
+    unsafe static let shared: RawPtr<Opaque> = make()
+
+    // What was pressed and not taken, by the center's window.
+    static let pressed: Mutex<[Int: NotificationPress[]]> = Mutex([:])
+
+    // What wakes the window's thread, and says nothing.
+    static let rung: Int = WM_USER + 2
+
+    static fn make() -> RawPtr<Opaque> {
+        var calls = WinToastHandlerCalls()
+        calls.QueryInterface = cFunction(platformToastQuery)
+        calls.AddRef = cFunction(platformToastCount)
+        calls.Release = cFunction(platformToastCount)
+        calls.Invoke = cFunction(platformToastPressed)
+        unsafe {
+            let table = RawPtr<WinToastHandlerCalls>.allocate(count: 1)
+            table.initialize(to: calls)
+            let made = RawPtr<WindowsToastHandler>.allocate(count: 1)
+            made.initialize(to: WindowsToastHandler(table: table))
+            return made.cast(to: Opaque.self)
+        }
+    }
+
+    // What a center's were pressed since the last time.
+    static fn take(_ center: Int) -> NotificationPress[] {
+        return WindowsToastHandler.pressed.withLock { (kept: inout [Int: NotificationPress[]]) in kept.remove(center) ?? [] }
+    }
+
+    static fn heard(_ arguments: String, reply: String?) {
+        guard let (center, press) = WindowsToastContent.press(arguments, reply: reply) else {
+            return
+        }
+
+        WindowsToastHandler.pressed.withLock { (kept: inout [Int: NotificationPress[]]) in
+            kept[center, default: []].append(press)
+        }
+
+        unsafe {
+            _ = WindowsCalls.shared?.user.PostMessageW(RawPtr(address: center), WindowsToastHandler.rung as CUnsignedInt, 0, 0)
+        }
+    }
+
+    // What was typed into the field of a name; none where there is no such.
+    unsafe static fn reply(_ runtime: WindowsRuntime, _ press: RawPtr<Opaque>, field: String) -> String? {
+        unsafe {
+            let second = WindowsRuntime.query(press, .toastPress2).cast(to: WinToastPress2.self)
+            if second.isNull {
+                return none
+            }
+
+            var inputs = RawPtr<Opaque>.null
+            Memory.withPointer(to: &inputs) { place in
+                unsafe {
+                    _ = second.load().calls.load().UserInput.function()(second, place)
+                }
+            }
+
+            WindowsRuntime.release(second.cast(to: Opaque.self))
+            let fields = WindowsRuntime.query(inputs, .toastFields).cast(to: WinFields.self)
+            WindowsRuntime.release(inputs)
+            if fields.isNull {
+                return none
+            }
+
+            var found = RawPtr<Opaque>.null
+            runtime.withText(field) { name in
+                Memory.withPointer(to: &found) { place in
+                    unsafe {
+                        _ = fields.load().calls.load().Lookup.function()(fields, name, place)
+                    }
+                }
+            }
+
+            WindowsRuntime.release(fields.cast(to: Opaque.self))
+            let value = WindowsRuntime.query(found, .propertyValue).cast(to: WinValue.self)
+            WindowsRuntime.release(found)
+            if value.isNull {
+                return none
+            }
+
+            var text = RawPtr<Opaque>.null
+            let result = Memory.withPointer(to: &text) { place in
+                unsafe {
+                    value.load().calls.load().GetString.function()(value, place)
+                }
+            }
+
+            WindowsRuntime.release(value.cast(to: Opaque.self))
+            return result < 0 ? none : runtime.taken(text)
+        }
+    }
+}
+
+fn platformToastQuery(_ me: RawPtr<WinToastHandler>, _ interface: RawPtr<Opaque>, _ place: RawPtr<RawPtr<Opaque>>) -> CInt {
+    unsafe {
+        let asked = interface.cast(to: WindowsGuid.self).load()
+        // Of no apartment: it is told on whichever thread Windows has.
+        if asked == .unknown || asked == .agile || asked == .toastHandler {
+            place.store(me.cast(to: Opaque.self))
+            return 0
+        }
+
+        place.store(.null)
+        return WindowsShell.noInterface as CInt
+    }
+}
+
+// It is the process's, so nothing counts.
+fn platformToastCount(_ _me: RawPtr<WinToastHandler>) -> CUnsignedInt => 1
+
+fn platformToastPressed(_ _me: RawPtr<WinToastHandler>, _ _toast: RawPtr<Opaque>, _ given: RawPtr<Opaque>) -> CInt {
+    guard let runtime = WindowsRuntime.shared else {
+        return 0
+    }
+
+    unsafe {
+        let press = WindowsRuntime.query(given, .toastPress).cast(to: WinToastPress.self)
+        if press.isNull {
+            return 0
+        }
+
+        var text = RawPtr<Opaque>.null
+        Memory.withPointer(to: &text) { place in
+            unsafe {
+                _ = press.load().calls.load().Arguments.function()(press, place)
+            }
+        }
+
+        WindowsRuntime.release(press.cast(to: Opaque.self))
+        let arguments = runtime.taken(text)
+        let field = WindowsToastContent.press(arguments)?.press.action.map { WindowsToastContent.field($0) }
+        WindowsToastHandler.heard(arguments, reply: field.flatMap { WindowsToastHandler.reply(runtime, given, field: $0) })
+    }
+
+    return 0
+}

@@ -61,9 +61,20 @@ fi
 #include <mftransform.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <spellcheck.h>
 #include <stdio.h>
+#include <windows.foundation.h>
+#include <windows.data.xml.dom.h>
+#include <windows.ui.notifications.h>
+
+using namespace ABI::Windows::Data::Xml::Dom;
+using namespace ABI::Windows::UI::Notifications;
+using ABI::Windows::Foundation::IPropertyValue;
+// Two that have no name of their own but for what they are of.
+typedef ABI::Windows::Foundation::Collections::IMap<HSTRING, IInspectable *> IToastFields;
+typedef ABI::Windows::Foundation::ITypedEventHandler<ToastNotification *, IInspectable *> IToastHandler;
 
 static int failed = 0;
 

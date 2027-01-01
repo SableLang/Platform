@@ -70,6 +70,7 @@ check WindowsFileClipboard.sb 'WindowsFileClipboard.sb:api' 'WindowsClipboard.sb
 check WindowsGl.sb 'WindowsGl.sb:api' '*:gl.api'
 check WindowsMessageBox.sb 'WindowsMessageBox.sb:(kernel|win32|controls.api)'
 check WindowsBrightness.sb 'WindowsBrightness.sb:api'
+check WindowsRuntime.sb 'WindowsRuntime.sb:api' '*:runtime.api'
 check WindowsReason.sb 'WindowsReason.sb:api'
 check WindowsWindowAppearance.sb 'WindowsWindowAppearance.sb:api'
 sort -u "$here/seen" -o "$here/seen"

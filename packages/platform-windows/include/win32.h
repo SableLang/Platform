@@ -269,6 +269,7 @@ CONSTANT(GMEM_MOVEABLE, ptrdiff_t, 2);
 CONSTANT(GMEM_ZEROINIT, ptrdiff_t, 0x0040);
 CONSTANT(ICON_BIG, ptrdiff_t, 1);
 CONSTANT(ICON_SMALL, ptrdiff_t, 0);
+CONSTANT(REG_SZ, ptrdiff_t, 1);
 CONSTANT(RRF_RT_REG_DWORD, ptrdiff_t, 0x0010);
 
 /* Notifications. */
@@ -843,6 +844,8 @@ UINT WINAPI ExtractIconExW(LPCWSTR file, int index, HICON *large, HICON *small_,
 /* The system. */
 DWORD WINAPI GetSysColor(int index);
 BOOL WINAPI SystemParametersInfoW(UINT action, UINT number, LPVOID value, UINT flags);
+LSTATUS WINAPI RegDeleteTreeW(HKEY key, LPCWSTR path);
+LSTATUS WINAPI RegSetKeyValueW(HKEY key, LPCWSTR path, LPCWSTR name, DWORD kind, LPCVOID data, DWORD bytes);
 LSTATUS WINAPI RegGetValueW(HKEY key, LPCWSTR path, LPCWSTR name, DWORD flags, DWORD *kind, LPVOID data, DWORD *bytes);
 BOOL WINAPI GetSystemPowerStatus(SYSTEM_POWER_STATUS *status);
 EXECUTION_STATE WINAPI SetThreadExecutionState(EXECUTION_STATE state);

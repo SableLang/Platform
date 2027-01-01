@@ -1,0 +1,301 @@
+module Platform.Windows
+
+import Platform
+import Sable.Interop
+import Sable.IO
+
+/// Windows' toasts, of an application that has told Windows its name: what
+/// WindowsNotificationCenter shows where it may, since these have buttons and a
+/// field to reply in, and stay in the notification center.
+///
+/// The platform's own thread's, but for WindowsToastHandler.
+///
+/// ```sable
+/// assert(WindowsToasts.isIdentifier("org.example.Editor") && !WindowsToasts.isIdentifier("an editor"))
+/// ```
+package final class WindowsToasts {
+    // ToastNotificationManager and its like, by which the runtime makes them.
+    static let classes: String = "Windows.UI.Notifications.Toast"
+
+    // Each toast's group, so that a tag is this package's.
+    static let group: String = "platform"
+
+    let runtime: WindowsRuntime
+    let identifier: String
+
+    // Whether the runtime was started here, and is to be ended.
+    let isStarted: Bool
+    var isOver: Bool = false
+    var notifier: RawPtr<WinToastNotifier> = .null
+    var factory: RawPtr<WinToastFactory> = .null
+    var history: RawPtr<WinToastHistory> = .null
+
+    // Those that were shown and not pressed, with their pictures' files.
+    var shown: [Int: (toast: RawPtr<WinToast>, picture: FilePath?)] = [:]
+
+    init(_ runtime: WindowsRuntime, _ identifier: String) {
+        self.runtime = runtime
+        self.identifier = identifier
+        // Single-threaded, as OLE has the thread already.
+        isStarted = unsafe { runtime.api.RoInitialize(0) } >= 0
+    }
+
+    /// None where Windows has no toasts for it, as before Windows 10.
+    package static fn open(application: String, identifier: String) -> WindowsToasts? {
+        guard let runtime = WindowsRuntime.shared, let win32 = Win32.shared, isIdentifier(identifier) else {
+            return none
+        }
+
+        if !win32.setUserText(key(of: identifier), "DisplayName", application.isEmpty ? identifier : Win32.shown(application)) {
+            return none
+        }
+
+        let made = WindowsToasts(runtime, identifier)
+        if !made.connect() {
+            made.dispose()
+            return none
+        }
+
+        return made
+    }
+
+    // Where the user's registry has what a program without an installer says of
+    // itself.
+    static fn key(of identifier: String) -> String => "Software\\Classes\\AppUserModelId\\\(identifier)"
+
+    /// Of 128 characters at most, without a space; a backslash would be another
+    /// key's.
+    package static fn isIdentifier(_ text: String) -> Bool => !text.isEmpty && text.count <= 128 && !(text.contains { $0 == ' ' || $0 == '\\' || $0 == '\0' })
+
+    fn connect() -> Bool {
+        unsafe {
+            let manager = runtime.factory("\(WindowsToasts.classes)NotificationManager", as: .toastManager)
+            if manager.isNull {
+                return false
+            }
+
+            let one = manager.cast(to: WinToastManager.self)
+            runtime.withText(identifier) { name in
+                Memory.withPointer(to: &notifier) { place in
+                    unsafe {
+                        _ = one.load().calls.load().CreateToastNotifierWithId.function()(one, name, place)
+                    }
+                }
+            }
+
+            let two = WindowsRuntime.query(manager, .toastManager2).cast(to: WinToastManager2.self)
+            if !two.isNull {
+                Memory.withPointer(to: &history) { place in
+                    unsafe {
+                        _ = two.load().calls.load().History.function()(two, place)
+                    }
+                }
+            }
+
+            WindowsRuntime.release(two.cast(to: Opaque.self))
+            WindowsRuntime.release(manager)
+            factory = runtime.factory("\(WindowsToasts.classes)Notification", as: .toastFactory).cast(to: WinToastFactory.self)
+        }
+
+        return !notifier.isNull && !factory.isNull
+    }
+
+    // Whether its user, or whoever manages the machine, turned them off: for
+    // this application, for all, or by a policy.
+    var isRefused: Bool {
+        get {
+            if isOver {
+                return false
+            }
+
+            var setting: CInt = 0
+            let result = Memory.withPointer(to: &setting) { place in
+                unsafe {
+                    notifier.load().calls.load().Setting.function()(notifier, place)
+                }
+            }
+
+            return result >= 0 && setting >= 1 && setting <= 3
+        }
+    }
+
+    // Shows it in place of the one of its id, and tells `center` of a press;
+    // false where Windows would not.
+    fn show(_ notification: Notification, center: Int) -> Bool {
+        if isOver {
+            return false
+        }
+
+        let picture = WindowsToasts.file(of: notification)
+        let toast = make(WindowsToastContent.xml(notification, center: center, picture: picture.map { WindowsToasts.url(of: $0) }), tag: "\(notification.id)")
+        unsafe {
+            if toast.isNull || notifier.load().calls.load().Show.function()(notifier, toast) < 0 {
+                WindowsRuntime.release(toast.cast(to: Opaque.self))
+                WindowsToasts.delete(picture)
+                return false
+            }
+        }
+
+        forget(notification.id)
+        shown[notification.id] = (toast: toast, picture: picture)
+        return true
+    }
+
+    // A toast of that XML, told of its press; null where Windows would not.
+    fn make(_ xml: String, tag: String) -> RawPtr<WinToast> {
+        unsafe {
+            let document = runtime.make("Windows.Data.Xml.Dom.XmlDocument")
+            defer {
+                unsafe {
+                    WindowsRuntime.release(document)
+                }
+            }
+
+            let reader = WindowsRuntime.query(document, .xmlText).cast(to: WinXmlText.self)
+            if reader.isNull {
+                return .null
+            }
+
+            let isRead = runtime.withText(xml) { text in
+                unsafe {
+                    reader.load().calls.load().LoadXml.function()(reader, text) >= 0
+                }
+            }
+
+            WindowsRuntime.release(reader.cast(to: Opaque.self))
+            if !isRead {
+                return .null
+            }
+
+            // The factory asks for IXmlDocument, which a new one is given as.
+            var made = RawPtr<WinToast>.null
+            Memory.withPointer(to: &made) { place in
+                unsafe {
+                    _ = factory.load().calls.load().CreateToastNotification.function()(factory, document, place)
+                }
+            }
+
+            if made.isNull {
+                return .null
+            }
+
+            let second = WindowsRuntime.query(made.cast(to: Opaque.self), .toast2).cast(to: WinToast2.self)
+            if !second.isNull {
+                let calls = second.load().calls.load()
+                runtime.withText(tag) { text in
+                    _ = unsafe { calls.SetTag.function()(second, text) }
+                }
+
+                runtime.withText(WindowsToasts.group) { text in
+                    _ = unsafe { calls.SetGroup.function()(second, text) }
+                }
+
+                WindowsRuntime.release(second.cast(to: Opaque.self))
+            }
+
+            var token: CLongLong = 0
+            Memory.withPointer(to: &token) { place in
+                unsafe {
+                    _ = made.load().calls.load().AddActivated.function()(made, WindowsToastHandler.shared, place)
+                }
+            }
+
+            return made
+        }
+    }
+
+    /// Whether Windows makes a toast of that XML, for a test.
+    package fn canMake(_ xml: String) -> Bool {
+        let made = make(xml, tag: "1")
+        unsafe {
+            WindowsRuntime.release(made.cast(to: Opaque.self))
+        }
+
+        return !made.isNull
+    }
+
+    // Takes it off the screen and out of the notification center.
+    fn remove(_ id: Int) {
+        if shown[id] == none {
+            return
+        }
+
+        if !history.isNull {
+            runtime.withText("\(id)") { tag in
+                runtime.withText(WindowsToasts.group) { group in
+                    runtime.withText(identifier) { application in
+                        unsafe {
+                            _ = history.load().calls.load().RemoveGroupedTagWithId.function()(history, tag, group, application)
+                        }
+                    }
+                }
+            }
+        }
+
+        forget(id)
+    }
+
+    // What was pressed since the last time, each of which is then gone.
+    fn take(_ center: Int) -> NotificationPress[] {
+        let pressed = WindowsToastHandler.take(center)
+        for press in pressed {
+            remove(press.id)
+        }
+
+        return pressed
+    }
+
+    // Lets go of it here.
+    fn forget(_ id: Int) {
+        if let (toast, picture) = shown.remove(id) {
+            unsafe {
+                WindowsRuntime.release(toast.cast(to: Opaque.self))
+            }
+
+            WindowsToasts.delete(picture)
+        }
+    }
+
+    /// Takes them all away: nobody would hear of a press.
+    package fn dispose() {
+        if isOver {
+            return
+        }
+
+        isOver = true
+        for id in shown.keys.toArray() {
+            remove(id)
+        }
+
+        unsafe {
+            WindowsRuntime.release(history.cast(to: Opaque.self))
+            WindowsRuntime.release(factory.cast(to: Opaque.self))
+            WindowsRuntime.release(notifier.cast(to: Opaque.self))
+            (history, factory, notifier) = (.null, .null, .null)
+            if isStarted {
+                runtime.api.RoUninitialize()
+            }
+        }
+    }
+
+    // A toast has its picture from a file.
+    static fn file(of notification: Notification) -> FilePath? {
+        guard let bytes = notification.picture(within: WindowsToasts.pictureSide).flatMap({ ClipboardImage.encoded($0, as: "image/png") }) else {
+            return none
+        }
+
+        let path = Environment.temporaryDirectory.appending("notification-\(Int.random(in: 0..<Int.max)).png")
+        return (try? File.writeBytes(path, bytes)) == none ? none : path
+    }
+
+    static fn delete(_ picture: FilePath?) {
+        if let path = picture {
+            _ = try? File.remove(path)
+        }
+    }
+
+    static fn url(of path: FilePath) -> String => FileUrl.of(path)
+
+    // As large as a toast shows one, twice over.
+    static let pictureSide: Int = 256
+}
