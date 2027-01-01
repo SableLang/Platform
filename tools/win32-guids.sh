@@ -61,6 +61,7 @@ fi
 #include <mftransform.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <shlguid.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <spellcheck.h>
