@@ -1,6 +1,7 @@
 module Platform.Windows
 
 import Platform
+import Sable.Diagnostics
 import Sable.Interop
 import Sable.Math.Geometry
 import Sable.Text
@@ -10,6 +11,7 @@ import Sable.Text
 final class WindowsGlContext: GlContext {
     let calls: WindowsCalls
     let gl: WindowsGl
+    let logger: Logger?
 
     // The window, and a device context of it, given back as this is disposed. A
     // window's own (CS_OWNDC) is as long as it, and a popup has none.
@@ -21,9 +23,10 @@ final class WindowsGlContext: GlContext {
     let majorVersion: Int
     let minorVersion: Int
 
-    init(_ calls: WindowsCalls, _ gl: WindowsGl, window: RawPtr<HWND__>, device: RawPtr<Opaque>, context: RawPtr<Opaque>, embedded: Bool, major: Int, minor: Int) {
+    init(_ calls: WindowsCalls, _ gl: WindowsGl, _ logger: Logger?, window: RawPtr<HWND__>, device: RawPtr<Opaque>, context: RawPtr<Opaque>, embedded: Bool, major: Int, minor: Int) {
         self.calls = calls
         self.gl = gl
+        self.logger = logger
         self.window = window
         self.device = device
         self.context = context
@@ -68,23 +71,26 @@ final class WindowsGlContext: GlContext {
     unsafe static fn make(_ window: WindowsWindow, _ gl: WindowsGl, _ device: RawPtr<Opaque>, _ request: GlContextRequest, sharing other: WindowsGlContext?) throws(GlContextUnavailable) -> WindowsGlContext {
         let calls = window.calls
         unsafe {
-            if !choosePixels(calls, device) {
-                throw GlContextUnavailable(reason: "Windows has no pixel format for OpenGL on this display, which is so where there is no graphics driver.")
+            if let refused = choosePixels(calls, device) {
+                throw GlContextUnavailable(reason: "\(WindowsReason.why("Windows has no pixel format for OpenGL on this display, which is so where there is no graphics driver", refused)).")
             }
 
             // What makes a context of a version is had with one current, so
             // an old one is made first.
             let old = gl.api.wglCreateContext(device)
-            if old.isNull || gl.api.wglMakeCurrent(device, old) == 0 {
-                if !old.isNull {
-                    _ = gl.api.wglDeleteContext(old)
-                }
+            if old.isNull {
+                throw GlContextUnavailable(reason: "\(WindowsReason.why("wglCreateContext failed, which it does where the window's display has no OpenGL driver", calls.lastError)).")
+            }
 
-                throw GlContextUnavailable(reason: "wglCreateContext failed: the window's display has no OpenGL driver.")
+            if gl.api.wglMakeCurrent(device, old) == 0 {
+                let code = calls.lastError
+                _ = gl.api.wglDeleteContext(old)
+                throw GlContextUnavailable(reason: "\(WindowsReason.why("wglMakeCurrent failed for the context that is to make the one asked for", code)).")
             }
 
             let create = gl.address(of: "wglCreateContextAttribsARB")
             var made = RawPtr<Opaque>.null
+            var code = 0
             if create != 0 {
                 let asked = [
                     attributeMajor, request.majorVersion as CInt, attributeMinor, request.minorVersion as CInt,
@@ -96,31 +102,36 @@ final class WindowsGlContext: GlContext {
                         CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<CInt>) -> RawPtr<Opaque>>(pointer: RawPtr(address: create)).function()(device, shared, list)
                     }
                 }
+
+                code = made.isNull ? calls.lastError : 0
             }
 
             _ = gl.api.wglMakeCurrent(.null, .null)
             _ = gl.api.wglDeleteContext(old)
             if made.isNull {
                 let kind = request.useEmbedded ? "GLES" : "GL"
-                throw GlContextUnavailable(reason: "The driver makes no \(kind) \(request.majorVersion).\(request.minorVersion) context\(other == none ? "" : " that shares with the other window's") (wglCreateContextAttribsARB).")
+                let refused = "The driver makes no \(kind) \(request.majorVersion).\(request.minorVersion) context\(other == none ? "" : " that shares with the other window's") (wglCreateContextAttribsARB)"
+                throw GlContextUnavailable(reason: "\(WindowsReason.why(refused, code)).")
             }
 
             if gl.api.wglMakeCurrent(device, made) == 0 {
+                code = calls.lastError
                 _ = gl.api.wglDeleteContext(made)
-                throw GlContextUnavailable(reason: "wglMakeCurrent failed for the context the driver made.")
+                throw GlContextUnavailable(reason: "\(WindowsReason.why("wglMakeCurrent failed for the context the driver made", code)).")
             }
 
             let text = versionText(gl)
             let version = GlVersion.read(from: text) ?? GlVersion(major: request.majorVersion, minor: request.minorVersion)
-            return WindowsGlContext(calls, gl, window: window.handle, device: device, context: made, embedded: text.hasPrefix("OpenGL ES"), major: version.major, minor: version.minor)
+            return WindowsGlContext(calls, gl, window.session.logger, window: window.handle, device: device, context: made, embedded: text.hasPrefix("OpenGL ES"), major: version.major, minor: version.minor)
         }
     }
 
-    // Gives a window its pixel format, which it has for good.
-    unsafe static fn choosePixels(_ calls: WindowsCalls, _ device: RawPtr<Opaque>) -> Bool {
+    // Gives a window its pixel format, which it has for good: none, or Windows'
+    // number for why not.
+    unsafe static fn choosePixels(_ calls: WindowsCalls, _ device: RawPtr<Opaque>) -> Int? {
         unsafe {
             if calls.api.GetPixelFormat(device) != 0 {
-                return true
+                return none
             }
 
             var wanted = WinPixelFormat()
@@ -134,7 +145,7 @@ final class WindowsGlContext: GlContext {
             return Memory.withPointer(to: &wanted) { place in
                 unsafe {
                     let format = calls.api.ChoosePixelFormat(device, place)
-                    return format != 0 && calls.api.SetPixelFormat(device, format, place) != 0
+                    return format != 0 && calls.api.SetPixelFormat(device, format, place) != 0 ? none : calls.lastError
                 }
             }
         }
@@ -259,7 +270,13 @@ final class WindowsGlContext: GlContext {
 
         clearCurrent()
         unsafe {
-            _ = gl.api.wglDeleteContext(context)
+            // Current on another thread, it is kept for as long as the program
+            // runs.
+            if gl.api.wglDeleteContext(context) == 0 {
+                let code = calls.lastError
+                logger?.warning("\(WindowsReason.why("An OpenGL context was not let go of, as one is not that is current on another thread", code)).")
+            }
+
             _ = calls.user.ReleaseDC(window, device.cast(to: HDC__.self))
         }
 

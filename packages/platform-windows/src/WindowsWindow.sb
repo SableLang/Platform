@@ -73,11 +73,12 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     // SIZE_...: how Windows last said it was.
     var state: Int = SIZE_RESTORED
 
-    // What waits until it is shown.
-    var isMaximizeWaiting: Bool = false
-    var isMinimizeWaiting: Bool = false
-    var isNormalWaiting: Bool = false
-    var isRestoreWaiting: Bool = false
+    // What waits until it is shown, or until it is back where it is minimized:
+    // the mode, `Maximized` or `Windowed`, where that is another than Windows
+    // has it in; and, until it is shown, whether it is minimized, where that is
+    // another.
+    var waitingMode: WindowMode? = none
+    var isToBeMinimized: Bool? = none
 
     // The full screen it is in, none in a window, and where it was before.
     var fullScreen: WindowMode? = none
@@ -155,9 +156,11 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
 
     // Makes the HWND, hidden, and puts it where the options say.
     fn open(_ options: WindowOptions) throws(WindowUnavailable) {
-        if !WindowsSession.isRegistered {
-            throw WindowUnavailable(reason: "Windows would not register the class of the platform's windows.")
+        if let refusal = WindowsSession.refusal {
+            throw WindowUnavailable(reason: refusal)
         }
+
+        var code = 0
 
         let above = options.owner.flatMap { session.window(id: $0) }
         let size = held(options.size)
@@ -172,7 +175,9 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             handle = Win32.wide(beside == none ? WindowsSession.className : WindowsSession.popupName).withPointer { kind in
                 Win32.wide(name).withPointer { title in
                     unsafe {
-                        calls.user.CreateWindowExW(more as CUnsignedLong, kind, title, style as CUnsignedLong, isFree ? anywhere : 0, isFree ? anywhere : 0, size.x, size.y, above?.handle ?? .null, .null, WindowsSession.program, RawPtr(address: place.address))
+                        let made = calls.user.CreateWindowExW(more as CUnsignedLong, kind, title, style as CUnsignedLong, isFree ? anywhere : 0, isFree ? anywhere : 0, size.x, size.y, above?.handle ?? .null, .null, WindowsSession.program, RawPtr(address: place.address))
+                        code = made.isNull ? calls.lastError : 0
+                        return made
                     }
                 }
             }
@@ -182,7 +187,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
                 place = .null
                 made.deinitialize(count: 1)
                 made.deallocate()
-                throw WindowUnavailable(reason: "Windows would not make a window.")
+                throw WindowUnavailable(reason: "\(WindowsReason.why("Windows would not make a window", code)).")
             }
 
             // No input method, until text is typed in it.
@@ -437,11 +442,12 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         let left = WindowsWindow.fitting(corner.x as Int + edge.left as Int)
         let top = WindowsWindow.fitting(corner.y as Int + edge.top as Int)
         if fullScreen != none || isIconic || isZoomed {
+            let moved = session.displays.workspace(x: left as Int, y: top as Int)
             changeNormal { area in
-                area.right = WindowsWindow.fitting(left as Int + (area.right - area.left) as Int) as CLong
-                area.bottom = WindowsWindow.fitting(top as Int + (area.bottom - area.top) as Int) as CLong
-                area.left = left as CLong
-                area.top = top as CLong
+                area.right = WindowsWindow.fitting(moved.x + (area.right - area.left) as Int) as CLong
+                area.bottom = WindowsWindow.fitting(moved.y + (area.bottom - area.top) as Int) as CLong
+                area.left = WindowsWindow.fitting(moved.x) as CLong
+                area.top = WindowsWindow.fitting(moved.y) as CLong
             }
 
             return
@@ -525,11 +531,13 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
 
     /// How it relates to its display. `BorderlessFullscreen` covers the
     /// display it is on; `ExclusiveFullscreen` does too, and switches it to
-    /// `displayMode` while it is shown.
+    /// `displayMode` while it is shown. Full screen brings a minimized window
+    /// back; any other leaves it minimized, and is what `restore` brings it
+    /// back in.
     public var mode: WindowMode {
         get {
             checkOpen()
-            return fullScreen ?? (isMaximizeWaiting || isZoomed && !isNormalWaiting ? .Maximized : .Windowed)
+            return fullScreen ?? waitingMode ?? (isZoomed ? .Maximized : .Windowed)
         }
         set {
             checkOpen()
@@ -537,27 +545,14 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
                 return
             }
 
-            isMinimizeWaiting = false
             match newValue {
                 case .BorderlessFullscreen, .ExclusiveFullscreen => { cover(newValue) }
-                case .Maximized => {
+                case .Maximized, .Windowed => {
                     uncover()
-                    if isShown {
-                        show(SW_SHOWMAXIMIZED)
-                    } else {
-                        isMaximizeWaiting = true
-                        isNormalWaiting = false
-                    }
-                }
-                case .Windowed => {
-                    uncover()
-                    isMaximizeWaiting = false
-                    if isZoomed || isIconic {
-                        if isShown {
-                            show(SW_SHOWNORMAL)
-                        } else {
-                            isNormalWaiting = true
-                        }
+                    let isAnother = isZoomed != (newValue == .Maximized)
+                    waitingMode = isAnother ? newValue : none
+                    if isAnother && isShown && !isIconic {
+                        bringBack()
                     }
                 }
             }
@@ -570,21 +565,16 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     fn cover(_ wanted: WindowMode) {
         if fullScreen == none {
             if isIconic && isShown {
-                show(SW_RESTORE)
+                bringBack()
             }
 
+            // It goes back to the mode it has now, or was to have; hidden and
+            // minimized, it is brought back as it is shown.
+            let was = mode
             before = placement
-            if isIconic {
-                // It is hidden, and is brought back as it is shown.
-                before.showCmd = ((before.flags as Int & WPF_RESTORETOMAXIMIZED) != 0 ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL) as CUnsignedInt
-                isRestoreWaiting = true
-            }
-
-            // One hidden while it was to be maximized goes back to that.
-            if isMaximizeWaiting {
-                before.showCmd = SW_SHOWMAXIMIZED as CUnsignedInt
-                isMaximizeWaiting = false
-            }
+            before.showCmd = (was == .Maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL) as CUnsignedInt
+            waitingMode = none
+            isToBeMinimized = isIconic ? false : none
         }
 
         fullScreen = wanted
@@ -619,10 +609,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
         fullScreen = none
         switchBack()
         applyStyle()
-        let wasMaximized = before.showCmd as Int == SW_SHOWMAXIMIZED as Int
         if !isShown {
             before.showCmd = SW_HIDE as CUnsignedInt
-            isMaximizeWaiting = wasMaximized
+        } else if isIconic {
+            before.showCmd = SW_SHOWMINNOACTIVE as CUnsignedInt
         }
 
         Memory.withPointer(to: &before) { place in
@@ -739,9 +729,21 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             }
 
             _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, style as CLongLong)
+            if (more & WS_EX_LAYERED) != 0 && (style & WS_EX_LAYERED) == 0 {
+                paintAgain()
+            }
+
             if beside == none && isLayered {
                 _ = calls.user.SetLayeredWindowAttributes(handle, 0, (askedOpacity * 255).rounded() as CUnsignedChar, LWA_ALPHA as CUnsignedLong)
             }
+        }
+    }
+
+    // Has it be told to draw itself again: what it was composed of goes with the
+    // layered style, and Windows keeps nothing in its place.
+    fn paintAgain() {
+        unsafe {
+            _ = calls.user.InvalidateRect(handle, .null, 0)
         }
     }
 
@@ -774,7 +776,8 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     }
 
     fn holdSize() {
-        let size = self.size
+        // A popup may be smaller on the screen than was asked for.
+        let size = beside == none ? self.size : wantedSize
         if mode == .Windowed && held(size) != size {
             self.size = size
         }
@@ -836,7 +839,11 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
                 let more = U32.truncating(calls.api.GetWindowLongPtrW(raw, GWL_EXSTYLE))
                 if held == 1 && hasPointer {
                     // An opaque one is not composed as a translucent one is.
-                    _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, (more & ~WS_EX_LAYERED) as CLongLong)
+                    if (more & WS_EX_LAYERED) != 0 {
+                        _ = calls.api.SetWindowLongPtrW(raw, GWL_EXSTYLE, (more & ~WS_EX_LAYERED) as CLongLong)
+                        paintAgain()
+                    }
+
                     askedOpacity = 1
                     return
                 }
@@ -997,7 +1004,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     public var isMinimized: Bool {
         get {
             checkOpen()
-            return isMinimizeWaiting || isIconic && !isRestoreWaiting && !(isNormalWaiting || isMaximizeWaiting)
+            return isToBeMinimized ?? isIconic
         }
     }
 
@@ -1059,15 +1066,15 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             return
         }
 
-        let isMaximizing = isMaximizeWaiting
-        let isMinimizing = isMinimizeWaiting
-        let isNormal = isNormalWaiting
-        let isRestoring = isRestoreWaiting
-        isMaximizeWaiting = false
-        isMinimizeWaiting = false
-        isNormalWaiting = false
-        isRestoreWaiting = false
-        show(isMinimizing ? SW_SHOWMINNOACTIVE : isMaximizing ? SW_SHOWMAXIMIZED : isNormal ? SW_SHOWNORMAL : isRestoring ? SW_RESTORE : SW_SHOW)
+        let isMinimizing = isToBeMinimized
+        isToBeMinimized = none
+        if isMinimizing ?? isIconic {
+            // What mode it is to have waits on, until it is back.
+            show(isIconic ? SW_SHOW : SW_SHOWMINNOACTIVE)
+        } else {
+            bringBack()
+        }
+
         // The first of a process is shown as whoever started it said, which may
         // be not at all.
         if !isShown {
@@ -1078,6 +1085,13 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             switchDisplay()
             fill()
         }
+    }
+
+    // Shows it in the mode that waits, not minimized.
+    fn bringBack() {
+        let how = waitingMode == .Maximized ? SW_SHOWMAXIMIZED : waitingMode == .Windowed ? SW_SHOWNORMAL : isIconic ? SW_RESTORE : SW_SHOW
+        waitingMode = none
+        show(how)
     }
 
     fn show(_ how: CInt) {
@@ -1110,8 +1124,7 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
             dismissPopups()
             show(SW_MINIMIZE)
         } else {
-            isMinimizeWaiting = true
-            isRestoreWaiting = false
+            isToBeMinimized = true
         }
     }
 
@@ -1120,11 +1133,10 @@ public final class WindowsWindow: Window, GlContextSource, PixelPresenter {
     /// shown.
     public fn restore() {
         checkOpen()
-        isMinimizeWaiting = false
-        if isIconic && isShown {
-            show(SW_RESTORE)
+        if !isShown {
+            isToBeMinimized = isIconic ? false : none
         } else if isIconic {
-            isRestoreWaiting = true
+            bringBack()
         }
     }
 
