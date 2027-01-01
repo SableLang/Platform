@@ -245,6 +245,9 @@ timing are not here. There is no decoder yet for Linux, Android or browsers.
 | `xr-openxr` | Linux, Windows | a headset's runtime, such as SteamVR or Monado, and the OpenXR loader: your distribution's package on Linux; on Windows, ship [`openxr_loader.dll`](https://github.com/KhronosGroup/OpenXR-SDK/releases) with your program |
 | `xr-null` | anywhere: a simulated headset, for tests | nothing |
 
+`xr-openxr` does not run on Android yet, so not on a standalone headset such as a
+Quest without a PC.
+
 ### User interfaces and terminals
 
 | Package | What it is |
