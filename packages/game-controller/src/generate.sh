@@ -20,7 +20,6 @@ fi
 sable=${SABLE:-sable}
 frameworks=$("$here/../../../tools/apple-sdk.sh" macosx 27.3)/System/Library/Frameworks
 
-# The first is no "-": it would be an option.
 messages="+[NSArray array],-[NSString UTF8String],-[NSArray arrayByAddingObject:],-[NSArray count],-[NSArray objectAtIndex:],-[NSDictionary objectForKey:]"
 messages="$messages,+[GCController controllers],+[GCController setShouldMonitorBackgroundEvents:],+[GCController controllerWithExtendedGamepad]"
 messages="$messages,-[GCController extendedGamepad],-[GCController vendorName],-[GCController productCategory],-[GCController playerIndex],-[GCController setPlayerIndex:]"
@@ -39,6 +38,6 @@ messages="$messages,-[CHHapticEvent initWithEventType:parameters:relativeTime:du
 "$sable" bindgen --objc "$frameworks/GameController.framework/Headers/GameController.h" \
     "$frameworks/GameController.framework/Headers/GCMotion.h" \
     "$frameworks/CoreHaptics.framework/Headers/CoreHaptics.h" \
-    --bind "$messages" --internal --module GameController -o "$here/GameControllerBinding.sb"
+    --bind="$messages" --internal --module GameController -o "$here/GameControllerBinding.sb"
 "$sable" fix "$here/GameControllerBinding.sb"
 exec "$sable" fmt "$here/GameControllerBinding.sb"

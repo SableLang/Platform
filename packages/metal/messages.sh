@@ -1,114 +1,127 @@
 # The messages generate.sh binds, class by class; sourced by it.
 
+bind NSObject respondsToSelector: description
 bind NSString +stringWithUTF8String: UTF8String
 bind NSURL +fileURLWithPath:
-bind NSError localizedDescription code domain userInfo
+bind NSError localizedDescription userInfo
 bind NSArray count objectAtIndex: +arrayWithObjects:count:
 bind NSDictionary count objectForKey:
 bind NSProcessInfo +processInfo operatingSystemVersion
-bind NSData bytes length +dataWithBytes:length:
+bind NSData bytes length
 
-bind MTLDevice name registryID hasUnifiedMemory isLowPower isRemovable supportsFamily: supportsRaytracing supports32BitFloatFiltering \
-    argumentBuffersSupport readWriteTextureSupport supportsBCTextureCompression isDepth24Stencil8PixelFormatSupported maxBufferLength \
-    recommendedMaxWorkingSetSize currentAllocatedSize maxThreadsPerThreadgroup maxThreadgroupMemoryLength \
-    supportsTextureSampleCount: supportsCounterSampling: counterSets sampleTimestamps:gpuTimestamp: \
-    newCommandQueueWithMaxCommandBufferCount: newBufferWithLength:options: newTextureWithDescriptor: newTextureWithDescriptor:iosurface:plane: newSamplerStateWithDescriptor: \
+bind MTLDevice name registryID hasUnifiedMemory supportsFamily: supportsRaytracing supports32BitFloatFiltering argumentBuffersSupport \
+    supportsBCTextureCompression isDepth24Stencil8PixelFormatSupported maxBufferLength recommendedMaxWorkingSetSize currentAllocatedSize \
+    maxThreadsPerThreadgroup supportsTextureSampleCount: supportsCounterSampling: counterSets newCommandQueueWithMaxCommandBufferCount: \
+    newBufferWithLength:options: newTextureWithDescriptor: newTextureWithDescriptor:iosurface:plane: newSamplerStateWithDescriptor: \
     newDepthStencilStateWithDescriptor: newLibraryWithSource:options:error: newLibraryWithData:error: \
-    newRenderPipelineStateWithDescriptor:options:reflection:error: \
-    newComputePipelineStateWithDescriptor:options:reflection:error: newFence newSharedEvent \
-    newBinaryArchiveWithDescriptor:error: newCounterSampleBufferWithDescriptor:error: \
+    newRenderPipelineStateWithDescriptor:options:reflection:error: newComputePipelineStateWithDescriptor:options:reflection:error: \
+    newFence newSharedEvent newBinaryArchiveWithDescriptor:error: newCounterSampleBufferWithDescriptor:error: \
     newResidencySetWithDescriptor:error: accelerationStructureSizesWithDescriptor: newAccelerationStructureWithSize:
 bind MTLCounterSet name
-each MTLCounterSampleBufferDescriptor counterSet label storageMode sampleCount
+bind MTLCounterSampleBufferDescriptor +new
+each MTLCounterSampleBufferDescriptor label sampleCount
+put MTLCounterSampleBufferDescriptor counterSet storageMode
 bind MTLCounterSampleBuffer resolveCounterRange: sampleCount
 
 bind MTLResource setLabel: label
 bind MTLBuffer contents length gpuAddress
-each MTLTextureDescriptor textureType pixelFormat width height depth mipmapLevelCount sampleCount arrayLength \
-    storageMode hazardTrackingMode usage allowGPUOptimizedContents
-bind MTLTexture newTextureViewWithPixelFormat:textureType:levels:slices: gpuResourceID width height pixelFormat textureType
-each MTLSamplerDescriptor minFilter magFilter mipFilter maxAnisotropy sAddressMode tAddressMode rAddressMode \
-    borderColor normalizedCoordinates lodMinClamp lodMaxClamp lodBias compareFunction supportArgumentBuffers label
+bind MTLTextureDescriptor +new
+each MTLTextureDescriptor textureType width height depth sampleCount arrayLength usage
+put MTLTextureDescriptor pixelFormat mipmapLevelCount storageMode
+bind MTLTexture newTextureViewWithPixelFormat:textureType:levels:slices: gpuResourceID width height textureType
+bind MTLSamplerDescriptor +new
+each MTLSamplerDescriptor minFilter magFilter mipFilter maxAnisotropy lodBias label
+put MTLSamplerDescriptor sAddressMode tAddressMode rAddressMode borderColor lodMinClamp lodMaxClamp compareFunction supportArgumentBuffers
 bind MTLSamplerState gpuResourceID
 
-each MTLCompileOptions languageVersion mathMode
+bind MTLCompileOptions +new
+put MTLCompileOptions languageVersion mathMode
 bind MTLLibrary functionNames newFunctionWithName: newFunctionWithName:constantValues:error: setLabel:
 bind MTLFunction functionType name functionConstantsDictionary setLabel:
-bind MTLFunctionConstantValues reset
+bind MTLFunctionConstantValues +new reset
 each MTLFence label
-bind MTLSharedEvent signaledValue setSignaledValue: waitUntilSignaledValue:timeoutMS: setLabel:
+bind MTLSharedEvent setSignaledValue: setLabel:
 
 bind MTLRenderPipelineReflection vertexBindings fragmentBindings
 bind MTLComputePipelineReflection bindings
-bind MTLBinding name type index isUsed isArgument access
+bind MTLBinding name type index isUsed access
 bind MTLBufferBinding bufferDataSize bufferStructType
 bind MTLStructType members
 bind MTLStructMember name offset dataType argumentIndex arrayType structType pointerType textureReferenceType
-bind MTLArrayType arrayLength elementType argumentIndexStride stride elementStructType elementPointerType elementTextureReferenceType
+bind MTLArrayType arrayLength elementType stride elementStructType elementPointerType elementTextureReferenceType
 bind MTLPointerType access
 bind MTLTextureReferenceType access
 
-each MTLStencilDescriptor stencilCompareFunction stencilFailureOperation depthFailureOperation \
-    depthStencilPassOperation readMask writeMask
-each MTLDepthStencilDescriptor depthCompareFunction frontFaceStencil backFaceStencil label
-bind MTLDepthStencilDescriptor isDepthWriteEnabled setDepthWriteEnabled:
+bind MTLStencilDescriptor +new
+each MTLStencilDescriptor writeMask
+put MTLStencilDescriptor stencilCompareFunction stencilFailureOperation depthFailureOperation depthStencilPassOperation readMask
+bind MTLDepthStencilDescriptor +new
+each MTLDepthStencilDescriptor label
+put MTLDepthStencilDescriptor depthCompareFunction frontFaceStencil backFaceStencil
+bind MTLDepthStencilDescriptor setDepthWriteEnabled:
 
-each MTLVertexBufferLayoutDescriptor stride stepFunction stepRate
+each MTLVertexBufferLayoutDescriptor stride
+put MTLVertexBufferLayoutDescriptor stepFunction
 bind MTLVertexBufferLayoutDescriptorArray objectAtIndexedSubscript:
 each MTLVertexAttributeDescriptor format offset bufferIndex
 bind MTLVertexAttributeDescriptorArray objectAtIndexedSubscript:
 bind MTLVertexDescriptor +vertexDescriptor layouts attributes
 
-each MTLRenderPassAttachmentDescriptor texture level slice depthPlane resolveTexture resolveLevel resolveSlice \
-    resolveDepthPlane loadAction storeAction
+bind MTLRenderPassAttachmentDescriptor level slice
+each MTLRenderPassAttachmentDescriptor texture
+put MTLRenderPassAttachmentDescriptor depthPlane resolveTexture loadAction storeAction
 each MTLRenderPassColorAttachmentDescriptor clearColor
-each MTLRenderPassDepthAttachmentDescriptor clearDepth depthResolveFilter
-each MTLRenderPassStencilAttachmentDescriptor clearStencil stencilResolveFilter
+each MTLRenderPassDepthAttachmentDescriptor clearDepth
+put MTLRenderPassDepthAttachmentDescriptor depthResolveFilter
+each MTLRenderPassStencilAttachmentDescriptor clearStencil
 bind MTLRenderPassColorAttachmentDescriptorArray objectAtIndexedSubscript:
-each MTLRenderPassSampleBufferAttachmentDescriptor sampleBuffer startOfVertexSampleIndex endOfVertexSampleIndex \
-    startOfFragmentSampleIndex endOfFragmentSampleIndex
+put MTLRenderPassSampleBufferAttachmentDescriptor sampleBuffer startOfVertexSampleIndex endOfVertexSampleIndex startOfFragmentSampleIndex \
+    endOfFragmentSampleIndex
 bind MTLRenderPassSampleBufferAttachmentDescriptorArray objectAtIndexedSubscript:
-bind MTLRenderPassDescriptor +renderPassDescriptor colorAttachments depthAttachment stencilAttachment \
-    sampleBufferAttachments
-each MTLRenderPassDescriptor renderTargetArrayLength renderTargetWidth renderTargetHeight defaultRasterSampleCount
+bind MTLRenderPassDescriptor +renderPassDescriptor colorAttachments depthAttachment stencilAttachment sampleBufferAttachments
 
-each MTLRenderPipelineColorAttachmentDescriptor pixelFormat sourceRGBBlendFactor destinationRGBBlendFactor \
-    rgbBlendOperation sourceAlphaBlendFactor destinationAlphaBlendFactor alphaBlendOperation writeMask
+each MTLRenderPipelineColorAttachmentDescriptor writeMask
+put MTLRenderPipelineColorAttachmentDescriptor pixelFormat sourceRGBBlendFactor destinationRGBBlendFactor rgbBlendOperation \
+    sourceAlphaBlendFactor destinationAlphaBlendFactor alphaBlendOperation
 bind MTLRenderPipelineColorAttachmentDescriptor setBlendingEnabled:
 bind MTLRenderPipelineColorAttachmentDescriptorArray objectAtIndexedSubscript:
-each MTLRenderPipelineDescriptor label vertexFunction fragmentFunction vertexDescriptor rasterSampleCount \
-    depthAttachmentPixelFormat stencilAttachmentPixelFormat inputPrimitiveTopology binaryArchives
+bind MTLRenderPipelineDescriptor +new
+each MTLRenderPipelineDescriptor label vertexDescriptor
+put MTLRenderPipelineDescriptor vertexFunction fragmentFunction rasterSampleCount depthAttachmentPixelFormat stencilAttachmentPixelFormat \
+    inputPrimitiveTopology binaryArchives
 bind MTLRenderPipelineDescriptor colorAttachments setAlphaToCoverageEnabled: setRasterizationEnabled:
-each MTLComputePipelineDescriptor label computeFunction binaryArchives threadGroupSizeIsMultipleOfThreadExecutionWidth
+bind MTLComputePipelineDescriptor +new
+each MTLComputePipelineDescriptor label
+put MTLComputePipelineDescriptor computeFunction binaryArchives
 bind MTLRenderPipelineState label maxTotalThreadsPerThreadgroup
-bind MTLComputePipelineState maxTotalThreadsPerThreadgroup threadExecutionWidth
+bind MTLComputePipelineState maxTotalThreadsPerThreadgroup
 
 bind MTLComputePassDescriptor +computePassDescriptor
-each MTLComputePassDescriptor dispatchType
+put MTLComputePassDescriptor dispatchType
 bind MTLBlitPassDescriptor +blitPassDescriptor sampleBufferAttachments
 bind MTLBlitPassSampleBufferAttachmentDescriptorArray objectAtIndexedSubscript:
-each MTLBlitPassSampleBufferAttachmentDescriptor sampleBuffer startOfEncoderSampleIndex endOfEncoderSampleIndex
+put MTLBlitPassSampleBufferAttachmentDescriptor sampleBuffer startOfEncoderSampleIndex endOfEncoderSampleIndex
 
-each MTLBinaryArchiveDescriptor url
+bind MTLBinaryArchiveDescriptor +new
+put MTLBinaryArchiveDescriptor url
 bind MTLBinaryArchive addComputePipelineFunctionsWithDescriptor:error: addRenderPipelineFunctionsWithDescriptor:error: \
     serializeToURL:error: setLabel:
-each MTLResidencySetDescriptor label initialCapacity
-bind MTLResidencySet addAllocation: removeAllocation: commit allocationCount
+bind MTLResidencySetDescriptor +new
+each MTLResidencySetDescriptor label
+bind MTLResidencySet addAllocation: removeAllocation: commit
 
 bind MTLPrimitiveAccelerationStructureDescriptor +descriptor
 each MTLAccelerationStructureDescriptor usage
-each MTLPrimitiveAccelerationStructureDescriptor geometryDescriptors
-each MTLAccelerationStructureGeometryDescriptor opaque allowDuplicateIntersectionFunctionInvocation
+put MTLPrimitiveAccelerationStructureDescriptor geometryDescriptors
+put MTLAccelerationStructureGeometryDescriptor opaque
 bind MTLAccelerationStructureTriangleGeometryDescriptor +descriptor
-each MTLAccelerationStructureTriangleGeometryDescriptor vertexBuffer vertexBufferOffset vertexFormat vertexStride \
-    indexBuffer indexBufferOffset indexType triangleCount transformationMatrixBuffer \
-    transformationMatrixBufferOffset transformationMatrixLayout
+each MTLAccelerationStructureTriangleGeometryDescriptor vertexBuffer vertexStride indexBuffer indexBufferOffset indexType
+put MTLAccelerationStructureTriangleGeometryDescriptor vertexBufferOffset vertexFormat triangleCount
 bind MTLAccelerationStructureBoundingBoxGeometryDescriptor +descriptor
-each MTLAccelerationStructureBoundingBoxGeometryDescriptor boundingBoxBuffer boundingBoxBufferOffset \
-    boundingBoxStride boundingBoxCount
 bind MTLInstanceAccelerationStructureDescriptor +descriptor
-each MTLInstanceAccelerationStructureDescriptor instanceDescriptorBuffer instanceDescriptorBufferOffset \
-    instanceDescriptorStride instanceCount instanceDescriptorType
+each MTLInstanceAccelerationStructureDescriptor instanceCount
+put MTLInstanceAccelerationStructureDescriptor instanceDescriptorBuffer instanceDescriptorBufferOffset instanceDescriptorStride \
+    instanceDescriptorType
 bind MTLAccelerationStructure size gpuResourceID
 
 bind MTLCommandEncoder endEncoding pushDebugGroup: popDebugGroup insertDebugSignpost: setLabel:
@@ -117,40 +130,35 @@ bind MTLBlitCommandEncoder copyFromBuffer:sourceOffset:toBuffer:destinationOffse
     copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options: \
     copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin: \
     fillBuffer:range:value: generateMipmapsForTexture: updateFence: waitForFence:
-bind MTLComputeCommandEncoder setComputePipelineState: setBytes:length:atIndex: setBuffer:offset:atIndex: \
-    setStageInRegion: dispatchThreadgroups:threadsPerThreadgroup: \
-    dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: updateFence: waitForFence: \
-    memoryBarrierWithScope: useResources:count:usage: useResource:usage:
+bind MTLComputeCommandEncoder setComputePipelineState: setBytes:length:atIndex: setBuffer:offset:atIndex: setStageInRegion: \
+    dispatchThreadgroups:threadsPerThreadgroup: dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: \
+    updateFence: waitForFence: memoryBarrierWithScope: useResources:count:usage:
 bind MTLRenderCommandEncoder setRenderPipelineState: setVertexBytes:length:atIndex: setVertexBuffer:offset:atIndex: \
-    setFragmentBytes:length:atIndex: setFragmentBuffer:offset:atIndex: setViewport: setScissorRect: \
-    setFrontFacingWinding: setCullMode: setDepthClipMode: setDepthBias:slopeScale:clamp: setTriangleFillMode: \
-    setBlendColorRed:green:blue:alpha: setDepthStencilState: setStencilFrontReferenceValue:backReferenceValue: \
-    drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance: \
+    setFragmentBytes:length:atIndex: setFragmentBuffer:offset:atIndex: setViewport: setScissorRect: setFrontFacingWinding: setCullMode: \
+    setDepthClipMode: setDepthBias:slopeScale:clamp: setTriangleFillMode: setBlendColorRed:green:blue:alpha: setDepthStencilState: \
+    setStencilFrontReferenceValue:backReferenceValue: drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance: \
     drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance: \
     drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset: \
-    drawPrimitives:indirectBuffer:indirectBufferOffset: \
-    updateFence:afterStages: waitForFence:beforeStages: useResources:count:usage:stages: \
-    sampleCountersInBuffer:atSampleIndex:withBarrier:
-bind MTLAccelerationStructureCommandEncoder \
-    buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset: updateFence: waitForFence: \
-    refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset: \
-    writeCompactedAccelerationStructureSize:toBuffer:offset: \
-    copyAndCompactAccelerationStructure:toAccelerationStructure: \
+    drawPrimitives:indirectBuffer:indirectBufferOffset: updateFence:afterStages: waitForFence:beforeStages: \
+    useResources:count:usage:stages:
+bind MTLAccelerationStructureCommandEncoder buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset: updateFence: \
+    waitForFence: refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset: \
+    writeCompactedAccelerationStructureSize:toBuffer:offset: copyAndCompactAccelerationStructure:toAccelerationStructure: \
     useResources:count:usage:
 
-bind MTLDrawable drawableID
-bind MTLCommandBufferDescriptor
-each MTLCommandBufferDescriptor retainedReferences errorOptions
-bind MTLCommandBuffer label commit waitUntilCompleted status error logs setLabel: GPUStartTime GPUEndTime \
-    pushDebugGroup: popDebugGroup presentDrawable: encodeWaitForEvent:value: encodeSignalEvent:value: \
-    blitCommandEncoder blitCommandEncoderWithDescriptor: computeCommandEncoderWithDescriptor: \
-    renderCommandEncoderWithDescriptor: accelerationStructureCommandEncoder
+bind MTLCommandBufferDescriptor +new
+put MTLCommandBufferDescriptor errorOptions
+bind MTLCommandBuffer label commit waitUntilCompleted status error logs setLabel: pushDebugGroup: popDebugGroup presentDrawable: \
+    encodeWaitForEvent:value: encodeSignalEvent:value: blitCommandEncoder blitCommandEncoderWithDescriptor: \
+    computeCommandEncoderWithDescriptor: renderCommandEncoderWithDescriptor: accelerationStructureCommandEncoder
 bind MTLCommandBufferEncoderInfo label errorState
 bind MTLCommandQueue commandBufferWithDescriptor: setLabel: addResidencySet: removeResidencySet:
-bind MTLFunctionLog type debugLocation
+bind MTLFunctionLog type
 
-bind CALayer bounds contentsScale setContentsScale: setBounds:
-each CAMetalLayer device pixelFormat framebufferOnly drawableSize maximumDrawableCount presentsWithTransaction \
-    colorspace wantsExtendedDynamicRangeContent displaySyncEnabled allowsNextDrawableTimeout
+bind CALayer bounds contentsScale
+bind CAMetalLayer +new
+each CAMetalLayer device drawableSize
+put CAMetalLayer pixelFormat framebufferOnly maximumDrawableCount presentsWithTransaction colorspace wantsExtendedDynamicRangeContent \
+    displaySyncEnabled
 bind CAMetalLayer nextDrawable residencySet
 bind CAMetalDrawable texture

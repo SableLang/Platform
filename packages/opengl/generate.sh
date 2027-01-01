@@ -13,18 +13,25 @@
 #
 # KHRONOS_REGISTRIES names a directory holding clones of OpenGL-Registry and
 # EGL-Registry, each checked out at its pin; without it, they are fetched at
-# the pins. SABLE names the sable to run (default: the one on the path).
+# the pins. A clone whose headers were changed is refused. SABLE names the
+# sable to run (default: the one on the path).
+#
+# Runs on macOS: its int64_t is a long long, which is 64 bits everywhere, and
+# Linux's a long, which Windows has 32 of.
 #
 # One binding serves desktop OpenGL and OpenGL ES alike. Every OpenGL ES 3.2
 # entry point graphics-opengl calls is in glcorearb.h under the same name and
 # signature (Khronos generates both headers from one gl.xml), and a function
 # is found through the context's own procAddress, so which library it lives
-# in is the context's business, not the binding's.
+# in is the context's business, not the binding's. What only OpenGL ES has, its
+# own extensions above all, is not bound.
 #
 # Each binding is a table of every function, found by name as the program
 # runs (`--dynamic`), so nothing links with libGL, libGLESv2 or libEGL:
 # GLDispatch is made from a loader of a name (a context's procAddress), and
-# EGLDispatch from libEGL opened as a DynamicLibrary. khrplatform.h is read
+# EGLDispatch from libEGL opened as a DynamicLibrary, which finds EGL's own
+# functions there, and from a loader that asks eglGetProcAddress too, which
+# finds its extensions' (src/EGL/EGL.sb). khrplatform.h is read
 # but not bound: its types are written as the C types they are, so neither
 # module declares them.
 #
@@ -37,6 +44,13 @@
 # a native display, window and pixmap are each a pointer, which is what every
 # platform's are as EGL is called.
 set -eu
+if [ "$(uname)" != Darwin ]; then
+    echo "packages/opengl/generate.sh runs on macOS alone: a 64-bit integer is C's long elsewhere, which is 32 bits on Windows" >&2
+    exit 1
+fi
+
+. "$(dirname "$0")/../../tools/absolute.sh"
+absolute KHRONOS_REGISTRIES SABLE
 cd "$(dirname "$0")"
 if [ "${1:-}" = check ]; then
     exec "../../tools/check-generated.sh" packages/opengl/generate.sh packages/opengl/src/OpenGL.sb packages/opengl/src/EGL/EglBinding.sb
@@ -65,6 +79,14 @@ for pair in "OpenGL-Registry $gl_pin" "EGL-Registry $egl_pin"; do
     found=$(git -C "$registries/$1" rev-parse HEAD)
     if [ "$found" != "$2" ]; then
         echo "$registries/$1 is at $found, not the pinned $2: unset KHRONOS_REGISTRIES to fetch it, or raise the pin" >&2
+        exit 1
+    fi
+
+    # What bindgen reads is the files, and not the commit.
+    changed=$(git -C "$registries/$1" status --porcelain -- api)
+    if [ -n "$changed" ]; then
+        echo "$registries/$1 has changed headers, which are not the pin's: take them back, or unset KHRONOS_REGISTRIES to fetch them" >&2
+        echo "$changed" >&2
         exit 1
     fi
 done

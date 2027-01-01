@@ -19,6 +19,8 @@
 # --dynamic makes WGPULibraryDispatch the table of every function, filled
 # from wgpu-native opened as the program runs: nothing links with it.
 set -eu
+. "$(dirname "$0")/../../tools/absolute.sh"
+absolute WGPU_NATIVE_DIR SABLE
 cd "$(dirname "$0")"
 if [ "${1:-}" = check ]; then
     exec "../../tools/check-generated.sh" packages/webgpu/generate.sh packages/webgpu/src/WebGPU.sb

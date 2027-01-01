@@ -13,9 +13,11 @@
 # (tools/apple-sdk.sh); SABLE names the sable to run.
 #
 # --bind names the messages one by one, so that nothing else of the
-# frameworks is bound: to send another, add it to its class below and run
-# this again. The headers are the frameworks' umbrellas, and --bind-from
-# binds every enum, struct and constant of Metal's own; of the others, only
+# frameworks is bound: to send another, add it to its class in messages.sh and
+# run this again; tools/unused-messages.sh finds one that is sent no more. The
+# headers are the frameworks' umbrellas, and --bind-from
+# binds every enum and struct of Metal's own, and every constant that is no
+# variable of C's (src/lib.sb says how those are read); of the others, only
 # the headers whose types the messages take are named (NSRange.h, CFCGTypes.h
 # for CGSize and CGRect, CGColorSpace.h). A message is sent through
 # Sable.Interop's ObjCRuntime, which opens libobjc as the program runs, and
@@ -55,6 +57,18 @@ each() {
     done
 }
 
+# put <class> <properties...>: a property's setter alone, as a descriptor is
+# written and seldom read.
+put() {
+    class=$1
+    shift
+    for property in "$@"; do
+        rest=${property#?}
+        first=$(printf '%s' "${property%"$rest"}" | tr '[:lower:]' '[:upper:]')
+        messages="$messages,-[$class set$first$rest:]"
+    done
+}
+
 . ./messages.sh
 
 "$sable" bindgen --objc "$frameworks/Metal.framework/Headers/Metal.h" \
@@ -63,6 +77,6 @@ each() {
     "$frameworks/CoreFoundation.framework/Headers/CFCGTypes.h" \
     "$frameworks/CoreGraphics.framework/Headers/CGColorSpace.h" \
     --bind-from "$frameworks/Metal.framework/Headers" \
-    --dynamic MetalFunctions --bind "${messages#,}" --module Metal -o src/Metal.sb
+    --dynamic MetalFunctions --bind="${messages#,}" --module Metal -o src/Metal.sb
 "$sable" fix src/Metal.sb
 "$sable" fmt src/Metal.sb

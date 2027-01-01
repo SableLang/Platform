@@ -2,7 +2,7 @@
 # Writes src/Vulkan.sb, the binding of vulkan.h with the platforms a window's
 # surface is made with switched on (VK_USE_PLATFORM_METAL_EXT, _WIN32_KHR,
 # _XLIB_KHR, _WAYLAND_KHR, _ANDROID_KHR), with `sable bindgen`, from the
-# headers of the version pinned here, so that the binding changes only when
+# headers of the version headers.sh pins, so that the binding changes only when
 # the pin does. vulkan.h is an umbrella header: what it includes from
 # Vulkan's own directory (vulkan_core.h, vulkan_metal.h and the rest) is
 # bound with it, through --bind-from.
@@ -34,33 +34,22 @@
 # Adapted from Rikarin/Sable's examples/vulkan/generate.sh, which binds
 # whatever headers it finds.
 set -eu
+. "$(dirname "$0")/../../tools/absolute.sh"
+absolute VULKAN_INCLUDE SABLE
 cd "$(dirname "$0")"
 if [ "${1:-}" = check ]; then
     exec "../../tools/check-generated.sh" packages/vulkan/generate.sh packages/vulkan/src/Vulkan.sb
 fi
 
-version=1.4.363
 sable=${SABLE:-sable}
-include=${VULKAN_INCLUDE:-}
-fetched=""
-trap 'if [ -n "$fetched" ]; then rm -rf "$fetched"; fi' EXIT
+fetched=$(mktemp -d)
+trap 'rm -rf "$fetched"' EXIT
+. ./headers.sh
+vulkan_headers "$fetched/vulkan"
 
-if [ -z "$include" ]; then
-    fetched=$(mktemp -d)
-    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$version" https://github.com/KhronosGroup/Vulkan-Headers "$fetched"
-    include="$fetched/include"
-fi
-
-header="$include/vulkan/vulkan_core.h"
-found=$(sed -n 's/^#define VK_HEADER_VERSION \([0-9]*\)$/\1/p' "$header")
-if [ "1.4.$found" != "$version" ]; then
-    echo "$header is 1.4.$found, not the pinned $version: unset VULKAN_INCLUDE to fetch it, or raise the pin" >&2
-    exit 1
-fi
-
-"$sable" bindgen "$include/vulkan/vulkan.h" --module Vulkan -o src/Vulkan.sb \
-    --bind-from "$include/vulkan" --bind-from "$PWD/include" -- \
-    -I "$include" -I "$PWD/include" \
+"$sable" bindgen "$vulkan/vulkan/vulkan.h" --module Vulkan -o src/Vulkan.sb \
+    --bind-from "$vulkan/vulkan" --bind-from "$PWD/include" -- \
+    -I "$vulkan" -I "$PWD/include" \
     -D VK_USE_PLATFORM_METAL_EXT -D VK_USE_PLATFORM_WIN32_KHR -D VK_USE_PLATFORM_XLIB_KHR \
     -D VK_USE_PLATFORM_WAYLAND_KHR -D VK_USE_PLATFORM_ANDROID_KHR \
     -D VK_ENABLE_BETA_EXTENSIONS
