@@ -6,7 +6,7 @@
 // it renders reaches the AudioContext whole and goes on reaching it, a
 // suspended context is resumed by another click, the microphone is heard, and
 // closing lets everything go. Then again in a browser that refuses the rate
-// asked for, as Safari may.
+// asked for, as Safari may, and with a person who refuses the microphone.
 //
 //     cd examples/web-audio && sable build --target wasm32-browser
 //     node packages/audio-webaudio/tests/js/browser-audio-page.mjs <the directory of web-audio.wasm>
@@ -259,8 +259,11 @@ function check(condition, what) {
 
 // ── The tap, in the page before its own scripts ──────────────────────────────────────────────
 
-/** Run in the page. `refusesRates`: an AudioContext takes no rate but its own, 44.1 kHz. */
-function tapAudio(refusesRates) {
+/**
+ * Run in the page. `refusesRates`: an AudioContext takes no rate but its own, 44.1 kHz.
+ * `refusesMicrophone`: the person says no, which a browser tells so.
+ */
+function tapAudio(refusesRates, refusesMicrophone) {
     const tap = window.tap = { contexts: [], blocks: [], tracks: [], analyzers: new Map() };
     const connect = AudioNode.prototype.connect;
     const start = AudioBufferSourceNode.prototype.start;
@@ -308,6 +311,10 @@ function tapAudio(refusesRates) {
     const { mediaDevices } = navigator;
     const getUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
     mediaDevices.getUserMedia = async constraints => {
+        if (refusesMicrophone) {
+            throw new DOMException("Permission denied", "NotAllowedError");
+        }
+
         const stream = await getUserMedia(constraints);
         tap.tracks.push(...stream.getTracks());
         return stream;
@@ -385,8 +392,8 @@ await page("Page.enable");
 const program = name => `window.webAudio.program.${name}()`;
 
 /** Loads the page, tapped, and waits for the program's main to have returned. */
-async function open(refusesRates) {
-    const { identifier } = await page("Page.addScriptToEvaluateOnNewDocument", { source: `(${tapAudio})(${refusesRates})` });
+async function open(refusesRates, refusesMicrophone = false) {
+    const { identifier } = await page("Page.addScriptToEvaluateOnNewDocument", { source: `(${tapAudio})(${refusesRates}, ${refusesMicrophone})` });
     await page("Page.navigate", { url: address });
     const status = await until("window.webAudio?.status", value => value && value !== "loading", "the program loaded and main returned");
     await page("Page.removeScriptToEvaluateOnNewDocument", { identifier });
@@ -463,6 +470,7 @@ check(true, "the microphone's frames reach the program");
 await until(program("microphonePeak"), value => value > 0.01, "and are its beeps, not silence");
 check(await evaluate(`${program("microphonePeak")} <= 1`), "and are its beeps, not silence");
 check((await evaluate("window.webAudio.output")).includes("microphone: Default microphone, 48000 Hz × 1 ch"), "the microphone was opened in mono");
+check((await evaluate("window.webAudio.output")).includes("microphone: listening"), "and the page says it listens");
 
 // Letting go.
 check(await evaluate(`tap.contexts.length === 2 && tap.tracks.length === 1 && tap.tracks[0].readyState === "live"`), "two contexts are open, and a live track");
@@ -487,6 +495,12 @@ await click("play");
 await hears("and the tone is the same, at that rate");
 const other = await evaluate("tap.scheduled()");
 check(other.worst < 1e-3, "its blocks rendered for that rate too");
+
+// A person who refuses the microphone.
+await open(false, true);
+await click("microphone");
+await until("window.webAudio.output", value => value.includes("microphone: The microphone was not allowed."), "a refused microphone is said to be that");
+check(!(await evaluate("window.webAudio.output")).includes("microphone: listening") && await evaluate("window.webAudio.heard") === 0, "a refused microphone is said to be that, and not that it listens");
 
 const complaints = consoleLines.filter(line => line.startsWith("exception:"));
 check(complaints.length === 0, `no script threw (${complaints.join("; ")})`);

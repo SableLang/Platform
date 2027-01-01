@@ -94,6 +94,17 @@ if [ "$mode" = --check ]; then
     "$adb" shell settings put secure immersive_mode_confirmations confirmed
 fi
 
+# Whether the application crashed since the log was cleared; then the system's
+# report of it is printed.
+crashed() {
+    local report
+    report=$("$adb" logcat -d -b crash)
+    case $report in
+        *"$package"*) echo "run.sh: $package crashed:" >&2; echo "$report" >&2 ;;
+        *) return 1 ;;
+    esac
+}
+
 "$adb" shell am start -W -n "$package/android.app.NativeActivity" >/dev/null
 if [ "$mode" != --check ]; then
     # logcat goes on whatever the application does, so it is stopped here once
@@ -106,6 +117,9 @@ if [ "$mode" != --check ]; then
     done
     # What it said last may still be on its way.
     sleep 1
+    if crashed; then
+        exit 1
+    fi
     exit 0
 fi
 
@@ -128,7 +142,7 @@ expect() {
     done
     echo "run.sh: it never said '$1'. It said:" >&2
     said >&2
-    "$adb" logcat -d -b crash >&2
+    crashed || true
     exit 1
 }
 
@@ -183,8 +197,7 @@ if ! said | grep '^KeyUp Back$' >/dev/null; then
 fi
 expect '^KeyUp Back$'
 expect '^Quit$'
-if [ -n "$("$adb" logcat -d -b crash | grep "$package" || true)" ]; then
-    "$adb" logcat -d -b crash >&2
+if crashed; then
     exit 1
 fi
 echo "run.sh: the window ran, and was told of a touch, a key, a suspension and its end"
