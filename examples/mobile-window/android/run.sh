@@ -9,9 +9,9 @@
 # unless it said it was told of each. With --build the APK is made and nothing
 # more (SABLE_ANDROID_ABI, arm64-v8a or x86_64, says for what).
 #
-# Before Android 11 the check is of less, as the system says nothing of its
-# keyboard there, and of more: the emulator is given a cutout, which the window
-# is to lie under, and its safe area is to be the same with the keyboard up.
+# Before Android 15 the emulator is given a cutout, which the window is to lie
+# under. Before Android 11 the system says nothing of its keyboard: the safe area
+# is to be the same with it up.
 #
 # ANDROID_SERIAL names the device where there are several. Needs the SDK
 # (ANDROID_HOME, or ~/Library/Android/sdk) with build-tools, a platform and an
@@ -84,7 +84,7 @@ if [ "$mode" = --check ]; then
         was+=("$("$adb" shell settings get secure "$setting" | tr -d '\r')")
     done
     restore() {
-        if [ "$api" -lt 30 ]; then
+        if [ "$api" -lt 35 ]; then
             "$adb" shell cmd overlay disable "$cutout" || true
         fi
         local index=0
@@ -101,7 +101,7 @@ if [ "$mode" = --check ]; then
     trap restore EXIT
     "$adb" shell settings put secure show_ime_with_hard_keyboard 1
     "$adb" shell settings put secure immersive_mode_confirmations confirmed
-    if [ "$api" -lt 30 ]; then
+    if [ "$api" -lt 35 ]; then
         "$adb" shell cmd overlay enable "$cutout"
         sleep 5
     fi
@@ -165,7 +165,7 @@ expect '^first frame$'
 expect '^WindowFocusGained$'
 "$adb" exec-out screencap -p > "$out/before.png"
 
-if [ "$api" -lt 30 ]; then
+if [ "$api" -lt 35 ]; then
     # The bars hidden, it is as large as the display, and lies under the cutout.
     size=$("$adb" shell wm size | sed -n 's/^.*size: *//p' | tail -1 | tr -d '\r')
     expect "^(window .*, |WindowResized .*, )$size pixels"
