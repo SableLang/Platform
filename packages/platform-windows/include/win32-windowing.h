@@ -1,8 +1,7 @@
 /* What the windows, the displays, text input, drags, the pickers and OpenGL
-   call of Win32 that Win32Binding.sb has not: it is made for Windows 7 and
-   leaves GDI, the styles, the metrics and the input methods out. Only
-   src/generate-win32-windowing.sh reads this; no C is compiled into the
-   package.
+   call of Win32 that win32.h has not: GDI, the styles, the metrics, pointers,
+   the input methods and OLE. Only src/generate-win32-windowing.sh reads this;
+   no C is compiled into the package.
 
    It stands in for the Windows SDK, as win32-clipboard.h does: with
    PLATFORM_WINDOWS_SDK defined, the SDK's headers are included and clang checks
