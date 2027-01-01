@@ -54,8 +54,8 @@ export function imports(program) {
     return {
         webGpu: {
             isAvailable: () => gpu.isAvailable(),
-            open: (request, canvas, powerPreference, address, count) =>
-                gpu.open(canvas, powerPreference, Array.from(new Uint32Array(program.memory.buffer, address >>> 0, count)), (device, reason) => program.exports.webGpuOpened(request, device, hold(reason))),
+            open: (request, canvas, powerPreference, isFallback, address, count) =>
+                gpu.open(canvas, powerPreference, isFallback !== 0, Array.from(new Uint32Array(program.memory.buffer, address >>> 0, count)), (device, reason) => program.exports.webGpuOpened(request, device, hold(reason))),
             adapterName: device => hold(gpu.adapterName(device)),
             isFallbackAdapter: device => gpu.isFallbackAdapter(device),
             limits: (device, address, count) => gpu.limits(device, new Float64Array(program.memory.buffer, address >>> 0, count)),

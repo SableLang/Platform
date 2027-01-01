@@ -524,15 +524,20 @@ export function isAvailable() {
 
 /**
  * Asks for an adapter and a device, and the canvas's context where `canvas` names one: the handle
- * platform-web.js gave it. `features` are the WgpuFeatureNames the device is made with where the
- * adapter has them. `opened` is told the device's number, or 0 and why there is none.
+ * platform-web.js gave it. `isFallback` asks for the browser's CPU renderer alone. `features` are the WgpuFeatureNames the device is made with where the
+ * adapter has them. `opened` is told the device's number, or 0 and why there is none: the canvas
+ * then has no context by it, and another kind can be taken.
  */
-export function open(canvas, powerPreference, features, opened) {
-    openDevice(canvas, enums.PowerPreference[powerPreference], features).then(device => opened(device, ""), error => opened(0, error?.message ?? String(error)));
+export function open(canvas, powerPreference, isFallback, features, opened) {
+    openDevice(canvas, enums.PowerPreference[powerPreference], isFallback, features).then(device => opened(device, ""), error => opened(0, error?.message ?? String(error)));
 }
 
-async function openDevice(canvas, powerPreference, features) {
-    const adapter = await pages().requestAdapter({ powerPreference });
+async function openDevice(canvas, powerPreference, isFallback, features) {
+    const adapter = await pages().requestAdapter({ powerPreference, forceFallbackAdapter: isFallback });
+
+    if (!adapter && isFallback) {
+        throw new Error("navigator.gpu.requestAdapter found no fallback adapter, which was asked for: this browser has no WebGPU on the CPU.");
+    }
 
     if (!adapter) {
         throw new Error("navigator.gpu.requestAdapter found no adapter: the browser has WebGPU, and none of this machine's GPUs, or not with this driver, for it.");
@@ -549,23 +554,26 @@ async function openDevice(canvas, powerPreference, features) {
     }
 
     const requiredFeatures = features.map(feature => enums.FeatureName[feature]).filter(feature => adapter.features.has(feature));
-    let context = null;
+    let element = null;
 
     if (canvas) {
-        const element = globalThis.document.querySelector(`[data-platform-canvas="${canvas}"]`);
+        element = globalThis.document.querySelector(`[data-platform-canvas="${canvas}"]`);
 
         if (!element) {
             throw new Error(`the page has no canvas of the handle ${canvas}.`);
         }
-
-        context = element.getContext("webgpu");
-
-        if (!context) {
-            throw new Error("the canvas gave no webgpu context: it has one of another kind already.");
-        }
     }
 
     const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+
+    // Only now: a canvas keeps the kind of context it was first asked for.
+    const context = element?.getContext("webgpu") ?? null;
+
+    if (element && !context) {
+        device.destroy();
+        throw new Error("the canvas gave no webgpu context: it has one of another kind already.");
+    }
+
     const gpu = { adapter, device, context, objects: [], errors: [], loss: null };
 
     // WebGPU has no return codes: what went wrong arrives here, some time after the call.

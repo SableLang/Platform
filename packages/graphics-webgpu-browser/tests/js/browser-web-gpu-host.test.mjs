@@ -90,7 +90,7 @@ test("what crosses is read and written in the memory as it is then", async () =>
     const opened = await new Promise(done => {
         answered = done;
         new Uint32Array(memory.buffer, 2048, 1)[0] = 10;
-        host.open(5, 0, 0, 2048, 1);
+        host.open(5, 0, 0, 0, 2048, 1);
     });
     const [request, number, reason] = opened;
     assert.equal(request, 5);

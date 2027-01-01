@@ -83,7 +83,7 @@ let shown;
 let onError;
 const canvas = { width: 300, height: 150 };
 
-function browser({ adapter = true, features = ["indirect-first-instance", "something-new"], context = true } = {}) {
+function browser({ adapter = true, refusal = null, features = ["indirect-first-instance", "something-new"], context = true } = {}) {
     const limits = { maxTextureDimension2D: 8192, maxBindGroups: 4, minUniformBufferOffsetAlignment: 256, maxBufferSize: 4294967296, maxStorageBufferBindingSize: 2147483644, maxComputeWorkgroupsPerDimension: 65535 };
     const device = thing("device", {
         limits,
@@ -96,11 +96,22 @@ function browser({ adapter = true, features = ["indirect-first-instance", "somet
         limits,
         features: new Set(features),
         info: { vendor: "acme", architecture: "gen-3", description: "", isFallbackAdapter: true },
-        requestDevice: async wanted => { asked.push(["adapter", "requestDevice", plain(wanted)]); return device; }
+        requestDevice: async wanted => {
+            asked.push(["adapter", "requestDevice", plain(wanted)]);
+
+            if (refusal) {
+                throw new Error(refusal);
+            }
+
+            return device;
+        }
     });
     const gpu = { requestAdapter: async wanted => { asked.push(["gpu", "requestAdapter", plain(wanted)]); return adapter ? found : null; }, getPreferredCanvasFormat: () => "bgra8unorm" };
     Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
-    canvas.getContext = kind => kind === "webgpu" && context ? thing("context", shown = { canvas }) : null;
+    canvas.getContext = kind => {
+        asked.push(["canvas", "getContext", kind]);
+        return kind === "webgpu" && context ? thing("context", shown = { canvas }) : null;
+    };
     globalThis.document = { querySelector: selector => selector === '[data-platform-canvas="3"]' ? canvas : null };
 }
 
@@ -108,7 +119,7 @@ const web = await import(pathToFileURL(join(pkg, "www/web-gpu.js")).href);
 let logged = [];
 console.error = (...said) => logged.push(said.join(" "));
 
-const open = (surface = 3, preference = 2, features = [4, 10]) => new Promise(done => web.open(surface, preference, features, (device, reason) => done({ device, reason })));
+const open = (surface = 3, preference = 2, features = [4, 10], isFallback = false) => new Promise(done => web.open(surface, preference, isFallback, features, (device, reason) => done({ device, reason })));
 
 const words = (...values) => new Uint8Array(new Uint32Array(values).buffer);
 const joined = (...parts) => Uint8Array.from(parts.flatMap(part => [...part]));
@@ -357,7 +368,7 @@ test("a device is asked for with all the adapter's limits, and the features want
     asked = [];
     const { device, reason } = await open();
     assert.equal(reason, "");
-    assert.deepEqual(asked[0], ["gpu", "requestAdapter", { powerPreference: "high-performance" }]);
+    assert.deepEqual(asked[0], ["gpu", "requestAdapter", { powerPreference: "high-performance", forceFallbackAdapter: false }]);
     assert.deepEqual(asked[1][2].requiredFeatures, ["indirect-first-instance"]);
     assert.equal(asked[1][2].requiredLimits.maxTextureDimension2D, 8192);
     assert.equal(web.adapterName(device), "acme gen-3");
@@ -387,6 +398,26 @@ test("where there is no device it says why", async () => {
     assert.equal(web.isAvailable(), true);
     Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
     assert.equal(web.isAvailable(), false);
+});
+
+test("a device that is refused leaves the canvas to another kind of context", async () => {
+    browser({ refusal: "the driver refused" });
+    asked = [];
+    assert.equal((await open()).reason, "the driver refused");
+    assert.deepEqual(asked.map(([, key]) => key), ["requestAdapter", "requestDevice"]);
+    browser({ context: false });
+    asked = [];
+    assert.match((await open()).reason, /no webgpu context/);
+    assert.deepEqual(asked.at(-1), ["device", "destroy"], "a device nobody has is let go of");
+});
+
+test("the fallback adapter is asked for, and one that is not there is said to be that", async () => {
+    browser();
+    asked = [];
+    await open(3, 2, [], true);
+    assert.deepEqual(asked[0][2], { powerPreference: "high-performance", forceFallbackAdapter: true });
+    browser({ adapter: false });
+    assert.match((await open(3, 2, [], true)).reason, /no fallback adapter/);
 });
 
 test("what the browser finds later is kept for the program, up to a number", async () => {
