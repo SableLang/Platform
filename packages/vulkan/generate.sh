@@ -47,8 +47,8 @@ trap 'rm -rf "$fetched"' EXIT
 . ./headers.sh
 vulkan_headers "$fetched/vulkan"
 
-"$sable" bindgen "$vulkan/vulkan/vulkan.h" --module Vulkan -o src/Vulkan.sb \
-    --bind-from "$vulkan/vulkan" --bind-from "$PWD/include" -- \
+"$sable" bindgen "$vulkan/vulkan/vulkan.h" --module Vulkan --dynamic VkLibraryDispatch -o src/Vulkan.sb \
+    --bind-from "$vulkan/vulkan" --bind-from "$vulkan/vk_video" --bind-from "$PWD/include" -- \
     -I "$vulkan" -I "$PWD/include" \
     -D VK_USE_PLATFORM_METAL_EXT -D VK_USE_PLATFORM_WIN32_KHR -D VK_USE_PLATFORM_XLIB_KHR \
     -D VK_USE_PLATFORM_WAYLAND_KHR -D VK_USE_PLATFORM_ANDROID_KHR \
