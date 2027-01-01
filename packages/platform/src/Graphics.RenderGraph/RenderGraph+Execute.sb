@@ -19,10 +19,12 @@ extension RenderGraph {
     ///
     /// What a pass's work throws comes out as `RenderGraphError.Graphics`, the
     /// pass ended and none after it recorded. The list is then half a frame,
-    /// and is to be disposed and not submitted.
+    /// and is to be disposed and not submitted: the imports are as they came,
+    /// which is what `state(of:)` says from then on.
     public fn execute(_ commandList: any CommandList) throws(RenderGraphError) {
         try compile()
         try checkNotRun()
+        try checkEntries()
         if schedule!.isMultiQueue {
             throw .Graph("The graph scheduled passes onto more than one queue and was handed one command list. A list belongs to one queue, so a frame on two of them needs one list each — call execute(on:), or leave scheduling at Single.")
         }
@@ -40,35 +42,94 @@ extension RenderGraph {
 
         build.begun = true
         let context = RenderGraphContext(self, commandList)
-        try runSegment(segments[0], commandList, context)
+        do {
+            try runSegment(segments[0], commandList, context)
+        } catch {
+            interrupted(after: 0)
+            throw error
+        }
+
         noteUses(segments[0], .empty)
         build.executed = true
     }
 
     /// Records the frame segment by segment, each into a list the queues
     /// give for it, handed back to be submitted as soon as it is recorded.
-    /// Once a build, as the other `execute`. Where a pass throws, the segments
-    /// before its own are submitted, and its own is not.
+    /// Once a build, as the other `execute`.
+    ///
+    /// Where a pass throws, the segments before its own are submitted, and the
+    /// list of its own is disposed. The imports are then in the states those
+    /// segments left them in, and `state(of:)` says which: `Undefined`, for
+    /// contents that are lost, where one was on its way to another queue or
+    /// its levels and layers are in different states.
     public fn execute(on queues: any RenderGraphQueues) throws(RenderGraphError) {
         try compile()
         try checkNotRun()
+        try checkEntries()
         barrierCount = 0
         try realize()
         build.begun = true
         let context = RenderGraphContext(self, none)
         for segment in segments {
             let list = queues.begin(segment)
-            if list.kind != segment.queue {
-                throw .Graph("\(segment.name) was given a \(list.kind) command list. A list may only be submitted to the queue it was opened for, and the barriers in this segment name the queue the segment was scheduled onto.")
+            do {
+                if list.kind != segment.queue {
+                    throw .Graph("\(segment.name) was given a \(list.kind) command list. A list may only be submitted to the queue it was opened for, and the barriers in this segment name the queue the segment was scheduled onto.")
+                }
+
+                context.list = list
+                try runSegment(segment, list, context)
+            } catch {
+                context.list = none
+                list.dispose()
+                interrupted(after: segment.index)
+                throw error
             }
 
-            context.list = list
-            try runSegment(segment, list, context)
             noteUses(segment, queues.submit(segment, list))
         }
 
         context.list = none
         build.executed = true
+    }
+
+    // Where the imports are once the first segments were submitted and the one
+    // after them was not.
+    fn interrupted(after submitted: Int) {
+        for part in parts where part.resource.isImported {
+            part.currentState = part.resource.entryState
+            part.currentQueue = .Graphics
+        }
+
+        for segment in segments where segment.index < submitted {
+            var index = segment.firstPass
+            while index <= segment.lastPass {
+                for barrier in passes[index].barriers {
+                    parts[barrier.part].currentState = barrier.after
+                    parts[barrier.part].currentQueue = barrier.to
+                }
+
+                index += 1
+            }
+
+            // Released, and taken over by a later segment if that ran.
+            for barrier in segment.tail where barrier.from != barrier.to {
+                parts[barrier.part].currentState = .Undefined
+            }
+        }
+
+        for (index, resource) in resources.enumerated() where resource.isImported {
+            let own = resource.firstPart..<(resource.firstPart + resource.partCount)
+            let state = parts[resource.firstPart].currentState
+            let isLost = own.contains { parts[$0].currentState != state || (resource.sharing == .Exclusive && parts[$0].currentQueue != .Graphics) }
+            for part in own {
+                parts[part].currentState = isLost ? .Undefined : state
+            }
+
+            build.left[index + 1] = isLost ? .Undefined : state
+        }
+
+        build.isInterrupted = true
     }
 
     // Lends each transient resource from the pool as its first pass comes,
@@ -96,11 +157,6 @@ extension RenderGraph {
                 continue
             }
 
-            if resource.poolSlot >= 0 {
-                waitForLastUses(resource)
-                continue
-            }
-
             while aliasing && expired < resource.firstUse {
                 release(expiringAt: expired)
                 expired += 1
@@ -109,6 +165,12 @@ extension RenderGraph {
             do {
                 resource.poolSlot = try acquire(resource)
             } catch {
+                // So that another try is lent the same.
+                for lent in used where lent.poolSlot >= 0 {
+                    pool.putBack(lent.poolSlot)
+                    lent.poolSlot = -1
+                }
+
                 throw .Graphics(error)
             }
 
@@ -274,10 +336,9 @@ extension RenderGraph {
             index += 1
             if resource.isTexture {
                 var made = TextureBarrier(texture: resource.texture, before: barrier.before, after: barrier.after, sourceQueue: barrier.from, destinationQueue: barrier.to)
-                let others = resource.partCount - 1
-                if isAlike(planned, from: index - 1, count: others + 1) {
-                    // Of all its parts: one, of the whole texture.
-                    index += others
+                let count = joined(planned, from: index - 1)
+                if count == resource.partCount {
+                    index += count - 1
                 } else {
                     made.baseMipLevel = part.levels.lowerBound
                     made.mipLevelCount = part.levels.count
@@ -295,6 +356,13 @@ extension RenderGraph {
         commandList.barrier(BarrierGroup(buffers: buffers, textures: textures))
     }
 
+    // How many barriers from one on are recorded as one: those of all the parts
+    // of a texture, where they are alike, or the one.
+    fn joined(_ planned: PlannedBarrier[], from start: Int) -> Int {
+        let count = parts[planned[start].part].resource.partCount
+        return isAlike(planned, from: start, count: count) ? count : 1
+    }
+
     // Whether the barriers from one on are the same change of each part of its
     // resource.
     fn isAlike(_ planned: PlannedBarrier[], from start: Int, count: Int) -> Bool {
@@ -305,7 +373,7 @@ extension RenderGraph {
 
         for offset in 1..<count.max(other: 1) {
             let next = planned[start + offset]
-            if next.part != first.part + offset || next.before != first.before || next.after != first.after || next.from != first.from || next.to != first.to {
+            if next.part != first.part + offset || next.before != first.before || next.after != first.after || next.from != first.from || next.to != first.to || next.pass != first.pass {
                 return false
             }
         }
@@ -313,15 +381,16 @@ extension RenderGraph {
         return true
     }
 
-    // The view a pass draws into: of the level and layer it named, which the
-    // pool keeps, or of the first of each.
-    fn target(_ resource: GraphResource, _ attachment: GraphAttachment) throws(GraphicsError) -> TextureViewHandle {
-        if attachment.level == none && attachment.layer == none {
+    // The view a pass draws or resolves into: of the level and layer it named,
+    // which the pool keeps, or of the first of each.
+    fn target(_ texture: GraphTexture, _ named: Int?, _ above: Int?) throws(GraphicsError) -> TextureViewHandle {
+        let resource = resources[texture.index - 1]
+        if named == none && above == none {
             return resource.attachment
         }
 
-        let level = attachment.level ?? 0
-        let layer = attachment.layer ?? 0
+        let level = named ?? 0
+        let layer = above ?? 0
         return try pool.view(at: resource.usedSlot, levels: level..<(level + 1), layers: layer..<(layer + 1))
     }
 
@@ -338,8 +407,8 @@ extension RenderGraph {
             let view: TextureViewHandle
             let resolveView: TextureViewHandle
             do {
-                view = try target(resource, attachment)
-                resolveView = attachment.resolve.isValid ? try target(resources[attachment.resolve.index - 1], attachment) : .null
+                view = try target(attachment.texture, attachment.level, attachment.layer)
+                resolveView = attachment.resolve.isValid ? try target(attachment.resolve, attachment.resolveLevel, attachment.resolveLayer) : .null
             } catch {
                 return error
             }

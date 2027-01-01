@@ -678,3 +678,159 @@ fn aPassDoesNotSampleWhatItDrawsInto(_ isDepth: Bool, _ readOnly: Bool, _ refuse
     expect(said.contains("'loop' draws into 'drawn'") && said.contains("as ShaderRead"), said)
     expect(said.contains("read-only") == isDepth)
 }
+
+// ── What is attached and resolved (#1681, #1682, #1683, #1686) ─────────
+
+// One multisampled texture of one layer does for every face.
+@test
+fn aResolveMayBeIntoAnotherLevelOrLayer() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    let half = try f.graph.createTexture(multisampled("half", 4, 32))
+    let depth = try f.graph.createTexture(multisampledDepth("depth"))
+    var layered = single("faces")
+    layered.arrayLayers = 6
+    let faces = try f.graph.createTexture(layered)
+    var chained = single("chain")
+    chained.mipLevels = 2
+    let chain = try f.graph.createTexture(chained)
+    var shadowed = singleDepth("shadows")
+    shadowed.arrayLayers = 4
+    let shadows = try f.graph.createTexture(shadowed)
+    var wanted: TextureViewHandle[] = []
+    try f.graph.addPass("face") { pass in
+        try pass.colorAttachment(samples, resolve: faces, resolveLayer: 3)
+        try pass.depthAttachment(depth, resolve: shadows, resolveLayer: 2)
+        pass.sideEffect()
+        pass.execute { context throws(GraphicsError) in
+            wanted.append(try context.view(faces, levels: 0..<1, layers: 3..<4))
+            wanted.append(try context.view(shadows, levels: 0..<1, layers: 2..<3))
+        }
+    }
+
+    try f.graph.addPass("level") { pass in
+        try pass.colorAttachment(half, resolve: chain, resolveLevel: 1)
+        pass.sideEffect()
+        pass.execute { context throws(GraphicsError) in wanted.append(try context.view(chain, levels: 1..<2, layers: 0..<1)) }
+    }
+
+    let list = f.device.beginCommandList()
+    try f.graph.execute(list)
+    let face = named(list, "face")[0]
+    expect(wanted == [face.colorAttachments[0].resolveView, require(face.depthStencil).resolveView, named(list, "level")[0].colorAttachments[0].resolveView])
+    for (texture, mip, layer) in [(faces, 0, 3), (shadows, 0, 2), (chain, 1, 0)] {
+        let made = try f.graph.texture(of: texture)
+        let barriers = list.recorded.barriers.filter { $0.texture == made }
+        expect(barriers.map { [$0.level, $0.levelCount, $0.layer, $0.layerCount] } == [[mip, 1, layer, 1]])
+    }
+}
+
+@test
+fn aLevelOfAnotherSizeIsNotResolvedInto() throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(multisampled("samples"))
+    var chained = single("chain")
+    chained.mipLevels = 2
+    let chain = try f.graph.createTexture(chained)
+    let said = refusal(f) { pass throws(RenderGraphError) in try pass.colorAttachment(samples, resolve: chain, resolveLevel: 1) }
+    expect(said.contains("'samples' is 64×64") && said.contains("32×32 at level 1"), said)
+}
+
+@test
+fn twoAttachmentsDoNotResolveIntoOne() throws {
+    let f = Frame()
+    let first = try f.graph.createTexture(multisampled("first"))
+    let second = try f.graph.createTexture(multisampled("second"))
+    var layered = single("one")
+    layered.arrayLayers = 2
+    let one = try f.graph.createTexture(layered)
+    let said = refusal(f) { pass throws(RenderGraphError) in
+        try pass.colorAttachment(first, resolve: one)
+        try pass.colorAttachment(second, resolve: one, resolveLayer: 0)
+    }
+
+    expect(said.contains("'second' resolves into 'one'") && said.contains("'first'"), said)
+    try f.graph.addPass("two") { pass in
+        try pass.colorAttachment(first, resolve: one, resolveLayer: 0)
+        try pass.colorAttachment(second, resolve: one, resolveLayer: 1)
+        pass.execute { _ in }
+    }
+}
+
+fn volume(_ name: String, _ slices: Int = 4) -> TextureDescription => TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.ColorTarget, .Sampled], depth: slices, dimension: .Texture3D, name: name)
+
+@test
+fn twoSlicesOfOneLevelAreAttachedAndOneTwiceIsNot() throws {
+    let f = Frame()
+    let fog = try f.graph.createTexture(volume("fog"))
+    let said = refusal(f) { pass throws(RenderGraphError) in
+        try pass.colorAttachment(fog, depthSlice: 2)
+        try pass.colorAttachment(fog, depthSlice: 2)
+    }
+
+    expect(said.contains("'fog' is attached twice, slice 2") && said.contains("depthSlice"), said)
+    try f.graph.addPass("slices") { pass in
+        try pass.colorAttachment(fog, depthSlice: 0)
+        try pass.colorAttachment(fog, depthSlice: 1)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+
+    let list = f.device.beginCommandList()
+    try f.graph.execute(list)
+    expect(named(list, "slices")[0].colorAttachments.map { $0.depthSlice } == [0, 1] && f.graph.warnings.isEmpty)
+}
+
+@test(arguments: [false, true])
+fn aStaleResolveHandleIsRefusedByThePassesName(_ readOnly: Bool) throws {
+    let f = Frame()
+    for index in 0..<8 {
+        _ = try f.graph.createTexture(single("old \(index)"))
+    }
+
+    let stale = try f.graph.createTexture(singleDepth("stale"))
+    f.graph.reset()
+    let depth = try f.graph.createTexture(multisampledDepth("depth"))
+    let said = refusal(f) { pass throws(RenderGraphError) in try pass.depthAttachment(depth, readOnly: readOnly, resolve: stale) }
+    expect(said.hasPrefix("Pass '") && said.contains("does not belong to this graph"), said)
+}
+
+// ── After its setup (#1629) ────────────────────────────────────────────
+
+final class Kept {
+    var builder: RenderGraphPassBuilder? = none
+}
+
+fn kept(_ f: Frame) throws(RenderGraphError) -> RenderGraphPassBuilder {
+    let kept = Kept()
+    try f.graph.addPass("kept") { pass in
+        pass.sideEffect()
+        pass.execute { _ in }
+        kept.builder = pass
+    }
+
+    return kept.builder!
+}
+
+@test
+fn aBuilderIsItsSetups() throws {
+    let f = Frame()
+    let late = try f.graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 8, height: 8, usage: [.Storage, .Sampled, .ColorTarget], name: "late"))
+    let builder = try kept(f)
+    for isCompiled in [false, true] {
+        if isCompiled {
+            try f.graph.compile()
+        }
+
+        for thrown in [expectThrows(RenderGraphError.self) { try builder.reads(late) }, expectThrows(RenderGraphError.self) { try builder.writes(late) }, expectThrows(RenderGraphError.self) { try builder.colorAttachment(late) }] {
+            expect((thrown?.description() ?? "").contains("The setup of pass 'kept' has returned"))
+        }
+    }
+
+    try f.graph.execute(f.device.beginCommandList())
+}
+
+@test(traps: "The setup of pass 'kept' has returned")
+fn anEffectIsNotDeclaredAfterTheSetup() {
+    try! kept(Frame()).sideEffect()
+}

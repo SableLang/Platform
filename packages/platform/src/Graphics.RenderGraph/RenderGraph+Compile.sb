@@ -18,6 +18,12 @@ extension RenderGraph {
 
         stepCount = 0
         noted = []
+        for resource in resources {
+            if let ask = resource.entryNow {
+                resource.entryState = ask()
+            }
+        }
+
         divide()
         try validateReads()
         try validateSampleCounts()
@@ -38,22 +44,36 @@ extension RenderGraph {
     }
 
     // A read of what no earlier pass wrote reads last frame's memory:
-    // passes run in declaration order, so a later producer does not count.
+    // passes run in declaration order, so a later producer does not count. Nor
+    // does one that threw away what it drew.
     fn validateReads() throws(RenderGraphError) {
         var written: Bool[] = []
         for part in parts {
             written.append(part.resource.isImported)
         }
 
+        // The pass that drew into a part and did not store it.
+        var discarding = Int[](repeating: -1, count: parts.count)
         stepCount += parts.count
         for pass in passes {
             stepCount += 1 + pass.partUses.count
+            for use in pass.partUses where !use.isWrite && discarding[use.part] >= 0 {
+                throw .Graph("Pass '\(pass.name)' reads \(parts[use.part].name), which pass '\(passes[discarding[use.part]].name)' drew into with a store action that throws it away. Leave the action out, which stores what a later pass reads, or name Store, or StoreAndResolve for the samples of a resolved attachment.")
+            }
+
             for use in pass.partUses where !use.isWrite && !written[use.part] {
                 throw .Graph("Pass '\(pass.name)' reads \(parts[use.part].name), which no earlier pass writes and which was not imported. Passes run in declaration order, so a producer declared later does not count — and the contents it would read are whatever was in that memory last frame.")
             }
 
             for use in pass.partUses where use.isWrite {
                 written[use.part] = true
+                if use.place?.covers(parts[use.part]) ?? true {
+                    discarding[use.part] = -1
+                }
+            }
+
+            for use in pass.partUses where use.isDiscarded && use.place?.covers(parts[use.part]) == true {
+                discarding[use.part] = pass.index
             }
         }
     }
@@ -113,13 +133,26 @@ extension RenderGraph {
             var combined: CombinedUse[] = []
             for use in pass.partUses {
                 let index = place[use.part]
+                let at = index < 0 ? combined.count : index
                 if index < 0 {
-                    place[use.part] = combined.count
+                    place[use.part] = at
                     combined.append(CombinedUse(part: use.part, state: use.state, isRead: !use.isWrite, isWrite: use.isWrite))
                 } else {
-                    combined[index].state = combined[index].state | use.state
-                    combined[index].isRead = combined[index].isRead || !use.isWrite
-                    combined[index].isWrite = combined[index].isWrite || use.isWrite
+                    combined[at].state = combined[at].state | use.state
+                    combined[at].isRead = combined[at].isRead || !use.isWrite
+                    combined[at].isWrite = combined[at].isWrite || use.isWrite
+                }
+
+                if use.isWrite {
+                    let part = parts[use.part]
+                    guard let drawn = use.place, !drawn.covers(part) else {
+                        combined[at].writesAll = true
+                        continue
+                    }
+
+                    if drawn.isIn(part) {
+                        combined[at].places.append(drawn)
+                    }
                 }
             }
 
@@ -140,13 +173,17 @@ extension RenderGraph {
     //
     // VX2101: a kept pass overwrites what an earlier one wrote before
     // anything read it. A pass that reads it too, as one that loads an
-    // attachment does, does not discard it.
+    // attachment does, does not discard it. Nor does one that draws into
+    // another level, layer or slice of the same part.
     fn lint() {
-        var lastWriter: Int[] = []
-        var consumed: Bool[] = []
+        var isWritten = Bool[](repeating: false, count: parts.count)
+
+        // What was written and not read since, and by which pass: all of the
+        // part, or places in it.
+        var whole = Int[](repeating: -1, count: parts.count)
+        var placed: [DrawnPlace: Int][] = []
         for _ in parts {
-            lastWriter.append(-1)
-            consumed.append(false)
+            placed.append([:])
         }
 
         // The same names may say the same thing twice.
@@ -157,7 +194,7 @@ extension RenderGraph {
             for use in pass.combinedUses {
                 let index = use.part
                 let resource = parts[index].resource
-                if use.isRead && resource.isImported && resource.entryState == .Undefined && lastWriter[index] < 0 {
+                if use.isRead && resource.isImported && resource.entryState == .Undefined && !isWritten[index] {
                     let message = "VX2102: '\(pass.name)' reads '\(resource.name)', which was imported with no entry state and which no earlier pass writes — its contents may be thrown away. Import it in the state it was left in."
                     if said.insert(message) {
                         noted.append(message)
@@ -165,23 +202,41 @@ extension RenderGraph {
                 }
 
                 if use.isRead {
-                    consumed[index] = true
+                    whole[index] = -1
+                    placed[index] = [:]
                 }
 
                 if !use.isWrite {
                     continue
                 }
 
-                let writer = lastWriter[index]
-                if writer >= 0 && !consumed[index] && writer != pass.index && !passes[writer].primes {
+                isWritten[index] = true
+                var overwritten: Int[] = []
+                if use.writesAll {
+                    overwritten = placed[index].values.sorted()
+                    if whole[index] >= 0 {
+                        overwritten.append(whole[index])
+                    }
+
+                    placed[index] = [:]
+                    whole[index] = pass.index
+                } else {
+                    for drawn in use.places {
+                        if let writer = placed[index][drawn] {
+                            overwritten.append(writer)
+                        }
+
+                        placed[index][drawn] = pass.index
+                    }
+                }
+
+                stepCount += overwritten.count
+                for writer in overwritten where !passes[writer].primes {
                     let message = "VX2101: '\(passes[writer].name)' writes '\(resource.name)' and '\(pass.name)' overwrites it before anything reads it — the first write is discarded every frame."
                     if said.insert(message) {
                         noted.append(message)
                     }
                 }
-
-                lastWriter[index] = pass.index
-                consumed[index] = false
             }
         }
     }

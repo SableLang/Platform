@@ -436,3 +436,99 @@ fn aPairOf3DTexturesIsClearedSliceBySlice() throws {
     list.dispose()
     pair.dispose()
 }
+
+fn stepping(_ graph: RenderGraph, _ pair: PingPongPair) throws(RenderGraphError) {
+    try graph.addPass("step") { pass in
+        try pass.reads(pair.read)
+        try pass.writes(pair.write)
+        pass.execute { _ in }
+    }
+}
+
+// Both were built before either ran, and the second saw the textures as the
+// pair was made (#1624).
+@test
+fn graphsBuiltBeforeAnyRunsAreImportedAsTheyAreWhenTheyRun() throws {
+    let f = Frame()
+    let pair = try PingPongTextures(f.device, field())
+    let second = RenderGraph(f.device, pool: f.pool)
+    try pair.clear(in: f.graph)
+    try stepping(second, try pair.importInto(second))
+    try f.graph.execute(f.device.beginCommandList())
+    let list = f.device.beginCommandList()
+    try second.execute(list)
+    expect(!anyBarrier(list) { $0.before == .Undefined } && second.warnings.isEmpty && pair.hasHistory)
+    pair.dispose()
+}
+
+// Compiled too early, its barriers are of a state that is no more.
+@test
+fn aGraphCompiledBeforeAnotherRanIsRefused() throws {
+    let f = Frame()
+    let pair = try PingPongTextures(f.device, field())
+    let second = RenderGraph(f.device, pool: f.pool)
+    try pair.clear(in: f.graph)
+    try stepping(second, try pair.importInto(second))
+    try second.compile()
+    try f.graph.execute(f.device.beginCommandList())
+    let said = expectThrows(RenderGraphError.self) { try second.execute(f.device.beginCommandList()) }?.description() ?? ""
+    expect(said.contains("'ripples 0'") && said.contains("ShaderRead") && said.contains("before compiling"), said)
+    pair.dispose()
+}
+
+// Lists that are submitted to nothing.
+final class Queues: RenderGraphQueues {
+    let device: NullDevice
+    var begun: (any CommandList)[] = []
+
+    init(_ device: NullDevice) {
+        self.device = device
+    }
+
+    fn begin(_ segment: RenderGraphSegment) -> any CommandList {
+        begun.append(device.beginCommandList(segment.queue))
+        return begun.last!
+    }
+
+    fn submit(_ segment: RenderGraphSegment, _ list: any CommandList) -> TimelinePoint => .empty
+}
+
+// (#1688)
+@test(arguments: [false, true])
+fn aFrameThatThrewLeftThePairWhereItCameTo(_ isLost: Bool) throws {
+    let f = Frame()
+    f.graph.scheduling = .Async
+    let pair = try PingPongTextures(f.device, field())
+    try pair.clear(in: f.graph)
+    try f.graph.execute(f.device.beginCommandList())
+    f.graph.reset()
+    let brought = try pair.importInto(f.graph)
+    try stepping(f.graph, brought)
+    let other = try f.graph.createTexture(field("other"))
+    try f.graph.addPass("bad") { pass in
+        pass.kind = .Compute
+        if isLost {
+            // On its way to the other queue as the frame ends.
+            try pass.writes(brought.read)
+        }
+
+        try pass.writes(other)
+        pass.sideEffect()
+        pass.execute { _ throws(GraphicsError) in
+            throw .Invalid("no memory")
+        }
+    }
+
+    expectThrows(RenderGraphError.self) { try f.graph.execute(on: Queues(f.device)) }
+    f.graph.reset()
+    expect(pair.hasHistory != isLost)
+    let written = pair.writeTexture
+    let read = pair.readTexture
+    try stepping(f.graph, try pair.importInto(f.graph))
+    let list = f.device.beginCommandList()
+    try f.graph.execute(list)
+    let first = require(list.recorded.barriers.first { $0.texture == written })
+    expect(first.before == .ShaderWrite && first.after == .ShaderWrite)
+    expect(anyBarrier(list) { $0.texture == read && $0.before == .Undefined } == isLost)
+    pair.dispose()
+}

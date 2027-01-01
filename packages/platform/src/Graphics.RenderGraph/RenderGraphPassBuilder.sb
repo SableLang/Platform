@@ -11,6 +11,9 @@ import Sable.Math.Geometry
 /// lends memory by, so a pass that touches a resource it did not declare
 /// races with whatever the graph thought was safe.
 ///
+/// It is the setup's, and declares nothing once that has returned: what throws
+/// is refused then, and what does not ends the program.
+///
 /// ```sable
 /// fn blur(_ graph: RenderGraph, _ source: GraphTexture, _ target: GraphTexture) throws(RenderGraphError) {
 ///     try graph.addPass("blur") { pass in
@@ -25,6 +28,9 @@ public final class RenderGraphPassBuilder {
     let graph: RenderGraph
     let pass: GraphPass
 
+    // Whether the setup has returned.
+    var isOver: Bool = false
+
     init(_ graph: RenderGraph, _ pass: GraphPass) {
         self.graph = graph
         self.pass = pass
@@ -33,7 +39,10 @@ public final class RenderGraphPassBuilder {
     /// What the pass does: graphics unless it says.
     public var kind: PassKind {
         get => pass.kind
-        set => pass.kind = newValue
+        set {
+            checkSetup()
+            pass.kind = newValue
+        }
     }
 
     /// Reads a texture, sampled unless it says otherwise.
@@ -48,6 +57,7 @@ public final class RenderGraphPassBuilder {
     /// declares with both, or with `writes` alone where it reads nothing of
     /// what was there.
     public fn reads(_ texture: GraphTexture, state: ResourceState = .ShaderRead, levels: Range<Int>? = none, layers: Range<Int>? = none) throws(RenderGraphError) {
+        try mayDeclare()
         try graph.validate(texture, as: state, in: pass.name)
         try mayRead(graph.name(of: texture), state)
         let part = try graph.part(of: texture, levels, layers, in: pass.name)
@@ -56,6 +66,7 @@ public final class RenderGraphPassBuilder {
 
     /// Reads a buffer, as a shader resource unless it says otherwise.
     public fn reads(_ buffer: GraphBuffer, state: ResourceState = .ShaderRead) throws(RenderGraphError) {
+        try mayDeclare()
         try graph.validate(buffer, as: state, in: pass.name)
         try mayRead(graph.name(of: buffer), state)
         pass.uses.append(ResourceUse(texture: .null, buffer: buffer, state: state, isWrite: false))
@@ -64,6 +75,7 @@ public final class RenderGraphPassBuilder {
     /// Writes a texture, as storage unless it says otherwise.
     /// Of `levels` and `layers` alone, where they are given (`reads`).
     public fn writes(_ texture: GraphTexture, state: ResourceState = .ShaderWrite, levels: Range<Int>? = none, layers: Range<Int>? = none) throws(RenderGraphError) {
+        try mayDeclare()
         try graph.validate(texture, as: state, in: pass.name)
         try mayWrite(graph.name(of: texture), state)
         let part = try graph.part(of: texture, levels, layers, in: pass.name)
@@ -73,6 +85,7 @@ public final class RenderGraphPassBuilder {
     /// Writes a buffer, as storage unless it says otherwise: one the host
     /// fills as the pass is recorded, as `HostAccess`.
     public fn writes(_ buffer: GraphBuffer, state: ResourceState = .ShaderWrite) throws(RenderGraphError) {
+        try mayDeclare()
         try graph.validate(buffer, as: state, in: pass.name)
         try mayWrite(graph.name(of: buffer), state)
         pass.uses.append(ResourceUse(texture: .null, buffer: buffer, state: state, isWrite: true))
@@ -95,6 +108,7 @@ public final class RenderGraphPassBuilder {
     /// }
     /// ```
     public fn makesMipLevels(of texture: GraphTexture) throws(RenderGraphError) {
+        try mayDeclare()
         try graph.validate(texture, as: .CopyDestination, in: pass.name)
         let first = try graph.part(of: texture, 0..<1, none, in: pass.name)
         let all = try graph.part(of: texture, none, none, in: pass.name)
@@ -118,39 +132,63 @@ public final class RenderGraphPassBuilder {
     /// target is written by the pass, so it is declared too, and must be a
     /// single-sampled texture of the same format and size.
     ///
+    /// It resolves into the `level` and `layer` it is drawn at, unless
+    /// `resolveLevel` or `resolveLayer` says another: one multisampled texture
+    /// of one layer does for all the faces of a cube, one pass after the other.
+    ///
     /// A pass's attachments are of one size and one sample count, each of
-    /// another texture, level or layer, and one of them alone a depth
-    /// attachment: `RenderGraphError.Graph` names the two that are not.
-    public fn colorAttachment(_ texture: GraphTexture, load: LoadAction = .Clear, clear: Vector4 = Vector4(repeating: 0), store: StoreAction? = none, resolve: GraphTexture = GraphTexture.null, level: Int? = none, layer: Int? = none, depthSlice: Int = 0) throws(RenderGraphError) {
+    /// another texture, level, layer or slice, each resolved into another, and
+    /// one of them alone a depth attachment: `RenderGraphError.Graph` names the
+    /// two that are not.
+    ///
+    /// A `store` of `DontCare` throws away what is drawn, and `Resolve` the
+    /// samples: a later pass that reads or loads them is refused.
+    ///
+    /// ```sable
+    /// fn draw(_ graph: RenderGraph, _ samples: GraphTexture, face: Int, of cube: GraphTexture) throws(RenderGraphError) {
+    ///     try graph.addPass("face \(face)") { pass in
+    ///         try pass.colorAttachment(samples, resolve: cube, resolveLayer: face)
+    ///         pass.execute { _ in }
+    ///     }
+    /// }
+    /// ```
+    public fn colorAttachment(_ texture: GraphTexture, load: LoadAction = .Clear, clear: Vector4 = Vector4(repeating: 0), store: StoreAction? = none, resolve: GraphTexture = GraphTexture.null, level: Int? = none, layer: Int? = none, depthSlice: Int = 0, resolveLevel: Int? = none, resolveLayer: Int? = none) throws(RenderGraphError) {
+        try mayDeclare()
         try isOfItsKind(texture, isDepth: false)
         try graph.validate(texture, as: .ColorTarget, in: pass.name)
-        try fits(texture, isDepth: false, level, layer)
+        try fits(texture, isDepth: false, level, layer, slice: depthSlice)
         let part = try attached(texture, level, layer)
         if load == .Load {
             pass.uses.append(ResourceUse(texture: texture, buffer: .null, state: .ColorTarget, isWrite: false, levels: part.levels, layers: part.layers))
         }
 
-        pass.uses.append(ResourceUse(texture: texture, buffer: .null, state: .ColorTarget, isWrite: true, levels: part.levels, layers: part.layers))
+        let place = DrawnPlace(level: level ?? 0, layer: layer ?? 0, slice: depthSlice)
+        pass.uses.append(ResourceUse(texture: texture, buffer: .null, state: .ColorTarget, isWrite: true, levels: part.levels, layers: part.layers, place: place, isDiscarded: RenderGraphPassBuilder.discards(store)))
+        let into = resolveLevel ?? level
+        let above = resolveLayer ?? layer
         if resolve.isValid {
             try graph.validate(resolve, as: .ColorTarget, in: pass.name)
-            try graph.validateResolve(texture, resolve, in: pass.name)
-            let target = try attached(resolve, level, layer)
+            try graph.validateResolve(texture, level: level, resolve, level: into, in: pass.name)
+            try resolvesAlone(texture, resolve, into, above)
+            let target = try attached(resolve, into, above)
             // The resolve target is written by the render pass, not by a
             // transfer, so it is in the color-attachment layout.
-            pass.uses.append(ResourceUse(texture: resolve, buffer: .null, state: .ColorTarget, isWrite: true, levels: target.levels, layers: target.layers))
+            pass.uses.append(ResourceUse(texture: resolve, buffer: .null, state: .ColorTarget, isWrite: true, levels: target.levels, layers: target.layers, place: DrawnPlace(level: into ?? 0, layer: above ?? 0, slice: 0)))
         }
 
-        pass.attachments.append(GraphAttachment(texture: texture, load: load, store: store, clearColor: clear, clearDepth: 0, clearStencil: 0, isDepth: false, readOnly: false, resolve: resolve, level: level, layer: layer, depthSlice: depthSlice))
+        pass.attachments.append(GraphAttachment(texture: texture, load: load, store: store, clearColor: clear, clearDepth: 0, clearStencil: 0, isDepth: false, readOnly: false, resolve: resolve, level: level, layer: layer, resolveLevel: into, resolveLayer: above, depthSlice: depthSlice))
     }
 
     /// Tests, and unless read-only writes, a texture as the depth
     /// attachment, the first level of its first layer where it has more, or the
-    /// `level` and `layer` named, as `colorAttachment` does. Depth clears to 0, far under reversed depth. Left unsaid,
-    /// a read-only attachment is loaded and any other cleared; a read-only
+    /// `level` and `layer` named, as `colorAttachment` does, which says where it
+    /// resolves into too. Depth clears to 0, far under reversed depth. Left
+    /// unsaid, a read-only attachment is loaded and any other cleared; a read-only
     /// one asked to clear is refused, as clearing writes. A resolve
     /// keeps one sample (`DepthResolveMode`), never an average, and is
     /// refused for a read-only attachment, which writes nothing to resolve.
-    public fn depthAttachment(_ texture: GraphTexture, load: LoadAction? = none, clearDepth: F32 = 0, clearStencil: U8 = 0, readOnly: Bool = false, store: StoreAction? = none, resolve: GraphTexture = GraphTexture.null, resolveMode: DepthResolveMode = .Max, level: Int? = none, layer: Int? = none) throws(RenderGraphError) {
+    public fn depthAttachment(_ texture: GraphTexture, load: LoadAction? = none, clearDepth: F32 = 0, clearStencil: U8 = 0, readOnly: Bool = false, store: StoreAction? = none, resolve: GraphTexture = GraphTexture.null, resolveMode: DepthResolveMode = .Max, level: Int? = none, layer: Int? = none, resolveLevel: Int? = none, resolveLayer: Int? = none) throws(RenderGraphError) {
+        try mayDeclare()
         try isOfItsKind(texture, isDepth: true)
         try graph.validate(texture, as: .DepthStencilWrite, in: pass.name)
         let loading = load ?? (readOnly ? .Load : .Clear)
@@ -158,7 +196,7 @@ public final class RenderGraphPassBuilder {
             throw .Graph("\(RenderGraph.of(pass.name))'\(graph.name(of: texture))' is a read-only depth attachment and was asked to clear. Clearing writes, and a read-only attachment is only tested. Load it, which is what it does unsaid, or let the pass write it.")
         }
 
-        try fits(texture, isDepth: true, level, layer)
+        try fits(texture, isDepth: true, level, layer, slice: 0)
         let part = try attached(texture, level, layer)
         // Loading is reading: the earlier pass's depth decides this one's
         // fragments, and culling that pass would leave whatever was in the
@@ -167,19 +205,33 @@ public final class RenderGraphPassBuilder {
             pass.uses.append(ResourceUse(texture: texture, buffer: .null, state: .DepthStencilWrite, isWrite: false, levels: part.levels, layers: part.layers))
         }
 
-        pass.uses.append(ResourceUse(texture: texture, buffer: .null, state: readOnly ? .DepthStencilRead : .DepthStencilWrite, isWrite: !readOnly, levels: part.levels, layers: part.layers))
+        pass.uses.append(ResourceUse(texture: texture, buffer: .null, state: readOnly ? .DepthStencilRead : .DepthStencilWrite, isWrite: !readOnly, levels: part.levels, layers: part.layers, place: DrawnPlace(level: level ?? 0, layer: layer ?? 0, slice: 0), isDiscarded: RenderGraphPassBuilder.discards(store)))
+        let into = resolveLevel ?? level
+        let above = resolveLayer ?? layer
         if resolve.isValid {
+            try graph.validate(resolve, as: .DepthStencilWrite, in: pass.name)
             if readOnly {
                 throw .Graph("\(RenderGraph.of(pass.name))'\(graph.name(of: texture))' is a read-only depth attachment and was given '\(graph.name(of: resolve))' to resolve into. A read-only attachment is only tested, so there is nothing for the resolve to write.")
             }
 
-            try graph.validate(resolve, as: .DepthStencilWrite, in: pass.name)
-            try graph.validateResolve(texture, resolve, in: pass.name)
-            let target = try attached(resolve, level, layer)
-            pass.uses.append(ResourceUse(texture: resolve, buffer: .null, state: .DepthStencilWrite, isWrite: true, levels: target.levels, layers: target.layers))
+            try graph.validateResolve(texture, level: level, resolve, level: into, in: pass.name)
+            let target = try attached(resolve, into, above)
+            pass.uses.append(ResourceUse(texture: resolve, buffer: .null, state: .DepthStencilWrite, isWrite: true, levels: target.levels, layers: target.layers, place: DrawnPlace(level: into ?? 0, layer: above ?? 0, slice: 0)))
         }
 
-        pass.attachments.append(GraphAttachment(texture: texture, load: loading, store: store, clearColor: Vector4(repeating: 0), clearDepth: clearDepth, clearStencil: clearStencil, isDepth: true, readOnly: readOnly, resolve: resolve, resolveMode: resolveMode, level: level, layer: layer))
+        pass.attachments.append(GraphAttachment(texture: texture, load: loading, store: store, clearColor: Vector4(repeating: 0), clearDepth: clearDepth, clearStencil: clearStencil, isDepth: true, readOnly: readOnly, resolve: resolve, resolveMode: resolveMode, level: level, layer: layer, resolveLevel: into, resolveLayer: above))
+    }
+
+    static fn late(_ name: String) -> String => "The setup of pass '\(name)' has returned, and its builder was used after it. What a pass touches is declared in its setup: the graph has ordered it by what it said."
+
+    fn mayDeclare() throws(RenderGraphError) {
+        if isOver {
+            throw .Graph(RenderGraphPassBuilder.late(pass.name))
+        }
+    }
+
+    fn checkSetup() {
+        precondition(!isOver, RenderGraphPassBuilder.late(pass.name))
     }
 
     fn mayRead(_ name: String, _ state: ResourceState) throws(RenderGraphError) {
@@ -215,7 +267,7 @@ public final class RenderGraphPassBuilder {
 
     // Refuses an attachment that cannot be of one render pass with those there
     // are: a second depth one, what is attached already, or of another size.
-    fn fits(_ texture: GraphTexture, isDepth: Bool, _ level: Int?, _ layer: Int?) throws(RenderGraphError) {
+    fn fits(_ texture: GraphTexture, isDepth: Bool, _ level: Int?, _ layer: Int?, slice: Int) throws(RenderGraphError) {
         let name = graph.name(of: texture)
         let size = graph.size(of: texture, level: level)
         for other in pass.attachments {
@@ -224,8 +276,9 @@ public final class RenderGraphPassBuilder {
                 throw .Graph("\(RenderGraph.of(pass.name))'\(name)' is a second depth attachment, after '\(otherName)'. A pass has one.")
             }
 
-            if other.texture == texture && (other.level ?? 0) == (level ?? 0) && (other.layer ?? 0) == (layer ?? 0) {
-                throw .Graph("\(RenderGraph.of(pass.name))'\(name)' is attached twice, the same level of the same layer. A pass writes it once: name another `level` or `layer`, or attach another texture.")
+            if other.texture == texture && (other.level ?? 0) == (level ?? 0) && (other.layer ?? 0) == (layer ?? 0) && other.depthSlice == slice {
+                let isVolume = graph.resources[texture.index - 1].textureDescription.dimension == .Texture3D
+                throw .Graph("\(RenderGraph.of(pass.name))'\(name)' is attached twice, \(isVolume ? "slice \(slice) of the same level" : "the same level of the same layer"). A pass writes it once: name another \(isVolume ? "`depthSlice`" : "`level` or `layer`"), or attach another texture.")
             }
 
             let otherSize = graph.size(of: other.texture, level: other.level)
@@ -234,6 +287,17 @@ public final class RenderGraphPassBuilder {
             }
         }
     }
+
+    // Refuses what another attachment is resolved into already.
+    fn resolvesAlone(_ texture: GraphTexture, _ resolve: GraphTexture, _ level: Int?, _ layer: Int?) throws(RenderGraphError) {
+        for other in pass.attachments where other.resolve == resolve && (other.resolveLevel ?? 0) == (level ?? 0) && (other.resolveLayer ?? 0) == (layer ?? 0) {
+            throw .Graph("\(RenderGraph.of(pass.name))'\(graph.name(of: texture))' resolves into '\(graph.name(of: resolve))', and so does '\(graph.name(of: other.texture))', into the same level of the same layer. Both are written as the pass ends, in no order. Give each a target of its own.")
+        }
+    }
+
+    // Whether a store action throws away what was drawn. One left out is worked
+    // out from whether anything reads it.
+    static fn discards(_ store: StoreAction?) -> Bool => store == .DontCare || store == .Resolve
 
     // What of a texture an attachment uses: all of it, unless it named a level
     // or a layer.
@@ -254,6 +318,7 @@ public final class RenderGraphPassBuilder {
     /// Says the pass has an effect the graph cannot see (a readback, a
     /// present, a write to memory outside the graph), so it is never culled.
     public fn sideEffect() {
+        checkSetup()
         pass.hasSideEffect = true
     }
 
@@ -261,6 +326,7 @@ public final class RenderGraphPassBuilder {
     /// What it throws ends the frame, as `RenderGraphError.Graphics`
     /// (`RenderGraph.execute`).
     public fn execute(_ body: @escaping (RenderGraphContext) throws(GraphicsError) -> Void) {
+        checkSetup()
         pass.body = body
     }
 }

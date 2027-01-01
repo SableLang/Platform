@@ -1691,7 +1691,10 @@ enum Shape: Sendable {
     Wide,
 
     // Each pass fills an upload buffer of its own, over several frames.
-    Uploads
+    Uploads,
+
+    // Each pass draws into a layer of its own of one texture.
+    Layers
 }
 
 fn steps(_ shape: Shape, _ count: Int) throws -> Int {
@@ -1722,6 +1725,20 @@ fn steps(_ shape: Shape, _ count: Int) throws -> Int {
             device.endFrame()
         }
 
+        return graph.stepCount
+    }
+
+    if shape == .Layers {
+        let array = try graph.createTexture(TextureDescription(format: .Rgba16Float, width: 32, height: 32, usage: [.ColorTarget, .Sampled], arrayLayers: count, name: "array"))
+        for index in 0..<count {
+            try graph.addPass("p\(index)") { pass in
+                try pass.colorAttachment(array, layer: index)
+                pass.sideEffect()
+                pass.execute { _ in }
+            }
+        }
+
+        try graph.compile()
         return graph.stepCount
     }
 
@@ -1778,7 +1795,7 @@ fn steps(_ shape: Shape, _ count: Int) throws -> Int {
 }
 
 // Steps and not time, which a busy machine would decide.
-@test(arguments: [Shape.Chain, .Sizes, .Culled, .Async, .Fan, .Imports, .Wide, .Uploads])
+@test(arguments: [Shape.Chain, .Sizes, .Culled, .Async, .Fan, .Imports, .Wide, .Uploads, .Layers])
 fn twiceThePassesAreAboutTwiceTheSteps(_ shape: Shape) throws {
     let one = try steps(shape, 200)
     let two = try steps(shape, 400)
@@ -2082,4 +2099,110 @@ fn aLevelIsDrawnAndViewedBeforeAnotherTransientResource() throws {
 
     try f.graph.execute(f.device.beginCommandList(.Graphics))
     expect(texture.isValid && viewed.isValid && viewed != (try f.graph.view(of: chain)))
+}
+
+// ── What an attachment draws into (#1690) ──────────────────────────────
+
+fn drawing(_ f: Frame, _ name: String, _ declare: (RenderGraphPassBuilder) throws(RenderGraphError) -> Void) throws(RenderGraphError) {
+    try f.graph.addPass(name) { pass in
+        try declare(pass)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+}
+
+@test
+fn anotherLevelOrSliceIsNoOverwrite() throws {
+    let f = Frame()
+    let chain = try f.graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColorTarget, .Sampled], mipLevels: 2, name: "chain"))
+    let fog = try f.graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColorTarget, .Sampled], depth: 3, dimension: .Texture3D, name: "fog"))
+    try drawing(f, "level 0") { pass in try pass.colorAttachment(chain) }
+    try drawing(f, "level 1") { pass in try pass.colorAttachment(chain, level: 1) }
+    for slice in 0..<3 {
+        try drawing(f, "slice \(slice)") { pass in try pass.colorAttachment(fog, depthSlice: slice) }
+    }
+
+    try drawing(f, "last") { pass in
+        try pass.reads(chain)
+        try pass.reads(fog)
+    }
+
+    try f.graph.compile()
+    expect(f.graph.warnings.isEmpty, "\(f.graph.warnings)")
+}
+
+// The first is still there to overwrite after another slice was drawn.
+@test
+fn theSameSliceTwiceIsAnOverwrite() throws {
+    let f = Frame()
+    let fog = try f.graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColorTarget, .Sampled, .Storage], depth: 3, dimension: .Texture3D, name: "fog"))
+    for (name, slice) in [("first", 0), ("other", 1), ("again", 0)] {
+        try drawing(f, name) { pass in try pass.colorAttachment(fog, depthSlice: slice) }
+    }
+
+    try drawing(f, "all") { pass in try pass.writes(fog) }
+    try f.graph.compile()
+    let said = f.graph.warnings
+    expect(said.count == 3 && said[0].contains("'first' writes 'fog' and 'again'") && said[1].contains("'other' writes 'fog' and 'all'") && said[2].contains("'again' writes 'fog' and 'all'"), "\(said)")
+}
+
+// ── What was not stored (#1689) ────────────────────────────────────────
+
+@test
+fn whatWasThrownAwayIsNotRead() throws {
+    let f = Frame()
+    let color = try f.graph.createTexture(target("color"))
+    try drawing(f, "draw") { pass in try pass.colorAttachment(color, store: .DontCare) }
+    try drawing(f, "sample") { pass in try pass.reads(color) }
+    let said = expectThrows(RenderGraphError.self) { try f.graph.compile() }?.description() ?? ""
+    expect(said.contains("'sample' reads 'color'") && said.contains("'draw'"), said)
+
+    // Drawn again and stored in between, or read by nothing, it is fine.
+    f.graph.reset()
+    let again = try f.graph.createTexture(target("again"))
+    try drawing(f, "draw") { pass in try pass.colorAttachment(again, store: .DontCare) }
+    try drawing(f, "redraw") { pass in try pass.colorAttachment(again) }
+    try drawing(f, "sample") { pass in try pass.reads(again) }
+    try drawing(f, "last") { pass in try pass.colorAttachment(again, load: .Load, store: .DontCare) }
+    try f.graph.compile()
+}
+
+@test(arguments: [(StoreAction.Resolve, true), (.DontCare, true), (.StoreAndResolve, false)])
+fn samplesResolvedAndThrownAwayAreNotLoaded(_ store: StoreAction, _ refused: Bool) throws {
+    let f = Frame()
+    let samples = try f.graph.createTexture(TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: .ColorTarget, sampleCount: 4, name: "samples"))
+    let resolved = try f.graph.createTexture(target("resolved", 64))
+    try drawing(f, "draw") { pass in try pass.colorAttachment(samples, store: store, resolve: resolved) }
+    // What they were resolved into is there.
+    try drawing(f, "sample") { pass in try pass.reads(resolved) }
+    try drawing(f, "over") { pass in try pass.colorAttachment(samples, load: .Load) }
+    if !refused {
+        try f.graph.compile()
+        return
+    }
+
+    let said = expectThrows(RenderGraphError.self) { try f.graph.compile() }?.description() ?? ""
+    expect(said.contains("'over' reads 'samples'") && said.contains("StoreAndResolve"), said)
+}
+
+// ── Refused and tried again (#1574) ────────────────────────────────────
+
+@test
+fn aBuildTriedAgainNeedsNoMoreMemory() throws {
+    let f = Frame()
+    let a = try f.graph.createTexture(target("a"))
+    let b = try f.graph.createTexture(target("b"))
+    let c = try f.graph.createTexture(target("c", 64))
+    try drawing(f, "one") { pass in try pass.colorAttachment(a) }
+    try drawing(f, "two") { pass in
+        try pass.writes(b, state: .ColorTarget)
+        try pass.writes(c, state: .ColorTarget)
+    }
+
+    f.device.refuseAfter = 2
+    expectThrows(RenderGraphError.self) { try f.graph.execute(f.device.beginCommandList()) }
+    expect(f.pool.inUse == 0 && f.pool.count == 1)
+    f.device.refuseAfter = none
+    try f.graph.execute(f.device.beginCommandList())
+    expect(f.pool.count == 2)
 }

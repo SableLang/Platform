@@ -1129,3 +1129,96 @@ fn aPassThatMakesMipLevelsStaysOnTheGraphicsQueue(_ scheduling: QueueScheduling)
     expect(graph.survivingPassCount == 3 && require(graph.schedule).queue(of: 1) == .Graphics)
     expect(device.recorder!.countOf(.GenerateMipLevels) == 1)
 }
+
+// ── What is handed over at once (#1684) ────────────────────────────────
+
+fn chained(_ graph: RenderGraph) throws(RenderGraphError) -> GraphTexture {
+    var description = storage("chain")
+    description.mipLevels = 4
+    let chain = try graph.createTexture(description)
+    for level in 0..<4 {
+        try graph.addPass("level \(level)") { pass in
+            pass.kind = .Compute
+            try pass.writes(chain, levels: level..<(level + 1))
+            pass.execute { _ in }
+        }
+    }
+
+    return chain
+}
+
+fn reading(_ graph: RenderGraph, _ name: String, _ texture: GraphTexture, _ levels: Range<Int>? = none) throws(RenderGraphError) {
+    try graph.addPass(name) { pass in
+        try pass.reads(texture, levels: levels)
+        pass.sideEffect()
+        pass.execute { _ in }
+    }
+}
+
+@test
+fn aTextureTakenOverWholeIsOneHandover() throws {
+    let device = recordingDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    try reading(graph, "draw", try chained(graph))
+    let queues = RecordingQueues(device)
+    try graph.execute(on: queues)
+    expect(require(graph.schedule).ownershipTransferCount == 1)
+    expect(queues.barriers.count { $0.transfersOwnership } == 2, "one half on each list")
+}
+
+// Both halves of a handover name the same levels.
+@test
+fn aTextureTakenOverInPiecesIsReleasedInThem() throws {
+    let device = recordingDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let chain = try chained(graph)
+    try reading(graph, "first", chain, 0..<1)
+    try reading(graph, "rest", chain, 1..<4)
+    let queues = RecordingQueues(device)
+    try graph.execute(on: queues)
+    let halves = queues.barriers.filter { $0.transfersOwnership }.toArray()
+    let released = halves.filter { $0.recordedOn == .Compute }.map { [$0.level, $0.levelCount] }.toArray()
+    let taken = halves.filter { $0.recordedOn == .Graphics }.map { [$0.level, $0.levelCount] }.toArray()
+    expect(released == taken && released.count == require(graph.schedule).ownershipTransferCount, "\(released) \(taken)")
+}
+
+// ── A frame that throws halfway (#1687, #1688) ─────────────────────────
+
+@test(arguments: [false, true])
+fn theListOfASegmentThatThrewIsDisposed(_ isHanded: Bool) throws {
+    let device = recordingDevice()
+    let graph = RenderGraph(device)
+    graph.scheduling = .Async
+    let outside = Elsewhere(device, TextureDescription(format: .Rgba8UNorm, width: 64, height: 64, usage: [.ColorTarget, .Sampled, .Storage], name: "outside"))
+    let other = Elsewhere(device, storage("other"))
+    let drawn = try graph.importTexture(outside.texture, view: outside.view, target("outside"), entry: .ShaderRead, exit: .ShaderRead)
+    let released = try graph.importTexture(other.texture, view: other.view, storage("other"), entry: .ShaderWrite, exit: .ShaderRead)
+    try graph.addPass("draw") { pass in
+        try pass.colorAttachment(drawn)
+        pass.execute { _ in }
+    }
+
+    try graph.addPass("bad") { pass in
+        pass.kind = .Compute
+        if isHanded {
+            try pass.reads(drawn)
+        }
+
+        try pass.writes(released)
+        pass.execute { _ throws(GraphicsError) in
+            throw .Invalid("no memory")
+        }
+    }
+
+    let queues = RecordingQueues(device)
+    expectThrows(RenderGraphError.self) { try graph.execute(on: queues) }
+    expect(queues.pending.count == 2 && queues.recorded.count == 1)
+    expectPanic("disposed") { queues.pending[1].pushDebugGroup("late") }
+
+    // What was submitted drew into the one. What it released, and no list that
+    // ran took over, is lost.
+    expect((try graph.state(of: drawn)) == (isHanded ? .Undefined : .ColorTarget))
+    expect((try graph.state(of: released)) == .Undefined)
+}
