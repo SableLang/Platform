@@ -66,6 +66,7 @@ fi
 #include <shobjidl.h>
 #include <spellcheck.h>
 #include <stdio.h>
+#include <strmif.h>
 #include <windows.foundation.h>
 #include <windows.data.xml.dom.h>
 #include <windows.ui.notifications.h>

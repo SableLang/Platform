@@ -1,5 +1,5 @@
 /* What Platform.Video.MediaFoundation calls of Windows: Media Foundation's
-   decoders, and of Direct3D 11 and DXGI the device they decode on and the
+   decoders and encoders, and of Direct3D 11 and DXGI the device they decode on and the
    textures they decode into. Only src/generate.sh reads this; no C is compiled
    into the package.
 
@@ -18,6 +18,7 @@
 #ifdef PLATFORM_WINDOWS_SDK
 #define COBJMACROS
 #include <windows.h>
+#include <codecapi.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -26,6 +27,7 @@
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
+#include <strmif.h>
 #define CONSTANT(name, type, value) \
     static const type our##name = value; \
     _Static_assert((type)(name) == (type)(value), #name " is not " #value)
@@ -157,7 +159,8 @@ typedef struct SampleCalls {
     void *flags[2];
     HRESULT (WINAPI *GetSampleTime)(Sample *self, LONGLONG *time);
     HRESULT (WINAPI *SetSampleTime)(Sample *self, LONGLONG time);
-    void *duration[2];
+    void *getSampleDuration;
+    HRESULT (WINAPI *SetSampleDuration)(Sample *self, LONGLONG duration);
     void *getBufferCount;
     HRESULT (WINAPI *GetBufferByIndex)(Sample *self, DWORD index, MediaBuffer **buffer);
     void *convertToContiguousBuffer;
@@ -170,6 +173,7 @@ struct Sample {
 
 SAME(SampleCalls, GetSampleTime, IMFSampleVtbl, GetSampleTime);
 SAME(SampleCalls, SetSampleTime, IMFSampleVtbl, SetSampleTime);
+SAME(SampleCalls, SetSampleDuration, IMFSampleVtbl, SetSampleDuration);
 SAME(SampleCalls, GetBufferByIndex, IMFSampleVtbl, GetBufferByIndex);
 SAME(SampleCalls, AddBuffer, IMFSampleVtbl, AddBuffer);
 
@@ -186,11 +190,22 @@ SAME(DecodedSample, sample, MFT_OUTPUT_DATA_BUFFER, pSample);
 SAME(DecodedSample, status, MFT_OUTPUT_DATA_BUFFER, dwStatus);
 SAME(DecodedSample, events, MFT_OUTPUT_DATA_BUFFER, pEvents);
 
+/* MFT_OUTPUT_STREAM_INFO. */
+typedef struct OutputNeeds {
+    DWORD flags;
+    DWORD size;
+    DWORD alignment;
+} OutputNeeds;
+
+SIZED(OutputNeeds, MFT_OUTPUT_STREAM_INFO);
+SAME(OutputNeeds, size, MFT_OUTPUT_STREAM_INFO, cbSize);
+
 /* IMFTransform. */
 typedef struct Transform Transform;
 typedef struct TransformCalls {
     ComObjectCalls unknown;
-    void *streams[5];
+    void *streams[4];
+    HRESULT (WINAPI *GetOutputStreamInfo)(Transform *self, DWORD stream, OutputNeeds *needs);
     HRESULT (WINAPI *GetAttributes)(Transform *self, Attributes **attributes);
     void *inputs[5];
     HRESULT (WINAPI *GetOutputAvailableType)(Transform *self, DWORD stream, DWORD index, Attributes **type);
@@ -207,6 +222,7 @@ struct Transform {
 };
 
 SIZED(TransformCalls, IMFTransformVtbl);
+SAME(TransformCalls, GetOutputStreamInfo, IMFTransformVtbl, GetOutputStreamInfo);
 SAME(TransformCalls, GetAttributes, IMFTransformVtbl, GetAttributes);
 SAME(TransformCalls, GetOutputAvailableType, IMFTransformVtbl, GetOutputAvailableType);
 SAME(TransformCalls, SetInputType, IMFTransformVtbl, SetInputType);
@@ -214,6 +230,34 @@ SAME(TransformCalls, SetOutputType, IMFTransformVtbl, SetOutputType);
 SAME(TransformCalls, ProcessMessage, IMFTransformVtbl, ProcessMessage);
 SAME(TransformCalls, ProcessInput, IMFTransformVtbl, ProcessInput);
 SAME(TransformCalls, ProcessOutput, IMFTransformVtbl, ProcessOutput);
+
+/* VARIANT, of a number or a truth. */
+typedef struct Setting {
+    WORD kind;
+    WORD spare0;
+    WORD spare1;
+    WORD spare2;
+    UINT64 value;
+    UINT64 rest;
+} Setting;
+
+SIZED(Setting, VARIANT);
+SAME(Setting, kind, VARIANT, vt);
+SAME(Setting, value, VARIANT, ulVal);
+
+/* ICodecAPI: what an encoder is told. */
+typedef struct CodecSettings CodecSettings;
+typedef struct CodecSettingsCalls {
+    ComObjectCalls unknown;
+    void *others[6];
+    HRESULT (WINAPI *SetValue)(CodecSettings *self, REFGUID key, Setting *value);
+} CodecSettingsCalls;
+
+struct CodecSettings {
+    const CodecSettingsCalls *calls;
+};
+
+SAME(CodecSettingsCalls, SetValue, ICodecAPIVtbl, SetValue);
 
 /* IMFDXGIBuffer: where in a texture a sample's picture is. */
 typedef struct TextureBuffer TextureBuffer;
@@ -590,6 +634,17 @@ CONSTANT(MFT_MESSAGE_COMMAND_DRAIN, int, 1);
 CONSTANT(MFT_MESSAGE_SET_D3D_MANAGER, int, 2);
 CONSTANT(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, int, 0x10000000);
 CONSTANT(MFT_MESSAGE_NOTIFY_START_OF_STREAM, int, 0x10000003);
+CONSTANT(MFT_MESSAGE_NOTIFY_END_OF_STREAM, int, 0x10000002);
+CONSTANT(MFVideoInterlace_Progressive, UINT32, 2u);
+CONSTANT(MFNominalRange_0_255, UINT32, 1u);
+CONSTANT(MFNominalRange_16_235, UINT32, 2u);
+CONSTANT(MFVideoTransferMatrix_BT709, UINT32, 1u);
+CONSTANT(MFVideoTransferMatrix_BT601, UINT32, 2u);
+CONSTANT(MFVideoTransferMatrix_BT2020_10, UINT32, 4u);
+CONSTANT(eAVEncH264VProfile_High, UINT32, 100u);
+CONSTANT(eAVEncCommonRateControlMode_UnconstrainedVBR, UINT32, 2u);
+CONSTANT(VT_BOOL, WORD, 11);
+CONSTANT(VT_UI4, WORD, 19);
 CONSTANT(MFVideoInterlace_MixedInterlaceOrProgressive, UINT32, 7u);
 CONSTANT(D3D11_SDK_VERSION, UINT, 7u);
 CONSTANT(D3D11_CREATE_DEVICE_VIDEO_SUPPORT, UINT, 0x800u);

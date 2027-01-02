@@ -1,0 +1,325 @@
+module Platform.Video.MediaFoundation
+
+import Platform.Graphics
+import Platform.Native
+import Platform.Video
+import Sable.Interop
+import Sable.Math.Geometry
+import Sable.Time
+
+/// An encoder of Media Foundation's: `MediaFoundationBackend` makes them.
+///
+/// It is Windows' own of H.264, on the processor, and encodes a frame before
+/// `encode` returns. Its frames come from memory.
+public final class MediaFoundationEncoder: VideoEncoder {
+    /// What it was made for.
+    public var encoding: VideoEncoding => state.encoding
+
+    /// Never: it is done on the processor.
+    public var isHardware: Bool => false
+
+    let library: MediaLibrary
+    var stream: EncodedStream = EncodedStream()
+    var state: VideoEncoderState
+
+    // Windows' encoder, and what it is told by; null until the first frame after
+    // it failed.
+    var transform: RawPtr<Transform> = .null
+    var settings: RawPtr<CodecSettings> = .null
+
+    // How many bytes of a packet there is to be room for.
+    var packetSize: DWORD = 0
+
+    // The frames whose packets are to come, by the time Windows gives back, which
+    // is in units of 100 ns.
+    var awaited: (ticks: I64, time: Duration, duration: Duration?)[] = []
+    var packets: VideoPacket[] = []
+    var lastKey: Duration? = none
+
+    init(_ library: MediaLibrary, _ encoding: VideoEncoding) throws(VideoError) {
+        self.library = library
+        state = VideoEncoderState(encoding)
+        try open()
+    }
+
+    deinit {
+        dispose()
+    }
+
+    /// The packets' video. Its color is the one asked for, which a file is to say,
+    /// as the packets may not.
+    public var video: VideoConfiguration? => stream.setup.map { VideoConfiguration(encoding.codec, size: encoding.size, bitDepth: encoding.bitDepth, color: encoding.color, setup: $0) }
+
+    fn open() throws(VideoError) {
+        let what = "\(encoding.codec) of \(encoding.size.x)×\(encoding.size.y) pixels and \(encoding.bitDepth) bits a channel"
+        if encoding.codec != .H264 || encoding.bitDepth != 8 {
+            throw .Unsupported("This backend encodes H.264 of 8 bits a channel, and not the video, which is \(what).")
+        }
+
+        let made = library.makeTransform(MediaIds.encoders, output: VideoMachine.subtype(encoding.codec)) { _ in true }
+        if made.isNull {
+            throw .Unsupported("Windows has no encoder for the video, which is \(what).")
+        }
+
+        transform = made
+        do {
+            try begin(what)
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    // Tells Windows' encoder what it gives, which it is to know first, and what
+    // it is given, and that it begins.
+    fn begin(_ what: String) throws(VideoError) {
+        let arena = CArena()
+        unsafe {
+            let calls = transform.load().calls.load()
+            let output = try makeType(VideoMachine.subtype(encoding.codec))
+            defer {
+                MediaLibrary.release(output)
+            }
+
+            let set = output.load().calls.load()
+            _ = set.SetUINT32.function()(output, arena.put(MediaIds.bitRate), bitRate)
+            _ = set.SetUINT32.function()(output, arena.put(MediaIds.profile), eAVEncH264VProfile_High)
+            let taken = calls.SetOutputType.function()(transform, 0, output, 0)
+            if taken < 0 {
+                throw .Unsupported("Windows' encoder does not encode the video, which is \(what) (\(MediaLibrary.code(taken))).")
+            }
+
+            let input = try makeType(MediaIds.nv12)
+            defer {
+                MediaLibrary.release(input)
+            }
+
+            try accept(calls.SetInputType.function()(transform, 0, input, 0), "take the frames")
+            settings = MediaLibrary.query(transform, MediaIds.codecSettings, of: CodecSettings.self)
+            tell(MediaIds.rateControl, eAVEncCommonRateControlMode_UnconstrainedVBR)
+            tell(MediaIds.meanBitRate, bitRate)
+            // No frame waits for a later one.
+            tell(MediaIds.outOfOrder, 0)
+            tell(MediaIds.lowLatency, isOn: true)
+            tell(MediaIds.keyFrameEvery, UINT32((encoding.keyFrameInterval.inSeconds * encoding.framesPerSecond).rounded().clamped(to: 1.0...1_000_000)))
+            let needs = arena.put(OutputNeeds())
+            try accept(calls.GetOutputStreamInfo.function()(transform, 0, needs), "say how large its packets are")
+            // One that says nothing of it is given what the frame has.
+            packetSize = needs.load().size.max(other: DWORD(encoding.size.x) * DWORD(encoding.size.y) * 3 / 2)
+            try accept(calls.ProcessMessage.function()(transform, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "begin")
+            try accept(calls.ProcessMessage.function()(transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "begin")
+        }
+    }
+
+    var bitRate: UINT32 => UINT32(encoding.bitRate.min(other: Int(U32.max)))
+
+    // What the frames and the packets have in common.
+    fn makeType(_ subtype: _GUID) throws(VideoError) -> RawPtr<Attributes> {
+        let arena = CArena()
+        unsafe {
+            let made = arena.put(RawPtr<Attributes>.null)
+            try accept(library.calls.MFCreateMediaType(made), "describe the video")
+            let type = made.load()
+            let set = type.load().calls.load()
+            _ = set.SetGUID.function()(type, arena.put(MediaIds.majorType), arena.put(MediaIds.video))
+            _ = set.SetGUID.function()(type, arena.put(MediaIds.subtype), arena.put(subtype))
+            _ = set.SetUINT64.function()(type, arena.put(MediaIds.frameSize), UINT64(encoding.size.x) << 32 | UINT64(encoding.size.y))
+            // In thousandths of a frame.
+            _ = set.SetUINT64.function()(type, arena.put(MediaIds.frameRate), UINT64((encoding.framesPerSecond * 1000).rounded().clamped(to: 1.0...4_000_000_000)) << 32 | 1000)
+            _ = set.SetUINT64.function()(type, arena.put(MediaIds.pixelAspect), 1 << 32 | 1)
+            _ = set.SetUINT32.function()(type, arena.put(MediaIds.interlacing), MFVideoInterlace_Progressive)
+            _ = set.SetUINT32.function()(type, arena.put(MediaIds.range), encoding.color.isFullRange ? MFNominalRange_0_255 : MFNominalRange_16_235)
+            _ = set.SetUINT32.function()(type, arena.put(MediaIds.matrix), match encoding.color.matrix {
+                case .Bt601  => MFVideoTransferMatrix_BT601
+                case .Bt709  => MFVideoTransferMatrix_BT709
+                case .Bt2020 => MFVideoTransferMatrix_BT2020_10
+            })
+
+            return type
+        }
+    }
+
+    // Asks the encoder for something, which it may not know.
+    fn tell(_ key: _GUID, _ value: UINT32) => tell(key, Setting(kind: VT_UI4, value: UINT64(value)))
+
+    fn tell(_ key: _GUID, isOn: Bool) => tell(key, Setting(kind: VT_BOOL, value: isOn ? 0xFFFF : 0))
+
+    fn tell(_ key: _GUID, _ value: Setting) {
+        if settings.isNull {
+            return
+        }
+
+        let arena = CArena()
+        unsafe {
+            _ = settings.load().calls.load().SetValue.function()(settings, arena.put(key), arena.put(value))
+        }
+    }
+
+    /// None: Windows' own encoder takes frames from memory. Throws
+    /// `GraphicsError.Unsupported`.
+    public fn makeCanvas() throws(GraphicsError) -> any VideoCanvas {
+        if state.isDisposed {
+            throw .Refused("A canvas was asked for after the encoder was disposed of.")
+        }
+
+        throw .Unsupported("Windows' own encoder has no canvas: it runs on the processor. Give it frames from memory.")
+    }
+
+    /// Takes the next frame, and encodes it. Colors are made into planes first.
+    public fn encode(_ frame: VideoFrame) throws(VideoError) {
+        try state.check(frame)
+        let pixels: VideoPixels
+        match frame.image {
+            case .Colors(let image)  => pixels = VideoPixels(of: image, encoding.color)
+            case .Planes(let planes) => pixels = planes
+            case _                   => throw .Invalid("The canvas at \(frame.time) is none of the encoder's, which has none.")
+        }
+
+        if transform.isNull {
+            try open()
+        }
+
+        do {
+            try give(frame, pixels)
+            state.take(frame)
+            try takePackets()
+        } catch {
+            // A new one is made for the next frame, and begins with it.
+            close()
+            throw error
+        }
+    }
+
+    fn give(_ frame: VideoFrame, _ pixels: VideoPixels) throws(VideoError) {
+        let ticks = frame.time.totalNanoseconds as I64 / 100
+        // By their times too, as they may come slower than was said.
+        if frame.isKeyFrame || (lastKey.map { frame.time - $0 >= encoding.keyFrameInterval } ?? true) {
+            tell(MediaIds.forceKeyFrame, 1)
+            lastKey = frame.time
+        }
+
+        var bytes = pixels.luma
+        bytes.append(contentsOf: pixels.chroma)
+        let sample = try library.makeSample(bytes, ticks, of: "a frame")
+        defer {
+            MediaLibrary.release(sample)
+        }
+
+        unsafe {
+            let length = (frame.duration?.inSeconds ?? 1 / encoding.framesPerSecond) * 10_000_000
+            _ = sample.load().calls.load().SetSampleDuration.function()(sample, LONGLONG(length.clamped(to: 1.0...1e15)))
+            try accept(transform.load().calls.load().ProcessInput.function()(transform, 0, sample, 0), "encode the frame at \(frame.time)")
+        }
+
+        awaited.append((ticks: ticks, time: frame.time, duration: frame.duration))
+    }
+
+    // Every packet Windows' encoder has now.
+    fn takePackets() throws(VideoError) {
+        let arena = CArena()
+        unsafe {
+            let output = arena.put(DecodedSample())
+            let status = arena.put(0 as DWORD)
+            while true {
+                let (sample, buffer) = try library.makeSample(room: packetSize, of: "a packet")
+                defer {
+                    MediaLibrary.release(sample)
+                    MediaLibrary.release(buffer)
+                }
+
+                var given = DecodedSample()
+                given.sample = sample
+                output.store(given)
+                let result = transform.load().calls.load().ProcessOutput.function()(transform, 0, 1, output, status)
+                MediaLibrary.release(output.load().events)
+                if result == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    return
+                }
+
+                try accept(result, "give a packet")
+                try take(sample, buffer)
+            }
+        }
+    }
+
+    unsafe fn take(_ sample: RawPtr<Sample>, _ buffer: RawPtr<MediaBuffer>) throws(VideoError) {
+        let arena = CArena()
+        let ticks = arena.put(0 as LONGLONG)
+        let calls = sample.load().calls.load()
+        _ = calls.GetSampleTime.function()(sample, ticks)
+        guard let which = awaited.firstIndex(where: { $0.ticks == ticks.load() }) else {
+            return
+        }
+
+        // Those before it were left out.
+        let frame = awaited[which]
+        awaited.removeAll { $0.ticks <= frame.ticks }
+        let isKey = arena.put(0 as UINT32)
+        _ = calls.attributes.GetUINT32.function()(sample.cast(to: Attributes.self), arena.put(MediaIds.cleanPoint), isKey)
+        let from = arena.put(RawPtr<BYTE>.null)
+        let length = arena.put(0 as DWORD)
+        let lender = buffer.load().calls.load()
+        try accept(lender.Lock.function()(buffer, from, .null, length), "lend a packet's memory")
+        let count = Int(length.load())
+        var bytes = U8[](repeating: 0, count: count)
+        bytes.withMutablePointer { into in
+            unsafe {
+                into.moveInitialize(from: from.load().cast(to: U8.self), count: count)
+            }
+        }
+
+        _ = lender.Unlock.function()(buffer)
+        packets.append(VideoPacket(stream.packet(bytes), time: frame.time, duration: frame.duration, isKeyFrame: isKey.load() != 0))
+    }
+
+    /// The next packet.
+    public fn next() -> VideoPacket? => packets.isEmpty ? none : packets.remove(at: 0)
+
+    /// Says that there are no more frames, and has the packets held back given.
+    public fn finish() throws(VideoError) {
+        try state.check()
+        if state.isEnded {
+            return
+        }
+
+        state.finish()
+        if transform.isNull {
+            return
+        }
+
+        do {
+            unsafe {
+                let message = transform.load().calls.load().ProcessMessage.function()
+                try accept(message(transform, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0), "end")
+                try accept(message(transform, MFT_MESSAGE_COMMAND_DRAIN, 0), "give its last packets")
+            }
+
+            try takePackets()
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    /// Lets go of Windows' encoder, and of the packets not taken.
+    public fn dispose() {
+        state.dispose()
+        packets = []
+        close()
+    }
+
+    fn close() {
+        MediaLibrary.release(settings)
+        MediaLibrary.release(transform)
+        settings = .null
+        transform = .null
+        awaited = []
+        lastKey = none
+    }
+
+    fn accept(_ status: HRESULT, _ what: String) throws(VideoError) {
+        if status < 0 {
+            throw .Refused("Windows' encoder did not \(what) (\(MediaLibrary.code(status))).")
+        }
+    }
+}

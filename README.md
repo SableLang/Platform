@@ -242,8 +242,10 @@ timing are not here. There is no decoder yet for Linux, Android or browsers.
 (H.264, H.265, and AV1 on a Mac with the hardware for it). A frame comes from
 memory, or is drawn by the GPU into a texture of the encoder's, with
 `graphics-metal`. Ask the backend what it encodes before you make an encoder.
-Writing the packets into a file is not here, and no other system has an encoder
-yet.
+On Windows `video-mediafoundation` encodes H.264 with Windows' own encoder, which
+runs on the processor and takes frames from memory; the GPU's is not used yet.
+Writing the packets into a file is not here, and there is no encoder yet for other
+systems.
 
 ### XR
 

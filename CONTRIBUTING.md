@@ -102,7 +102,8 @@ encode pictures made up and decode them again, in memory and drawn with Metal, a
 `video-mediafoundation`'s the same on Windows, where a GPU decodes them; its
 pictures are also sampled with Vulkan. CI's Windows machine has no such GPU, so
 the rest of its tests are on a Windows of their own (`PlayedWindows`), and run
-everywhere. `tools/win32-guids.sh` compares the GUIDs written in Sable with the
+everywhere. Windows' own encoder needs no GPU and runs there; its packets are
+decoded only where a GPU does. `tools/win32-guids.sh` compares the GUIDs written in Sable with the
 SDK's on Windows.
 
 `audio-alsa`'s run on ALSA's `null` device, and need its library (`apt install libasound2t64`), and skip with
