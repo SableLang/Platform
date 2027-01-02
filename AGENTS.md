@@ -1,7 +1,7 @@
 # Working on Platform: notes for coding agents
 
 Platform is windows, input devices, the graphics interface and its backends,
-audio devices, video decoding and XR, for programs written in Sable. [README.md](README.md) has
+audio devices, video and XR, for programs written in Sable. [README.md](README.md) has
 the packages; [CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the
 commands; this file is what to hold to while changing things.
 

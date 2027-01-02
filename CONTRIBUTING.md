@@ -97,7 +97,8 @@ output play silence on each; the one that hears a microphone skips unless the
 program may.
 
 `video-videotoolbox`'s decode clips of our own on a Mac
-(`Platform.Video.Testing`), those of a codec it has no decoder for skipped, and
+(`Platform.Video.Testing`), those of a codec it has no decoder for skipped,
+encode pictures made up and decode them again, in memory and drawn with Metal, and
 `video-mediafoundation`'s the same on Windows, where a GPU decodes them; its
 pictures are also sampled with Vulkan. CI's Windows machine has no such GPU, so
 the rest of its tests are on a Windows of their own (`PlayedWindows`), and run
@@ -215,7 +216,8 @@ frames.
    display.
 5. Run the checks every backend shares: `Platform.Graphics.Testing`'s for
    graphics, `Platform.Audio.Streams` and its `.Testing` for audio over
-   blocking streams, and `Platform.Video.Testing`'s `DecoderPromises` for video.
+   blocking streams, and `Platform.Video.Testing`'s `DecoderPromises` and
+   `EncoderPromises` for video.
 6. Add a row to its table in [README.md](README.md): where it runs and what a
    user has to install. Say under "What has not been tried" what has not.
 

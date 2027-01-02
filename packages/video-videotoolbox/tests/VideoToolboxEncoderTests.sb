@@ -1,0 +1,225 @@
+module VideoToolboxEncoderTests
+
+// VideoToolboxEncoder and VideoToolboxCanvas (Platform.Video.VideoToolbox): the
+// system's own encoders, whose packets its decoders are given. They are macOS's
+// and iOS's alone, and AV1 needs a Mac with the hardware, so each skips
+// elsewhere.
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+import Platform.Graphics
+import Platform.Graphics.Metal
+import Platform.Graphics.Metal.Testing
+import Platform.Video
+import Platform.Video.Testing
+import Platform.Video.VideoToolbox
+
+fn backend(_ encoding: VideoEncoding) throws -> VideoToolboxBackend {
+    let backend = VideoToolboxBackend()
+    try skip(if: !backend.isAvailable, "VideoToolbox is macOS's and iOS's alone")
+    // As for its decoder: Metal's validation comes on with the first device.
+    _ = MetalAdapter.enumerate(validation: true)
+    try skip(if: encoding.codec == .Av1 && backend.support(for: encoding) == .None, "this Mac has no such encoder")
+    return backend
+}
+
+// What the packets there are show.
+fn decoded(_ encoder: any VideoEncoder) throws -> VideoPixels[] {
+    var packets: VideoPacket[] = []
+    while let packet = encoder.next() {
+        packets.append(packet)
+    }
+
+    let decoder = try VideoToolboxBackend().makeDecoder(require(encoder.video))
+    var pictures: VideoPixels[] = []
+    for packet in packets {
+        try decoder.decode(packet)
+    }
+
+    try decoder.finish()
+    while let picture = decoder.next() {
+        expect(picture.color == encoder.encoding.color)
+        pictures.append(try picture.copy())
+    }
+
+    return pictures
+}
+
+@test(arguments: [(VideoCodec.H264, 8), (.H265, 8), (.H265, 10), (.Av1, 8)])
+fn itKeepsWhatEveryEncoderPromises(codec: VideoCodec, bitDepth: Int) throws {
+    let encoding = EncoderPromises.encoding(codec, bitDepth: bitDepth)
+    expect(EncoderPromises.wrong(of: try backend(encoding), encoding) == [])
+}
+
+// The planes as they are given, and colors made into planes, of each of the
+// standards and both ranges.
+@test(arguments: [VideoColor(.Bt601), VideoColor(.Bt2020), VideoColor(.Bt709, isFullRange: true), VideoColor(.Bt601, isFullRange: true)])
+fn theColorsAreTheOnesAskedFor(color: VideoColor) throws {
+    var encoding = EncoderPromises.encoding(.H264)
+    encoding.color = color
+    let encoder = try (try backend(encoding)).makeEncoder(encoding)
+    try encoder.encode(VideoFrame(.Planes(EncoderPromises.planes(2, encoding)), time: .zero))
+    try encoder.encode(VideoFrame(.Colors(EncoderPromises.colors(2, encoding)), time: .milliseconds(40)))
+    try encoder.finish()
+    let pictures = try decoded(encoder)
+    expect(pictures.count == 2)
+    let value = pictures[0].value(x: 32, y: 64)
+    expect((value.y - 70).abs() <= 4 && (value.cb - 90).abs() <= 4 && (value.cr - 160).abs() <= 4, "\(value)")
+    expect(EncoderPromises.wrong(pictures[1], 2, encoding) == none)
+}
+
+// An image whose rows are apart, and whose size is no whole number of blocks.
+@test
+fn anImageWithAStrideIsReadByItsRows() throws {
+    let encoding = VideoEncoding(.H264, size: Int2(130, 98), framesPerSecond: 25, bitRate: 1_000_000, color: VideoColor(.Bt709))
+    let encoder = try (try backend(encoding)).makeEncoder(encoding)
+    var image = Image(width: 130, height: 98, fill: EncoderPromises.color(70, encoding), stride: 200)
+    for row in 0..<98 {
+        for x in 130..<200 where row * 200 + x < image.pixels.count {
+            image.pixels[row * 200 + x] = Rgba8(r: 0, g: 255, b: 0, a: 255)
+        }
+    }
+
+    try encoder.encode(VideoFrame(.Colors(image), time: .zero))
+    try encoder.finish()
+    let picture = try decoded(encoder)[0]
+    expect(picture.size == Int2(130, 98))
+    let wanted = EncoderPromises.value(of: image[0, 0], encoding)
+    for (x, y) in [(0, 0), (129, 0), (64, 50), (0, 97), (129, 97)] {
+        let found = picture.value(x: x, y: y)
+        expect((found.y - wanted.y).abs() <= 5 && (found.cb - wanted.cb).abs() <= 5 && (found.cr - wanted.cr).abs() <= 5, "\(x), \(y): \(found) and not \(wanted)")
+    }
+}
+
+// Draws a canvas as a picture of EncoderPromises', the right half over the
+// left, and gives it.
+fn draw(_ number: Int, _ encoder: any VideoEncoder, _ device: MetalDevice) throws {
+    let canvas = try encoder.makeCanvas()
+    expect(canvas.size == encoder.encoding.size)
+    let list = device.beginCommandList(.Graphics, name: "canvas")
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: canvas.texture, before: .ShaderRead, after: .ColorTarget)]))
+    for (x, luma) in [(0, 40 + 15 * number), (64, 200)] {
+        let color = EncoderPromises.color(luma, encoder.encoding)
+        let clear = Vector4(F32(color.r) / 255, F32(color.g) / 255, F32(color.b) / 255, 1)
+        list.beginRenderPass(RenderPassDescription(colorAttachments: [ColorAttachment(view: canvas.view, clearColor: clear)], name: "canvas", renderArea: PixelRect(x: x, y: 0, width: 64, height: 128)))
+        list.endRenderPass()
+    }
+
+    list.barrier(BarrierGroup(textures: [TextureBarrier(texture: canvas.texture, before: .ColorTarget, after: .ShaderRead)]))
+    list.finish()
+    device.graphicsQueue.submit([list])
+    try encoder.encode(VideoFrame(.Canvas(canvas), time: .milliseconds(40 * number)))
+    expectThrows(VideoError.self) { try encoder.encode(VideoFrame(.Canvas(canvas), time: .milliseconds(40 * number + 1))) }
+}
+
+// Where it was drawn, and in its place among frames from memory, which wait
+// for it.
+@test(arguments: [(VideoCodec.H264, 8), (.H265, 10)])
+fn aFrameTheGpuDrewIsEncodedWhereItIs(codec: VideoCodec, bitDepth: Int) throws {
+    let encoding = EncoderPromises.encoding(codec, bitDepth: bitDepth)
+    let backend = try backend(encoding)
+    try MetalTestDevice.run { device in
+        let encoder = try backend.makeEncoder(encoding, importer: MetalVideoImageImporter(device))
+        let before = device.liveResourceCount
+        (try encoder.makeCanvas()).release()
+        try draw(0, encoder, device)
+        try encoder.encode(VideoFrame(.Planes(EncoderPromises.planes(1, encoding)), time: .milliseconds(40)))
+        try draw(2, encoder, device)
+        expect(expectThrows(VideoError.self) { try encoder.finish() }?.description().contains("waitIdle()") == true)
+        expect(encoder.next() == none)
+        device.waitIdle()
+        expect(device.liveResourceCount == before)
+        try encoder.finish()
+        let pictures = try decoded(encoder)
+        expect(pictures.count == 3)
+        expect(EncoderPromises.wrong(pictures[0], 0, encoding) == none && EncoderPromises.wrong(pictures[2], 2, encoding) == none)
+        expect((pictures[1].value(x: 32, y: 64).y - (bitDepth > 8 ? 220 : 55)).abs() <= 12)
+
+        encoder.dispose()
+        expectThrows(GraphicsError.self) { _ = try encoder.makeCanvas() }
+    }
+}
+
+// What waits is let go of, and the canvas once the device is done with it.
+@test
+fn anEncoderMayGoWhileTheGpuDraws() throws {
+    let encoding = EncoderPromises.encoding(.H264)
+    let backend = try backend(encoding)
+    try MetalTestDevice.run { device in
+        let encoder = try backend.makeEncoder(encoding, importer: MetalVideoImageImporter(device))
+        let other = try backend.makeEncoder(encoding, importer: MetalVideoImageImporter(device))
+        let strange = try other.makeCanvas()
+        expectThrows(VideoError.self) { try encoder.encode(VideoFrame(.Canvas(strange), time: .zero)) }
+        strange.release()
+        try draw(0, encoder, device)
+        try encoder.encode(VideoFrame(.Colors(EncoderPromises.colors(1, encoding)), time: .milliseconds(40)))
+        encoder.dispose()
+        device.waitIdle()
+        expect(encoder.next() == none)
+    }
+}
+
+// What the system takes back, as from an app in the background.
+@test
+fn anEncoderTakenBackGoesOnWithAKeyFrame() throws {
+    let encoding = EncoderPromises.encoding(.H264)
+    _ = try backend(encoding)
+    let faults = VideoToolboxFaults()
+    let encoder = try faults.backend().makeEncoder(encoding)
+    fn frame(_ number: Int) -> VideoFrame => VideoFrame(.Planes(EncoderPromises.planes(number, encoding)), time: .milliseconds(40 * number))
+    try encoder.encode(frame(0))
+    try encoder.encode(frame(1))
+    faults.packetStatus = VideoToolboxFaults.lost
+    guard case .Refused(let text) = require(expectThrows(VideoError.self) { try encoder.encode(frame(2)) }) else {
+        recordFailure("it is not refused")
+        return
+    }
+
+    expect(text.contains("\(VideoToolboxFaults.lost)"))
+    // It may be busy still, and is asked again at the next.
+    faults.sessionStatus = VideoToolboxFaults.noEncoder
+    expectThrows(VideoError.self) { try encoder.encode(frame(3)) }
+    try encoder.encode(frame(4))
+    try encoder.encode(frame(5))
+    try encoder.finish()
+    var found: (Int, Bool)[] = []
+    while let packet = encoder.next() {
+        found.append((Int(packet.time.totalMilliseconds) / 40, packet.isKeyFrame))
+    }
+
+    expect(found.map { $0.0 }.toArray() == [0, 1, 4, 5] && found.map { $0.1 }.toArray() == [true, false, true, false], "\(found:?)")
+}
+
+@test
+fn aVideoItDoesNotEncodeIsSaidToBeNone() throws {
+    let encoding = EncoderPromises.encoding(.H264)
+    let backend = try backend(encoding)
+    expect(backend.support(for: encoding) != .None && backend.support(for: EncoderPromises.encoding(.H265)) != .None)
+    for other in [EncoderPromises.encoding(.Vp9), EncoderPromises.encoding(.H264, bitDepth: 10)] {
+        expect(backend.support(for: other) == .None)
+        guard case .Unsupported(_) = require(expectThrows(VideoError.self) { _ = try backend.makeEncoder(other) }) else {
+            recordFailure("it is not said to be unsupported")
+            return
+        }
+    }
+
+    var nothing = encoding
+    nothing.bitRate = 0
+    expect(backend.support(for: nothing) == .None)
+    let faults = VideoToolboxFaults()
+    faults.sessionStatus = VideoToolboxFaults.noEncoder
+    guard case .Refused(_) = require(expectThrows(VideoError.self) { _ = try faults.backend().makeEncoder(encoding) }) else {
+        recordFailure("it is not said to be busy")
+        return
+    }
+}
+
+@test
+fn whereThereIsNoVideoToolboxNothingIsEncoded() throws {
+    let backend = VideoToolboxBackend()
+    try skip(if: backend.isAvailable, "this is macOS, which has VideoToolbox")
+    expect(backend.support(for: EncoderPromises.encoding(.H264)) == .None)
+    expectThrows(VideoError.self) { _ = try backend.makeEncoder(EncoderPromises.encoding(.H264)) }
+}

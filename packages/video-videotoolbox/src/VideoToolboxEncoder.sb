@@ -1,0 +1,279 @@
+module Platform.Video.VideoToolbox
+
+import Platform.Graphics
+import Platform.Native
+import Platform.Video
+import Sable.Interop
+import Sable.Math.Geometry
+
+/// An encoder of VideoToolbox's: `VideoToolboxBackend` makes them.
+///
+/// The system encodes on a thread of its own, and a packet is there some frames
+/// after its own. Where an app was in the background the system may have taken
+/// its encoder: a frame given after that throws `VideoError.Refused`, and the
+/// encoder goes on with the next, which is a key frame.
+public final class VideoToolboxEncoder: VideoEncoder {
+    /// What it was made for.
+    public var encoding: VideoEncoding => state.encoding
+
+    /// Whether the system encodes it in hardware.
+    public private(set) var isHardware: Bool = false
+
+    let frameworks: VideoFrameworks
+    let importer: (any VideoImageImporter)?
+    let packets: EncodedPackets
+    let feed: EncoderFeed
+
+    // Each made when a frame first needs one of its kind.
+    lazy var planes: PixelBuffers = PixelBuffers(frameworks, format: planeFormat, size: encoding.size)
+    lazy var colors: PixelBuffers = PixelBuffers(frameworks, format: kCVPixelFormatType_32BGRA, size: encoding.size)
+
+    var state: VideoEncoderState
+    var session: VTCompressionSessionRef = .null
+
+    // What the session calls, held until it is gone.
+    // sable:allow unused_internal
+    var output: CCallback<(RawPtr<Opaque>, RawPtr<Opaque>, CInt, VTEncodeInfoFlags, CMSampleBufferRef) -> ()>? = none
+
+    init(_ frameworks: VideoFrameworks, _ encoding: VideoEncoding, _ importer: (any VideoImageImporter)?) throws(VideoError) {
+        self.frameworks = frameworks
+        self.importer = importer
+        state = VideoEncoderState(encoding)
+        packets = EncodedPackets(atom: match encoding.codec {
+            case .Av1  => "av1C"
+            case .H264 => "avcC"
+            case .H265 => "hvcC"
+            case .Vp9  => "vpcC"
+        })
+
+        feed = EncoderFeed(frameworks, packets)
+        // The system makes one of eight of them, and says nothing.
+        if encoding.codec == .H264 && encoding.bitDepth > 8 {
+            throw .Unsupported("This system encodes H.264 of 8 bits a channel, and not of \(encoding.bitDepth).")
+        }
+
+        try open()
+    }
+
+    deinit {
+        dispose()
+    }
+
+    /// The packets' video, as the system says with the first of them.
+    public var video: VideoConfiguration? => packets.setup.map { VideoConfiguration(encoding.codec, size: encoding.size, bitDepth: encoding.bitDepth, color: encoding.color, setup: $0) }
+
+    var planeFormat: CInt => match (encoding.bitDepth > 8, encoding.color.isFullRange) {
+        case (false, false) => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        case (false, true)  => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        case (true, false)  => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        case (true, true)   => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+    }
+
+    fn open() throws(VideoError) {
+        let status = frameworks.objc.withAutoreleasePool { make() }
+        if status != 0 {
+            throw refusal(status)
+        }
+
+        feed.open(session)
+    }
+
+    // Makes the system's session, and says how that went.
+    fn make() -> CInt {
+        let arena = CArena()
+        unsafe {
+            let yes = frameworks.constant("kCFBooleanTrue")
+            let wanted = frameworks.dictionary([(frameworks.constant("kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder"), yes)])
+            let packets = packets
+            let callback = CCallback(context: .First) { (_: RawPtr<Opaque>, _: RawPtr<Opaque>, status: CInt, _: VTEncodeInfoFlags, sample: CMSampleBufferRef) in
+                packets.take(status, sample)
+            }
+
+            let made = arena.put(VTCompressionSessionRef.null)
+            let status = frameworks.calls.VTCompressionSessionCreate(.null, encoding.size.x, encoding.size.y, VideoToolboxDecoder.codec(encoding.codec), wanted, .null, .null, callback.function, callback.context, made)
+            frameworks.release(wanted.raw)
+            if status != 0 {
+                return status
+            }
+
+            output = callback
+            session = made.load()
+            set("RealTime", yes)
+            set("AllowFrameReordering", frameworks.constant("kCFBooleanFalse"))
+            set("YCbCrMatrix", frameworks.matrix(encoding.color.matrix))
+            if let profile = profile {
+                set("ProfileLevel", frameworks.constant(profile))
+            }
+
+            for (name, value) in [("AverageBitRate", F64(encoding.bitRate)), ("ExpectedFrameRate", encoding.framesPerSecond), ("MaxKeyFrameIntervalDuration", encoding.keyFrameInterval.inSeconds)] {
+                let number = frameworks.number(value)
+                set(name, number)
+                frameworks.release(number)
+            }
+
+            isHardware = frameworks.isTrue(session.raw, "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder")
+            return 0
+        }
+    }
+
+    // The profile that has what is asked for, of any level.
+    var profile: String? => match encoding.codec {
+        case .H264 => "kVTProfileLevel_H264_High_AutoLevel"
+        case .H265 => encoding.bitDepth > 8 ? "kVTProfileLevel_HEVC_Main10_AutoLevel" : "kVTProfileLevel_HEVC_Main_AutoLevel"
+        case _     => none
+    }
+
+    // Asks the session for something, which it may not know: an encoder has
+    // those it can do.
+    fn set(_ name: String, _ value: RawPtr<Opaque>) {
+        let key = frameworks.constant("kVTCompressionPropertyKey_\(name)")
+        if key.isNull || value.isNull {
+            return
+        }
+
+        unsafe {
+            _ = frameworks.calls.VTSessionSetProperty(session.raw, CFStringRef(raw: key), value)
+        }
+    }
+
+    // Why the system made no session.
+    fn refusal(_ status: CInt) -> VideoError {
+        let what = "\(encoding.codec) of \(encoding.size.x)×\(encoding.size.y) pixels and \(encoding.bitDepth) bits a channel"
+        if status == kVTVideoEncoderNotAvailableNowErr || status == kVTSessionMalfunctionErr {
+            return .Refused("The system does not give its encoder of \(encoding.codec) now: error \(status). It may at another time.")
+        }
+
+        return .Unsupported("This system has no encoder for the video, which is \(what): error \(status).")
+    }
+
+    /// A texture of the importer's device over an `IOSurface`.
+    public fn makeCanvas() throws(GraphicsError) -> any VideoCanvas {
+        if state.isDisposed {
+            throw .Refused("A canvas was asked for after the encoder was disposed of.")
+        }
+
+        guard let importer = importer else {
+            throw .Unsupported("The encoder was made with no importer, so it has no canvas. Give makeEncoder() a MetalVideoImageImporter.")
+        }
+
+        let image = colors.make()
+        if image.isNull {
+            throw .Refused("The system has no memory for another canvas.")
+        }
+
+        return try VideoToolboxCanvas(encoding, image, frameworks, feed, importer)
+    }
+
+    /// Takes the next frame. One from memory is copied, and the system makes
+    /// colors into planes. A canvas that is none of its own, or was given before,
+    /// is `VideoError.Invalid`.
+    public fn encode(_ frame: VideoFrame) throws(VideoError) {
+        try state.check(frame)
+        try failIfFailed()
+        if session.isNull {
+            try open()
+        }
+
+        match frame.image {
+            case .Colors(let image)  => try add(colors.make(image), frame)
+            case .Planes(let pixels) => try add(planes.make(pixels), frame)
+            case .Canvas(let given) => {
+                guard let canvas = given as? VideoToolboxCanvas, canvas.feed === feed, !canvas.isReleased else {
+                    throw .Invalid("The canvas at \(frame.time) is none of the encoder's, or was given before.")
+                }
+
+                feed.add(canvas.image, frame, isDrawn: false)
+                canvas.release()
+            }
+            case _ => throw .Invalid("The frame at \(frame.time) is of a kind that VideoToolbox's encoder does not know.")
+        }
+
+        state.take(frame)
+        try failIfFailed()
+    }
+
+    fn add(_ image: RawPtr<Opaque>, _ frame: VideoFrame) throws(VideoError) {
+        if image.isNull {
+            throw .Refused("The system has no memory for the frame at \(frame.time).")
+        }
+
+        feed.add(image, frame, isDrawn: true)
+    }
+
+    // Lets go of a session that failed, at a frame given before too. The next
+    // frame has another, and begins it.
+    fn failIfFailed() throws(VideoError) {
+        let status = packets.takeFailure()
+        if status == 0 {
+            return
+        }
+
+        close()
+        // What the frames under way were answered with, for the same reason.
+        _ = packets.takeFailure()
+        throw .Refused("The system's video encoder failed: error \(status).")
+    }
+
+    /// The next packet the system is done with.
+    public fn next() -> VideoPacket? => packets.next()
+
+    /// Says that there are no more frames, and waits for the system.
+    public fn finish() throws(VideoError) {
+        try state.check()
+        if state.isEnded {
+            return
+        }
+
+        let waiting = feed.waitingCount
+        if waiting > 0 {
+            throw .Refused("The device still draws \(waiting) of the frames given. Call its waitIdle() before finish().")
+        }
+
+        state.finish()
+        complete()
+        try failIfFailed()
+    }
+
+    fn complete() {
+        if session.isNull {
+            return
+        }
+
+        let status = frameworks.objc.withAutoreleasePool {
+            unsafe {
+                frameworks.calls.VTCompressionSessionCompleteFrames(session, CMTime())
+            }
+        }
+
+        if status != 0 {
+            packets.fail(status)
+        }
+    }
+
+    /// Lets go of the system's encoder, once it is done with the frames it has.
+    public fn dispose() {
+        state.dispose()
+        close()
+        packets.clear()
+    }
+
+    fn close() {
+        if session.isNull {
+            return
+        }
+
+        feed.close()
+        // It answers until then, on its own thread.
+        complete()
+        frameworks.objc.withAutoreleasePool {
+            unsafe {
+                frameworks.calls.VTCompressionSessionInvalidate(session)
+            }
+
+            frameworks.release(session.raw)
+        }
+
+        session = .null
+        output = none
+    }
+}

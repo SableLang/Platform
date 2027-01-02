@@ -1,6 +1,6 @@
 #!/bin/sh
 # Writes VideoToolboxBinding.sb, beside it, with `sable bindgen`: VideoToolbox's
-# decoding, and as much of Core Media, Core Video and Core Foundation as it is
+# decoding and encoding, and as much of Core Media, Core Video and Core Foundation as it is
 # called with.
 #
 #     packages/video-videotoolbox/src/generate.sh
@@ -23,9 +23,9 @@ media=$frameworks/CoreMedia.framework/Headers
 pixels=$frameworks/CoreVideo.framework/Headers
 base=$frameworks/CoreFoundation.framework/Headers
 
-"$sable" bindgen "$video/VTDecompressionSession.h" "$video/VTSession.h" "$video/VTUtilities.h" "$video/VTErrors.h" \
+"$sable" bindgen "$video/VTDecompressionSession.h" "$video/VTCompressionSession.h" "$video/VTSession.h" "$video/VTUtilities.h" "$video/VTErrors.h" \
     "$media/CMFormatDescription.h" "$media/CMBlockBuffer.h" "$media/CMSampleBuffer.h" "$media/CMTime.h" \
-    "$pixels/CVPixelBuffer.h" "$pixels/CVBuffer.h" "$pixels/CVPixelBufferIOSurface.h" "$pixels/CVReturn.h" \
+    "$pixels/CVPixelBuffer.h" "$pixels/CVPixelBufferPool.h" "$pixels/CVBuffer.h" "$pixels/CVPixelBufferIOSurface.h" "$pixels/CVReturn.h" \
     "$base/CFBase.h" "$base/CFDictionary.h" "$base/CFData.h" "$base/CFNumber.h" "$base/CFArray.h" "$base/CFString.h" \
     --dynamic VideoFunctions --internal --module Platform.Video.VideoToolbox -o "$here/VideoToolboxBinding.sb"
 "$sable" fix "$here/VideoToolboxBinding.sb"

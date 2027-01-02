@@ -1,0 +1,107 @@
+module Platform.Video.VideoToolbox
+
+import Platform.Video
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Time
+
+// The frames on their way to the system, in order: one that the GPU still draws
+// holds up those after it. Whoever finds the first is done sends them, be it the
+// encoder's caller or the device, as it learns so on a thread of its own.
+final class EncoderFeed {
+    let held: Mutex<FeedState> = Mutex(FeedState())
+    let frameworks: VideoFrameworks
+    let packets: EncodedPackets
+
+    init(_ frameworks: VideoFrameworks, _ packets: EncodedPackets) {
+        self.frameworks = frameworks
+        self.packets = packets
+    }
+
+    // How many frames wait for the GPU.
+    var waitingCount: Int => held.withLock { $0.frames.count }
+
+    // Sends to this session from now on.
+    fn open(_ session: VTCompressionSessionRef) {
+        held.withLock { $0.session = session }
+    }
+
+    // Lets go of what waits, and sends nothing more. The session is the
+    // caller's again.
+    fn close() {
+        held.withLock { state in
+            // The device tells of the others yet, which lets them go.
+            for frame in state.frames where frame.isDrawn {
+                frameworks.release(unsafe { RawPtr<Opaque>(address: frame.image) })
+            }
+
+            state.frames = []
+            state.session = .null
+        }
+    }
+
+    // Takes an image, which is its own to let go of from now on. One that is not
+    // drawn yet is told of with `drawn`.
+    fn add(_ image: RawPtr<Opaque>, _ frame: VideoFrame, isDrawn: Bool) {
+        held.withLock { state in
+            state.frames.append(FedFrame(image: image.address, time: EncodedPackets.time(frame.time), duration: EncodedPackets.time(frame.duration), isKeyFrame: frame.isKeyFrame, isDrawn: isDrawn))
+            unsafe {
+                send(&state)
+            }
+        }
+    }
+
+    // That the GPU is done with an image: one that was given is sent, and any
+    // other let go of.
+    fn drawn(_ image: Int) {
+        held.withLock { state in
+            guard let at = state.frames.firstIndex(where: { $0.image == image }) else {
+                frameworks.release(unsafe { RawPtr<Opaque>(address: image) })
+                return
+            }
+
+            state.frames[at].isDrawn = true
+            unsafe {
+                send(&state)
+            }
+        }
+    }
+
+    // With the lock held, so that no two threads send at once. The system
+    // answers on a thread of its own, and takes only the packets' lock there.
+    // Unsafe where it is called, as what the frameworks hold is functions that
+    // any thread may call, which no closure's type says.
+    fn send(_ state: inout FeedState) {
+        while let frame = state.frames.first, frame.isDrawn {
+            state.frames.remove(at: 0)
+            let session = state.session
+            let status = frameworks.objc.withAutoreleasePool {
+                unsafe {
+                    let image = RawPtr<Opaque>(address: frame.image)
+                    let options = frame.isKeyFrame ? frameworks.dictionary([(frameworks.constant("kVTEncodeFrameOptionKey_ForceKeyFrame"), frameworks.constant("kCFBooleanTrue"))]) : .null
+                    let status = frameworks.calls.VTCompressionSessionEncodeFrame(session, image.cast(to: __CVBuffer.self), frame.time, frame.duration, options, .null, .null)
+                    frameworks.release(options.raw)
+                    frameworks.release(image)
+                    return status
+                }
+            }
+
+            if status != 0 {
+                packets.fail(status)
+            }
+        }
+    }
+}
+
+struct FeedState {
+    var session: VTCompressionSessionRef = .null
+    var frames: FedFrame[] = []
+}
+
+struct FedFrame {
+    let image: Int
+    let time: CMTime
+    let duration: CMTime
+    let isKeyFrame: Bool
+    var isDrawn: Bool
+}

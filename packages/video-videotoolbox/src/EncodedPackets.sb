@@ -1,0 +1,166 @@
+module Platform.Video.VideoToolbox
+
+import Platform.Video
+import Sable.Concurrency
+import Sable.Interop
+import Sable.Time
+
+// What the system made of the frames, which it gives on a thread of its own,
+// until it is asked for.
+final class EncodedPackets {
+    let held: Mutex<EncodedState> = Mutex(EncodedState())
+
+    // The name of the setup bytes in a format's description: `avcC` say.
+    let atom: String
+
+    init(atom: String) {
+        self.atom = atom
+    }
+
+    // The codec's setup bytes; none before the first key frame.
+    var setup: U8[]? => held.withLock { $0.setup }
+
+    fn next() -> VideoPacket? => held.withLock { state in state.packets.isEmpty ? none : state.packets.remove(at: 0) }
+
+    fn clear() {
+        held.withLock { $0.packets = [] }
+    }
+
+    // The first thing that went wrong since this was asked last; 0 for nothing.
+    fn takeFailure() -> CInt {
+        return held.withLock { state in
+            let status = state.failure
+            state.failure = 0
+            return status
+        }
+    }
+
+    fn fail(_ status: CInt) {
+        held.withLock { state in
+            if state.failure == 0 {
+                state.failure = status
+            }
+        }
+    }
+
+    // What the system answers a frame with: nothing where it left it out.
+    fn take(_ status: CInt, _ sample: CMSampleBufferRef) {
+        if status != 0 {
+            fail(status)
+            return
+        }
+
+        guard let frameworks = VideoFrameworks.shared, !sample.isNull else {
+            return
+        }
+
+        frameworks.objc.withAutoreleasePool {
+            unsafe {
+                let calls = frameworks.calls
+                let block = calls.CMSampleBufferGetDataBuffer(sample)
+                if block.isNull {
+                    return
+                }
+
+                let count = Int(calls.CMBlockBufferGetDataLength(block))
+                var data = U8[](repeating: 0, count: count)
+                let copied = data.withMutablePointer { into in
+                    unsafe {
+                        calls.CMBlockBufferCopyDataBytes(block, 0, CSize(count), into.cast(to: Opaque.self))
+                    }
+                }
+
+                if copied != 0 {
+                    fail(copied)
+                    return
+                }
+
+                let isKey = !EncodedPackets.leans(frameworks, sample)
+                let found = isKey ? setup(frameworks, sample) : none
+                let packet = VideoPacket(data, time: EncodedPackets.duration(calls.CMSampleBufferGetPresentationTimeStamp(sample)) ?? .zero,
+                    duration: EncodedPackets.duration(calls.CMSampleBufferGetDuration(sample)), isKeyFrame: isKey)
+                held.withLock { state in
+                    state.packets.append(packet)
+                    if let found = found {
+                        state.setup = found
+                    }
+                }
+            }
+        }
+    }
+
+    // Whether a packet needs one before it: what its first attachments say, and
+    // no word of it is no.
+    unsafe static fn leans(_ frameworks: VideoFrameworks, _ sample: CMSampleBufferRef) -> Bool {
+        unsafe {
+            let calls = frameworks.calls
+            let all = calls.CMSampleBufferGetSampleAttachmentsArray(sample, 0)
+            if all.isNull || calls.CFArrayGetCount(all) == 0 {
+                return false
+            }
+
+            let first = CFDictionaryRef(raw: calls.CFArrayGetValueAtIndex(all, 0))
+            return calls.CFDictionaryGetValue(first, frameworks.constant("kCMSampleAttachmentKey_NotSync")) == frameworks.constant("kCFBooleanTrue")
+        }
+    }
+
+    unsafe fn setup(_ frameworks: VideoFrameworks, _ sample: CMSampleBufferRef) -> U8[]? {
+        unsafe {
+            let calls = frameworks.calls
+            let format = calls.CMSampleBufferGetFormatDescription(sample)
+            if format.isNull {
+                return none
+            }
+
+            let atoms = calls.CMFormatDescriptionGetExtension(format, CFStringRef(raw: frameworks.constant("kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms")))
+            if atoms.isNull {
+                return none
+            }
+
+            let name = frameworks.string(atom)
+            let record = CFDataRef(raw: calls.CFDictionaryGetValue(CFDictionaryRef(raw: atoms), name.raw))
+            frameworks.release(name.raw)
+            if record.isNull {
+                return none
+            }
+
+            let count = Int(calls.CFDataGetLength(record))
+            var bytes = U8[](repeating: 0, count: count)
+            bytes.withMutablePointer { into in
+                unsafe {
+                    calls.CFDataGetBytes(record, CFRange(location: 0, length: CFIndex(count)), into)
+                }
+            }
+
+            return bytes
+        }
+    }
+
+    // A time in nanoseconds, as the system has it. Any that is not known has no
+    // flags.
+    static fn time(_ duration: Duration?) -> CMTime {
+        guard let duration = duration else {
+            return CMTime()
+        }
+
+        return CMTime(value: CMTimeValue(duration.totalNanoseconds), timescale: 1_000_000_000, flags: CMTimeFlags(kCMTimeFlags_Valid), epoch: 0)
+    }
+
+    static fn duration(_ time: CMTime) -> Duration? {
+        if (time.flags & CMTimeFlags(kCMTimeFlags_Valid)) == 0 || time.timescale == 0 {
+            return none
+        }
+
+        if time.timescale == 1_000_000_000 {
+            return .nanoseconds(Int(time.value))
+        }
+
+        return .seconds(F64(time.value) / F64(time.timescale))
+    }
+}
+
+struct EncodedState {
+    var packets: VideoPacket[] = []
+    var setup: U8[]? = none
+    var failure: CInt = 0
+}

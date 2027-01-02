@@ -1,6 +1,6 @@
 # Platform
 
-Windows, input, graphics, audio, video decoding and XR for programs written in
+Windows, input, graphics, audio, video and XR for programs written in
 [Sable](https://github.com/Rikarin/Sable), on macOS, Linux, Windows, iOS,
 Android and the web.
 
@@ -237,6 +237,13 @@ shown. A picture is a texture without leaving the GPU: with `graphics-metal` on
 macOS, and with `graphics-vulkan` on Windows. On iOS a film is decoded, and there
 is no backend yet that makes a texture of its pictures. Reading files, sound and
 timing are not here. There is no decoder yet for Linux, Android or browsers.
+
+`video-videotoolbox` encodes too: you give it frames, and it gives the packets
+(H.264, H.265, and AV1 on a Mac with the hardware for it). A frame comes from
+memory, or is drawn by the GPU into a texture of the encoder's, with
+`graphics-metal`. Ask the backend what it encodes before you make an encoder.
+Writing the packets into a file is not here, and no other system has an encoder
+yet.
 
 ### XR
 
