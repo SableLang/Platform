@@ -17,7 +17,13 @@
 
 #ifdef PLATFORM_WINDOWS_SDK
 #define COBJMACROS
+/* A VARIANT's fields by their own names, in C too. */
+#define _FORCENAMELESSUNION
 #include <windows.h>
+/* codecapi.h names its GUIDs with this, and includes nothing that has it. */
+#ifndef DEFINE_GUIDSTRUCT
+#define DEFINE_GUIDSTRUCT(text, name) extern const GUID name
+#endif
 #include <codecapi.h>
 #include <mfapi.h>
 #include <mferror.h>
