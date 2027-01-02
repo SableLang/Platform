@@ -34,6 +34,8 @@ typedef size_t SIZE_T;
 BOOL WINAPI OpenClipboard(HWND owner);
 BOOL WINAPI CloseClipboard(void);
 BOOL WINAPI IsClipboardFormatAvailable(UINT format);
+BOOL WINAPI GetUpdatedClipboardFormats(UINT *formats, UINT count, UINT *there);
+int WINAPI GetClipboardFormatNameW(UINT format, LPWSTR name, int units);
 HANDLE WINAPI GetClipboardData(UINT format);
 HANDLE WINAPI SetClipboardData(UINT format, HANDLE memory);
 

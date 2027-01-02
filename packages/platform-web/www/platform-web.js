@@ -2344,6 +2344,9 @@ export function readClipboardImage(view) {
     return true;
 }
 
+/** The formats the last paste brought text of, a line each. */
+export function clipboardFormats() { return [...state.clipboardData.keys()].join("\n"); }
+
 /** What the last paste brought of a format, or null where it brought none. */
 export function clipboardData(format) {
     return state.clipboardData.get(format) ?? null;

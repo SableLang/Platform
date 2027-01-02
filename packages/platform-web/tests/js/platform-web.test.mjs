@@ -318,6 +318,7 @@ const calls = {
     setClipboardData: ["setClipboardData"],
     clipboardImageSize: ["clipboardImageWidth", "clipboardImageHeight"],
     readClipboardImage: ["readClipboardImage"],
+    clipboardFormats: ["clipboardFormats"],
     clipboardData: ["clipboardData"],
     clearClipboard: ["clearClipboard"],
     activateTextInput: ["activateTextInput"],
@@ -1097,6 +1098,7 @@ await new Promise(resolve => setImmediate(resolve));
 equal(platform.clipboardText(), "pasted", "the paste carried its text");
 check(platform.hasClipboardText(), "…and says that it has one");
 equal(platform.clipboardData("text/html"), "<b>pasted</b>", "…and its other formats");
+equal(platform.clipboardFormats(), "text/plain\ntext/html", "…which it names");
 equal(platform.clipboardData("image/svg+xml"), null, "…and none it did not carry");
 equal(platform.clipboardImageWidth(), 2, "…and decoded the image it carried");
 equal(platform.clipboardImageHeight(), 2, "…at its own height");

@@ -158,7 +158,7 @@ messages="$messages,-[NSPasteboard stringForType:],-[NSPasteboard clearContents]
 messages="$messages,-[NSPasteboardItem setData:forType:],-[NSPasteboardItem setString:forType:],-[NSPasteboardItem stringForType:]"
 messages="$messages,+[NSBitmapImageRep imageRepWithData:]"
 
-messages="$messages,+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally],+[UTType typeWithMIMEType:],-[UTType identifier]"
+messages="$messages,+[NSPasteboard pasteboardWithName:],-[NSPasteboard releaseGlobally],+[UTType typeWithMIMEType:],+[UTType typeWithIdentifier:],-[UTType identifier],-[UTType preferredMIMEType]"
 messages="$messages,-[NSDraggingInfo draggingPasteboard],-[NSDraggingInfo draggingLocation],-[NSDraggingInfo draggingSourceOperationMask],+[NSEvent modifierFlags]"
 
 # What is dragged out.

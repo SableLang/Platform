@@ -135,6 +135,7 @@ export function imports(program) {
             clipboardImageWidth: () => platform.clipboardImageWidth(),
             clipboardImageHeight: () => platform.clipboardImageHeight(),
             readClipboardImage: (address, count) => platform.readClipboardImage(bytes(address, count)),
+            clipboardFormats: () => hold(platform.clipboardFormats()),
             clipboardData: (address, count) => hold(platform.clipboardData(text(address, count))),
             clearClipboard: () => platform.clearClipboard(),
             activateTextInput: (handle, purpose, traits) => platform.activateTextInput(handle, purpose, traits),
